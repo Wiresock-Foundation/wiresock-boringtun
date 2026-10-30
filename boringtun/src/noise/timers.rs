@@ -774,8 +774,9 @@ impl Tunn {
 
     /// The tick's edge-triggered demands and the persistent-keepalive stamp:
     /// `(want_handshake armed, want_keepalive armed, TimePersistentKeepalive)`.
-    /// For the FFI tests that check what a refused tick spent and gave back.
-    #[cfg(all(test, feature = "ffi-bindings", feature = "mock-instant"))]
+    /// For the FFI tests that check what a refused tick spent and gave back,
+    /// and the E control tests that check control arms neither demand.
+    #[cfg(test)]
     pub(crate) fn timer_demands(&self) -> (bool, bool, Duration) {
         (
             self.timers.want_handshake.is_some(),

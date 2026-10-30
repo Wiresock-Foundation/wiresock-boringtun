@@ -54,6 +54,10 @@ pub(crate) mod timers;
 pub(crate) mod op_report;
 // What one operation may produce, from the same entry points.
 pub(crate) mod budget;
+// DPLPMTUD E control: crate-private codec and per-peer context; no public entry point yet.
+pub(crate) mod pmtu_control;
+#[cfg(test)]
+mod pmtu_control_tests;
 
 use amnezia::AmneziaConfig;
 use budget::{ControlOutput, OutputBudget};
@@ -355,9 +359,12 @@ pub(crate) enum Authenticated {
     HandshakeResponse(Box<handshake::AuthenticatedResponse>),
     CookieReply([u8; 16]),
     /// The plaintext is in the `dst` handed to `authenticate`, at `..len`.
+    /// `counter` is the authenticated transport counter it was opened under:
+    /// provenance for E control dispatch, which the legacy commit ignores.
     Data {
         receiver_idx: u32,
         len: usize,
+        counter: u64,
     },
 }
 
@@ -1325,6 +1332,20 @@ impl Tunn {
         dst: &'a mut [u8],
         budget: OutputBudget,
     ) -> TunnResult<'a> {
+        self.decapsulate_source_with(source, datagram, dst, budget, None)
+    }
+
+    /// [`Self::decapsulate_source`], with an E control context's hook taking
+    /// over the commit of an accepted reading (`Tunn::pmtu_read`). Without one
+    /// this is the legacy receive, unchanged.
+    fn decapsulate_source_with<'a>(
+        &mut self,
+        source: Option<Source>,
+        datagram: &[u8],
+        dst: &'a mut [u8],
+        budget: OutputBudget,
+        control: Option<&mut pmtu_control::ReadHook<'_>>,
+    ) -> TunnResult<'a> {
         // Auto imitation evidence stays keyed on the address, as it was.
         let src_addr = source.map(Source::address);
         if datagram.is_empty() {
@@ -1378,7 +1399,12 @@ impl Tunn {
         match outcome {
             Inbound::Accepted(packet) => {
                 let hint = self.auto_imitation.hint(src_addr);
-                self.commit_with_imitation_and_budget(packet, datagram, hint, dst, budget)
+                match control {
+                    Some(hook) => self.commit_pmtu(hook, packet, datagram, hint, dst, budget),
+                    None => {
+                        self.commit_with_imitation_and_budget(packet, datagram, hint, dst, budget)
+                    }
+                }
             }
             Inbound::NotOurs => TunnResult::Err(WireGuardError::InvalidPacket),
             Inbound::Refused(refusal) => {
@@ -1633,10 +1659,12 @@ impl Tunn {
                     tracing::trace!(message = "No current session available", remote_idx = r_idx);
                     WireGuardError::NoCurrentSession
                 })?;
+                let counter = p.counter;
                 let len = session.receive_packet_data(p, dst)?.len();
                 Ok(Authenticated::Data {
                     receiver_idx: r_idx,
                     len,
+                    counter,
                 })
             }
         }
@@ -1695,7 +1723,9 @@ impl Tunn {
                 self.commit_handshake_response(*response, dst, budget)
             }
             Authenticated::CookieReply(cookie) => self.commit_cookie_reply(cookie),
-            Authenticated::Data { receiver_idx, len } => self.commit_data(receiver_idx, len, dst),
+            Authenticated::Data {
+                receiver_idx, len, ..
+            } => self.commit_data(receiver_idx, len, dst),
         }
         .unwrap_or_else(TunnResult::from)
     }

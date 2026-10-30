@@ -175,6 +175,24 @@ impl OpState {
         self.events |= event::SESSION_STORED;
     }
 
+    /// The serial of the session in `slot` if it identifies that session alone:
+    /// `None` for an empty slot and for the saturated last serial, which
+    /// `session_stored` can hand to more than one session. E control binds
+    /// evidence only to a unique serial and refuses otherwise; the C report
+    /// keeps its saturating values unchanged.
+    pub(super) fn unique_slot_serial(&self, slot: usize) -> Option<u64> {
+        match self.slot_serial[slot] {
+            0 | u64::MAX => None,
+            serial => Some(serial),
+        }
+    }
+
+    /// Test seam: put the serial allocator at the end of its domain.
+    #[cfg(test)]
+    pub(super) fn set_next_session_serial(&mut self, next: u64) {
+        self.next_session_serial = next;
+    }
+
     pub(super) fn session_removed(&mut self, slot: usize) {
         self.slot_serial[slot] = 0;
     }
