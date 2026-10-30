@@ -701,6 +701,27 @@ impl Controller {
         if self.state == State::Disabled || self.state == State::Error {
             return;
         }
+        let lease_expired = self.lease.is_some_and(|lease| now >= lease.expiry);
+        if lease_expired {
+            let handoff = self.readiness.is_some();
+            let pressure = self.pending.map_or(true, |p| p.accepted_at.is_none());
+            self.recover(
+                if pressure {
+                    Reason::ConfirmationDeferred
+                } else {
+                    Reason::EvidenceExpired
+                },
+                a,
+            );
+            self.lease = None;
+            if handoff
+                && self.demand.is_none()
+                && self.idle.map_or(true, |deadline| now >= deadline)
+            {
+                self.active = false;
+                self.idle = None;
+            }
+        }
         if self
             .demand
             .and_then(|d| d.deadline)
@@ -719,23 +740,13 @@ impl Controller {
         }
         if self.demand.is_none() && self.readiness.is_none() && self.idle.is_some_and(|d| now >= d)
         {
-            self.recover(Reason::Idle, a);
+            if !lease_expired {
+                self.recover(Reason::Idle, a);
+            }
             self.active = false;
             self.idle = None;
             self.lease = None;
             return;
-        }
-        if self.lease.is_some_and(|l| now >= l.expiry) {
-            let pressure = self.pending.map_or(true, |p| p.accepted_at.is_none());
-            self.recover(
-                if pressure {
-                    Reason::ConfirmationDeferred
-                } else {
-                    Reason::EvidenceExpired
-                },
-                a,
-            );
-            self.lease = None;
         }
         if let Some(p) = self.pending {
             if self.lease.is_some_and(|l| now >= l.due)
@@ -1356,4 +1367,8 @@ pub(super) fn set_test_counter(c: &mut Controller, field: &str, value: u64) {
 #[cfg(test)]
 pub(super) fn test_uniform(c: &mut Controller, maximum: u64) -> u64 {
     c.uniform(maximum)
+}
+#[cfg(test)]
+pub(super) fn align_test_handoff_with_lease(c: &mut Controller) {
+    c.readiness = c.lease.map(|lease| lease.expiry);
 }

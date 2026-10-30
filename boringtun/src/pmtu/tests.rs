@@ -1871,3 +1871,18 @@ fn bound_provenance_is_distinct_and_combines_ties() {
     assert_eq!(s.c.status().upper_provenance, Provenance(1 | 2 | 8 | 32));
     assert_eq!(s.c.status().hard_max_provenance, Provenance(1 | 2 | 8));
 }
+#[test]
+fn evidence_expiry_precedes_coincident_readiness_expiry() {
+    // A long captured T_start can outlive a newer, shorter lease after rekeys.
+    let mut s = Sim::new(config());
+    s.establish();
+    super::controller::align_test_handoff_with_lease(&mut s.c);
+    let expiry = s.c.status().evidence_expiry.unwrap().0;
+    let old = s.accepted[1].1;
+    s.deliver(old, expiry);
+    assert_eq!(s.c.status().confirmed, None);
+    assert_eq!(s.c.status().readiness_deadline, None);
+    assert_eq!(s.c.status().reason, Reason::ConfirmationDeferred);
+    assert_eq!(s.c.status().network_timeouts, 0);
+    assert!(s.output.is_none());
+}
