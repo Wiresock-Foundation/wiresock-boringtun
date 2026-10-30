@@ -1520,39 +1520,52 @@ fn maintenance_can_reconfirm_a_failed_candidate_without_duplicate_work() {
 }
 #[test]
 fn repeated_smaller_failures_suspend_upward_search() {
+    // First count as in repeated_contradictions_recover_to_base. Second count from independent
+    // evidence: after the fresh U872, a rekey whose peer now advertises receive max U800 and
+    // base U800 losses on a U700 path, completing before the U872 evidence expires.
     let mut s = Sim::new(config());
-    s.establish();
-    s.active();
-    s.advance(1472, 3000);
+    let (_, _, fresh_expiry) = contradiction_then_fresh_872(&mut s);
+    let rekey = s.now + 1;
     s.step(
-        5000,
+        rekey,
         Event::SessionChanged {
-            session: Some(2),
-            epoch_nonce: [3; 16],
-        },
-    );
-    let cap = s.transmit();
-    s.deliver(cap, 5100);
-    s.advance(0, 150000);
-    assert_eq!(s.c.status().reason, Reason::ContradictorySizes);
-    let suspend = s.c.status().upward_suspended_until.unwrap().0;
-    assert!(suspend >= 698000);
-    s.step(
-        150001,
-        Event::Activate {
+            session: Some(3),
             epoch_nonce: [4; 16],
         },
     );
-    s.advance(548, 200000);
+    s.traffic((rekey / 1000 + 1) * 1000);
+    let cap = s.transmit();
+    assert_eq!(cap.kind, RequestKind::Capability);
+    let at = s.now + 100;
+    s.step(
+        at,
+        Event::Capability(CapabilityConfirmed::new(rec(cap, at), [2; 16], 1, u(800))),
+    );
+    assert_eq!(s.c.status().hard_max, u(800));
+    assert_eq!(s.c.status().operational, Some(u(800)));
+    let (at, st) = until_suspended(&mut s, 700, fresh_expiry);
+    assert_eq!(st.reason, Reason::ContradictorySizes);
+    let suspend = st.upward_suspended_until.unwrap().0;
+    assert_eq!(suspend, at + 600000);
+    let base = s
+        .accepted
+        .iter()
+        .filter(|(t, p)| *t > rekey && p.target == u(800))
+        .count();
+    assert_eq!(base, 3);
+    s.advance(548, at + 50000);
     s.active();
     assert_eq!(s.c.status().confirmed, Some(u(548)));
+    assert_eq!(s.c.status().upper, Some(u(799)));
     let count = s.accepted.len();
     s.advance(1472, suspend - 1000);
     assert!(!s.accepted[count..]
         .iter()
         .any(|(_, p)| p.kind == RequestKind::Probe && p.target > u(548)));
     s.advance(1472, suspend + 2000);
-    assert!(s.accepted[count..].iter().any(|(_, p)| p.target > u(548)));
+    assert!(s.accepted[count..]
+        .iter()
+        .any(|(_, p)| p.target > u(548) && p.target <= u(799)));
 }
 
 #[test]
@@ -1877,25 +1890,26 @@ fn completed_search_has_less_than_one_grid_step_remaining() {
 }
 #[test]
 fn suspension_also_blocks_a_retained_candidate() {
-    // Fresh U1472, rekey, then the path collapses: base U1200 fails (contradiction 1), the
-    // floor U548 confirms and a binary candidate loses once. A second rekey's base U548 cycle
-    // then fails too (contradiction 2). Both cycles begin inside the U1472 evidence lease, and
-    // the partial candidate stays within every bound but is not probed while suspended.
+    // First count and fresh U872 as in repeated_contradictions_recover_to_base. Candidate U1032
+    // then loses once on a U1000 path and stays partial. A rekey whose peer advertises receive
+    // max U548 loses base U548 three times on a U500 path before U872 expires: the second count
+    // suspends upward search and the failed floor is unavailable. An explicit restart at the
+    // outage retry confirms U548 under a restored U1472 peer maximum. The partial U1032 stays
+    // within every bound but is not probed until the suspension ends.
     let mut s = Sim::new(config());
-    let larger_expiry = fresh_large_then_rekey(&mut s);
+    let (_, _, fresh_expiry) = contradiction_then_fresh_872(&mut s);
     while s.c.status().candidate_failures == 0 {
         let at = (s.now / 1000 + 1) * 1000;
         s.traffic(at);
         if s.c.status().candidate_failures == 0 && s.output.is_some() {
             let p = s.transmit();
-            if p.kind == RequestKind::Capability || p.target <= u(548) {
+            if p.kind == RequestKind::Capability || p.target <= u(1000) {
                 s.deliver(p, at + 100);
             }
         }
-        assert!(s.now < larger_expiry, "no partial candidate before expiry");
     }
     let retained = s.accepted.last().unwrap().1.target;
-    assert!(retained > u(548) && retained < u(1200));
+    assert_eq!(retained, u(1032));
     assert_eq!(s.c.status().upper, Some(u(1199)));
     let rekey = s.now + 1;
     s.step(
@@ -1906,39 +1920,50 @@ fn suspension_also_blocks_a_retained_candidate() {
         },
     );
     assert_eq!(s.c.status().candidate_failures, 1);
-    while s.c.status().upward_suspended_until.is_none() {
-        s.advance(0, s.now + 1);
-        assert!(s.now < rekey + 100000, "no suspension");
-    }
-    let until = s.c.status().upward_suspended_until.unwrap().0;
-    assert_eq!(s.c.status().reason, Reason::ContradictorySizes);
+    s.traffic((rekey / 1000 + 1) * 1000);
+    let cap = s.transmit();
+    assert_eq!(cap.kind, RequestKind::Capability);
+    let at = s.now + 100;
+    s.step(
+        at,
+        Event::Capability(CapabilityConfirmed::new(rec(cap, at), [2; 16], 1, u(548))),
+    );
+    assert_eq!(s.c.status().hard_max, u(548));
+    let (at, st) = until_suspended(&mut s, 500, fresh_expiry);
+    let until = st.upward_suspended_until.unwrap().0;
+    assert_eq!(until, at + 600000);
+    assert_eq!(st.reason, Reason::ContradictorySizes);
+    assert_eq!(st.state, State::Error);
+    assert_eq!(st.operational, None);
+    assert_eq!(st.candidate_failures, 1);
     let second: Vec<_> = s
         .accepted
         .iter()
-        .filter(|(at, p)| *at > rekey && p.kind == RequestKind::Probe)
+        .filter(|(t, p)| *t > rekey && p.kind == RequestKind::Probe)
         .collect();
     assert!(second.len() == 3 && second.iter().all(|(_, p)| p.target == u(548)));
-    assert!(second[0].0 < larger_expiry);
-    assert_eq!(s.c.status().candidate_failures, 1);
-    let at = s.now + 1;
+    let restart = st.retry_deadline.unwrap().0;
+    assert!(restart > at && restart + 1000 < until);
     s.step(
-        at,
+        restart,
         Event::Activate {
             epoch_nonce: [5; 16],
         },
     );
     while s.now + 1000 < until {
         s.advance(548, s.now + 1);
+        assert!(s.c.status().operational.unwrap() <= u(548));
     }
     let first = s
         .accepted
         .iter()
-        .position(|(t, p)| *t > at && p.kind == RequestKind::Probe && p.target == u(548))
+        .position(|(t, p)| *t >= restart && p.kind == RequestKind::Probe && p.target == u(548))
         .unwrap();
     assert!(s.accepted[first..]
         .iter()
         .all(|(_, p)| p.kind == RequestKind::Capability || p.target == u(548)));
     assert_eq!(s.c.status().confirmed, Some(u(548)));
+    assert_eq!(s.c.status().hard_max, u(1472));
     assert_eq!(s.c.status().upper, Some(u(1199)));
     assert_eq!(s.c.status().candidate_failures, 1);
     s.advance(548, until + 2000);
@@ -1967,55 +1992,89 @@ fn fresh_large_then_rekey(s: &mut Sim) -> u64 {
     s.deliver(cap, 3100);
     expiry
 }
-#[test]
-fn repeated_contradictions_recover_to_base() {
-    // Two complete smaller-size failure cycles (base U1200, then a binary candidate), each
-    // begun while the fresh U1472 delivery evidence is still valid, are repeated contradictions.
-    let mut s = Sim::new(config());
-    let larger_expiry = fresh_large_then_rekey(&mut s);
-    let rekeyed = s.accepted.len();
-    let mut suspended = None;
-    while suspended.is_none() {
-        // The path now carries at most U548.
+/// First count: fresh U1472 and a same-path rekey, then the path drops to U1000 and base U1200
+/// loses three accepted attempts before that evidence expires. The path then recovers: floor
+/// U548 and candidate U872 are delivered after that count, so U872 is independent larger
+/// evidence. Returns (U1472 expiry, first count time, U872 expiry).
+fn contradiction_then_fresh_872(s: &mut Sim) -> (u64, u64, u64) {
+    let larger_expiry = fresh_large_then_rekey(s);
+    while s.c.status().operational != Some(u(548)) {
+        s.advance(1000, s.now + 1);
+        assert!(
+            s.now < larger_expiry,
+            "base U1200 did not fail inside the U1472 lease"
+        );
+    }
+    let first = s.now;
+    assert_eq!(super::controller::test_contradictions(&s.c), 1);
+    assert_eq!(s.c.status().upward_suspended_until, None);
+    while s.c.status().confirmed != Some(u(872)) {
+        s.advance(1472, s.now + 1);
+        assert!(s.now < first + 5000, "no fresh U872");
+    }
+    (
+        larger_expiry,
+        first,
+        s.c.status().evidence_expiry.unwrap().0,
+    )
+}
+/// Polls on the 1 s grid, delivering only requests within `threshold`, until upward search is
+/// suspended before `limit`; returns that tick and the status at it.
+fn until_suspended(s: &mut Sim, threshold: u32, limit: u64) -> (u64, Status) {
+    loop {
         let at = (s.now / 1000 + 1) * 1000;
         s.traffic(at);
-        suspended = s.c.status().upward_suspended_until;
-        if suspended.is_none() && s.output.is_some() {
+        let st = s.c.status();
+        if st.upward_suspended_until.is_some() {
+            return (at, st);
+        }
+        assert!(at < limit, "no second contradiction before {}", limit);
+        if s.output.is_some() {
             let p = s.transmit();
-            if p.kind == RequestKind::Capability || p.target <= u(548) {
+            if p.kind == RequestKind::Capability || p.target.get() <= threshold {
                 s.deliver(p, at + 100);
             }
         }
-        assert!(s.now < 300000, "repeated contradictions never suspended");
     }
-    let at = s.now;
-    let until = suspended.unwrap().0;
-    assert_eq!(until, at + 600000);
-    assert_eq!(s.c.status().reason, Reason::ContradictorySizes);
-    assert_eq!(s.c.status().confirmed, None);
-    let after = &s.accepted[rekeyed..];
-    let base: Vec<_> = after.iter().filter(|(_, p)| p.target == u(1200)).collect();
-    assert_eq!(base.len(), 3);
-    assert!(base[0].0 < larger_expiry);
-    let candidate = after
-        .iter()
-        .find(|(_, p)| p.target > u(548) && p.target < u(1200))
-        .unwrap()
-        .1
-        .target;
-    let cycle: Vec<_> = after
-        .iter()
-        .filter(|(_, p)| p.target == candidate)
-        .collect();
-    assert_eq!(cycle.len(), 3);
-    assert!(cycle[0].0 < larger_expiry);
-    println!(
-        "contradictions: larger_expiry={larger_expiry} base_start={} candidate={} start={} suspended_at={at}",
-        base[0].0,
-        candidate.get(),
-        cycle[0].0
+}
+/// Second count from independent evidence: a same-path local bound U800 below the fresh U872,
+/// then base U800 loses three accepted attempts on a U700 path before U872 expires.
+/// Returns (suspending tick, suspension end).
+fn followup_review_suspend(s: &mut Sim) -> (u64, u64) {
+    let (larger_expiry, first, fresh_expiry) = contradiction_then_fresh_872(s);
+    let binding = s.c.status().binding;
+    let bound = s.now + 1;
+    s.step(
+        bound,
+        Event::LocalBound {
+            binding,
+            maximum: u(800),
+        },
     );
-    // Recovery never raises the same-path cap and no upward work runs while suspended.
+    assert_eq!(s.c.status().operational, Some(u(800)));
+    let (at, st) = until_suspended(s, 700, fresh_expiry);
+    let until = st.upward_suspended_until.unwrap().0;
+    assert_eq!(until, at + 600000);
+    assert_eq!(st.reason, Reason::ContradictorySizes);
+    let base: Vec<_> = s
+        .accepted
+        .iter()
+        .filter(|(t, p)| *t > bound && p.target == u(800))
+        .collect();
+    assert_eq!(base.len(), 3);
+    println!(
+        "contradictions: u1472_expiry={larger_expiry} first_count={first} u872_expiry={fresh_expiry} bound={bound} base800={:?} second_count={at} until={until}",
+        base.iter().map(|(t, _)| *t).collect::<Vec<_>>()
+    );
+    (at, until)
+}
+#[test]
+fn repeated_contradictions_recover_to_base() {
+    // Two contradictions, each supported by its own fresh larger delivery: base U1200 against
+    // U1472, then base U800 against U872 obtained after the first count. Upward search is
+    // suspended for exactly 600 s, recovery never raises the cap and search resumes afterwards.
+    let mut s = Sim::new(config());
+    let (_, until) = followup_review_suspend(&mut s);
     assert!(s.c.status().operational.unwrap() <= u(548));
     let n = s.accepted.len();
     while s.now + 1000 < until {
@@ -2026,8 +2085,11 @@ fn repeated_contradictions_recover_to_base() {
         .iter()
         .all(|(_, p)| p.kind == RequestKind::Capability || p.target <= u(548)));
     assert_eq!(s.c.status().confirmed, Some(u(548)));
+    assert_eq!(s.c.status().upper, Some(u(799)));
     s.advance(1472, until + 2000);
-    assert!(s.accepted[n..].iter().any(|(_, p)| p.target > u(548)));
+    assert!(s.accepted[n..]
+        .iter()
+        .any(|(_, p)| p.target > u(548) && p.target <= u(799)));
 }
 #[test]
 fn bound_provenance_is_distinct_and_combines_ties() {
@@ -2598,7 +2660,8 @@ fn external_review_f1_rekey_then_monotone_decrease_is_not_repeated() {
     assert!(super::controller::test_contradictions(&s.c) <= 1);
 }
 /// F1 boundary: a same-path base cycle whose first accepted attempt is `offset` ms before the
-/// larger evidence's own expiry. Lower ACKs keep renewing the lease in between.
+/// larger evidence's own expiry, so its third loss completes well after that expiry. Lower
+/// ACKs keep renewing the lease in between.
 fn external_review_comparator_boundary(offset: u64) -> u8 {
     let mut s = Sim::new(config());
     s.establish();
@@ -2665,8 +2728,8 @@ fn external_review_comparator_boundary(offset: u64) -> u8 {
 fn external_review_f1_comparator_expiry_boundary() {
     assert_eq!(
         external_review_comparator_boundary(1),
-        1,
-        "start before expiry"
+        0,
+        "a cycle begun before expiry but completed after it is not contradictory"
     );
     assert_eq!(
         external_review_comparator_boundary(0),
@@ -3741,4 +3804,671 @@ fn external_review_f9_debug_redacts_nonces() {
     send(&mut c, probe, 1000);
     event(&mut c, 1100, Event::Ack(ack));
     assert_eq!(c.status().confirmed, Some(u(1200)));
+}
+
+// ---- Follow-up review regressions (F1 contradiction support, F10, F11) ----
+
+/// Accepted probe attempts after the change that a same-path search of width <= 651 (U548..U1199)
+/// may need: base 3 + floor 1 + 7 grid halvings * (3 losses + 1 reconfirmation). A spurious
+/// 600-second suspension cannot fit inside this many timeout intervals.
+const FOLLOWUP_ATTEMPTS: u64 = 32;
+/// F1: fresh U1472, then one permanent same-path drop to `ceiling`: either right after an immediate
+/// rekey, or through ordinary lease-expiry recovery of a completed search. Returns the final
+/// lower size, the most contradictions counted at once (completion resets the count) and the
+/// completion time after the drop.
+fn followup_review_drop(ceiling: u32, rekey: bool) -> (u32, u8, u64) {
+    let mut s = Sim::new(config());
+    let (drop_at, start) = if rekey {
+        fresh_large_then_rekey(&mut s);
+        (s.now, s.now)
+    } else {
+        s.establish();
+        s.active();
+        s.advance(1472, 3000);
+        assert_eq!(s.c.status().confirmed, Some(u(1472)));
+        let raise = s.c.status().raise_deadline.unwrap().0;
+        (s.now, raise)
+    };
+    let horizon = start + FOLLOWUP_ATTEMPTS * (16000 + 1000 + 100);
+    let mut counted = 0;
+    loop {
+        s.advance(ceiling, s.now + 1);
+        let st = s.c.status();
+        let at = s.now;
+        counted = counted.max(super::controller::test_contradictions(&s.c));
+        assert_eq!(
+            st.upward_suspended_until, None,
+            "{ceiling}/{rekey}: at {at}"
+        );
+        assert_ne!(
+            st.reason,
+            Reason::ContradictorySizes,
+            "{ceiling}/{rekey}: at {at}"
+        );
+        assert_eq!(st.hard_max, u(1472));
+        if st.operational == Some(u(1472)) {
+            assert!(at - drop_at <= 82000, "{}/{}: no clamp", ceiling, rekey);
+        }
+        // Finite completion inside the new grid interval from a post-drop lower confirmation.
+        if let (State::Complete, Some(lower), Some(upper)) = (st.state, st.confirmed, st.upper) {
+            if lower.get() <= ceiling && upper.get() - lower.get() < 8 {
+                assert!(ceiling - lower.get() < 8);
+                return (lower.get(), counted, at - drop_at);
+            }
+        }
+        assert!(
+            at <= horizon,
+            "{}/{}: no completion by {}",
+            ceiling,
+            rekey,
+            horizon
+        );
+    }
+}
+#[test]
+fn followup_review_f1_single_decrease_to_1000_after_rekey_is_not_repeated() {
+    // Coordinator reproduction: fresh U1472 at 2.1 s, rekey at 2.2 s, then one permanent U1000
+    // path with timely ACKs, 1 s polls and required writes reported only once freshly confirmed.
+    let mut s = Sim::new(config());
+    let larger_expiry = fresh_large_then_rekey(&mut s);
+    let drop_at = s.now;
+    let horizon = drop_at + FOLLOWUP_ATTEMPTS * (16000 + 1000 + 100);
+    let after = s.accepted.len();
+    let mut counted = 0;
+    while !(s.c.status().state == State::Complete && s.c.status().confirmed == Some(u(1000))) {
+        s.advance(1000, s.now + 1);
+        counted = counted.max(super::controller::test_contradictions(&s.c));
+        let st = s.c.status();
+        assert_eq!(st.upward_suspended_until, None, "suspension at {}", s.now);
+        assert_ne!(st.reason, Reason::ContradictorySizes, "at {}", s.now);
+        assert_eq!(st.hard_max, u(1472));
+        assert!(s.now <= horizon, "no completion at U1000 by {}", horizon);
+    }
+    let st = s.c.status();
+    assert!(st.upper.unwrap().get() - 1000 < 8);
+    let probes: Vec<_> = s.accepted[after..]
+        .iter()
+        .filter(|(_, p)| p.kind == RequestKind::Probe)
+        .map(|(t, p)| (*t, p.target.get()))
+        .collect();
+    let base: Vec<_> = probes.iter().filter(|(_, v)| *v == 1200).collect();
+    assert_eq!(base.len(), 3);
+    let u1032: Vec<_> = probes.iter().filter(|(_, v)| *v == 1032).collect();
+    assert_eq!(u1032.len(), 3);
+    // The only cycle completed inside the U1472 lease is base U1200; U1032 completes after it.
+    assert!(base[2].0 + 16000 < larger_expiry && u1032[2].0 + 16000 > larger_expiry);
+    assert_eq!(counted, 1);
+    println!(
+        "single decrease 1472->1000: u1472_expiry={larger_expiry} complete_at={} probes={probes:?}",
+        s.now
+    );
+}
+#[test]
+fn followup_review_f1_permanent_drops_never_suspend() {
+    // (ceiling, expected lower); immediate same-path rekey and ordinary lease-expiry recovery.
+    for (ceiling, expected) in [
+        (548, 548),
+        (1000, 1000),
+        (1252, 1248),
+        (1336, 1336),
+        (1392, 1392),
+    ] {
+        for rekey in [true, false] {
+            let (lower, count, elapsed) = followup_review_drop(ceiling, rekey);
+            println!("drop 1472->{ceiling} rekey={rekey}: lower={lower} counted={count} elapsed={elapsed}");
+            assert_eq!(lower, expected, "{ceiling}/{rekey}");
+            // Only base U1200 against U1472 right after a rekey completes inside that lease;
+            // later smaller candidates complete after it even though maintenance renewed the
+            // lower lease in between.
+            let single = u8::from(rekey && ceiling < 1200);
+            assert_eq!(count, single, "{ceiling}/{rekey}");
+        }
+    }
+}
+/// F1: fresh U1472 whose evidence expires at `expiry`; then smaller same-path evidence, rekeys and
+/// a stale U1472 receipt. A base U1200 cycle loses three accepted attempts, the third sent late so
+/// that its loss completes at `expiry + offset`. Returns the counted contradictions and status.
+fn followup_review_third_loss(offset: i64) -> (u8, Status) {
+    let mut s = Sim::new(config());
+    s.establish();
+    s.active();
+    s.advance(1472, 3000);
+    let old_large = s.accepted.last().unwrap().1;
+    assert_eq!(old_large.target, u(1472));
+    let expiry = s.c.status().evidence_expiry.unwrap().0;
+    s.step(
+        15000,
+        Event::SessionChanged {
+            session: Some(2),
+            epoch_nonce: [3; 16],
+        },
+    );
+    s.advance(1200, expiry - 60000);
+    assert_eq!(s.c.status().confirmed, Some(u(1200)));
+    // Smaller ACKs renewed the current lease beyond the larger evidence, not the comparator.
+    assert!(s.c.status().evidence_expiry.unwrap().0 > expiry + 1000);
+    let before = s.c.status();
+    s.deliver(old_large, s.now);
+    assert_eq!(s.c.status(), before);
+    let w = s.now;
+    s.step(
+        w + 1,
+        Event::SessionChanged {
+            session: Some(3),
+            epoch_nonce: [4; 16],
+        },
+    );
+    // Required writes stay blocked (not accepted) until fresh confirmation.
+    s.traffic(w + 1000);
+    let cap = s.transmit();
+    s.deliver(cap, w + 1100);
+    for _ in 0..2 {
+        let p = s.transmit();
+        assert_eq!(p.target, u(1200));
+        s.traffic(s.now + 16000);
+    }
+    let third = s.output.take().unwrap();
+    assert_eq!(third.target, u(1200));
+    let completes = expiry.checked_add_signed(offset).unwrap();
+    let accepted = completes - 16000;
+    assert!(accepted >= s.now && accepted < s.now + 16000);
+    serialize(&mut s.c, third, s.now);
+    s.step(
+        accepted,
+        Event::Sent {
+            binding: third.binding,
+            handle: third.handle,
+            bytes: 1200,
+            accepted_at: MonotonicMillis(accepted),
+        },
+    );
+    s.accepted.push((accepted, third));
+    let losses = s.c.status().network_timeouts;
+    s.traffic(completes - 1);
+    assert_eq!(s.c.status().network_timeouts, losses);
+    s.traffic(completes);
+    let st = s.c.status();
+    // The accepted failure history stands whatever its support: base U1200 failed, floor next.
+    assert_eq!(st.network_timeouts, losses + 1);
+    assert_eq!(st.operational, Some(u(548)));
+    assert_eq!(st.upward_suspended_until, None);
+    (super::controller::test_contradictions(&s.c), st)
+}
+#[test]
+fn followup_review_f1_support_is_evaluated_at_the_third_loss() {
+    for (offset, counted) in [(-1, 1), (0, 0), (1, 0)] {
+        let (count, st) = followup_review_third_loss(offset);
+        assert_eq!(count, counted, "third loss at expiry{offset:+}");
+        assert_eq!(st.state, State::Recovery);
+    }
+}
+#[test]
+fn followup_review_f1_changes_discard_an_untriggered_count() {
+    // 0: no change (positive control); 1: profile change; 2: path change after the first count.
+    for kind in 0..3 {
+        let mut s = Sim::new(config());
+        let (_, _, fresh_expiry) = contradiction_then_fresh_872(&mut s);
+        if kind > 0 {
+            let at = s.now + 1;
+            let e = if kind == 1 {
+                Event::ProfileChanged {
+                    profile: 2,
+                    config: config(),
+                    epoch_nonce: [9; 16],
+                }
+            } else {
+                Event::PathChanged {
+                    path: 2,
+                    config: config(),
+                    epoch_nonce: [9; 16],
+                }
+            };
+            s.step(at, e);
+            // New-binding evidence larger than the next base.
+            while s.c.status().confirmed.is_none() {
+                s.advance(1472, s.now + 1);
+                assert!(s.now < at + 5000);
+            }
+        }
+        let fresh = s.c.status().confirmed.unwrap();
+        assert!(fresh > u(800));
+        let binding = s.c.status().binding;
+        s.step(
+            s.now + 1,
+            Event::LocalBound {
+                binding,
+                maximum: u(800),
+            },
+        );
+        let limit =
+            s.c.status()
+                .evidence_expiry
+                .unwrap()
+                .0
+                .min(fresh_expiry + 5000);
+        while s.c.status().operational != Some(u(548)) {
+            s.advance(700, s.now + 1);
+            assert!(s.now < limit, "kind {}: base U800 did not fail", kind);
+        }
+        let suspended = s.c.status().upward_suspended_until.is_some();
+        assert_eq!(suspended, kind == 0, "kind {kind}");
+        let count = super::controller::test_contradictions(&s.c);
+        assert_eq!(count, if kind == 0 { 2 } else { 1 }, "kind {kind}");
+    }
+}
+#[test]
+fn followup_review_f1_activated_cooldown_survives_profile_change_only() {
+    for path in [false, true] {
+        let mut s = Sim::new(config());
+        let (_, until) = followup_review_suspend(&mut s);
+        let at = s.now + 1;
+        let e = if path {
+            Event::PathChanged {
+                path: 2,
+                config: config(),
+                epoch_nonce: [9; 16],
+            }
+        } else {
+            Event::ProfileChanged {
+                profile: 2,
+                config: config(),
+                epoch_nonce: [9; 16],
+            }
+        };
+        s.step(at, e);
+        assert_eq!(super::controller::test_contradictions(&s.c), 0);
+        let n = s.accepted.len();
+        if path {
+            // A new physical path resets the cooldown as before.
+            assert_eq!(s.c.status().upward_suspended_until, None);
+            s.advance(1472, at + 10000);
+            assert!(s.accepted[n..].iter().any(|(_, p)| p.target == u(1472)));
+        } else {
+            // A same-path profile change keeps the activated cooldown conservatively.
+            assert_eq!(
+                s.c.status().upward_suspended_until,
+                Some(MonotonicMillis(until))
+            );
+            while s.now + 1000 < until {
+                s.advance(1472, s.now + 1);
+            }
+            assert!(s.accepted[n..]
+                .iter()
+                .all(|(_, p)| p.kind == RequestKind::Capability || p.target <= u(548)));
+            s.advance(1472, until + 2000);
+            assert!(s.accepted[n..].iter().any(|(_, p)| p.target > u(548)));
+        }
+    }
+}
+
+fn followup_review_policy(policy: Policy, tier: Tier, qualified: bool) -> Config {
+    let mut cfg = Config {
+        policy,
+        tier,
+        fallback: Some(u(1000)),
+        ..config()
+    };
+    cfg.qualification.direct_udp = qualified;
+    cfg
+}
+/// F10: an eligible E configuration for a later profile; returns the emitted CAP at `at`.
+fn followup_review_enable_e(s: &mut Sim, at: u64, profile: u64, policy: Policy) -> Status {
+    s.step(
+        at,
+        Event::ProfileChanged {
+            profile,
+            config: followup_review_policy(policy, Tier::E, true),
+            epoch_nonce: [30 + profile as u8; 16],
+        },
+    );
+    s.c.status()
+}
+#[test]
+fn followup_review_f10_configured_l_rekeys_do_not_delay_e_discovery() {
+    let mut s = Sim::new(followup_review_policy(Policy::Preferred, Tier::L, true));
+    assert_eq!(s.c.status().retry_deadline, None);
+    s.start();
+    let held = |st: &Status| {
+        assert_eq!(
+            (st.state, st.tier, st.reason),
+            (State::LocalFallback, Tier::L, Reason::Config)
+        );
+        assert_eq!(
+            st.retry_deadline, None,
+            "policy selection charged an outage"
+        );
+        assert_eq!(st.next_deadline, None);
+        assert_eq!(st.network_timeouts, 0);
+        assert_eq!(st.confirmed, None);
+        assert_eq!(st.scope, Scope::None);
+        assert_eq!(st.operational, Some(u(1000)));
+    };
+    held(&s.c.status());
+    for serial in 2..=6u64 {
+        s.step(
+            serial * 1000,
+            Event::SessionChanged {
+                session: Some(serial),
+                epoch_nonce: [serial as u8 + 10; 16],
+            },
+        );
+        held(&s.c.status());
+        assert!(s.output.is_none());
+    }
+    // Repeated timer, status, bound, traffic and explicit-restart inputs reapply only policy.
+    let binding = s.c.status().binding;
+    s.step(
+        6100,
+        Event::LocalBound {
+            binding,
+            maximum: u(1100),
+        },
+    );
+    s.step(6200, Event::Tick);
+    s.step(6300, Event::RealTraffic { accepted: false });
+    s.step(
+        6400,
+        Event::Activate {
+            epoch_nonce: [40; 16],
+        },
+    );
+    s.step(6500, Event::Tick);
+    held(&s.c.status());
+    assert!(s.accepted.is_empty() && s.output.is_none());
+    // Eligible E at 7000 ms: the first CAP is available at once with its own 9*T budget.
+    let st = followup_review_enable_e(&mut s, 7000, 2, Policy::Preferred);
+    let cap = s
+        .output
+        .expect("configured-L bookkeeping delayed the first E capability request");
+    assert_eq!(cap.kind, RequestKind::Capability);
+    assert_eq!(st.retry_deadline, None);
+    assert_eq!(st.activation_deadline, Some(MonotonicMillis(7000 + 144000)));
+    assert_eq!(st.state, State::Capability);
+    assert_eq!(st.tier, Tier::E);
+    assert_eq!(st.confirmed, None);
+    assert!(st.operational.unwrap() <= u(1000), "same-path cap raised");
+    assert_eq!(st.hard_max, u(1472));
+}
+#[test]
+fn followup_review_f10_policy_outcomes_are_not_failed_cycles() {
+    // (policy, configured tier, qualified, state, tier, reason, operational)
+    let cases = [
+        (
+            Policy::Preferred,
+            Tier::E,
+            false,
+            State::LocalFallback,
+            Tier::L,
+            Reason::TransportNotQualified,
+            Some(u(1000)),
+        ),
+        (
+            Policy::Required,
+            Tier::E,
+            false,
+            State::Error,
+            Tier::None,
+            Reason::TransportNotQualified,
+            None,
+        ),
+        (
+            Policy::Required,
+            Tier::L,
+            true,
+            State::Error,
+            Tier::None,
+            Reason::Config,
+            None,
+        ),
+        (
+            Policy::Preferred,
+            Tier::L,
+            true,
+            State::LocalFallback,
+            Tier::L,
+            Reason::Config,
+            Some(u(1000)),
+        ),
+    ];
+    for (policy, tier, qualified, state, out_tier, reason, op) in cases {
+        let mut s = Sim::new(followup_review_policy(policy, tier, qualified));
+        s.start();
+        for serial in 2..=4u64 {
+            let at = serial * 1000;
+            s.step(
+                at,
+                Event::SessionChanged {
+                    session: Some(serial),
+                    epoch_nonce: [serial as u8 + 10; 16],
+                },
+            );
+            s.step(at + 100, Event::Tick);
+            s.step(at + 200, Event::RealTraffic { accepted: false });
+            let st = s.c.status();
+            assert_eq!((st.state, st.tier, st.reason), (state, out_tier, reason));
+            assert_eq!(st.operational, op);
+            assert_eq!(
+                st.retry_deadline, None,
+                "{policy:?}/{reason:?} charged an outage"
+            );
+            assert_eq!(st.network_timeouts, 0);
+            assert_eq!(st.confirmed, None);
+            assert_eq!(st.capability, CapabilityOutcome::Pending);
+            assert!(s.output.is_none());
+        }
+        // Enabling qualification or E later begins discovery at once.
+        let st = followup_review_enable_e(&mut s, 5000, 2, policy);
+        let cap = s.output.expect("policy outcome delayed discovery");
+        assert_eq!(cap.kind, RequestKind::Capability);
+        assert_eq!(st.activation_deadline, Some(MonotonicMillis(5000 + 144000)));
+        assert_eq!(st.retry_deadline, None);
+    }
+}
+/// F10/F11: a genuine terminal unsuccessful cycle of preferred E with finite fallback U1000:
+/// 0 capability silence, 1 unsupported version, 2 activation expiry, 3 floor failure.
+fn followup_review_real_failure(kind: usize) -> Sim {
+    let preferred = followup_review_policy(Policy::Preferred, Tier::E, true);
+    let s = match kind {
+        0 | 1 => {
+            let mut s = Sim::new(preferred);
+            s.start();
+            if kind == 0 {
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        s.step(s.now + 16000, Event::Tick);
+                    }
+                    s.transmit();
+                }
+                s.step(48000, Event::Tick);
+            } else {
+                let p = s.transmit();
+                s.step(
+                    100,
+                    Event::Capability(CapabilityConfirmed::new(rec(p, 100), [2; 16], 0, u(1472))),
+                );
+            }
+            s
+        }
+        2 => external_review_floor_timeline(preferred, [5000; 6]).0,
+        _ => external_review_floor_timeline(preferred, [0; 6]).0,
+    };
+    let reason = [
+        Reason::CapabilityUnconfirmed,
+        Reason::UnsupportedVersion,
+        Reason::ActivationExpired,
+        Reason::NoReturnEvidence,
+    ][kind];
+    let st = s.c.status();
+    assert_eq!(st.reason, reason);
+    assert!(matches!(st.state, State::LocalFallback | State::Error));
+    assert!(st.retry_deadline.is_some());
+    s
+}
+#[test]
+fn followup_review_f10_real_failure_backoff_survives_policy_events() {
+    for kind in 0..4 {
+        let mut s = followup_review_real_failure(kind);
+        let retry = s.c.status().retry_deadline.unwrap().0;
+        let timeouts = s.c.status().network_timeouts;
+        let t = s.now;
+        // Policy-only reselection, rekeys, a bound and timers keep the real backoff.
+        s.step(
+            t + 1000,
+            Event::ProfileChanged {
+                profile: 2,
+                config: followup_review_policy(Policy::Preferred, Tier::L, true),
+                epoch_nonce: [20; 16],
+            },
+        );
+        for serial in 2..=3u64 {
+            s.step(
+                t + 1000 * serial,
+                Event::SessionChanged {
+                    session: Some(serial),
+                    epoch_nonce: [serial as u8 + 20; 16],
+                },
+            );
+        }
+        let binding = s.c.status().binding;
+        s.step(
+            t + 4000,
+            Event::LocalBound {
+                binding,
+                maximum: u(1100),
+            },
+        );
+        s.step(t + 4500, Event::Tick);
+        let st = s.c.status();
+        assert_eq!(
+            (st.state, st.reason),
+            (State::LocalFallback, Reason::Config),
+            "kind {kind}"
+        );
+        assert_eq!(
+            st.retry_deadline,
+            Some(MonotonicMillis(retry)),
+            "kind {kind}"
+        );
+        assert_eq!(st.network_timeouts, timeouts);
+        assert!(st.operational.unwrap() <= u(1000));
+        assert!(s.output.is_none());
+        // Eligible E again: the queued demand is anchored once at the real retry.
+        let enable = t + 5000;
+        let st = followup_review_enable_e(&mut s, enable, 3, Policy::Preferred);
+        let anchor = retry.max(enable);
+        assert_eq!(
+            st.activation_deadline,
+            Some(MonotonicMillis(anchor + 144000)),
+            "kind {kind}"
+        );
+        if enable < retry {
+            assert!(s.output.is_none());
+            s.step(retry - 1, Event::Tick);
+            assert!(s.output.is_none());
+            s.step(retry, Event::Tick);
+        }
+        assert_eq!(s.output.unwrap().kind, RequestKind::Capability);
+        // Only this genuinely failed new cycle charges the next step, exactly once.
+        let start = s.now;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                s.step(start + attempt * 16000, Event::Tick);
+            }
+            s.transmit();
+        }
+        s.step(start + 48000, Event::Tick);
+        let st = s.c.status();
+        assert_eq!(st.reason, Reason::CapabilityUnconfirmed);
+        assert_eq!(
+            st.retry_deadline,
+            Some(MonotonicMillis(start + 48000 + 32000)),
+            "kind {kind}"
+        );
+    }
+}
+#[test]
+fn followup_review_f11_idle_preserves_local_fallback() {
+    for kind in 0..4 {
+        let (mut s, reason) = match kind {
+            0 => {
+                let mut s = Sim::new(followup_review_policy(Policy::Preferred, Tier::L, true));
+                s.start();
+                (s, Reason::Config)
+            }
+            1 => {
+                let mut s = Sim::new(followup_review_policy(Policy::Preferred, Tier::E, false));
+                s.start();
+                (s, Reason::TransportNotQualified)
+            }
+            2 => (
+                followup_review_real_failure(0),
+                Reason::CapabilityUnconfirmed,
+            ),
+            _ => (followup_review_real_failure(2), Reason::ActivationExpired),
+        };
+        let before = s.c.status();
+        assert_eq!(
+            (before.state, before.tier, before.reason),
+            (State::LocalFallback, Tier::L, reason)
+        );
+        let held = |st: &Status| {
+            (
+                st.state,
+                st.tier,
+                st.reason,
+                st.operational,
+                st.operational_provenance,
+                st.confirmed,
+                st.retry_deadline,
+                st.network_timeouts,
+                st.capability,
+                st.hard_max,
+            )
+        };
+        let t0 = s.now + 1000;
+        s.step(t0, Event::RealTraffic { accepted: true });
+        assert_eq!(
+            s.c.status().idle_deadline,
+            Some(MonotonicMillis(t0 + 30000))
+        );
+        for (at, pending) in [
+            (t0 + 29999, true),
+            (t0 + 30000, false),
+            (t0 + 30001, false),
+            (t0 + 30001, false),
+            (t0 + 45000, false),
+        ] {
+            s.step(at, Event::Tick);
+            let st = s.c.status();
+            assert_eq!(held(&st), held(&before), "kind {kind} at {at}");
+            assert_eq!(st.idle_deadline.is_some(), pending, "kind {kind} at {at}");
+            assert!(st.next_deadline.map_or(true, |d| d.0 > at));
+            assert_eq!(st.activation_deadline, None);
+            assert!(s.output.is_none(), "kind {}: probe at {}", kind, at);
+        }
+        // Resumed application traffic keeps the same fallback and starts nothing.
+        s.step(t0 + 50000, Event::RealTraffic { accepted: true });
+        assert_eq!(held(&s.c.status()), held(&before));
+        assert!(s.output.is_none());
+        assert_eq!(s.c.status().activation_deadline, None);
+        // A later explicit restart may still change the outcome.
+        let at = (t0 + 60000).max(before.retry_deadline.map_or(0, |d| d.0));
+        s.step(
+            at,
+            Event::Activate {
+                epoch_nonce: [50 + kind as u8; 16],
+            },
+        );
+        let st = s.c.status();
+        if kind < 2 {
+            assert_eq!((st.state, st.reason), (State::LocalFallback, reason));
+            assert_eq!(st.retry_deadline, before.retry_deadline);
+            assert!(s.output.is_none());
+        } else {
+            assert_eq!(st.state, State::Capability);
+            assert_eq!(st.tier, Tier::E);
+            assert_eq!(s.output.unwrap().kind, RequestKind::Capability);
+            assert!(st.operational.unwrap() <= before.operational.unwrap());
+        }
+    }
 }

@@ -39,20 +39,15 @@ struct Pending {
 struct Candidate {
     size: UdpPayloadBytes,
     failures: u8,
-    // Fixed at this cycle's first loss; see `Comparator`.
-    contradicts: bool,
 }
 /// Larger delivery evidence against which a smaller completed failure cycle is a size
 /// contradiction. It keeps the evidence lease expiry of the ACK that observed it: a smaller
 /// ACK never renews it, a same-path rekey leaves it unchanged, and path/profile changes or
 /// disable discard it. An equal or larger fresh ACK, or any fresh ACK once it has expired,
-/// replaces it. A failure cycle contradicts it only if that cycle's first lost attempt was
-/// accepted strictly before its expiry, so expired history cannot penalize a later monotone
-/// search while retained historical sizes still limit recovery.
-///
-/// Two such cycles stay reachable after fresh larger evidence: each is decided by its first
-/// loss, so a base cycle and the following floor or candidate cycle can both begin inside one
-/// lease even though the second completes after it.
+/// replaces it. A cycle contradicts it only if its third accepted loss completes strictly
+/// before that expiry, and counting consumes it: one observation supports at most one count,
+/// so a second count needs larger evidence delivered after the first. Accepted failure history
+/// is kept independently of this support, and retained historical sizes still limit recovery.
 #[derive(Clone, Copy, Debug)]
 struct Comparator {
     size: UdpPayloadBytes,
@@ -97,7 +92,6 @@ pub struct Controller {
     receiver_nonce: [u8; 16],
     // Capability/maintenance retry count is independent of size-specific base history.
     failures: u8,
-    failures_contradict: bool,
     base_failure: Option<Candidate>,
     failed_base: Option<UdpPayloadBytes>,
     network_timeouts: u64,
@@ -201,7 +195,6 @@ impl Controller {
             hinted: None,
             receiver_nonce: [0; 16],
             failures: 0,
-            failures_contradict: false,
             base_failure: None,
             failed_base: None,
             network_timeouts: 0,
@@ -241,9 +234,9 @@ impl Controller {
             self.operational = None;
             self.reason = Reason::BootstrapProfileTooLarge;
         } else if !self.config.qualification.is_qualified() {
-            self.fallback(Reason::TransportNotQualified);
+            self.select_fallback(Reason::TransportNotQualified);
         } else if self.config.tier == Tier::L {
-            self.fallback(Reason::Config);
+            self.select_fallback(Reason::Config);
         }
     }
     fn unsupportable(&self) -> bool {
@@ -545,7 +538,6 @@ impl Controller {
             self.upper = None;
             self.raise = None;
             self.srtt = None;
-            self.contradictions = 0;
             self.suspended = None;
         } else {
             self.recovery_cap = self.recovery_cap.min(config.initial).min(self.hard_max);
@@ -553,15 +545,10 @@ impl Controller {
                 self.recovery_cap = self.recovery_cap.min(size);
             }
         }
-        // Evidence from the old path/profile cannot make later cycles contradictory.
+        // Old path/profile evidence and an untriggered count cannot combine with later
+        // failures; a same-path profile change keeps an already activated cooldown.
         self.comparator = None;
-        self.failures_contradict = false;
-        if let Some(c) = self.candidate.as_mut() {
-            c.contradicts = false;
-        }
-        if let Some(c) = self.base_failure.as_mut() {
-            c.contradicts = false;
-        }
+        self.contradictions = 0;
         if let Some(profile) = profile {
             self.binding.profile = profile;
         }
@@ -661,7 +648,10 @@ impl Controller {
         self.failed_cycle = true;
         a.error = Some(error);
     }
-    fn fallback(&mut self, reason: Reason) {
+    /// Selects the finite L or unavailable outcome for `reason` without failure accounting.
+    /// Policy-only selection (configured L, unqualified transport) is not a failed discovery
+    /// cycle: it neither starts nor advances nor postpones the outage retry.
+    fn select_fallback(&mut self, reason: Reason) {
         self.reason = reason;
         self.confirmed = None;
         self.lease = None;
@@ -685,6 +675,10 @@ impl Controller {
         self.demand = None;
         self.readiness = None;
         self.failed_cycle = true;
+    }
+    /// A terminal unsuccessful discovery cycle: its outcome, then exactly one outage step.
+    fn fallback(&mut self, reason: Reason) {
+        self.select_fallback(reason);
         if let Some(now) = self.now {
             let delays = [16000, 32000, 64000, 128000, 256000, 600000];
             self.retry = now.checked_add(delays[usize::from(self.outage)]);
@@ -811,7 +805,9 @@ impl Controller {
         }
         if self.demand.is_none() && self.readiness.is_none() && self.idle.is_some_and(|d| now >= d)
         {
-            if !lease_expired {
+            // Idle only expires application activity of a finite local fallback; its state,
+            // cause, cap and accounting are not an E recovery.
+            if !lease_expired && self.state != State::LocalFallback {
                 self.recover(Reason::Idle, a);
             }
             self.active = false;
@@ -839,8 +835,8 @@ impl Controller {
                     },
                     a,
                 );
-                if let Some(accepted) = p.accepted_at {
-                    self.network_loss(p.purpose, p.request.target, accepted, a);
+                if let (Some(_), Some(completed)) = (p.accepted_at, p.network_deadline) {
+                    self.network_loss(p.purpose, p.request.target, completed, a);
                 } else {
                     self.reason = Reason::ConfirmationDeferred;
                 }
@@ -863,7 +859,7 @@ impl Controller {
         &mut self,
         purpose: Purpose,
         size: UdpPayloadBytes,
-        accepted: u64,
+        completed: u64,
         a: &mut Actions,
     ) {
         let Some(count) = self.network_timeouts.checked_add(1) else {
@@ -871,43 +867,31 @@ impl Controller {
             return;
         };
         self.network_timeouts = count;
-        // Only meaningful for a cycle's first loss, whose attempt began the cycle.
-        let contradicts = self
-            .comparator
-            .is_some_and(|c| size < c.size && accepted < c.expiry);
         if purpose == Purpose::Candidate {
             if let Some(c) = self.candidate.as_mut() {
-                if c.failures == 0 {
-                    c.contradicts = contradicts;
-                }
                 c.failures = (c.failures + 1).min(3);
-                if c.failures == 3 && c.contradicts {
+                if c.failures == 3 && self.take_contradiction(size, completed) {
                     self.note_contradiction(a);
                 }
             }
             return;
         }
-        let (failures, contradicts) = if purpose == Purpose::Base {
+        let failures = if purpose == Purpose::Base {
             let previous = self.base_failure.filter(|c| c.size == size);
             let failures = previous.map_or(1, |c| (c.failures + 1).min(3));
-            let contradicts = previous.map_or(contradicts, |c| c.contradicts);
-            self.base_failure = Some(Candidate {
-                size,
-                failures,
-                contradicts,
-            });
-            (failures, contradicts)
+            self.base_failure = Some(Candidate { size, failures });
+            failures
         } else {
-            if self.failures == 0 {
-                self.failures_contradict = contradicts;
-            }
             self.failures = (self.failures + 1).min(3);
-            (self.failures, self.failures_contradict)
+            self.failures
         };
         if failures < 3 {
             return;
         }
-        if purpose != Purpose::Capability && contradicts && !self.note_contradiction(a) {
+        if purpose != Purpose::Capability
+            && self.take_contradiction(size, completed)
+            && !self.note_contradiction(a)
+        {
             return;
         }
         match purpose {
@@ -944,6 +928,17 @@ impl Controller {
             }
             Purpose::Candidate => {}
         }
+    }
+    /// Whether a smaller cycle whose third accepted loss completed at `completed` contradicts
+    /// still-valid larger delivery evidence; counting consumes that evidence (see `Comparator`).
+    fn take_contradiction(&mut self, size: UdpPayloadBytes, completed: u64) -> bool {
+        let supported = self
+            .comparator
+            .is_some_and(|c| size < c.size && completed < c.expiry);
+        if supported {
+            self.comparator = None;
+        }
+        supported
     }
     /// Counts one completed contradictory cycle; the second in a search suspends upward search.
     fn note_contradiction(&mut self, a: &mut Actions) -> bool {
@@ -1242,7 +1237,6 @@ impl Controller {
         self.candidate = Some(Candidate {
             size: target,
             failures: 0,
-            contradicts: false,
         });
         Some((Purpose::Candidate, target))
     }
