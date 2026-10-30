@@ -440,12 +440,17 @@ impl Sim {
         self.deliver(p, 1100);
     }
     fn active(&mut self) {
-        self.step(self.now, Event::RealTraffic { accepted: true });
+        let accepted = self.c.status().confirmed.is_some();
+        self.step(self.now, Event::RealTraffic { accepted });
+    }
+    fn traffic(&mut self, at: u64) {
+        self.step(at, Event::Tick);
+        self.active();
     }
     fn advance(&mut self, threshold: u32, until: u64) {
         while self.now < until {
             let next = ((self.now / 1000) + 1) * 1000;
-            self.step(next, Event::RealTraffic { accepted: true });
+            self.traffic(next);
             if self.output.is_some() {
                 let p = self.transmit();
                 if p.kind == RequestKind::Capability || p.target.get() <= threshold {
@@ -1188,25 +1193,41 @@ fn rtt_and_jitter_follow_profile() {
 }
 #[test]
 fn search_width_512_is_bounded() {
-    for threshold in [1200, 1201, 1248, 1300, 1392, 1471, 1472] {
-        let mut s = Sim::new(config());
-        s.trace = true;
-        s.establish();
-        s.active();
+    // U548 is deliberately off-grid. U1060 - U548 is the full permitted width512.
+    let cases = (548..=1060).map(|threshold| (1060, threshold)).chain(
+        [1200, 1201, 1248, 1300, 1392, 1471, 1472]
+            .iter()
+            .copied()
+            .map(|threshold| (1472, threshold)),
+    );
+    for (maximum, threshold) in cases {
+        let mut s = Sim::new(Config {
+            configured_max: u(maximum),
+            ..config()
+        });
+        s.trace = threshold == 548;
+        s.start();
+        let cap = s.transmit();
+        s.deliver(cap, 100);
         while s.now < 630000 && s.c.status().state != State::Complete {
             s.advance(threshold, s.now + 1);
         }
-        println!(
-            "convergence threshold={threshold} attempts={} elapsed_ms={}",
-            s.accepted.len(),
-            s.now
-        );
+        let probes = s
+            .accepted
+            .iter()
+            .filter(|(_, p)| p.kind == RequestKind::Probe)
+            .count();
+        println!("convergence maximum={maximum} threshold={threshold} accepted_probes={probes} all_requests={} elapsed_ms={}", s.accepted.len(), s.now);
         assert_eq!(s.c.status().state, State::Complete);
         assert!(
-            s.accepted.len() <= 37,
-            "threshold {threshold}, attempts {}",
-            s.accepted.len()
+            probes <= 37,
+            "maximum {}, threshold {}, accepted probes {}",
+            maximum,
+            threshold,
+            probes
         );
+        // Also retain the stronger original total-request assertion (including CAP).
+        assert!(s.accepted.len() <= 37);
         assert!(s.now <= 37 * (16000 + 1000 + 100));
         let confirmed = s.c.status().confirmed.unwrap().get();
         assert!(confirmed <= threshold);
@@ -1215,9 +1236,19 @@ fn search_width_512_is_bounded() {
             .accepted
             .iter()
             .all(|(_, p)| p.kind == RequestKind::Capability
+                || p.target == u(548)
                 || p.target == u(1200)
-                || p.target == u(1472)
+                || p.target == u(maximum)
                 || p.target.get() % 8 == 0));
+        if threshold == 548 {
+            assert_eq!(
+                s.accepted
+                    .iter()
+                    .filter(|(_, p)| p.target == u(1060))
+                    .count(),
+                3
+            );
+        }
     }
 }
 #[test]
@@ -1299,7 +1330,7 @@ fn scripted_loss_reorder_preserves_invariants() {
         let mut stale = None;
         for tick in 2..600u64 {
             let at = tick * 1000;
-            s.step(at, Event::RealTraffic { accepted: true });
+            s.traffic(at);
             if let Some(p) = s.output.take() {
                 s.output = Some(p);
                 let p = s.transmit();
@@ -1876,8 +1907,8 @@ fn evidence_expiry_precedes_coincident_readiness_expiry() {
     // A long captured T_start can outlive a newer, shorter lease after rekeys.
     let mut s = Sim::new(config());
     s.establish();
-    super::controller::align_test_handoff_with_lease(&mut s.c);
     let expiry = s.c.status().evidence_expiry.unwrap().0;
+    super::controller::set_test_activity_deadline(&mut s.c, expiry, false);
     let old = s.accepted[1].1;
     s.deliver(old, expiry);
     assert_eq!(s.c.status().confirmed, None);
@@ -1885,4 +1916,246 @@ fn evidence_expiry_precedes_coincident_readiness_expiry() {
     assert_eq!(s.c.status().reason, Reason::ConfirmationDeferred);
     assert_eq!(s.c.status().network_timeouts, 0);
     assert!(s.output.is_none());
+}
+
+#[test]
+fn review_handoff_invalidation_keeps_restart_bounded() {
+    for kind in 0..4 {
+        let mut s = delayed_readiness();
+        let old = s.accepted[3].1;
+        let event = match kind {
+            0 => Event::SessionChanged {
+                session: Some(2),
+                epoch_nonce: [3; 16],
+            },
+            1 => Event::PathChanged {
+                path: 2,
+                config: config(),
+                epoch_nonce: [3; 16],
+            },
+            2 => Event::ProfileChanged {
+                profile: 2,
+                config: config(),
+                epoch_nonce: [3; 16],
+            },
+            _ => Event::LocalBound {
+                binding: s.c.status().binding,
+                maximum: u(1000),
+            },
+        };
+        s.step(34000, event);
+        let deadline = s.c.status().activation_deadline;
+        if kind < 3 {
+            assert_eq!(deadline, Some(MonotonicMillis(178000)));
+        } else {
+            assert!(s.output.is_none());
+        }
+        s.deliver(old, 34000);
+        for at in (35000..=400000).step_by(1000) {
+            // No accepted application write or send completion, only local deferral.
+            if kind < 3 && [50000, 80000, 110000].contains(&at) {
+                let session = s.c.status().binding.session + 1;
+                s.step(
+                    at,
+                    Event::SessionChanged {
+                        session: Some(session),
+                        epoch_nonce: [session as u8 + 3; 16],
+                    },
+                );
+                assert_eq!(s.c.status().activation_deadline, deadline);
+            } else {
+                s.step(at, Event::Tick);
+            }
+            assert_eq!(s.c.status().network_timeouts, 2);
+            assert_eq!(s.c.status().confirmed, None);
+            if at >= 178000 {
+                assert!(s.output.is_none());
+            }
+        }
+        assert_eq!(s.c.status().pending_count, 0);
+    }
+}
+#[test]
+fn review_base_and_floor_failures_survive_rekey() {
+    for maximum in [1200, 548] {
+        let mut s = Sim::new(Config {
+            configured_max: u(maximum),
+            ..config()
+        });
+        s.start();
+        let cap = s.transmit();
+        s.deliver(cap, 100);
+        s.step(1000, Event::RealTraffic { accepted: false });
+        assert_eq!(s.transmit().target, u(maximum));
+        s.step(17000, Event::RealTraffic { accepted: false });
+        assert_eq!(s.transmit().target, u(maximum));
+        s.step(33000, Event::RealTraffic { accepted: false });
+        let canceled = s.output.unwrap();
+        s.step(
+            33001,
+            Event::SessionChanged {
+                session: Some(2),
+                epoch_nonce: [3; 16],
+            },
+        );
+        s.step(34000, Event::Tick);
+        let cap = s.transmit();
+        s.deliver(cap, 34100);
+        assert_eq!(s.c.status().network_timeouts, 2);
+        s.step(35000, Event::RealTraffic { accepted: false });
+        assert_eq!(s.transmit().target, u(maximum));
+        s.step(51000, Event::RealTraffic { accepted: false });
+        assert_eq!(s.c.status().network_timeouts, 3);
+        assert!(!s.accepted.iter().any(|(_, p)| p.handle == canceled.handle));
+        if maximum > 548 {
+            assert_eq!(s.output.unwrap().target, u(548));
+            assert_eq!(s.c.status().upper, None);
+            let floor = s.transmit();
+            s.deliver(floor, 51100);
+            assert_eq!(s.c.status().upper, Some(u(maximum - 1)));
+        } else {
+            assert_eq!(s.c.status().state, State::Error);
+            assert_eq!(s.c.status().operational, None);
+            assert_eq!(s.c.status().confirmed, None);
+            assert!(s.output.is_none());
+        }
+    }
+}
+
+#[test]
+fn review_evidence_expiry_precedes_earlier_or_coincident_activity_expiry() {
+    for idle in [false, true] {
+        for remaining in [0, 1000] {
+            let mut s = Sim::new(config());
+            s.establish();
+            let expiry = s.c.status().evidence_expiry.unwrap().0;
+            let cap = s.c.status().operational.unwrap();
+            let old = s.accepted[1].1;
+            super::controller::set_test_activity_deadline(&mut s.c, expiry + remaining, idle);
+            s.deliver(old, expiry);
+            assert_eq!(s.c.status().confirmed, None);
+            assert_eq!(s.c.status().evidence_expiry, None);
+            assert_eq!(s.c.status().readiness_deadline, None);
+            assert_eq!(s.c.status().reason, Reason::ConfirmationDeferred);
+            assert_eq!(s.c.status().network_timeouts, 0);
+            assert!(s.c.status().operational.unwrap() <= cap);
+            if !idle || remaining == 0 {
+                assert!(s.output.is_none());
+            }
+            s.step(expiry + remaining, Event::Tick);
+            assert!(s.output.is_none());
+            assert_eq!(s.c.status().network_timeouts, 0);
+        }
+    }
+}
+#[test]
+fn review_failed_base_bound_waits_for_lower_ack_after_rekey() {
+    let mut s = Sim::new(Config {
+        configured_max: u(1060),
+        ..config()
+    });
+    s.start();
+    let cap = s.transmit();
+    s.deliver(cap, 100);
+    for at in [1000, 17000, 33000] {
+        s.step(at, Event::RealTraffic { accepted: false });
+        assert_eq!(s.transmit().target, u(1060));
+    }
+    s.step(49000, Event::Tick);
+    assert_eq!(s.c.status().upper, None);
+    assert_eq!(s.c.status().confirmed, None);
+    let old = s.accepted[3].1;
+    s.step(
+        49001,
+        Event::SessionChanged {
+            session: Some(2),
+            epoch_nonce: [3; 16],
+        },
+    );
+    s.step(50000, Event::Tick);
+    let cap = s.transmit();
+    s.deliver(cap, 50100);
+    s.step(51000, Event::Tick);
+    let floor = s.transmit();
+    assert_eq!(floor.target, u(548));
+    s.deliver(old, 51100);
+    assert_eq!(s.c.status().upper, None);
+    assert_eq!(s.c.status().confirmed, None);
+    s.deliver(floor, 51200);
+    assert_eq!(s.c.status().upper, Some(u(1059)));
+    assert_eq!(
+        s.c.status().upper_provenance,
+        Provenance(Provenance::FAILED_CANDIDATE)
+    );
+    assert_eq!(s.c.status().confirmed, Some(u(548)));
+    assert_eq!(s.c.status().network_timeouts, 3);
+}
+#[test]
+fn review_new_path_clears_base_history_and_floor_retry_starts_new_cycle() {
+    let mut s = Sim::new(config());
+    s.start();
+    let cap = s.transmit();
+    s.deliver(cap, 100);
+    for at in [1000, 17000] {
+        s.step(at, Event::Tick);
+        s.transmit();
+    }
+    s.step(33000, Event::Tick);
+    s.step(
+        33001,
+        Event::PathChanged {
+            path: 2,
+            config: config(),
+            epoch_nonce: [3; 16],
+        },
+    );
+    s.step(34000, Event::Tick);
+    let cap = s.transmit();
+    s.deliver(cap, 34100);
+    s.step(35000, Event::Tick);
+    s.transmit();
+    s.step(51000, Event::Tick);
+    assert_eq!(s.c.status().network_timeouts, 3);
+    assert_eq!(s.output.unwrap().target, u(1200));
+
+    for restart in 0..3 {
+        let cfg = Config {
+            configured_max: u(548),
+            ..config()
+        };
+        let mut s = Sim::new(cfg);
+        s.start();
+        let cap = s.transmit();
+        s.deliver(cap, 100);
+        for at in [1000, 17000, 33000] {
+            s.step(at, Event::Tick);
+            s.transmit();
+        }
+        s.step(49000, Event::Tick);
+        assert_eq!(s.c.status().state, State::Error);
+        let event = match restart {
+            0 => Event::Activate {
+                epoch_nonce: [3; 16],
+            },
+            1 => Event::SessionChanged {
+                session: Some(2),
+                epoch_nonce: [3; 16],
+            },
+            _ => Event::ProfileChanged {
+                profile: 2,
+                config: cfg,
+                epoch_nonce: [3; 16],
+            },
+        };
+        s.step(49001, event);
+        s.step(65000, Event::Tick);
+        let cap = s.transmit();
+        s.deliver(cap, 65100);
+        s.step(66000, Event::Tick);
+        s.transmit();
+        s.step(82000, Event::Tick);
+        assert_eq!(s.c.status().network_timeouts, 4);
+        assert_eq!(s.c.status().state, State::Base, "restart {}", restart);
+        assert_eq!(s.output.unwrap().target, u(548));
+    }
 }

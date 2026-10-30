@@ -77,7 +77,10 @@ pub struct Controller {
     peer_max: Option<UdpPayloadBytes>,
     hinted: Option<UdpPayloadBytes>,
     receiver_nonce: [u8; 16],
+    // Capability/maintenance retry count is independent of size-specific base history.
     failures: u8,
+    base_failure: Option<Candidate>,
+    failed_base: Option<UdpPayloadBytes>,
     network_timeouts: u64,
     srtt: Option<u64>,
     lease: Option<Lease>,
@@ -179,6 +182,8 @@ impl Controller {
             hinted: None,
             receiver_nonce: [0; 16],
             failures: 0,
+            base_failure: None,
+            failed_base: None,
             network_timeouts: 0,
             srtt: None,
             lease: None,
@@ -495,6 +500,8 @@ impl Controller {
             self.retained_bound = None;
             self.lease = None;
             self.candidate = None;
+            self.base_failure = None;
+            self.failed_base = None;
             self.upper = None;
             self.raise = None;
             self.srtt = None;
@@ -515,6 +522,9 @@ impl Controller {
             timeout: 16000,
         }));
         self.readiness = None;
+        if self.failed_cycle && self.base_failure.is_some_and(|c| c.failures == 3) {
+            self.base_failure = None;
+        }
         self.failed_cycle = false;
         self.operational = Some(self.recovery_cap);
         self.capability = CapabilityOutcome::Pending;
@@ -528,17 +538,22 @@ impl Controller {
     }
     fn session_changed(&mut self, session: Option<u64>, nonce: [u8; 16], a: &mut Actions) {
         self.cancel(Reason::SessionChanged, a);
-        self.readiness = None;
-        if self.failed_cycle {
-            self.demand = Some(Demand {
+        // An unused handoff ended its original demand. Rekey starts one fresh bounded
+        // demand; subsequent rekeys during that demand retain its absolute deadline.
+        if self.failed_cycle || self.readiness.is_some() {
+            if self.failed_cycle && self.base_failure.is_some_and(|c| c.failures == 3) {
+                self.base_failure = None;
+            }
+            self.demand = Some(self.demand.unwrap_or(Demand {
                 deadline: None,
                 timeout: 16000,
-            });
+            }));
             self.failed_cycle = false;
             self.active = true;
             self.state = State::Capability;
             self.operational = Some(self.recovery_cap);
         }
+        self.readiness = None;
         if self.last_session != 0 {
             self.recover(Reason::SessionChanged, a);
             if !self.bump_epoch(nonce, a) {
@@ -634,6 +649,10 @@ impl Controller {
         }
     }
     fn restart(&mut self, nonce: [u8; 16], a: &mut Actions) {
+        if self.failed_cycle && self.base_failure.is_some_and(|c| c.failures == 3) {
+            // An explicitly authorized retry starts a new failed-floor attempt cycle.
+            self.base_failure = None;
+        }
         self.recover(Reason::Config, a);
         if !self.bump_epoch(nonce, a) {
             return;
@@ -781,6 +800,7 @@ impl Controller {
         if self.raise.is_some_and(|d| now >= d) {
             self.raise = None;
             self.upper = None;
+            self.failed_base = None;
             self.candidate = None;
             if self.confirmed.is_some() {
                 self.state = State::Search;
@@ -802,8 +822,16 @@ impl Controller {
             }
             return;
         }
-        self.failures = (self.failures + 1).min(3);
-        if self.failures < 3 {
+        let failures = if purpose == Purpose::Base {
+            let previous = self.base_failure.filter(|c| c.size == size);
+            let failures = previous.map_or(1, |c| (c.failures + 1).min(3));
+            self.base_failure = Some(Candidate { size, failures });
+            failures
+        } else {
+            self.failures = (self.failures + 1).min(3);
+            self.failures
+        };
+        if failures < 3 {
             return;
         }
         if purpose != Purpose::Capability && !self.note_contradiction(size, a) {
@@ -819,6 +847,9 @@ impl Controller {
                     && self.recovery_cap > self.config.floor
                     && self.config.floor >= self.config.mandatory_control
                 {
+                    // The failure is history only until matching lower evidence arrives.
+                    self.failed_base = Some(self.failed_base.map_or(size, |old| old.min(size)));
+                    self.base_failure = None;
                     self.recovery_cap = self.config.floor;
                     self.operational = Some(self.config.floor);
                     self.failures = 0;
@@ -966,6 +997,16 @@ impl Controller {
                 self.apply_policy();
             }
             Evidence::Ack(ack) => {
+                if self.base_failure.is_some_and(|c| c.size <= ack.observed) {
+                    self.base_failure = None;
+                }
+                if let Some(failed) = self.failed_base.take() {
+                    if ack.observed < failed {
+                        let ceiling = UdpPayloadBytes::new(failed.get() - 1)
+                            .expect("a larger failed size has a nonzero predecessor");
+                        self.upper = Some(self.upper.map_or(ceiling, |old| old.min(ceiling)));
+                    }
+                }
                 self.confirmed = Some(ack.observed);
                 self.historical = self.confirmed;
                 self.retained_bound = None;
@@ -1051,6 +1092,13 @@ impl Controller {
             return Some((Purpose::Capability, self.config.mandatory_control));
         }
         let Some(lower) = self.confirmed else {
+            if self
+                .base_failure
+                .is_some_and(|c| Some(c.size) != self.operational)
+            {
+                // A smaller recovery/configured cap has invalidated the former target.
+                self.base_failure = None;
+            }
             return self.operational.map(|v| (Purpose::Base, v));
         };
         if self.lease.is_some_and(|l| now >= l.due) {
@@ -1122,6 +1170,12 @@ impl Controller {
         Some((Purpose::Candidate, target))
     }
     fn schedule(&mut self, now: u64, a: &mut Actions) {
+        if self.demand.is_none()
+            && self.readiness.is_none()
+            && self.idle.map_or(true, |deadline| now >= deadline)
+        {
+            self.active = false;
+        }
         if self.config.policy == Policy::Disabled
             || self.pending.is_some()
             || self.binding.session == 0
@@ -1342,6 +1396,9 @@ impl Controller {
             {
                 self.candidate.map_or(0, |c| c.failures)
                     + u8::from(self.pending.is_some_and(|p| p.accepted_at.is_some()))
+            } else if self.pending.is_some_and(|p| p.purpose == Purpose::Base) {
+                self.base_failure.map_or(0, |c| c.failures)
+                    + u8::from(self.pending.is_some_and(|p| p.accepted_at.is_some()))
             } else {
                 self.failures + u8::from(self.pending.is_some_and(|p| p.accepted_at.is_some()))
             },
@@ -1369,6 +1426,7 @@ pub(super) fn test_uniform(c: &mut Controller, maximum: u64) -> u64 {
     c.uniform(maximum)
 }
 #[cfg(test)]
-pub(super) fn align_test_handoff_with_lease(c: &mut Controller) {
-    c.readiness = c.lease.map(|lease| lease.expiry);
+pub(super) fn set_test_activity_deadline(c: &mut Controller, deadline: u64, idle: bool) {
+    c.readiness = if idle { None } else { Some(deadline) };
+    c.idle = if idle { Some(deadline) } else { None };
 }
