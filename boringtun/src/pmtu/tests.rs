@@ -1987,7 +1987,11 @@ fn fresh_large_then_rekey(s: &mut Sim) -> u64 {
             epoch_nonce: [3; 16],
         },
     );
-    s.step(3000, Event::RealTraffic { accepted: true });
+    // Rekey cleared confirmation, so required-mode writes stay blocked until fresh CAP/base.
+    let st = s.c.status();
+    assert_eq!(st.confirmed, None);
+    assert_eq!(st.capability, CapabilityOutcome::Pending);
+    s.traffic(3000);
     let cap = s.transmit();
     s.deliver(cap, 3100);
     expiry
