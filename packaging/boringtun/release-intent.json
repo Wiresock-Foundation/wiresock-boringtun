@@ -3,5 +3,5 @@
   "bump": "none",
   "base_version": "0.8.0",
   "version": "0.8.0",
-  "reason": "Document and independently review the DPLPMTUD coordinator-reviewer starter prompt and owner-authorized publication of the plan; documentation only, with no runtime or release changes."
+  "reason": "Record the owner's approval of the independently reviewed DPLPMTUD R3 contract and recommended choices, and complete task 0 in a separate documentation commit; implementation remains unauthorized and package versions are unchanged."
 }

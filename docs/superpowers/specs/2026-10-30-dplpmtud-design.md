@@ -1,5 +1,7 @@
 # DPLPMTUD for BoringTun: reviewed proposal
 
+**Approval update, 2026-10-30:** The owner approved the [R3 wire/host contract](2026-10-30-dplpmtud-wire-contract.md) and recommended choices and authorized a separate documentation commit. [Exact approval provenance](2026-10-30-dplpmtud-stage0-audit.md#owner-approval-provenance) binds the reviewed R3 hash. The proposal below is retained as design history; its pending-choice wording is superseded by R3 and that approval. Initial scope is E plus configured/local-bound L; R/I and OS-hint ingestion are deferred. The containing documentation commit completes task 0. **Implementation remains NOT AUTHORIZED**, per the owner's explicit instruction.
+
 Date: 2026-10-30. Source baseline: `ea0f5f85946ed69fcb0ad2f4dadfb46a672e1c0d` (master, verified against GitHub).
 
 **Status: proposal, not approved for implementation.** The owner requested a plan, independent review, and repository documentation, with DPLPMTUD as the primary mechanism. On 2026-10-30 at 13:59:19 UTC the owner clarified that BoringTun at both endpoints is the primary deployment assumption, and useful one-sided functionality should also be supported where possible. This resolves the deployment priority, not the byte-level protocol or permission to implement it. This refinement follows documentation commit `88423bb210a63abc65d9a9e40424dbe6a76d4df7`; product source remains at the baseline above.
