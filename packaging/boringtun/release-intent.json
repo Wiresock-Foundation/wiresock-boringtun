@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "bump": "none",
+  "bump": "minor",
   "base_version": "0.8.0",
-  "version": "0.8.0",
-  "reason": "Record the owner's approval of the independently reviewed DPLPMTUD R3 contract and recommended choices, and complete task 0 in a separate documentation commit; implementation remains unauthorized and package versions are unchanged."
+  "version": "0.9.0",
+  "reason": "Add the opt-in pure Rust DPLPMTUD controller and deterministic contract tests. The controller is not integrated with Device, FFI or a wire codec; discovery remains unavailable through existing tunnel APIs. This source bookkeeping does not authorize publication."
 }

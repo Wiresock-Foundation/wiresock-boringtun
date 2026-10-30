@@ -13,6 +13,7 @@ pub mod ffi;
 #[cfg(feature = "jni-bindings")]
 pub mod jni;
 pub mod noise;
+pub mod pmtu;
 
 #[cfg(not(feature = "mock-instant"))]
 pub(crate) mod sleepyinstant;
