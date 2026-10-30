@@ -39,6 +39,24 @@ struct Pending {
 struct Candidate {
     size: UdpPayloadBytes,
     failures: u8,
+    // Fixed at this cycle's first loss; see `Comparator`.
+    contradicts: bool,
+}
+/// Larger delivery evidence against which a smaller completed failure cycle is a size
+/// contradiction. It keeps the evidence lease expiry of the ACK that observed it: a smaller
+/// ACK never renews it, a same-path rekey leaves it unchanged, and path/profile changes or
+/// disable discard it. An equal or larger fresh ACK, or any fresh ACK once it has expired,
+/// replaces it. A failure cycle contradicts it only if that cycle's first lost attempt was
+/// accepted strictly before its expiry, so expired history cannot penalize a later monotone
+/// search while retained historical sizes still limit recovery.
+///
+/// Two such cycles stay reachable after fresh larger evidence: each is decided by its first
+/// loss, so a base cycle and the following floor or candidate cycle can both begin inside one
+/// lease even though the second completes after it.
+#[derive(Clone, Copy, Debug)]
+struct Comparator {
+    size: UdpPayloadBytes,
+    expiry: u64,
 }
 #[derive(Clone, Copy, Debug)]
 struct Lease {
@@ -79,6 +97,7 @@ pub struct Controller {
     receiver_nonce: [u8; 16],
     // Capability/maintenance retry count is independent of size-specific base history.
     failures: u8,
+    failures_contradict: bool,
     base_failure: Option<Candidate>,
     failed_base: Option<UdpPayloadBytes>,
     network_timeouts: u64,
@@ -94,7 +113,7 @@ pub struct Controller {
     failed_cycle: bool,
     retry: Option<u64>,
     outage: u8,
-    contradiction_ceiling: Option<UdpPayloadBytes>,
+    comparator: Option<Comparator>,
     contradictions: u8,
     suspended: Option<u64>,
 }
@@ -182,6 +201,7 @@ impl Controller {
             hinted: None,
             receiver_nonce: [0; 16],
             failures: 0,
+            failures_contradict: false,
             base_failure: None,
             failed_base: None,
             network_timeouts: 0,
@@ -200,7 +220,7 @@ impl Controller {
             failed_cycle: false,
             retry: None,
             outage: 0,
-            contradiction_ceiling: None,
+            comparator: None,
             contradictions: 0,
             suspended: None,
         };
@@ -216,11 +236,7 @@ impl Controller {
             self.demand = None;
             self.readiness = None;
             self.idle = None;
-        } else if self.recovery_cap < self.config.floor
-            || self.config.mandatory_control > self.recovery_cap
-            || self.config.mandatory_control > self.config.bootstrap
-            || self.config.bootstrap > self.hard_max
-        {
+        } else if self.unsupportable() {
             self.state = State::Error;
             self.operational = None;
             self.reason = Reason::BootstrapProfileTooLarge;
@@ -229,6 +245,12 @@ impl Controller {
         } else if self.config.tier == Tier::L {
             self.fallback(Reason::Config);
         }
+    }
+    fn unsupportable(&self) -> bool {
+        self.recovery_cap < self.config.floor
+            || self.config.mandatory_control > self.recovery_cap
+            || self.config.mandatory_control > self.config.bootstrap
+            || self.config.bootstrap > self.hard_max
     }
     /// All timestamps are supplied by the caller. Invalid updates and time regression consume nothing.
     pub fn on_event(&mut self, now: MonotonicMillis, event: Event) -> Actions {
@@ -250,6 +272,7 @@ impl Controller {
                 self.config.policy = Policy::Disabled;
                 self.confirmed = None;
                 self.lease = None;
+                self.comparator = None;
                 self.demand = None;
                 self.readiness = None;
                 self.idle = None;
@@ -282,32 +305,7 @@ impl Controller {
                 true
             }
             Event::LocalBound { binding, maximum } if binding == self.binding => {
-                let old_state = self.state;
-                let old_max = self.hard_max;
-                self.hinted = Some(maximum);
-                self.config.local_max = self.config.local_max.min(maximum);
-                self.recompute_max();
-                if self.hard_max < old_max {
-                    let handoff = self.readiness.is_some();
-                    self.recover(Reason::LocalBound, &mut a);
-                    if handoff && self.idle.is_none() {
-                        self.active = false;
-                    }
-                }
-                if self
-                    .pending
-                    .is_some_and(|p| p.request.target > self.hard_max)
-                {
-                    self.cancel(Reason::LocalBound, &mut a);
-                }
-                self.apply_policy();
-                if old_state == State::LocalFallback {
-                    self.state = old_state;
-                }
-                if old_state == State::Error {
-                    self.state = old_state;
-                    self.operational = None;
-                }
+                self.local_bound(maximum, &mut a);
                 true
             }
             _ => false,
@@ -414,6 +412,48 @@ impl Controller {
         }
         a
     }
+    /// A validated local bound is a configuration observation, never delivery evidence or a
+    /// failed attempt. It tightens caps and cancels unfit work immediately, but does not
+    /// confirm, raise a cap, charge a loss, move the outage retry or rewrite a terminal cause;
+    /// only a bound that makes the profile itself unusable becomes a new fatal outcome.
+    fn local_bound(&mut self, maximum: UdpPayloadBytes, a: &mut Actions) {
+        let old_max = self.hard_max;
+        self.hinted = Some(maximum);
+        self.config.local_max = self.config.local_max.min(maximum);
+        self.recompute_max();
+        if self
+            .pending
+            .is_some_and(|p| p.request.target > self.hard_max)
+        {
+            self.cancel(Reason::LocalBound, a);
+        }
+        match self.state {
+            State::Disabled => return,
+            State::Error | State::LocalFallback => {
+                self.operational = self.operational.map(|v| v.min(self.hard_max));
+            }
+            _ if self.hard_max < old_max => {
+                let handoff = self.readiness.is_some();
+                let failures = self.failures;
+                self.recover(Reason::LocalBound, a);
+                if handoff && self.idle.is_none() {
+                    self.active = false;
+                }
+                if self.capability != CapabilityOutcome::Confirmed {
+                    // The next work is still CAP_REQ with its accepted-attempt history.
+                    self.state = State::Capability;
+                    self.failures = failures;
+                }
+            }
+            _ => {}
+        }
+        if self.unsupportable() {
+            self.state = State::Error;
+            self.tier = Tier::None;
+            self.operational = None;
+            self.reason = Reason::BootstrapProfileTooLarge;
+        }
+    }
     fn validate_event(&self, event: Event) -> Result<(), EventError> {
         let restart = match event {
             Event::PathChanged {
@@ -505,7 +545,6 @@ impl Controller {
             self.upper = None;
             self.raise = None;
             self.srtt = None;
-            self.contradiction_ceiling = None;
             self.contradictions = 0;
             self.suspended = None;
         } else {
@@ -513,6 +552,15 @@ impl Controller {
             if let Some(size) = self.historical {
                 self.recovery_cap = self.recovery_cap.min(size);
             }
+        }
+        // Evidence from the old path/profile cannot make later cycles contradictory.
+        self.comparator = None;
+        self.failures_contradict = false;
+        if let Some(c) = self.candidate.as_mut() {
+            c.contradicts = false;
+        }
+        if let Some(c) = self.base_failure.as_mut() {
+            c.contradicts = false;
         }
         if let Some(profile) = profile {
             self.binding.profile = profile;
@@ -683,7 +731,11 @@ impl Controller {
                 self.fail(EventError::TimeOverflow, a);
                 return;
             };
-            let Some(deadline) = timeout.checked_mul(9).and_then(|v| now.checked_add(v)) else {
+            // Captured once, at the first instant a usable session and the outage backoff both
+            // permit a send. Waiting out the backoff is not local scheduling delay; any later
+            // deferral, including a late poll, still consumes this fixed budget.
+            let anchor = self.retry.map_or(now, |retry| retry.max(now));
+            let Some(deadline) = timeout.checked_mul(9).and_then(|v| anchor.checked_add(v)) else {
                 self.fail(EventError::TimeOverflow, a);
                 return;
             };
@@ -787,8 +839,8 @@ impl Controller {
                     },
                     a,
                 );
-                if p.accepted_at.is_some() {
-                    self.network_loss(p.purpose, p.request.target, a);
+                if let Some(accepted) = p.accepted_at {
+                    self.network_loss(p.purpose, p.request.target, accepted, a);
                 } else {
                     self.reason = Reason::ConfirmationDeferred;
                 }
@@ -807,34 +859,55 @@ impl Controller {
             }
         }
     }
-    fn network_loss(&mut self, purpose: Purpose, size: UdpPayloadBytes, a: &mut Actions) {
+    fn network_loss(
+        &mut self,
+        purpose: Purpose,
+        size: UdpPayloadBytes,
+        accepted: u64,
+        a: &mut Actions,
+    ) {
         let Some(count) = self.network_timeouts.checked_add(1) else {
             self.fail(EventError::Exhausted, a);
             return;
         };
         self.network_timeouts = count;
+        // Only meaningful for a cycle's first loss, whose attempt began the cycle.
+        let contradicts = self
+            .comparator
+            .is_some_and(|c| size < c.size && accepted < c.expiry);
         if purpose == Purpose::Candidate {
             if let Some(c) = self.candidate.as_mut() {
+                if c.failures == 0 {
+                    c.contradicts = contradicts;
+                }
                 c.failures = (c.failures + 1).min(3);
-                if c.failures == 3 {
-                    self.note_contradiction(size, a);
+                if c.failures == 3 && c.contradicts {
+                    self.note_contradiction(a);
                 }
             }
             return;
         }
-        let failures = if purpose == Purpose::Base {
+        let (failures, contradicts) = if purpose == Purpose::Base {
             let previous = self.base_failure.filter(|c| c.size == size);
             let failures = previous.map_or(1, |c| (c.failures + 1).min(3));
-            self.base_failure = Some(Candidate { size, failures });
-            failures
+            let contradicts = previous.map_or(contradicts, |c| c.contradicts);
+            self.base_failure = Some(Candidate {
+                size,
+                failures,
+                contradicts,
+            });
+            (failures, contradicts)
         } else {
+            if self.failures == 0 {
+                self.failures_contradict = contradicts;
+            }
             self.failures = (self.failures + 1).min(3);
-            self.failures
+            (self.failures, self.failures_contradict)
         };
         if failures < 3 {
             return;
         }
-        if purpose != Purpose::Capability && !self.note_contradiction(size, a) {
+        if purpose != Purpose::Capability && contradicts && !self.note_contradiction(a) {
             return;
         }
         match purpose {
@@ -872,20 +945,16 @@ impl Controller {
             Purpose::Candidate => {}
         }
     }
-    fn note_contradiction(&mut self, size: UdpPayloadBytes, a: &mut Actions) -> bool {
-        if self
-            .contradiction_ceiling
-            .is_some_and(|larger| size < larger)
-        {
-            self.contradictions = (self.contradictions + 1).min(2);
-            if self.contradictions == 2 {
-                let Some(until) = self.now.unwrap().checked_add(600000) else {
-                    self.fail(EventError::TimeOverflow, a);
-                    return false;
-                };
-                self.suspended = Some(until);
-                self.recover(Reason::ContradictorySizes, a);
-            }
+    /// Counts one completed contradictory cycle; the second in a search suspends upward search.
+    fn note_contradiction(&mut self, a: &mut Actions) -> bool {
+        self.contradictions = (self.contradictions + 1).min(2);
+        if self.contradictions == 2 {
+            let Some(until) = self.now.unwrap().checked_add(600000) else {
+                self.fail(EventError::TimeOverflow, a);
+                return false;
+            };
+            self.suspended = Some(until);
+            self.recover(Reason::ContradictorySizes, a);
         }
         true
     }
@@ -1018,12 +1087,18 @@ impl Controller {
                 } else {
                     State::Search
                 };
-                self.contradiction_ceiling = Some(
-                    self.contradiction_ceiling
-                        .map_or(ack.observed, |old| old.max(ack.observed)),
-                );
                 if !self.renew_lease(r.arrived_at.0, a) {
                     return;
+                }
+                let expiry = self.lease.expect("renewed lease").expiry;
+                if !self
+                    .comparator
+                    .is_some_and(|c| now < c.expiry && ack.observed < c.size)
+                {
+                    self.comparator = Some(Comparator {
+                        size: ack.observed,
+                        expiry,
+                    });
                 }
                 if p.purpose == Purpose::Base {
                     if let Some(demand) = self.demand.take() {
@@ -1040,8 +1115,10 @@ impl Controller {
                 if p.purpose == Purpose::Candidate {
                     self.candidate = None;
                 }
-                if p.purpose == Purpose::Reconfirm {
-                    if let Some(c) = self.candidate {
+                // A fresh exact lower ACK requested after the third loss also reconfirms that
+                // completed candidate when maintenance was due first; partial histories stay.
+                if matches!(p.purpose, Purpose::Reconfirm | Purpose::Confirmation) {
+                    if let Some(c) = self.candidate.filter(|c| c.failures == 3) {
                         // Inclusive search ceiling: the failed size itself is excluded.
                         let ceiling = c
                             .size
@@ -1125,7 +1202,6 @@ impl Controller {
         if upper.get().saturating_sub(lower.get()) < 8 {
             self.state = State::Complete;
             self.contradictions = 0;
-            self.contradiction_ceiling = self.confirmed;
             let delay = 600000 + self.uniform(60000);
             if let Some(deadline) = now.checked_add(delay) {
                 self.raise = Some(deadline);
@@ -1155,7 +1231,6 @@ impl Controller {
         if target <= lower {
             self.state = State::Complete;
             self.contradictions = 0;
-            self.contradiction_ceiling = self.confirmed;
             let delay = 600000 + self.uniform(60000);
             if let Some(deadline) = now.checked_add(delay) {
                 self.raise = Some(deadline);
@@ -1167,6 +1242,7 @@ impl Controller {
         self.candidate = Some(Candidate {
             size: target,
             failures: 0,
+            contradicts: false,
         });
         Some((Purpose::Candidate, target))
     }
@@ -1251,14 +1327,18 @@ impl Controller {
         self.last_initiation = Some(now);
         a.probe = Some(request);
     }
+    /// Earliest strictly future deadline. In Error/LocalFallback only a pending outage retry is
+    /// reported: reaching it is a wake-up opportunity, not a restart, so discovery still waits
+    /// for an explicit permitted demand and an expired retry is not reported again.
     pub fn next_deadline(&self) -> Option<MonotonicMillis> {
-        if matches!(
-            self.state,
-            State::Error | State::Disabled | State::LocalFallback
-        ) {
-            return None;
-        }
         let now = self.now.unwrap_or(0);
+        match self.state {
+            State::Disabled => return None,
+            State::Error | State::LocalFallback => {
+                return self.retry.filter(|d| *d > now).map(MonotonicMillis);
+            }
+            _ => {}
+        }
         let pending = self
             .pending
             .map(|p| p.network_deadline.unwrap_or(p.request.local_deadline.0));
@@ -1435,4 +1515,8 @@ pub(super) fn set_test_activity_deadline(c: &mut Controller, deadline: u64, idle
 #[cfg(test)]
 pub(super) fn set_test_upper(c: &mut Controller, upper: UdpPayloadBytes) {
     c.upper = Some(upper);
+}
+#[cfg(test)]
+pub(super) fn test_contradictions(c: &Controller) -> u8 {
+    c.contradictions
 }

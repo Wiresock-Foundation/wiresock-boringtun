@@ -1,4 +1,14 @@
 use std::convert::TryFrom;
+use std::fmt;
+
+/// Debug stand-in for epoch/receiver nonce bytes, which never reach formatted output.
+/// Formatting is read-only and never changes matching or wire metadata.
+struct Redacted;
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
 
 /// Complete BoringTun UDP payload, including S4, excluding IP/UDP headers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,10 +49,18 @@ impl IpPacketBytes {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MonotonicMillis(pub u64);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ProbeId {
     pub epoch_nonce: [u8; 16],
     pub sequence: u64,
+}
+impl fmt::Debug for ProbeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProbeId")
+            .field("epoch_nonce", &Redacted)
+            .field("sequence", &self.sequence)
+            .finish()
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SendHandle(pub u64);
@@ -210,12 +228,18 @@ pub enum Reason {
     TransportNotQualified,
     BootstrapProfileTooLarge,
     LocalBound,
+    /// Includes the third completed accepted floor timeout before activation expiry, which is
+    /// unavailable in both preferred and required mode: floor failure is not a usable L size.
     NoReturnEvidence,
     SendOutcomeUnknown,
     Idle,
     ProfileChanged,
     Disabled,
     ContradictorySizes,
+    /// The fixed activation budget ended before a terminal network outcome. Preferred mode may
+    /// then use a valid finite configured/local L; required mode is unavailable. When this
+    /// deadline coincides with a pending third floor timeout, expiry is processed first and no
+    /// extra network failure is charged.
     ActivationExpired,
     ReadinessHandoffExpired,
 }
@@ -275,7 +299,7 @@ pub enum RequestKind {
     Capability,
     Probe,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ProbeRequest {
     pub kind: RequestKind,
     pub id: ProbeId,
@@ -284,6 +308,19 @@ pub struct ProbeRequest {
     pub target: UdpPayloadBytes,
     pub receiver_nonce: [u8; 16],
     pub local_deadline: MonotonicMillis,
+}
+impl fmt::Debug for ProbeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProbeRequest")
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .field("binding", &self.binding)
+            .field("handle", &self.handle)
+            .field("target", &self.target)
+            .field("receiver_nonce", &Redacted)
+            .field("local_deadline", &self.local_deadline)
+            .finish()
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Metadata attached by the library to an authenticated receipt. Public metadata alone
@@ -295,7 +332,7 @@ pub struct Receipt {
     pub arrived_at: MonotonicMillis,
 }
 /// Authenticated, replay-checked E receipt; only the later noise integration may construct it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedAck {
     pub(super) receipt: Receipt,
     pub(super) observed: UdpPayloadBytes,
@@ -315,7 +352,16 @@ impl VerifiedAck {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl fmt::Debug for VerifiedAck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedAck")
+            .field("receipt", &self.receipt)
+            .field("observed", &self.observed)
+            .field("receiver_nonce", &Redacted)
+            .finish()
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CapabilityConfirmed {
     pub(super) receipt: Receipt,
     pub(super) receiver_nonce: [u8; 16],
@@ -338,9 +384,24 @@ impl CapabilityConfirmed {
         }
     }
 }
+impl fmt::Debug for CapabilityConfirmed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CapabilityConfirmed")
+            .field("receipt", &self.receipt)
+            .field("receiver_nonce", &Redacted)
+            .field("selected_version", &self.selected_version)
+            .field("receive_max", &self.receive_max)
+            .finish()
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalFailure {
+    /// Same buffer and handle stay pending until Writable or local expiry; never a loss.
     WouldBlock,
+    /// Terminal for this attempt and identity: clears early evidence, rejects late completion
+    /// and is local pressure, not a network timeout, candidate failure or path-size conclusion.
+    /// A persistently refusing adapter therefore sees at most one fresh request per pacing
+    /// interval until the finite activation demand or evidence lease ends the episode.
     Refused,
     OutcomeUnknown,
 }
@@ -351,10 +412,14 @@ pub enum LocalFailure {
 /// sequence/handle counters; the adapter is responsible for randomness across restarts.
 /// The first usable session uses the nonce passed to `Controller::new`. Repeated Activate
 /// during an existing demand does not consume its supplied nonce or refresh the deadline.
+/// An Activate admitted during outage backoff is queued: its fixed `9*T_start` budget starts
+/// once, at the later of a usable session and the stored retry deadline, so the backoff wait is
+/// not charged while later local deferral still is.
 /// Session serials and path/profile generations must increase, not be recycled ring indices.
 /// `RealTraffic { accepted: false }` means a valid application write blocked by readiness,
 /// not arbitrary control input. Only accepted real writes update application activity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `Debug` redacts every epoch and receiver nonce.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     PathChanged {
         path: u64,
@@ -404,6 +469,85 @@ pub enum Event {
     },
     Tick,
     Disable,
+}
+impl fmt::Debug for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PathChanged { path, config, .. } => f
+                .debug_struct("PathChanged")
+                .field("path", path)
+                .field("config", config)
+                .field("epoch_nonce", &Redacted)
+                .finish(),
+            Self::ProfileChanged {
+                profile, config, ..
+            } => f
+                .debug_struct("ProfileChanged")
+                .field("profile", profile)
+                .field("config", config)
+                .field("epoch_nonce", &Redacted)
+                .finish(),
+            Self::SessionChanged { session, .. } => f
+                .debug_struct("SessionChanged")
+                .field("session", session)
+                .field("epoch_nonce", &Redacted)
+                .finish(),
+            Self::Capability(c) => f.debug_tuple("Capability").field(c).finish(),
+            Self::Serialized {
+                binding,
+                handle,
+                actual,
+            } => f
+                .debug_struct("Serialized")
+                .field("binding", binding)
+                .field("handle", handle)
+                .field("actual", actual)
+                .finish(),
+            Self::Sent {
+                binding,
+                handle,
+                bytes,
+                accepted_at,
+            } => f
+                .debug_struct("Sent")
+                .field("binding", binding)
+                .field("handle", handle)
+                .field("bytes", bytes)
+                .field("accepted_at", accepted_at)
+                .finish(),
+            Self::LocalFailure {
+                binding,
+                handle,
+                failure,
+            } => f
+                .debug_struct("LocalFailure")
+                .field("binding", binding)
+                .field("handle", handle)
+                .field("failure", failure)
+                .finish(),
+            Self::Writable { binding, handle } => f
+                .debug_struct("Writable")
+                .field("binding", binding)
+                .field("handle", handle)
+                .finish(),
+            Self::Activate { .. } => f
+                .debug_struct("Activate")
+                .field("epoch_nonce", &Redacted)
+                .finish(),
+            Self::Ack(ack) => f.debug_tuple("Ack").field(ack).finish(),
+            Self::LocalBound { binding, maximum } => f
+                .debug_struct("LocalBound")
+                .field("binding", binding)
+                .field("maximum", maximum)
+                .finish(),
+            Self::RealTraffic { accepted } => f
+                .debug_struct("RealTraffic")
+                .field("accepted", accepted)
+                .finish(),
+            Self::Tick => f.write_str("Tick"),
+            Self::Disable => f.write_str("Disable"),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cancellation {
