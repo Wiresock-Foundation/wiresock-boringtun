@@ -1043,11 +1043,15 @@ impl Controller {
                 if p.purpose == Purpose::Reconfirm {
                     if let Some(c) = self.candidate {
                         // Inclusive search ceiling: the failed size itself is excluded.
-                        self.upper = c
+                        let ceiling = c
                             .size
                             .get()
                             .checked_sub(1)
                             .and_then(|u| UdpPayloadBytes::new(u).ok());
+                        self.upper = match (self.upper, ceiling) {
+                            (Some(old), Some(new)) => Some(old.min(new)),
+                            (old, new) => old.or(new),
+                        };
                         self.candidate = None;
                     }
                 }
@@ -1101,26 +1105,23 @@ impl Controller {
             }
             return self.operational.map(|v| (Purpose::Base, v));
         };
+        let upper = self.upper.unwrap_or(self.hard_max).min(self.hard_max);
+        if self.candidate.is_some_and(|c| c.size > upper) {
+            // A tighter temporary or hard bound invalidates only the excluded target.
+            self.candidate = None;
+        }
         if self.lease.is_some_and(|l| now >= l.due) {
             return Some((Purpose::Confirmation, lower));
         }
-        if self
-            .candidate
-            .is_some_and(|c| c.failures == 3 && c.size <= self.hard_max)
-        {
+        if self.candidate.is_some_and(|c| c.failures == 3) {
             return Some((Purpose::Reconfirm, lower));
         }
         if self.raise.is_some() || self.suspended.is_some_and(|d| now < d) {
             return None;
         }
         if let Some(c) = self.candidate {
-            if c.size <= self.hard_max {
-                return Some((Purpose::Candidate, c.size));
-            }
-            // A changed hard bound invalidates this target, not the smaller confirmed value.
-            self.candidate = None;
+            return Some((Purpose::Candidate, c.size));
         }
-        let upper = self.upper.unwrap_or(self.hard_max).min(self.hard_max);
         if upper.get().saturating_sub(lower.get()) < 8 {
             self.state = State::Complete;
             self.contradictions = 0;
@@ -1429,4 +1430,9 @@ pub(super) fn test_uniform(c: &mut Controller, maximum: u64) -> u64 {
 pub(super) fn set_test_activity_deadline(c: &mut Controller, deadline: u64, idle: bool) {
     c.readiness = if idle { None } else { Some(deadline) };
     c.idle = if idle { Some(deadline) } else { None };
+}
+
+#[cfg(test)]
+pub(super) fn set_test_upper(c: &mut Controller, upper: UdpPayloadBytes) {
+    c.upper = Some(upper);
 }

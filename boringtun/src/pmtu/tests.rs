@@ -2159,3 +2159,173 @@ fn review_new_path_clears_base_history_and_floor_retry_starts_new_cycle() {
         assert_eq!(s.output.unwrap().target, u(548));
     }
 }
+
+fn retained_candidate_after_failed_base(failures: u8) -> Sim {
+    let mut s = Sim::new(config());
+    s.establish();
+    s.active();
+    while s.c.status().candidate_failures < failures {
+        let next = (s.now / 1000 + 1) * 1000;
+        s.traffic(next);
+        if s.c.status().candidate_failures == failures {
+            break;
+        }
+        if s.output.is_some() {
+            let p = s.transmit();
+            if p.target <= u(1200) {
+                s.deliver(p, next + 100);
+            }
+        }
+        assert!(s.now < 60000);
+    }
+    let rekey = s.now + 1;
+    s.step(
+        rekey,
+        Event::SessionChanged {
+            session: Some(2),
+            epoch_nonce: [3; 16],
+        },
+    );
+    let cap_at = (rekey / 1000 + 1) * 1000;
+    s.traffic(cap_at);
+    let cap = s.transmit();
+    s.deliver(cap, cap_at + 100);
+    let base_at = cap_at + 1000;
+    for at in [base_at, base_at + 16000, base_at + 32000] {
+        s.traffic(at);
+        assert_eq!(s.transmit().target, u(1200));
+    }
+    s.traffic(base_at + 48000);
+    let floor = s.transmit();
+    assert_eq!(floor.target, u(548));
+    s.deliver(floor, base_at + 48100);
+    assert_eq!(s.c.status().confirmed, Some(u(548)));
+    assert_eq!(s.c.status().upper, Some(u(1199)));
+    s
+}
+#[test]
+fn review_round2_partial_candidate_respects_failed_base_upper() {
+    let mut s = retained_candidate_after_failed_base(1);
+    assert_eq!(s.now, 68100);
+    s.traffic(69000);
+    let p = s.output.unwrap();
+    println!(
+        "t={} target={} upper={} confirmed={} failures={}",
+        s.now,
+        p.target.get(),
+        s.c.status().upper.unwrap().get(),
+        s.c.status().confirmed.unwrap().get(),
+        s.c.status().candidate_failures
+    );
+    assert!(
+        p.target <= u(1199),
+        "retained target bypasses failed-base upper"
+    );
+    assert_eq!(s.c.status().candidate_failures, 0);
+}
+#[test]
+fn review_round2_fully_failed_candidate_cannot_relax_upper() {
+    let mut s = retained_candidate_after_failed_base(3);
+    let start = s.accepted.len();
+    let next = (s.now / 1000 + 1) * 1000;
+    s.traffic(next);
+    let p = s.transmit();
+    assert!(p.target <= u(1199));
+    s.deliver(p, next + 100);
+    println!(
+        "after retained-failure processing upper={:?} confirmed={:?}",
+        s.c.status().upper,
+        s.c.status().confirmed
+    );
+    assert!(
+        s.c.status().upper.unwrap() <= u(1199),
+        "reconfirmation relaxed tighter upper"
+    );
+    while s.c.status().state != State::Complete {
+        assert!(s.now < 200000);
+        s.advance(1200, s.now + 1);
+    }
+    let raise = s.c.status().raise_deadline.unwrap().0;
+    s.advance(1200, raise);
+    let later = &s.accepted[start..];
+    assert!(later
+        .iter()
+        .filter(|(at, _)| *at < raise)
+        .all(|(_, p)| p.target <= u(1199)));
+    assert!(later
+        .iter()
+        .any(|(at, p)| *at >= raise && p.target == u(1472)));
+    assert_eq!(s.c.status().upper, None);
+}
+#[test]
+fn review_round2_candidate_history_at_inclusive_upper_boundary() {
+    for failures in [1, 3] {
+        for upper in [1327, 1328, 1329] {
+            let mut s = Sim::new(config());
+            s.establish();
+            s.active();
+            loop {
+                let next = (s.now / 1000 + 1) * 1000;
+                s.traffic(next);
+                if s.c.status().candidate_failures == failures
+                    && s.accepted.last().unwrap().1.target == u(1328)
+                {
+                    break;
+                }
+                if s.output.is_some() {
+                    let p = s.transmit();
+                    if p.target <= u(1200) {
+                        s.deliver(p, next + 100);
+                    }
+                }
+                assert!(s.now < 160000);
+            }
+            let rekey = s.now + 1;
+            s.step(
+                rekey,
+                Event::SessionChanged {
+                    session: Some(2),
+                    epoch_nonce: [3; 16],
+                },
+            );
+            let cap_at = (rekey / 1000 + 1) * 1000;
+            s.traffic(cap_at);
+            let cap = s.transmit();
+            s.deliver(cap, cap_at + 100);
+            s.traffic(cap_at + 1000);
+            let base = s.transmit();
+            s.deliver(base, cap_at + 1100);
+            // Isolate inclusive-bound selection; the two other tests install the tighter
+            // failed-base bound using only public events and matching lower evidence.
+            super::controller::set_test_upper(&mut s.c, u(upper));
+            s.traffic(cap_at + 2000);
+            let target = s.output.unwrap().target;
+            assert!(
+                target <= u(upper),
+                "candidate exceeds inclusive upper {}",
+                upper
+            );
+            if upper >= 1328 {
+                assert_eq!(s.c.status().candidate_failures, failures);
+                if failures == 1 {
+                    assert_eq!(target, u(1328));
+                } else {
+                    assert_eq!(target, u(1200));
+                    let reconfirm = s.transmit();
+                    // Also exercise a tighter ceiling at evidence processing, so the
+                    // reconfirmation branch itself cannot relax an existing upper.
+                    let expected = if upper == 1329 { 1300 } else { 1327 };
+                    if upper == 1329 {
+                        super::controller::set_test_upper(&mut s.c, u(expected));
+                    }
+                    s.deliver(reconfirm, cap_at + 2100);
+                    assert_eq!(s.c.status().upper, Some(u(expected)));
+                    assert_eq!(s.c.status().candidate_failures, 0);
+                }
+            } else {
+                assert_ne!(target, u(1328));
+                assert_eq!(s.c.status().candidate_failures, 0);
+            }
+        }
+    }
+}
