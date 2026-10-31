@@ -6,6 +6,7 @@ pub mod api;
 mod dev_lock;
 pub mod drop_privileges;
 mod imitation_auto;
+mod inner_mtu;
 #[cfg(test)]
 mod integration_tests;
 pub mod peer;
