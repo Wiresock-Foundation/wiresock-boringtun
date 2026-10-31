@@ -4463,3 +4463,90 @@ fn mandatory_sizes_are_deterministic_bounds() {
         .with_content_padding_addition(8, 64, 0);
     assert_eq!(mandatory_sizes(&plain), mandatory_sizes(&padded));
 }
+
+/// Authenticate `wire` with room for any answer, then commit it through
+/// the authenticated commit under `limits`, as the Device's anonymous
+/// ingress does after its owner's entry.
+fn commit_authenticated(end: &mut End, wire: &[u8], limits: Limits, now: u64) -> (Res, ReadReport) {
+    let packet = Tunn::parse_incoming_packet(end.tun.handshake.obf, wire).unwrap();
+    let mut dst = vec![0u8; MAX_U as usize];
+    let auth = end
+        .tun
+        .authenticate_with_budget(packet, &mut dst, wide().ordinary_budget())
+        .unwrap();
+    let mut ingress = end.ingress(wire.len(), now);
+    ingress.limits = limits;
+    let (r, report) = end.tun.pmtu_commit_authenticated(
+        &mut end.ctx,
+        &mut end.entropy,
+        ingress,
+        auth,
+        wire,
+        None,
+        &mut dst,
+    );
+    (r.into(), report)
+}
+
+/// The authenticated commit admits a mandatory answer again under its own
+/// limits: the Device authenticates an anonymous reading before its owner's
+/// entry, which can lower them. An initiation, or a handshake response,
+/// authenticated with room for its answer and committed under limits that
+/// cannot hold that answer is refused before anything is consumed or the
+/// peer counted as authenticated; the identical datagram is answered once
+/// the limits allow it.
+#[test]
+fn control_commit_readmits_mandatory_answers() {
+    let keys = || {
+        let s = x25519::StaticSecret::random_from_rng(OsRng);
+        let p = x25519::PublicKey::from(&s);
+        (s, p)
+    };
+    let ((sa, pa), (sb, pb)) = (keys(), keys());
+    let tunnel = |s: x25519::StaticSecret, p: x25519::PublicKey, index: u32| {
+        Tunn::new_with_obfuscation(
+            s,
+            p,
+            None,
+            None,
+            index,
+            None,
+            ObfuscationRanges::default(),
+            AmneziaConfig::default(),
+        )
+        .unwrap()
+    };
+    let mut a = End::new(tunnel(sa, pb, 1), control(1, 1));
+    let mut b = End::new(tunnel(sb, pa, 2), control(1, 1));
+    let initiation = |t: &mut Tunn| {
+        let mut buf = vec![0u8; 2048];
+        match t.format_handshake_initiation(&mut buf, false) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("{:?}", other),
+        }
+    };
+    // B's initiation at A: no room for the response under control 1.
+    let init = initiation(&mut b.tun);
+    let (r, report) = commit_authenticated(&mut a, &init, Limits::new(1472, 1, 1472).unwrap(), 1);
+    assert_eq!(r.err(), "OutputBudgetExceeded");
+    assert!(!report.peer_authenticated && !report.path_adopted);
+    let (r, _) = commit_authenticated(&mut a, &init, limits(), 2);
+    let Res::Network(response) = r else {
+        panic!("the identical initiation is answered: {:?}", r);
+    };
+    // A's initiation at B, B's response back at A: no room for the
+    // completing keepalive under transport 1.
+    let init = initiation(&mut a.tun);
+    let (r, _) = commit_authenticated(&mut b, &init, limits(), 3);
+    let Res::Network(answer) = r else {
+        panic!("B answers: {:?}", r);
+    };
+    let (r, report) = commit_authenticated(&mut a, &answer, Limits::new(1, 1472, 1472).unwrap(), 4);
+    assert_eq!(r.err(), "OutputBudgetExceeded");
+    assert!(!report.peer_authenticated);
+    assert_eq!(a.tun.pmtu_current_session(), None, "no session installed");
+    let (r, _) = commit_authenticated(&mut a, &answer, limits(), 5);
+    assert!(matches!(r, Res::Network(_)), "the keepalive: {:?}", r);
+    assert!(a.tun.pmtu_current_session().is_some());
+    assert!(!response.is_empty());
+}

@@ -1395,27 +1395,94 @@ fn pmtu_noise_clock_expires_keys_while_slots_busy() {
     );
 }
 
+/// With all three transmit classes owned by blocked outputs, receive still
+/// progresses: data from the peer is authenticated and delivered while no
+/// owned slot, identity or byte changes. A peer initiation, whose mandatory
+/// response could not be owned, is refused before its commit; once the
+/// classes complete, the identical initiation is answered exactly once.
 #[test]
 fn pmtu_receive_progresses_with_all_tx_classes_busy() {
     let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
-    let t = net.establish(&ipv4(200, true));
+    net.write(true, &ipv4(200, true), 0);
+    let mut t = 0;
+    while t <= 3_000 && !net.a.peer.lock().tunnel.pmtu_has_usable_session() {
+        net.tick(t);
+        t += 250;
+    }
+    assert!(net.a.peer.lock().tunnel.pmtu_has_usable_session());
     // A's every send blocks from now on; B's are untouched.
     fail_sends_to(&net, net.b.addr, vec![Step::Fail(libc::EAGAIN); 64]);
-    net.write(true, &ipv4(300, true), t);
-    net.owner(true, |o| o.activate(MonotonicMillis(t)));
-    net.service(true, t + 1_100);
-    assert!(net.owner(true, |o| o.output_blocked(Class::Ordinary)));
+    let all_blocked = |net: &Net| {
+        net.owner(true, |o| {
+            [Class::Initiated, Class::Response, Class::Ordinary]
+                .iter()
+                .all(|&c| o.output_blocked(c))
+        })
+    };
+    while t <= 8_000 && !all_blocked(&net) {
+        t += 250;
+        net.tick(t);
+        net.write(true, &ipv4(300, true), t);
+    }
+    assert!(
+        all_blocked(&net),
+        "{:?}",
+        net.owner(true, |o| o.output_ids())
+    );
+    let ids = net.owner(true, |o| o.output_ids());
+    let kinds = ids.map(|id| id.map(|(_, k)| k));
+    assert!(
+        matches!(kinds[0], Some(Kind::CapReq | Kind::Probe)),
+        "{:?}",
+        kinds
+    );
+    assert_eq!(kinds[1], Some(Kind::ControlAck));
+    assert!(
+        matches!(kinds[2], Some(Kind::Data | Kind::Timer)),
+        "{:?}",
+        kinds
+    );
+    let bytes = |net: &Net| {
+        net.owner(true, |o| {
+            [Class::Initiated, Class::Response, Class::Ordinary]
+                .map(|c| o.output_bytes(c).map(<[u8]>::to_vec))
+        })
+    };
+    let held = bytes(&net);
+    let unchanged = |net: &Net, what: &str| {
+        assert_eq!(net.owner(true, |o| o.output_ids()), ids, "{}: slots", what);
+        assert!(all_blocked(net), "{}: still blocked", what);
+        assert_eq!(bytes(net), held, "{}: blocked bytes", what);
+    };
     // B -> A data is still authenticated and delivered.
     let delivered = net.a.sink.v4.borrow().len();
-    net.write(false, &ipv4(500, true), t + 1_200);
+    net.write(false, &ipv4(500, true), t + 1);
     for (data, from, connected) in net.take(true) {
-        net.ingress(true, &data, from, connected, t + 1_200);
+        net.ingress(true, &data, from, connected, t + 1);
     }
     assert_eq!(net.a.sink.v4.borrow().len(), delivered + 1);
-    // A mandatory WG response cannot take an occupied response class: the
-    // receive refuses that state commit, and nothing is overwritten.
-    let held = net.owner(true, |o| o.output_ids());
-    assert!(held.iter().filter(|o| o.is_some()).count() >= 1);
+    unchanged(&net, "data");
+    // A mandatory WG response cannot take the occupied response class: the
+    // initiation is refused before its commit, and nothing is overwritten.
+    let init = initiation_from(&net, false);
+    let before = net.counters(true);
+    let responses = wg_responses(&net, true);
+    net.ingress(true, &init, net.b.addr, false, t + 2);
+    let after = net.counters(true);
+    assert_eq!(after.response_refused, before.response_refused + 1);
+    assert_eq!(after.response_dropped, before.response_dropped);
+    assert_eq!(wg_responses(&net, true), responses);
+    unchanged(&net, "refused initiation");
+    // Once the classes complete, the identical initiation is answered once.
+    net.diag.plan(Vec::new());
+    net.writable(true, t + 3);
+    assert!(!net.owner(true, |o| o.output_blocked(Class::Response)));
+    net.ingress(true, &init, net.b.addr, false, t + 4);
+    assert_eq!(wg_responses(&net, true), responses + 1);
+    net.ingress(true, &init, net.b.addr, false, t + 5);
+    assert_eq!(wg_responses(&net, true), responses + 1, "a replay");
+    assert!(net.take(false).iter().any(|(d, _, _)| d[0] == 2));
+    assert_eq!(net.counters(true).response_dropped, before.response_dropped);
 }
 
 // ================================================================ step 4
@@ -3701,4 +3768,612 @@ fn pmtu_composite_transition_cancels_stale_outputs() {
     assert!(String::from_utf8(text)
         .unwrap()
         .contains("pmtu_local_refusal=stale_profile_plan"));
+}
+
+// ================================================================ independent review F-A: response admission
+
+/// The WG responses this end's owner produced so far.
+fn wg_responses(net: &Net, a: bool) -> usize {
+    net.owner(a, |o| {
+        o.emitted
+            .iter()
+            .filter(|(k, _)| *k == Kind::WgResponse)
+            .count()
+    })
+}
+
+/// A fresh handshake initiation from one end's tunnel, as its timers would
+/// send it. Its timestamp is later than any before it: the handshake reads
+/// the mock clock, which only the tests move.
+fn initiation_from(net: &Net, a: bool) -> Vec<u8> {
+    #[cfg(feature = "mock-instant")]
+    mock_instant::thread_local::MockClock::advance(std::time::Duration::from_millis(1));
+    let mut buf = vec![0u8; 2048];
+    match net
+        .end(a)
+        .peer
+        .lock()
+        .tunnel
+        .format_handshake_initiation(&mut buf, true)
+    {
+        TunnResult::WriteToNetwork(p) => p.to_vec(),
+        other => panic!("{:?}", other),
+    }
+}
+
+/// One end's `get=1` PMTU status lines at `now`.
+fn status_text(net: &Net, a: bool, now: u64) -> String {
+    let mut text = Vec::new();
+    write_status(&mut net.end(a).peer.lock(), MonotonicMillis(now), &mut text);
+    String::from_utf8(text).unwrap()
+}
+
+fn status_value(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+        .map(str::to_owned)
+}
+
+/// A blocked output whose local deadline is T = 16 s, and a peer
+/// initiation delivered at T-1, T and T+1 through the shared ingress: the
+/// expiry and its cancellation record share the receive entry at T and
+/// T+1. The mandatory response is owned and sent exactly once in every
+/// case -- nothing is committed and then dropped -- and the identical
+/// initiation again is a replay, so it is never answered twice.
+#[test]
+fn pmtu_wg_response_pending_cancellation_before_commit() {
+    for (at, expires) in [(15_999u64, false), (16_000, true), (16_001, true)] {
+        let label = format!("T{:+}", at as i64 - 16_000);
+        let net = Net::new(Some(Policy::Preferred), None);
+        fail_sends(&net, Site::PmtuShared, vec![Step::Fail(libc::EAGAIN)]);
+        net.write(true, &ipv4(200, true), 0);
+        assert!(net.owner(true, |o| o.output_blocked(Class::Ordinary)));
+        assert!(
+            net.take(false).is_empty(),
+            "the blocked initiation never left"
+        );
+        net.write(false, &ipv4(200, true), 0);
+        let to_a = net.take(true);
+        assert_eq!(to_a.len(), 1, "{}: B's handshake initiation", label);
+        let (init, from, connected) = to_a[0].clone();
+        assert_eq!(init[0], 1, "message type: handshake initiation");
+        let before = net.counters(true);
+        let attempts = net.attempts(Site::PmtuShared);
+        net.ingress(true, &init, from, connected, at);
+        let after = net.counters(true);
+        assert_eq!(
+            after.expired,
+            before.expired + u64::from(expires),
+            "{}: {:?}",
+            label,
+            after
+        );
+        assert_eq!(after.response_dropped, 0, "{}: dropped after commit", label);
+        assert_eq!(after.response_refused, 0, "{}: refused", label);
+        assert_eq!(wg_responses(&net, true), 1, "{}: one response", label);
+        assert!(net.attempts(Site::PmtuShared) > attempts, "{}: sent", label);
+        // The identical initiation again is a replay: still exactly once.
+        net.ingress(true, &init, from, connected, at + 1);
+        assert_eq!(wg_responses(&net, true), 1, "{}: exactly once", label);
+        let to_b = net.take(false);
+        let answers: Vec<_> = to_b.iter().filter(|(d, _, _)| d[0] == 2).collect();
+        assert_eq!(answers.len(), 1, "{}: B got one response", label);
+        // B completes its handshake from it.
+        net.ingress(false, &answers[0].0, answers[0].1, false, at + 1);
+        assert!(
+            net.b.peer.lock().tunnel.pmtu_has_usable_session(),
+            "{}: B's handshake completed",
+            label
+        );
+        assert_eq!(net.counters(true).response_dropped, 0, "{}", label);
+    }
+}
+
+/// A blocked WG response owns the response class; a peer's handshake
+/// response that needs a completing keepalive arrives meanwhile. It is
+/// refused before its commit -- no session installed, the owned response's
+/// identity and bytes untouched, nothing else emitted -- and the identical
+/// datagram commits once the class is free, with one keepalive.
+#[test]
+fn pmtu_wg_response_busy_handshake_completion() {
+    let net = Net::new(Some(Policy::Preferred), None);
+    // B (legacy) initiates; A's handshake response blocks.
+    net.write(false, &ipv4(200, true), 0);
+    fail_sends(&net, Site::PmtuShared, vec![Step::Fail(libc::EAGAIN)]);
+    assert_eq!(net.deliver(true, 0), 1);
+    assert!(net.owner(true, |o| o.output_blocked(Class::Response)));
+    let held = net.owner(true, |o| o.output_ids()[1]);
+    assert_eq!(held.map(|(_, k)| k), Some(Kind::WgResponse));
+    let held_bytes = net.owner(true, |o| o.output_bytes(Class::Response).unwrap().to_vec());
+    // A starts its own handshake; B answers it.
+    assert!(!net.a.peer.lock().tunnel.pmtu_has_usable_session());
+    net.write(true, &ipv4(200, true), 1);
+    let init = net
+        .take(false)
+        .into_iter()
+        .find(|(d, _, _)| d[0] == 1)
+        .expect("A's handshake initiation");
+    net.ingress(false, &init.0, init.1, false, 1);
+    let resp = net
+        .take(true)
+        .into_iter()
+        .find(|(d, _, _)| d[0] == 2)
+        .expect("B's handshake response");
+    let before = net.counters(true);
+    let mark = net.owner(true, |o| o.emitted.len());
+    net.ingress(true, &resp.0, resp.1, false, 2);
+    let after = net.counters(true);
+    assert!(
+        !net.a.peer.lock().tunnel.pmtu_has_usable_session(),
+        "no session installed while its keepalive cannot be owned"
+    );
+    assert_eq!(after.response_refused, before.response_refused + 1);
+    assert_eq!(after.response_dropped, 0);
+    assert_eq!(
+        net.owner(true, |o| o.emitted[mark..].to_vec()),
+        Vec::new(),
+        "nothing emitted by the refused entry"
+    );
+    assert_eq!(net.owner(true, |o| o.output_ids()[1]), held);
+    assert_eq!(
+        net.owner(true, |o| o.output_bytes(Class::Response).unwrap().to_vec()),
+        held_bytes
+    );
+    assert!(net.owner(true, |o| o.output_blocked(Class::Response)));
+    // The class frees when the owned response leaves on writable.
+    net.writable(true, 3);
+    assert!(!net.owner(true, |o| o.output_blocked(Class::Response)));
+    assert!(net.take(false).iter().any(|(d, _, _)| *d == held_bytes));
+    // The identical handshake response now commits, with one keepalive.
+    net.ingress(true, &resp.0, resp.1, false, 4);
+    assert!(net.a.peer.lock().tunnel.pmtu_has_usable_session());
+    let emitted = net.owner(true, |o| o.emitted[mark..].to_vec());
+    assert_eq!(
+        emitted
+            .iter()
+            .filter(|(k, _)| *k == Kind::WgResponse)
+            .count(),
+        1,
+        "{:?}",
+        emitted
+    );
+    let c = net.counters(true);
+    assert_eq!((c.response_dropped, c.response_refused), (0, 1));
+    assert!(!net.take(false).is_empty(), "the keepalive reached B");
+}
+
+/// Mandatory response admission on both ingress paths. Connected: a busy
+/// response class refuses an initiation before its commit while data from
+/// the peer is still delivered, and the identical initiation is answered
+/// once the class is free; an expiry in the same connected entry does not
+/// cost the response. Shared: an authenticated new source adopted by the
+/// commit, and a path change the entry itself detects, cancel old-path work
+/// without costing the response, which leaves once, on the new path; the
+/// initiation is authenticated and committed once (its copy is a replay).
+#[test]
+fn pmtu_wg_response_shared_connected_admission() {
+    // Connected, busy response class.
+    let net = Net::new(Some(Policy::Preferred), None);
+    connect(&net, true);
+    let t = net.establish(&ipv4(200, true));
+    assert!(net.a.peer.lock().tunnel.pmtu_has_usable_session());
+    net.take(true);
+    let first = initiation_from(&net, false);
+    fail_sends(&net, Site::PmtuConnected, vec![Step::Fail(libc::EAGAIN)]);
+    net.ingress(true, &first, net.b.addr, true, t);
+    assert!(net.owner(true, |o| o.output_blocked(Class::Response)));
+    let responses = wg_responses(&net, true);
+    let held = net.owner(true, |o| o.output_bytes(Class::Response).unwrap().to_vec());
+    let second = initiation_from(&net, false);
+    let refused = net.counters(true).response_refused;
+    net.ingress(true, &second, net.b.addr, true, t + 1);
+    assert_eq!(net.counters(true).response_refused, refused + 1);
+    assert_eq!(wg_responses(&net, true), responses, "only the blocked one");
+    assert_eq!(
+        net.owner(true, |o| o.output_bytes(Class::Response).unwrap().to_vec()),
+        held
+    );
+    // Data from the peer is delivered with the class busy.
+    let delivered = net.a.sink.v4.borrow().len();
+    net.write(false, &ipv4(500, true), t + 2);
+    for (data, from, connected) in net.take(true) {
+        assert!(connected);
+        net.ingress(true, &data, from, connected, t + 2);
+    }
+    assert_eq!(net.a.sink.v4.borrow().len(), delivered + 1);
+    net.writable(true, t + 3);
+    assert!(!net.owner(true, |o| o.output_blocked(Class::Response)));
+    net.ingress(true, &second, net.b.addr, true, t + 4);
+    assert_eq!(
+        wg_responses(&net, true),
+        responses + 1,
+        "the identical initiation answered"
+    );
+    net.ingress(true, &second, net.b.addr, true, t + 5);
+    assert_eq!(wg_responses(&net, true), responses + 1, "and only once");
+    assert_eq!(net.counters(true).response_dropped, 0);
+
+    drop(net);
+    // Connected, an expiry inside the receive entry.
+    let net = Net::new(Some(Policy::Preferred), None);
+    connect(&net, true);
+    let t = net.establish(&ipv4(200, true));
+    net.take(true);
+    fail_sends(&net, Site::PmtuConnected, vec![Step::Fail(libc::EAGAIN)]);
+    net.write(true, &ipv4(300, true), t);
+    assert!(net.owner(true, |o| o.output_blocked(Class::Ordinary)));
+    let responses = wg_responses(&net, true);
+    let init = initiation_from(&net, false);
+    let before = net.counters(true);
+    net.ingress(true, &init, net.b.addr, true, t + 16_000);
+    let after = net.counters(true);
+    assert_eq!(after.expired, before.expired + 1, "{:?}", after);
+    assert_eq!(wg_responses(&net, true), responses + 1);
+    assert_eq!((after.response_dropped, after.response_refused), (0, 0));
+
+    drop(net);
+    // Shared, an authenticated new source adopted by the commit.
+    let net = Net::new(Some(Policy::Preferred), None);
+    let t = net.establish(&ipv4(200, true));
+    net.take(true);
+    fail_sends(&net, Site::PmtuShared, vec![Step::Fail(libc::EAGAIN)]);
+    net.write(true, &ipv4(300, true), t);
+    assert!(net.owner(true, |o| o.output_blocked(Class::Ordinary)));
+    let blocked = net.owner(true, |o| o.output_ids()[2]).unwrap();
+    let roamed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    roamed.set_nonblocking(true).unwrap();
+    let new_from = roamed.local_addr().unwrap();
+    let path = net.owner(true, |o| o.path_generation());
+    let responses = wg_responses(&net, true);
+    let canceled = net.counters(true).canceled;
+    let init = initiation_from(&net, false);
+    net.ingress(true, &init, new_from, false, t + 1);
+    assert_eq!(net.a.peer.lock().endpoint().addr, Some(new_from));
+    assert!(net.owner(true, |o| o.path_generation()) > path);
+    assert_ne!(net.owner(true, |o| o.output_ids()[2]), Some(blocked));
+    assert!(
+        net.counters(true).canceled > canceled,
+        "old-path work canceled"
+    );
+    assert_eq!(wg_responses(&net, true), responses + 1);
+    let mut buf = [0u8; 2048];
+    let (n, _) = roamed
+        .recv_from(&mut buf)
+        .expect("the response, on the new path");
+    assert!(n > 0 && buf[0] == 2);
+    net.ingress(true, &init, new_from, false, t + 2);
+    assert_eq!(
+        wg_responses(&net, true),
+        responses + 1,
+        "the copy is a replay"
+    );
+    let c = net.counters(true);
+    assert_eq!((c.response_dropped, c.response_refused), (0, 0));
+
+    drop(net);
+    // Shared, a path change the receive entry itself detects (fwmark).
+    let net = Net::new(Some(Policy::Preferred), None);
+    let t = net.establish(&ipv4(200, true));
+    net.take(true);
+    fail_sends(&net, Site::PmtuShared, vec![Step::Fail(libc::EAGAIN)]);
+    net.write(true, &ipv4(300, true), t);
+    let blocked = net.owner(true, |o| o.output_ids()[2]).unwrap();
+    let responses = wg_responses(&net, true);
+    let canceled = net.counters(true).canceled;
+    let path = net.owner(true, |o| o.path_generation());
+    net.fwmark.set(Some(7));
+    let init = initiation_from(&net, false);
+    net.ingress(true, &init, net.b.addr, false, t + 1);
+    assert!(net.owner(true, |o| o.path_generation()) > path);
+    assert_ne!(net.owner(true, |o| o.output_ids()[2]), Some(blocked));
+    assert!(
+        net.counters(true).canceled > canceled,
+        "old-path work canceled"
+    );
+    assert_eq!(wg_responses(&net, true), responses + 1);
+    assert!(net.take(false).iter().any(|(d, _, _)| d[0] == 2));
+    let c = net.counters(true);
+    assert_eq!((c.response_dropped, c.response_refused), (0, 0));
+}
+
+/// The process's output identities are spent: an owner answers with the
+/// identity it already reserved, then refuses the next initiation before
+/// its commit -- no wrap, no growth, nothing retained -- and that initiation
+/// was not consumed: answered by the same tunnel once the peer is legacy.
+#[test]
+fn pmtu_wg_response_identity_exhaustion_before_commit() {
+    let process = Arc::new(ProcessPmtu::with_counters(1, u64::MAX));
+    let net = Net::with_process(
+        Some(Policy::Preferred),
+        None,
+        AmneziaConfig::default(),
+        false,
+        process,
+    );
+    assert_eq!(
+        net.process.peek_output_id(),
+        0,
+        "the last identity is reserved"
+    );
+    // The reserved identity answers B's first initiation.
+    net.write(false, &ipv4(200, true), 0);
+    assert_eq!(net.deliver(true, 0), 1);
+    assert_eq!(wg_responses(&net, true), 1);
+    assert!(net.take(false).iter().any(|(d, _, _)| d[0] == 2));
+    // None is left for the next one: refused before its commit.
+    let init = initiation_from(&net, false);
+    let before = net.counters(true);
+    for at in [1u64, 2, 3] {
+        net.ingress(true, &init, net.b.addr, false, at);
+    }
+    let after = net.counters(true);
+    assert_eq!(after.response_refused, before.response_refused + 3);
+    assert_eq!(after.response_dropped, 0);
+    assert!(after.identity_exhausted > before.identity_exhausted);
+    assert_eq!(wg_responses(&net, true), 1);
+    assert_eq!(net.process.peek_output_id(), 0, "never wraps");
+    assert_eq!(net.owner(true, |o| o.output_ids()), [None, None, None]);
+    assert_eq!(net.owner(true, |o| o.retained_bytes()), 0);
+    assert!(net.take(false).is_empty(), "nothing reached B");
+    // The refused initiation was not consumed: the same tunnel, now
+    // legacy, answers the identical bytes (not a replay).
+    disable(&mut net.a.peer.lock(), MonotonicMillis(4));
+    net.ingress(true, &init, net.b.addr, false, 4);
+    assert!(net.take(false).iter().any(|(d, _, _)| d[0] == 2));
+}
+
+// ================================================================ independent review F-B: latched stop
+
+fn policy_value(policy: Policy) -> &'static str {
+    match policy {
+        Policy::Required => "endpoint_required",
+        Policy::Preferred => "endpoint_preferred",
+        Policy::Disabled => "disabled",
+    }
+}
+
+/// Every PMTU-specific restart attempt a stopped owner must refuse, and the
+/// changes it must accept while staying stopped.
+fn assert_restart_refused(net: &Net, a: bool) {
+    let plan = |update: &PmtuUpdate, ordinary: bool| {
+        net.owner(a, |o| {
+            prepare(
+                &net.process,
+                Some(o),
+                update,
+                &net.amnezia,
+                None,
+                ordinary,
+                &mut || Ok(()),
+            )
+        })
+    };
+    let policy = net.owner(a, |o| o.settings().policy);
+    let other = match policy {
+        Policy::Required => Policy::Preferred,
+        _ => Policy::Required,
+    };
+    for (key, value) in [
+        ("pmtu_activate", "true"),
+        ("pmtu_max_outer", "1400"),
+        ("pmtu_bootstrap_u", "1000"),
+        ("pmtu_policy", policy_value(other)),
+    ] {
+        let mut update = PmtuUpdate::default();
+        assert_eq!(update.parse(key, value), Some(Ok(())));
+        assert!(
+            matches!(plan(&update, false), Err(ConfigRefusal::RestartRequired)),
+            "{}={} was not refused",
+            key,
+            value
+        );
+    }
+    // An ordinary change or an unchanged reload makes no transition.
+    assert!(matches!(plan(&PmtuUpdate::default(), true), Ok(Plan::Keep)));
+    let mut same = PmtuUpdate::default();
+    assert_eq!(
+        same.parse("pmtu_policy", policy_value(policy)),
+        Some(Ok(()))
+    );
+    assert!(matches!(plan(&same, true), Ok(Plan::Keep)));
+    // Explicit disable is the way out.
+    let mut off = PmtuUpdate::default();
+    assert_eq!(off.parse("pmtu_policy", "disabled"), Some(Ok(())));
+    assert!(matches!(plan(&off, false), Ok(Plan::Disable)));
+}
+
+/// A failed live preparation (a test-only `ConfigRefusal::Entropy` that the
+/// real device-wide `live_profile` path receives from `prepare_profile`)
+/// stops a confirmed owner at an ordinary generation, in both policies. The
+/// stop is latched and its status truthful: no capability or readiness
+/// claimed, the cause and counters visible. Restart attempts are refused;
+/// ordinary, device-wide, activation, path and session events and 20 s of
+/// traffic in both directions neither revive E nor make any request (no
+/// disabled-codec refusal loop); required blocks both directions, preferred
+/// delivers inbound only. Exhaustion stops are separate and never undone.
+#[test]
+fn pmtu_fail_closed_status_is_coherent() {
+    for policy in [Policy::Preferred, Policy::Required] {
+        let label = format!("{:?}", policy);
+        let net = Net::new(Some(policy), Some(policy));
+        let t = net.establish(&ipv4(200, true));
+        assert_eq!(net.status(true).capability, CapabilityOutcome::Confirmed);
+        let generation = net.owner(true, |o| o.profile_generation());
+        net.owner(true, |o| o.inject_prepare_failure(ConfigRefusal::Entropy));
+        live_profile(&mut net.a.peer.lock(), &net.amnezia, MonotonicMillis(t + 1));
+        assert_eq!(net.owner(true, |o| o.stopped()), Some("profile_refused"));
+        assert_eq!(net.owner(true, |o| o.profile_generation()), generation);
+        assert_restart_refused(&net, true);
+        // Nothing that would have resumed the controller does.
+        live_profile(&mut net.a.peer.lock(), &net.amnezia, MonotonicMillis(t + 2));
+        net.owner(true, |o| o.activate(MonotonicMillis(t + 3)));
+        net.fwmark.set(Some(9));
+        net.service(true, t + 4);
+        net.fwmark.set(None);
+        net.service(true, t + 5);
+        assert_eq!(net.owner(true, |o| o.profile_generation()), generation);
+        let before = net.counters(true);
+        let mark = net.owner(true, |o| o.emitted.len());
+        let to_a = net.a.sink.v4.borrow().len();
+        let to_b = net.b.sink.v4.borrow().len();
+        let mut now = t + 6;
+        while now <= t + 20_000 {
+            net.write(true, &ipv4(300, true), now);
+            net.write(false, &ipv4(300, true), now);
+            net.run(now, now + 750, 250);
+            now += 1_000;
+        }
+        let after = net.counters(true);
+        assert_eq!(after.encode_refused, before.encode_refused, "{}", label);
+        assert_eq!(net.owner(true, |o| o.profile_generation()), generation);
+        assert_eq!(
+            net.status(true).state,
+            crate::pmtu::State::Disabled,
+            "{}",
+            label
+        );
+        let emitted = net.owner(true, |o| o.emitted[mark..].to_vec());
+        assert!(
+            emitted.iter().all(|(k, _)| !matches!(
+                k,
+                Kind::CapReq | Kind::Probe | Kind::ControlAck | Kind::Data
+            )),
+            "{}: {:?}",
+            label,
+            emitted
+        );
+        assert_eq!(
+            net.b.sink.v4.borrow().len(),
+            to_b,
+            "{}: outbound blocked",
+            label
+        );
+        match policy {
+            Policy::Required => {
+                assert_eq!(net.a.sink.v4.borrow().len(), to_a, "inbound blocked");
+                assert!(after.inbound_gated > before.inbound_gated);
+            }
+            _ => assert!(net.a.sink.v4.borrow().len() > to_a, "inbound delivered"),
+        }
+        let text = status_text(&net, true, now);
+        let value = |k: &str| status_value(&text, k);
+        assert_eq!(value("pmtu_policy").as_deref(), Some(policy_value(policy)));
+        assert_eq!(value("pmtu_state").as_deref(), Some("disabled"), "{}", text);
+        assert_eq!(
+            value("pmtu_capability").as_deref(),
+            Some("none"),
+            "{}",
+            text
+        );
+        assert_eq!(
+            value("pmtu_confirmed_u").as_deref(),
+            Some("none"),
+            "{}",
+            text
+        );
+        assert_eq!(
+            value("pmtu_outbound_ready").as_deref(),
+            Some("0"),
+            "{}",
+            text
+        );
+        assert_eq!(
+            value("pmtu_inbound_ready").as_deref(),
+            Some("0"),
+            "{}",
+            text
+        );
+        assert_eq!(
+            value("pmtu_stopped").as_deref(),
+            Some("profile_refused"),
+            "{}",
+            text
+        );
+        assert_eq!(
+            value("pmtu_local_refusal").as_deref(),
+            Some("profile_refused"),
+            "{}",
+            text
+        );
+        assert_eq!(
+            value("pmtu_errors"),
+            Some(format!(
+                "encode_refused:{},response_dropped:{},response_refused:{},controller_errors:{}",
+                after.encode_refused,
+                after.response_dropped,
+                after.response_refused,
+                after.controller_errors
+            )),
+            "{}",
+            text
+        );
+        assert!(after.controller_errors >= 1);
+    }
+
+    // A spent profile generation stops the owner for good: the generation
+    // stays at its maximum, and with the process's owner identities spent
+    // too, a fresh opt-in after disable is refused.
+    let process = Arc::new(ProcessPmtu::with_counters(u64::MAX, 1));
+    let net = Net::with_process(
+        Some(Policy::Preferred),
+        None,
+        AmneziaConfig::default(),
+        false,
+        Arc::clone(&process),
+    );
+    net.owner(true, |o| o.set_profile_generation(u64::MAX));
+    live_profile(&mut net.a.peer.lock(), &net.amnezia, MonotonicMillis(1));
+    assert_eq!(net.owner(true, |o| o.stopped()), Some("profile_refused"));
+    assert_restart_refused(&net, true);
+    live_profile(&mut net.a.peer.lock(), &net.amnezia, MonotonicMillis(2));
+    assert_eq!(net.owner(true, |o| o.profile_generation()), u64::MAX);
+    let mut enable = PmtuUpdate::default();
+    assert_eq!(
+        enable.parse("pmtu_policy", "endpoint_preferred"),
+        Some(Ok(()))
+    );
+    let fresh = |process: &Arc<ProcessPmtu>| {
+        prepare(
+            process,
+            None,
+            &enable,
+            &net.amnezia,
+            Some(net.b.addr),
+            false,
+            &mut || Ok(()),
+        )
+    };
+    assert!(matches!(fresh(&process), Err(ConfigRefusal::Exhausted)));
+    assert_eq!(process.peek_owner_id(), 0, "never wraps");
+    // A spent output identity source refuses a fresh owner as well.
+    let spent = Arc::new(ProcessPmtu::with_counters(1, 0));
+    assert!(matches!(fresh(&spent), Err(ConfigRefusal::Exhausted)));
+
+    drop(net);
+    // A spent path generation is a terminal stop too.
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let t = net.establish(&ipv4(200, true));
+    net.owner(true, |o| o.set_path_generation(u64::MAX));
+    net.fwmark.set(Some(9));
+    net.service(true, t + 1);
+    assert_eq!(
+        net.owner(true, |o| o.stopped()),
+        Some("path_generation_exhausted")
+    );
+    assert_restart_refused(&net, true);
+    let before = net.counters(true);
+    net.fwmark.set(None);
+    net.run(t + 2, t + 10_000, 250);
+    assert_eq!(net.owner(true, |o| o.path_generation()), u64::MAX);
+    assert_eq!(net.counters(true).encode_refused, before.encode_refused);
+    assert_eq!(net.status(true).state, crate::pmtu::State::Disabled);
+    let text = status_text(&net, true, t + 10_001);
+    assert_eq!(
+        status_value(&text, "pmtu_stopped").as_deref(),
+        Some("path_generation_exhausted")
+    );
+    assert_eq!(
+        status_value(&text, "pmtu_outbound_ready").as_deref(),
+        Some("0")
+    );
 }

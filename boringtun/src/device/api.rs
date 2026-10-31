@@ -4105,4 +4105,185 @@ pmtu_policy=endpoint_preferred
         assert_eq!(waits(), (0, 0, false, 0));
         assert_eq!(Arc::strong_count(&peer), 1);
     }
+
+    /// Mandatory WG response admission through the real Device: UAPI, the
+    /// shared socket's event dispatch and the production anonymous ingress.
+    /// While the Device's response to a remote initiation is blocked and owns
+    /// the response class, a second remote initiation is refused before its
+    /// commit (counted, the owned response's bytes untouched, nothing sent);
+    /// once the blocked response leaves, the identical second initiation is
+    /// answered exactly once and completes the remote's handshake -- it was
+    /// never consumed.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pmtu_wg_response_device_dispatch_retry() {
+        use crate::device::udp_diagnostics::{FaultRule, Op, Site, Step};
+        use crate::device::{dispatch_one, pmtu, Flow};
+        use crate::noise::{Tunn, TunnResult};
+        let _diag = crate::device::udp_diagnostics::diag_lock();
+        let (device, _tun_peer, _api_peer) = socket_device();
+        let process = Arc::new(pmtu::ProcessPmtu::with_manual_clock(1_000));
+        device
+            .read()
+            .try_writeable(|_| {}, |d| d.set_pmtu_process(Arc::clone(&process)))
+            .unwrap();
+        let device_public = x25519::PublicKey::from(&x25519::StaticSecret::from([1u8; 32]));
+        let remote_secret = x25519::StaticSecret::from([2u8; 32]);
+        let remote_public = x25519::PublicKey::from(&remote_secret);
+        let remote = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        remote.set_nonblocking(true).unwrap();
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!("private_key={}\nlisten_port=0\n\n", "01".repeat(32))
+            ),
+            0
+        );
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!(
+                    "public_key={}\nendpoint={}\npmtu_policy=endpoint_preferred\n\n",
+                    encode_hex(remote_public.as_bytes()),
+                    remote.local_addr().unwrap()
+                )
+            ),
+            0
+        );
+        let to = std::net::SocketAddr::from(([127, 0, 0, 1], device.read().listen_port));
+        let mut tunn = Tunn::new_with_obfuscation(
+            remote_secret,
+            device_public,
+            None,
+            None,
+            9,
+            None,
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        // Each initiation is stamped later than the last (the handshake reads
+        // the mock clock, which only the tests move).
+        let initiation = |tunn: &mut Tunn| {
+            #[cfg(feature = "mock-instant")]
+            mock_instant::thread_local::MockClock::advance(std::time::Duration::from_millis(1));
+            let mut buf = vec![0u8; 2048];
+            match tunn.format_handshake_initiation(&mut buf, true) {
+                TunnResult::WriteToNetwork(p) => p.to_vec(),
+                other => panic!("{:?}", other),
+            }
+        };
+        let with_owner = |d: &Device, f: &dyn Fn(&pmtu::PeerPmtu) -> bool| {
+            f(d.peers
+                .get(&remote_public)
+                .unwrap()
+                .lock()
+                .pmtu
+                .as_ref()
+                .unwrap())
+        };
+        let state = || {
+            let d = device.read();
+            let p = d.peers.get(&remote_public).unwrap().lock();
+            let o = p.pmtu.as_ref().unwrap();
+            (
+                o.counters(),
+                o.output_bytes(pmtu::Class::Response).map(<[u8]>::to_vec),
+                o.emitted
+                    .iter()
+                    .filter(|(k, _)| *k == pmtu::Kind::WgResponse)
+                    .count(),
+            )
+        };
+        let dispatch_until = |done: &dyn Fn(&Device) -> bool| {
+            let mut d = device.read();
+            let queue = Arc::clone(&d.queue);
+            let mut t = thread_data(&d);
+            for _ in 0..500 {
+                if done(&d) {
+                    return true;
+                }
+                assert!(matches!(
+                    dispatch_one(&queue, &mut d, &mut t, -1),
+                    Flow::Continue
+                ));
+            }
+            done(&d)
+        };
+        let received = || {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 2048];
+            while let Ok((n, _)) = remote.recv_from(&mut buf) {
+                got.push(buf[..n].to_vec());
+            }
+            got
+        };
+        // The Device's response to the first initiation blocks (every PMTU
+        // send fails with EAGAIN): it owns the response class.
+        device.read().udp_diag.plan(vec![FaultRule {
+            op: Op::Send,
+            site: Some(Site::PmtuShared),
+            socket: None,
+            dest: None,
+            script: vec![Step::Fail(libc::EAGAIN); 1_000],
+        }]);
+        remote.send_to(&initiation(&mut tunn), to).unwrap();
+        assert!(dispatch_until(
+            &|d| with_owner(d, &|o| o.output_blocked(pmtu::Class::Response))
+        ));
+        let (_, held, responses) = state();
+        assert_eq!(responses, 1);
+        // The second initiation is refused before its commit.
+        let second = initiation(&mut tunn);
+        remote.send_to(&second, to).unwrap();
+        assert!(dispatch_until(&|d| with_owner(d, &|o| o
+            .counters()
+            .response_refused
+            == 1)));
+        let (counters, bytes, responses) = state();
+        assert_eq!(bytes, held, "the owned response is untouched");
+        assert_eq!((responses, counters.response_dropped), (1, 0));
+        assert!(received().is_empty(), "nothing was sent");
+        // The blocked response leaves once the sends succeed.
+        device.read().udp_diag.plan(Vec::new());
+        assert!(dispatch_until(
+            &|d| !with_owner(d, &|o| o.output_blocked(pmtu::Class::Response))
+        ));
+        let got = received();
+        assert_eq!(got, vec![held.clone().unwrap()]);
+        // The identical second initiation is answered exactly once.
+        remote.send_to(&second, to).unwrap();
+        assert!(dispatch_until(&|d| with_owner(d, &|o| o
+            .emitted
+            .iter()
+            .filter(|(k, _)| *k == pmtu::Kind::WgResponse)
+            .count()
+            == 2)));
+        let mut answer = Vec::new();
+        for _ in 0..100 {
+            answer.extend(received());
+            if !answer.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(answer.len(), 1, "exactly one answer");
+        let mut buf = vec![0u8; 2048];
+        assert!(
+            matches!(
+                tunn.decapsulate(None, &answer[0], &mut buf),
+                TunnResult::WriteToNetwork(_)
+            ),
+            "the answer completes the remote's current handshake"
+        );
+        let (counters, _, responses) = state();
+        assert_eq!(
+            (
+                responses,
+                counters.response_refused,
+                counters.response_dropped
+            ),
+            (2, 1, 0)
+        );
+    }
 }

@@ -7105,4 +7105,190 @@ allowed_ip=10.66.66.2/32",
             &p,
         );
     }
+
+    /// A failed live preparation stops a confirmed peer's DPLPMTUD through
+    /// the production handlers, and the stop is latched until an explicit
+    /// restart. The failure is a test-only `ConfigRefusal::Entropy` injected
+    /// into A's owner for its next `prepare_profile`, reached by a
+    /// keepalive-only UAPI section (the real Live plan and apply path). Then:
+    /// every PMTU-specific restart attempt is refused (`errno=22`) before
+    /// the section changes anything; an ordinary section is applied without
+    /// a transition; traffic both ways for 20 s revives nothing (no request,
+    /// no disabled-codec refusal loop, outbound blocked, inbound delivered in
+    /// preferred mode); `pmtu_policy=disabled` detaches the owner; and a
+    /// fresh opt-in builds a new owner that negotiates to a confirmed
+    /// capability with data flowing again.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pmtu_fail_closed_latches_until_explicit_reenable() {
+        use crate::device::pmtu::ConfigRefusal;
+        let process = Arc::new(ProcessPmtu::with_manual_clock(1));
+        let mut a = PairDevice::new(false, &process);
+        let mut b = PairDevice::new(false, &process);
+        let (ip_a, ip_b) = (Ipv4Addr::new(10, 81, 0, 1), Ipv4Addr::new(10, 81, 0, 2));
+        let to_b = format!(
+            "public_key={}\nendpoint=127.0.0.1:{}\nallowed_ip={}/32\n\
+             pmtu_policy=endpoint_preferred\npmtu_activate=true",
+            encode(b.public.as_bytes()),
+            b.port(),
+            ip_b
+        );
+        assert_eq!(a.set(&to_b), UAPI_OK);
+        let to_a = format!(
+            "public_key={}\nendpoint=127.0.0.1:{}\nallowed_ip={}/32\n\
+             pmtu_policy=endpoint_preferred\npmtu_activate=true",
+            encode(a.public.as_bytes()),
+            a.port(),
+            ip_a
+        );
+        assert_eq!(b.set(&to_a), UAPI_OK);
+        let first = packet_v4(ip_a, ip_b, 600, 1);
+        a.tun.send(&first).unwrap();
+        assert_same(&b.tun_packet(&process, 1_500, 100).expect("first"), &first);
+        let confirmed = |a: &mut PairDevice| {
+            for _ in 0..1_500 {
+                let status = a.get();
+                if uapi_value(&status, "pmtu_capability").as_deref() == Some("confirmed") {
+                    return status;
+                }
+                process.advance_manual(100);
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("never confirmed: {}", a.get());
+        };
+        let back = packet_v4(ip_b, ip_a, 600, 3);
+        b.tun.send(&back).unwrap();
+        assert_same(&a.tun_packet(&process, 1_500, 100).expect("back"), &back);
+        confirmed(&mut b);
+        let status = confirmed(&mut a);
+        let generation = uapi_value(&status, "pmtu_profile_generation").unwrap();
+        let peer_b = b.public;
+        let owner_of_b = |a: &PairDevice, f: &dyn Fn(&crate::device::pmtu::PeerPmtu)| {
+            let d = a.handle.device.read();
+            let p = d.peers.get(&peer_b).unwrap().lock();
+            f(p.pmtu.as_ref().expect("an attached owner"));
+        };
+        owner_of_b(&a, &|o| o.inject_prepare_failure(ConfigRefusal::Entropy));
+        let section = |extra: &str| format!("public_key={}\n{}", encode(peer_b.as_bytes()), extra);
+        assert_eq!(a.set(&section("persistent_keepalive_interval=7")), UAPI_OK);
+        let stopped = |a: &mut PairDevice| {
+            let status = a.get();
+            let value = |k: &str| uapi_value(&status, k);
+            assert_eq!(
+                value("pmtu_stopped").as_deref(),
+                Some("profile_refused"),
+                "{}",
+                status
+            );
+            assert_eq!(
+                value("pmtu_local_refusal").as_deref(),
+                Some("profile_refused")
+            );
+            assert_eq!(value("pmtu_policy").as_deref(), Some("endpoint_preferred"));
+            assert_eq!(
+                value("pmtu_state").as_deref(),
+                Some("disabled"),
+                "{}",
+                status
+            );
+            assert_eq!(
+                value("pmtu_capability").as_deref(),
+                Some("none"),
+                "{}",
+                status
+            );
+            assert_eq!(
+                value("pmtu_outbound_ready").as_deref(),
+                Some("0"),
+                "{}",
+                status
+            );
+            assert_eq!(
+                value("pmtu_inbound_ready").as_deref(),
+                Some("0"),
+                "{}",
+                status
+            );
+            assert_eq!(value("pmtu_profile_generation"), Some(generation.clone()));
+            status
+        };
+        let status = stopped(&mut a);
+        let errors = uapi_value(&status, "pmtu_errors").expect("the error counters");
+        assert!(errors.contains("controller_errors:"), "{}", errors);
+        // PMTU-specific restart attempts are refused before the section --
+        // here also adding an allowed IP -- changes anything.
+        for extra in [
+            "pmtu_activate=true",
+            "pmtu_max_outer=1400",
+            "pmtu_bootstrap_u=1000",
+            "pmtu_policy=endpoint_required",
+        ] {
+            let reply = a.set(&section(&format!("allowed_ip=10.81.9.9/32\n{}", extra)));
+            assert_eq!(reply, uapi_errno(libc::EINVAL), "{}", extra);
+            let status = stopped(&mut a);
+            assert!(!status.contains("allowed_ip=10.81.9.9/32"), "{}", extra);
+        }
+        // An ordinary section is applied; the owner stays stopped.
+        assert_eq!(a.set(&section("persistent_keepalive_interval=9")), UAPI_OK);
+        let status = stopped(&mut a);
+        assert_eq!(
+            uapi_value(&status, "persistent_keepalive_interval").as_deref(),
+            Some("9")
+        );
+        // Traffic both ways revives nothing: outbound stays blocked, inbound
+        // is delivered (preferred), and no request is made or refused.
+        let refused = |status: &str| {
+            uapi_value(status, "pmtu_errors")
+                .and_then(|e| {
+                    e.split(',')
+                        .find_map(|f| f.strip_prefix("encode_refused:")?.parse::<u64>().ok())
+                })
+                .expect("encode_refused")
+        };
+        let before = refused(&status);
+        for tag in 0..20u16 {
+            let out = packet_v4(ip_a, ip_b, 500, 100 + tag);
+            a.tun.send(&out).unwrap();
+            assert_eq!(b.tun_packet(&process, 10, 100), None, "outbound blocked");
+            // B's own ordinary class can be briefly busy (its sender's
+            // bounded state, not A's): a packet it drops is sent again.
+            let delivered = (0..3u16).find_map(|attempt| {
+                let inbound = packet_v4(ip_b, ip_a, 500, 200 + tag * 3 + attempt);
+                b.tun.send(&inbound).unwrap();
+                a.tun_packet(&process, 100, 10).map(|got| (got, inbound))
+            });
+            let (got, inbound) = delivered.expect("inbound delivered");
+            assert_same(&got, &inbound);
+        }
+        let status = stopped(&mut a);
+        assert_eq!(refused(&status), before, "no disabled-codec refusal loop");
+        // Explicit disable detaches the owner; a fresh opt-in negotiates anew.
+        assert_eq!(a.set(&section("pmtu_policy=disabled")), UAPI_OK);
+        assert_eq!(uapi_value(&a.get(), "pmtu_policy"), None, "a legacy peer");
+        assert_eq!(
+            a.set(&section(
+                "pmtu_policy=endpoint_preferred\npmtu_activate=true"
+            )),
+            UAPI_OK
+        );
+        let status = a.get();
+        assert_eq!(uapi_value(&status, "pmtu_stopped").as_deref(), Some("none"));
+        assert_eq!(
+            uapi_value(&status, "pmtu_local_refusal").as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            uapi_value(&status, "pmtu_profile_generation").as_deref(),
+            Some("1")
+        );
+        let status = confirmed(&mut a);
+        assert_eq!(
+            uapi_value(&status, "pmtu_outbound_ready").as_deref(),
+            Some("1")
+        );
+        assert_eq!(refused(&status), 0, "a fresh owner's counters");
+        let p = packet_v4(ip_a, ip_b, 1000, 2);
+        a.tun.send(&p).unwrap();
+        assert_same(&b.tun_packet(&process, 100, 10).expect("data again"), &p);
+    }
 }
