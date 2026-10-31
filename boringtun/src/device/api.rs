@@ -537,6 +537,8 @@ impl Device {
                                     #[cfg(target_os = "linux")]
                                     super::pmtu::live_profile(&mut p, &amnezia, now);
                                 }
+                                #[cfg(target_os = "linux")]
+                                device.reap_pmtu_waits();
                             },
                         );
                     }
@@ -1064,7 +1066,13 @@ fn commit_peer(
     let plan = if sec.remove {
         super::pmtu::Plan::Keep
     } else {
-        match d.pmtu_prepare(&public_key, &sec.pmtu, sec.endpoint) {
+        match d.pmtu_prepare(
+            &public_key,
+            &sec.pmtu,
+            sec.endpoint,
+            sec.keepalive,
+            sec.preshared_key,
+        ) {
             Ok(plan) => plan,
             Err(e) => {
                 tracing::error!(

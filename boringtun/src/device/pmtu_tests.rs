@@ -564,13 +564,29 @@ fn pmtu_default_disabled_is_legacy() {
     let amnezia = AmneziaConfig::default();
     let empty = PmtuUpdate::default();
     assert!(matches!(
-        prepare(&process, None, &empty, &amnezia, None, &mut || Ok(())),
+        prepare(
+            &process,
+            None,
+            &empty,
+            &amnezia,
+            None,
+            false,
+            &mut || Ok(())
+        ),
         Ok(Plan::Keep)
     ));
     let mut disabled = PmtuUpdate::default();
     assert_eq!(disabled.parse("pmtu_policy", "disabled"), Some(Ok(())));
     assert!(matches!(
-        prepare(&process, None, &disabled, &amnezia, None, &mut || Ok(())),
+        prepare(
+            &process,
+            None,
+            &disabled,
+            &amnezia,
+            None,
+            false,
+            &mut || Ok(())
+        ),
         Ok(Plan::Keep)
     ));
     assert!(!DevicePmtu::new(Arc::clone(&process)).has_sockets());
@@ -649,7 +665,15 @@ fn pmtu_peer_config_validation_is_atomic() {
         ..PmtuUpdate::default()
     };
     assert!(matches!(
-        prepare(&process, Some(&owner), &bad, &amnezia, None, &mut || Ok(())),
+        prepare(
+            &process,
+            Some(&owner),
+            &bad,
+            &amnezia,
+            None,
+            false,
+            &mut || Ok(())
+        ),
         Err(ConfigRefusal::BootstrapProfileTooLarge)
     ));
     assert_eq!(owner.settings(), before);
@@ -660,7 +684,16 @@ fn pmtu_peer_config_validation_is_atomic() {
         ..PmtuUpdate::default()
     };
     let next_id_before = process.peek_owner_id();
-    assert!(prepare(&process, None, &too_small, &amnezia, None, &mut || Ok(())).is_err());
+    assert!(prepare(
+        &process,
+        None,
+        &too_small,
+        &amnezia,
+        None,
+        false,
+        &mut || Ok(())
+    )
+    .is_err());
     assert_eq!(process.peek_owner_id(), next_id_before);
 }
 

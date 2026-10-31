@@ -1006,11 +1006,11 @@ impl Device {
             if preshared_key.is_some() {
                 p.set_preshared_key(preshared_key);
             }
-            // Keepalive and key changes are same-path profile changes.
-            #[cfg(target_os = "linux")]
-            if keepalive.is_some() || preshared_key.is_some() {
-                pmtu::live_profile(&mut p, &self.config.amnezia, self.pmtu.process.now());
-            }
+            // A changed keepalive or key is a same-path profile change for an
+            // enabled peer, but not one made here: the section's PMTU plan,
+            // prepared against the section's final settings before anything
+            // changed (`pmtu_prepare`, from `api::commit_peer`), carries the
+            // one profile transition and is applied after this merge.
         }
 
         // `replace_allowed_ips=true` means "these prefixes are now the whole
@@ -1455,6 +1455,8 @@ impl Device {
             #[cfg(target_os = "linux")]
             pmtu::live_profile(&mut p, &amnezia, now);
         }
+        #[cfg(target_os = "linux")]
+        self.reap_pmtu_waits();
 
         self.key_pair = key_pair;
         self.imitation_hints.clear();
@@ -1499,6 +1501,8 @@ impl Device {
             #[cfg(target_os = "linux")]
             pmtu::live_profile(&mut p, &amnezia, now);
         }
+        #[cfg(target_os = "linux")]
+        self.reap_pmtu_waits();
 
         true
     }
@@ -1793,6 +1797,7 @@ impl Device {
         self.queue.new_periodic_event(
             Box::new(|d, t| {
                 d.pmtu_due_round(t);
+                pmtu::reap_wanted_waits(d);
                 Action::Continue
             }),
             std::time::Duration::from_millis(pmtu::DUE_TICK_MS),

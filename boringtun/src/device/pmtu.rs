@@ -816,6 +816,9 @@ impl Env<'_> {
 pub(super) struct Followup {
     /// Register a one-shot writable wait on the pinned socket.
     pub(super) arm_writable: Option<PmtuSocket>,
+    /// The owner no longer waits on this socket: no output of it is blocked
+    /// there any more (sent, expired, canceled, invalidated or re-pinned).
+    pub(super) unwait: Option<PmtuSocket>,
     /// The tunnel's connection expired: close the connected socket.
     pub(super) shutdown_endpoint: bool,
 }
@@ -1017,6 +1020,8 @@ pub(super) struct PeerPmtu {
     next_due: Option<u64>,
     /// Whether this owner has an entry in the process initiation queue.
     queued: bool,
+    /// The socket this owner asked a writable wait on, while it waits.
+    waiting: Option<PmtuSocket>,
     /// A fragment was already encrypted in this entry: at most one per
     /// scheduling dispatch.
     fragment_dispatched: bool,
@@ -1268,6 +1273,7 @@ impl PeerPmtu {
             last_reason: None,
             next_due: None,
             queued: false,
+            waiting: None,
             fragment_dispatched: false,
             wants_handshake: false,
             connection_expired: false,
@@ -1782,13 +1788,19 @@ impl PeerPmtu {
         })
     }
 
-    /// Apply a prepared profile change exactly as validated; infallible.
+    /// Apply a prepared profile change exactly as validated; infallible. A
+    /// plan prepared against a generation that is no longer the current one
+    /// is stale -- something committed in between -- and is never applied:
+    /// E stops fail-closed and visibly (`stale_profile_plan`) instead.
     pub(super) fn commit_profile(&mut self, p: PreparedProfile, now: MonotonicMillis) {
+        if Some(p.gen) != self.profile_gen.checked_add(1) {
+            self.fail_closed(now, "stale_profile_plan");
+            return;
+        }
         let now = now.0.max(self.last_now);
-        debug_assert_eq!(Some(p.gen), self.profile_gen.checked_add(1));
         self.settings = p.settings;
         self.mandatory = p.mandatory;
-        self.profile_gen = p.gen.max(self.profile_gen);
+        self.profile_gen = p.gen;
         self.ctx.profile_changed(self.profile_gen);
         self.reconfigure_codec(now);
         for class in [Class::Initiated, Class::Response, Class::Ordinary] {
@@ -1813,7 +1825,7 @@ impl PeerPmtu {
     /// A live device-wide change this owner could not prepare: E stops
     /// visibly (controller and codec disabled, unsent outputs canceled)
     /// rather than continuing on the old profile's facts.
-    fn fail_closed(&mut self, now: MonotonicMillis, reason: &'static str) {
+    pub(super) fn fail_closed(&mut self, now: MonotonicMillis, reason: &'static str) {
         let now = now.0.max(self.last_now);
         self.counters.controller_errors += 1;
         self.last_reason = Some(reason);
@@ -2238,6 +2250,7 @@ impl PeerPmtu {
 impl Followup {
     fn merge(&mut self, other: Followup) {
         self.arm_writable = self.arm_writable.or(other.arm_writable);
+        self.unwait = self.unwait.or(other.unwait);
         self.shutdown_endpoint |= other.shutdown_endpoint;
     }
 }
@@ -2286,7 +2299,30 @@ impl PeerPmtu {
     fn finish(&mut self, mut f: Followup) -> Followup {
         f.shutdown_endpoint |= std::mem::take(&mut self.connection_expired);
         self.drain_cancellations();
+        // A writable wait lasts exactly as long as blocked work on its socket:
+        // once nothing is blocked there -- sent, expired, canceled,
+        // invalidated, or the owner re-pinned -- the wait is given up.
+        if let Some(socket) = self.waiting {
+            if !self.blocked_on(socket.sem()) {
+                self.waiting = None;
+                f.unwait = Some(socket);
+            }
+        }
+        if let Some(socket) = f.arm_writable {
+            self.waiting = Some(socket);
+        }
         f
+    }
+
+    /// Whether an output of this owner is blocked on the socket `sem` it is
+    /// pinned to: what a writable wait on that socket is for.
+    pub(super) fn blocked_on(&self, sem: u64) -> bool {
+        self.pinned().map(PmtuSocket::sem) == Some(sem)
+            && self
+                .outputs
+                .iter()
+                .flatten()
+                .any(|o| o.state == OutState::Blocked)
     }
 
     fn pin_now(&self, peer: &Peer, env: &Env) -> Option<Pin> {
@@ -2961,6 +2997,9 @@ pub(super) struct DevicePmtu {
 #[derive(Default)]
 pub(super) struct WritableWaits {
     entries: HashMap<u64, WaitEntry>,
+    /// A registration lost its last waiter outside the write lock: the next
+    /// due tick reaps it ([`reap_wanted_waits`]).
+    pub(super) reap_wanted: bool,
     /// Arms refused: clone or registration failure, or the bound.
     pub(super) failures: u64,
     #[cfg(test)]
@@ -3208,6 +3247,9 @@ impl super::Device {
         if f.shutdown_endpoint {
             p.shutdown_endpoint();
         }
+        if let (Some(socket), Some(owner)) = (f.unwait, p.pmtu.as_ref().map(|o| o.id())) {
+            self.pmtu_unwait(owner, socket);
+        }
         if let Some(socket) = f.arm_writable {
             self.arm_pmtu_writable(peer, p, socket);
         }
@@ -3287,6 +3329,22 @@ impl super::Device {
         }
     }
 
+    /// `owner` no longer waits on `socket`. Its waiter goes now; a
+    /// registration left with no waiter cannot be cleared under this read
+    /// lock (its handler may be running on another worker), so it is marked
+    /// for the next due tick, which reaps it under the write lock. Until
+    /// then it is still the socket's one registration: an owner that blocks
+    /// on the socket again joins it instead of making another.
+    fn pmtu_unwait(&self, owner: u64, socket: PmtuSocket) {
+        let mut waits = self.pmtu.waits.lock();
+        if let Some(entry) = waits.entries.get_mut(&socket.sem()) {
+            entry.waiters.remove(&owner);
+            if entry.waiters.is_empty() {
+                waits.reap_wanted = true;
+            }
+        }
+    }
+
     /// A writable registration fired: wake every live waiter once, outside
     /// the registry lock, through the production writable entry.
     fn pmtu_writable_ready(&self, sem: u64, t: &mut super::ThreadData) {
@@ -3337,9 +3395,10 @@ impl super::Device {
             .map(|s| s.sem)
             .collect();
         let mut dead = Vec::new();
+        let mut gone = Vec::new();
         for (socket, waiters) in snapshot {
             let sem = socket.sem();
-            let live = waiters.into_iter().any(|(owner, weak)| {
+            let is_live = |owner: u64, weak: &std::sync::Weak<Mutex<Peer>>| {
                 self.pmtu.owners.contains_key(&owner)
                     && weak.upgrade().is_some_and(|peer| {
                         let p = peer.lock();
@@ -3350,16 +3409,28 @@ impl super::Device {
                             }
                         };
                         current
-                            && p.pmtu.as_ref().is_some_and(|o| {
-                                o.id() == owner && o.pinned().map(PmtuSocket::sem) == Some(sem)
-                            })
+                            && p.pmtu
+                                .as_ref()
+                                .is_some_and(|o| o.id() == owner && o.blocked_on(sem))
                     })
-            });
-            if !live {
+            };
+            let (live, stale): (Vec<_>, Vec<_>) = waiters
+                .into_iter()
+                .partition(|(owner, weak)| is_live(*owner, weak));
+            if live.is_empty() {
                 dead.push(sem);
+            } else {
+                gone.extend(stale.into_iter().map(|(owner, _)| (sem, owner)));
             }
         }
         let mut waits = self.pmtu.waits.lock();
+        // A registration another owner still needs stays; only its waiters
+        // that no longer wait leave it.
+        for (sem, owner) in gone {
+            if let Some(entry) = waits.entries.get_mut(&sem) {
+                entry.waiters.remove(&owner);
+            }
+        }
         for sem in dead {
             if let Some(entry) = waits.entries.remove(&sem) {
                 // Safety: under the Device write lock (`&mut self`), so no
@@ -3367,6 +3438,7 @@ impl super::Device {
                 unsafe { self.queue.clear_event_by_fd(entry.fd) };
             }
         }
+        waits.reap_wanted = false;
     }
 
     /// The 250 ms round over every enabled peer ([`DevicePmtu::service_round`]).
@@ -3408,17 +3480,30 @@ impl super::Device {
         key: &crate::x25519::PublicKey,
         update: &PmtuUpdate,
         endpoint: Option<SocketAddr>,
+        keepalive: Option<(u16, u16)>,
+        preshared_key: Option<[u8; 32]>,
     ) -> Result<Plan, ConfigRefusal> {
         let current = self.peers.get(key).cloned();
         let guard = current.as_ref().map(|p| p.lock());
         let owner = guard.as_ref().and_then(|g| g.pmtu.as_deref());
         let endpoint = endpoint.or_else(|| guard.as_ref().and_then(|g| g.endpoint().addr));
+        let ordinary = guard
+            .as_ref()
+            .is_some_and(|g| g.ordinary_change(keepalive, preshared_key));
         let process = Arc::clone(&self.pmtu.process);
         let amnezia = self.config.amnezia.clone();
-        prepare(&process, owner, update, &amnezia, endpoint, &mut || {
-            self.ensure_pmtu_sockets()
-                .map_err(|_| ConfigRefusal::Invalid)
-        })
+        prepare(
+            &process,
+            owner,
+            update,
+            &amnezia,
+            endpoint,
+            ordinary,
+            &mut || {
+                self.ensure_pmtu_sockets()
+                    .map_err(|_| ConfigRefusal::Invalid)
+            },
+        )
     }
 
     /// Apply a prepared plan; infallible.
@@ -3456,6 +3541,17 @@ impl super::Device {
                     }
                 }
             }
+            Plan::Live(prepared, activate) => {
+                if let Some(o) = p.pmtu.as_mut() {
+                    match *prepared {
+                        Ok(prepared) => o.commit_profile(prepared, now),
+                        Err(_) => o.fail_closed(now, "profile_refused"),
+                    }
+                    if activate {
+                        o.activate(now);
+                    }
+                }
+            }
             Plan::Disable => {
                 if let Some(id) = p.pmtu.as_ref().map(|o| o.id()) {
                     self.pmtu.owners.remove(&id);
@@ -3473,6 +3569,27 @@ impl super::Device {
             }
         }
         self.pmtu.note(&p, now);
+        drop(p);
+        // A profile commit cancels unsent outputs; their waits go with them.
+        self.reap_pmtu_waits();
+    }
+}
+
+/// Reap writable registrations left without waiters, if any were, under the
+/// write lock -- taken the way the Device's other in-loop writers take it
+/// (other workers yield). Run by the due tick, so cleanup needs no later
+/// configuration write or readiness event; bounded by the registrations a
+/// Device may hold.
+pub(super) fn reap_wanted_waits(d: &mut super::dev_lock::LockReadGuard<'_, super::Device>) {
+    let wanted = d.pmtu.waits.lock().reap_wanted;
+    if wanted {
+        d.try_writeable(
+            |device| device.trigger_yield(),
+            |device| {
+                device.cancel_yield();
+                device.reap_pmtu_waits();
+            },
+        );
     }
 }
 
@@ -3516,8 +3633,15 @@ pub(super) enum Plan {
     Keep,
     /// Attach a fully built owner.
     Attach(Box<PeerPmtu>, bool),
-    /// Commit a profile change already prepared against the existing owner.
+    /// Commit a profile change already prepared against the existing owner:
+    /// the section's new PMTU settings, together with any keepalive or key
+    /// change the same section makes.
     Update(Box<PreparedProfile>, bool),
+    /// The section changes only the keepalive or key of an enabled peer: the
+    /// same-path profile transition with its current settings, prepared like
+    /// a live device-wide change (it cannot refuse the section; a change that
+    /// could not be prepared stops E fail-closed when applied).
+    Live(Box<Result<PreparedProfile, ConfigRefusal>>, bool),
     /// Explicit disable.
     Disable,
     /// Only an explicit activation.
@@ -3529,19 +3653,33 @@ pub(super) enum Plan {
 ///
 /// `endpoint` is the endpoint the section installs (its own, else the
 /// peer's), so the family that will actually be used is the one validated.
-/// `ensure` makes the Device's qualified sockets for a first opt-in; it runs
-/// only after the new owner's configuration validated, and before an owner
-/// identity is spent.
+/// `ordinary` says whether the same section changes the peer's keepalive or
+/// key (`Peer::ordinary_change`): for an enabled peer that is a profile
+/// transition too, and the plan carries exactly one transition for the
+/// section's combined change. `ensure` makes the Device's qualified sockets
+/// for a first opt-in; it runs only after the new owner's configuration
+/// validated, and before an owner identity is spent.
 pub(super) fn prepare(
     process: &Arc<ProcessPmtu>,
     current: Option<&PeerPmtu>,
     update: &PmtuUpdate,
     amnezia: &AmneziaConfig,
     endpoint: Option<SocketAddr>,
+    ordinary: bool,
     ensure: &mut dyn FnMut() -> Result<(), ConfigRefusal>,
 ) -> Result<Plan, ConfigRefusal> {
+    // No PMTU setting changes: only an ordinary change of an enabled peer
+    // makes a transition, with its current settings.
+    let unchanged = |activate: bool| match current {
+        Some(o) if ordinary => Plan::Live(
+            Box::new(o.prepare_profile(o.settings(), amnezia, false, endpoint)),
+            activate,
+        ),
+        _ if activate => Plan::Activate,
+        _ => Plan::Keep,
+    };
     if update.is_empty() {
-        return Ok(Plan::Keep);
+        return Ok(unchanged(false));
     }
     let base = current.map_or_else(PmtuSettings::default, PeerPmtu::settings);
     let next = update.apply(base);
@@ -3556,11 +3694,7 @@ pub(super) fn prepare(
                 update.activate,
             ))
         }
-        (Some(_), _) if next == base => Ok(if update.activate {
-            Plan::Activate
-        } else {
-            Plan::Keep
-        }),
+        (Some(_), _) if next == base => Ok(unchanged(update.activate)),
         (Some(owner), _) => Ok(Plan::Update(
             Box::new(owner.prepare_profile(next, amnezia, true, endpoint)?),
             update.activate,

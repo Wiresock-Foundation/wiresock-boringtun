@@ -373,6 +373,25 @@ impl Peer {
         Ok(udp_conn)
     }
 
+    /// Whether a section's keepalive bounds or pre-shared key would change
+    /// what this peer runs with: the normalized keepalive range (`(0, 0)` is
+    /// off), and the effective key (`None` and 32 zero bytes are the same key,
+    /// as `Tunn::set_preshared_key` compares them). A reload of unchanged
+    /// values is not a change.
+    pub(crate) fn ordinary_change(
+        &self,
+        keepalive: Option<(u16, u16)>,
+        preshared_key: Option<[u8; 32]>,
+    ) -> bool {
+        let keepalive_changed = keepalive.is_some_and(|range| {
+            Some(range).filter(|&r| r != (0, 0)) != self.persistent_keepalive_range()
+        });
+        let effective = |key: Option<[u8; 32]>| key.unwrap_or([0u8; 32]);
+        let key_changed =
+            preshared_key.is_some() && effective(preshared_key) != effective(self.preshared_key);
+        keepalive_changed || key_changed
+    }
+
     /// Replace this peer's pre-shared key, discarding sessions if it changed.
     pub(crate) fn set_preshared_key(&mut self, preshared_key: Option<[u8; 32]>) {
         self.preshared_key = preshared_key;
