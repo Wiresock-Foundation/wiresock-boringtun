@@ -566,7 +566,7 @@ impl SharedAdmission {
 
     /// Spend every initiation packet token at `now`, as other peers'
     /// initiations would: the next one is admitted only after the refill.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "device"))]
     pub(crate) fn exhaust_initiation(&mut self, now: MonotonicMillis) {
         self.init_packets.refill(now.0);
         self.init_packets.scaled = 0;
@@ -1137,6 +1137,7 @@ impl PmtuControl {
     /// input: the initiated request's local or network deadline, or the
     /// queued response's expiry. The owner arranges a wakeup for it; the
     /// context applies it at its next call with that time.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub(crate) fn next_deadline(&self) -> Option<MonotonicMillis> {
         let initiated = self.initiated.map(|i| match i.accepted_at {
             Some(at) => at.saturating_add(i.timeout),
@@ -1156,6 +1157,7 @@ impl PmtuControl {
     }
 
     /// Whether [`Self::reconfigure`] would adopt `sizes`, changing nothing.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub(crate) fn accepts(&self, sizes: ControlSizes) -> bool {
         self.config.with_sizes(sizes).valid()
     }

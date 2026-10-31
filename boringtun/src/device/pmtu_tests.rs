@@ -2863,17 +2863,18 @@ fn pmtu_fair_initiation_1000_owners_two_devices_two_workers() {
     // The process ceiling at every grant (the pair's grants only lower it).
     for (i, &(_, at)) in grants.iter().enumerate() {
         let allowed = 10 + (at - t0) * 10 / 1000;
-        assert!(i as u64 + 1 <= allowed, "grant {} at {}", i, at - t0);
+        assert!((i as u64) < allowed, "grant {} at {}", i, at - t0);
     }
     // Every owner granted within the ceiling's 100 s (+ one round).
     let mut first: HashMap<u64, u64> = HashMap::new();
     let mut later = Vec::new();
     for &(id, at) in &grants {
         assert!(bulk_ids.contains(&id));
-        if first.contains_key(&id) {
-            later.push(at);
-        } else {
-            first.insert(id, at);
+        match first.entry(id) {
+            std::collections::hash_map::Entry::Occupied(_) => later.push(at),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(at);
+            }
         }
     }
     for d in [&d1, &d2] {

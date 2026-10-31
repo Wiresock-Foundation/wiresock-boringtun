@@ -3400,7 +3400,7 @@ mod tests {
                     break;
                 }
                 assert!(matches!(
-                    dispatch_one(&queue, &mut d, &mut *t, -1),
+                    dispatch_one(&queue, &mut d, &mut t, -1),
                     Flow::Continue
                 ));
             }

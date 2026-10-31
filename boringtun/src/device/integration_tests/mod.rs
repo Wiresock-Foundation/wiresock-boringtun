@@ -6816,7 +6816,7 @@ allowed_ip=10.66.66.2/32",
         reply
             .lines()
             .filter_map(|l| l.strip_prefix(key)?.strip_prefix('='))
-            .last()
+            .next_back()
             .map(str::to_owned)
     }
 

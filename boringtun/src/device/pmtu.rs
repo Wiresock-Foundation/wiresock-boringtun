@@ -1691,6 +1691,7 @@ impl PeerPmtu {
     /// keepalive, padding clamp) cannot be refused per peer: it is applied,
     /// and an unfit profile makes the controller report
     /// `bootstrap_profile_too_large` visibly rather than silently disabling.
+    #[cfg(test)]
     pub(super) fn profile_changed(
         &mut self,
         settings: PmtuSettings,
@@ -2986,6 +2987,7 @@ impl WritableWaits {
         2 * (owners + 2) + 8
     }
 
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
