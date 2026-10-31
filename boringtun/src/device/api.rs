@@ -3550,12 +3550,37 @@ mod tests {
         let k = encode_hex(key.as_bytes());
         assert_eq!(uapi_set(&device, &format!(
             "private_key={}\npublic_key={k}\nendpoint=127.0.0.1:1111\npmtu_policy=endpoint_preferred\n\n", "01".repeat(32))), 0);
-        let before = device.read().peers.get(&key).unwrap().lock().pmtu.as_ref().unwrap().profile_generation();
-        assert_eq!(uapi_set(&device, &format!(
-            "public_key={k}\npersistent_keepalive_interval=10\npmtu_max_outer=1400\n\n")), 0);
-        let d=device.read(); let p=d.peers.get(&key).unwrap().lock(); let o=p.pmtu.as_ref().unwrap();
-        assert_eq!(o.profile_generation(), before+1, "one atomic profile transition");
-        assert_eq!(o.controller_status().binding.profile, o.profile_generation());
+        let before = device
+            .read()
+            .peers
+            .get(&key)
+            .unwrap()
+            .lock()
+            .pmtu
+            .as_ref()
+            .unwrap()
+            .profile_generation();
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!(
+                    "public_key={k}\npersistent_keepalive_interval=10\npmtu_max_outer=1400\n\n"
+                )
+            ),
+            0
+        );
+        let d = device.read();
+        let p = d.peers.get(&key).unwrap().lock();
+        let o = p.pmtu.as_ref().unwrap();
+        assert_eq!(
+            o.profile_generation(),
+            before + 1,
+            "one atomic profile transition"
+        );
+        assert_eq!(
+            o.controller_status().binding.profile,
+            o.profile_generation()
+        );
         assert_eq!(o.settings().max_outer, 1400);
         assert_eq!(o.controller_status().configured.get(), 1372);
     }
@@ -3568,9 +3593,19 @@ mod tests {
         let k = encode_hex(key.as_bytes());
         assert_eq!(uapi_set(&device, &format!(
             "private_key={}\npublic_key={k}\nendpoint=127.0.0.1:1111\npmtu_policy=endpoint_preferred\n\n", "01".repeat(32))), 0);
-        assert_eq!(uapi_set(&device, &format!(
-            "public_key={k}\npreshared_key={}\npmtu_max_outer=1400\n\n", "09".repeat(32))), 0);
-        let d=device.read(); let p=d.peers.get(&key).unwrap().lock(); let o=p.pmtu.as_ref().unwrap();
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!(
+                    "public_key={k}\npreshared_key={}\npmtu_max_outer=1400\n\n",
+                    "09".repeat(32)
+                )
+            ),
+            0
+        );
+        let d = device.read();
+        let p = d.peers.get(&key).unwrap().lock();
+        let o = p.pmtu.as_ref().unwrap();
         assert_eq!(o.settings().max_outer, 1400);
         assert_eq!(o.controller_status().configured.get(), 1372);
     }
@@ -3578,33 +3613,460 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", feature = "mock-instant"))]
     fn coordinator_expired_output_releases_writable_wait() {
-        use crate::device::{pmtu, udp_diagnostics::{FaultRule, Op, Site, Step}};
+        use crate::device::{
+            pmtu,
+            udp_diagnostics::{FaultRule, Op, Site, Step},
+        };
         let _diag = crate::device::udp_diagnostics::diag_lock();
         let (device, _tun_peer, _api_peer) = socket_device();
-        let process=Arc::new(pmtu::ProcessPmtu::with_manual_clock(0));
-        device.read().try_writeable(|_| {}, |d| d.set_pmtu_process(Arc::clone(&process))).unwrap();
-        let sink=std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let key=x25519::PublicKey::from(&x25519::StaticSecret::from([2;32]));
-        let k=encode_hex(key.as_bytes());
-        assert_eq!(uapi_set(&device,&format!("private_key={}\nlisten_port=0\n\n","01".repeat(32))),0);
+        let process = Arc::new(pmtu::ProcessPmtu::with_manual_clock(0));
+        device
+            .read()
+            .try_writeable(|_| {}, |d| d.set_pmtu_process(Arc::clone(&process)))
+            .unwrap();
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let key = x25519::PublicKey::from(&x25519::StaticSecret::from([2; 32]));
+        let k = encode_hex(key.as_bytes());
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!("private_key={}\nlisten_port=0\n\n", "01".repeat(32))
+            ),
+            0
+        );
         assert_eq!(uapi_set(&device,&format!("public_key={k}\nendpoint={}\npmtu_policy=endpoint_preferred\npmtu_activate=true\n\n",sink.local_addr().unwrap())),0);
         {
-            let d=device.read();
-            d.udp_diag.plan(vec![FaultRule{op:Op::Send,site:Some(Site::PmtuShared),socket:None,dest:None,script:vec![Step::Fail(libc::EAGAIN)]}]);
+            let d = device.read();
+            d.udp_diag.plan(vec![FaultRule {
+                op: Op::Send,
+                site: Some(Site::PmtuShared),
+                socket: None,
+                dest: None,
+                script: vec![Step::Fail(libc::EAGAIN)],
+            }]);
             d.pmtu_service_round(&mut thread_data(&d));
-            assert_eq!(d.pmtu.waits.lock().len(),1);
-            assert!(d.peers.get(&key).unwrap().lock().pmtu.as_ref().unwrap().output_blocked(pmtu::Class::Ordinary));
+            assert_eq!(d.pmtu.waits.lock().len(), 1);
+            assert!(d
+                .peers
+                .get(&key)
+                .unwrap()
+                .lock()
+                .pmtu
+                .as_ref()
+                .unwrap()
+                .output_blocked(pmtu::Class::Ordinary));
         }
         process.advance_manual(16_001);
         {
-            let d=device.read();
+            let d = device.read();
             d.pmtu_service_round(&mut thread_data(&d));
-            assert!(!d.peers.get(&key).unwrap().lock().pmtu.as_ref().unwrap().output_blocked(pmtu::Class::Ordinary));
+            assert!(!d
+                .peers
+                .get(&key)
+                .unwrap()
+                .lock()
+                .pmtu
+                .as_ref()
+                .unwrap()
+                .output_blocked(pmtu::Class::Ordinary));
         }
         // Even explicitly running the existing reaper cannot release a wait
         // when the peer and socket remain live but its last output expired.
-        device.read().try_writeable(|_| {}, |d| d.reap_pmtu_waits()).unwrap();
-        assert_eq!(device.read().pmtu.waits.lock().len(),0,
-            "expired output left an unused writable registration on its live socket");
+        device
+            .read()
+            .try_writeable(|_| {}, |d| d.reap_pmtu_waits())
+            .unwrap();
+        assert_eq!(
+            device.read().pmtu.waits.lock().len(),
+            0,
+            "expired output left an unused writable registration on its live socket"
+        );
+    }
+
+    // Follow-up R1/R2 regressions through the real UAPI and Device paths.
+
+    /// One opted-in peer's state as the section transitions see it:
+    /// (profile generation, controller-bound generation, settings,
+    /// configured U, keepalive, pre-shared key, endpoint, routes to
+    /// (10.0.0.2, 10.0.0.9), E disabled).
+    #[cfg(target_os = "linux")]
+    type MixedState = (
+        u64,
+        u64,
+        crate::device::pmtu::PmtuSettings,
+        u32,
+        Option<(u16, u16)>,
+        Option<[u8; 32]>,
+        Option<SocketAddr>,
+        (bool, bool),
+        bool,
+    );
+
+    #[cfg(target_os = "linux")]
+    fn mixed_state(d: &Device, key: &x25519::PublicKey) -> MixedState {
+        let p = d.peers.get(key).unwrap().lock();
+        let o = p.pmtu.as_ref().unwrap();
+        let s = o.controller_status();
+        let addr = p.endpoint().addr;
+        let state = (
+            o.profile_generation(),
+            s.binding.profile,
+            o.settings(),
+            s.configured.get(),
+            p.persistent_keepalive_range(),
+            p.preshared_key().copied(),
+            addr,
+            (
+                d.peers_by_ip.find("10.0.0.2".parse().unwrap()).is_some(),
+                d.peers_by_ip.find("10.0.0.9".parse().unwrap()).is_some(),
+            ),
+            s.state == crate::pmtu::State::Disabled,
+        );
+        state
+    }
+
+    /// A section that changes ordinary fields (keepalive, pre-shared key,
+    /// endpoint, allowed IPs) together with PMTU settings is one coherent
+    /// profile transition: one generation step, the controller bound to it,
+    /// settings, controller configuration and codec in agreement, E still
+    /// enabled. Unchanged ordinary values repeated beside a genuine PMTU
+    /// change add nothing; a wholly unchanged reload is inert; an ordinary
+    /// change alone is one transition; a refused section changes none of
+    /// its fields.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn mixed_section_transitions_are_coherent() {
+        let (device, _tun_peer, _api_peer) = socket_device();
+        let key = x25519::PublicKey::from(&x25519::StaticSecret::from([2; 32]));
+        let k = encode_hex(key.as_bytes());
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!(
+                    "private_key={}\npublic_key={k}\nendpoint=127.0.0.1:1111\n\
+                     allowed_ip=10.0.0.2/32\npmtu_policy=endpoint_preferred\n\n",
+                    "01".repeat(32)
+                )
+            ),
+            0,
+            "[SETUP]"
+        );
+        let state = || mixed_state(&device.read(), &key);
+        let step = |section: &str, errno_ok: bool, generations: u64| {
+            let before = state();
+            let errno = uapi_set(&device, &format!("public_key={k}\n{section}\n\n"));
+            assert_eq!(errno == 0, errno_ok, "{}: errno {}", section, errno);
+            let after = state();
+            assert_eq!(after.0, before.0 + generations, "{}", section);
+            assert_eq!(
+                after.1, after.0,
+                "{}: controller bound to the generation",
+                section
+            );
+            assert!(!after.8, "{}: E disabled", section);
+            let codec = device
+                .read()
+                .peers
+                .get(&key)
+                .unwrap()
+                .lock()
+                .pmtu
+                .as_ref()
+                .unwrap()
+                .codec_sizes();
+            assert_eq!(codec.receive_max_u, after.2.receive_max_u, "{}", section);
+            assert_eq!(
+                after.3,
+                after.2.max_outer - 28,
+                "{}: controller configuration follows the settings",
+                section
+            );
+            (before, after)
+        };
+        let psk = |b: u8| format!("{:02x}", b).repeat(32);
+        // Keepalive + pre-shared key + outer cap: one transition, U 1372.
+        let (_, s) = step(
+            &format!(
+                "persistent_keepalive_interval=10\npreshared_key={}\npmtu_max_outer=1400",
+                psk(9)
+            ),
+            true,
+            1,
+        );
+        assert_eq!((s.2.max_outer, s.3), (1400, 1372));
+        assert_eq!(s.4, Some((10, 10)));
+        assert_eq!(s.5, Some([9u8; 32]));
+        // The same ordinary values repeated beside a genuine PMTU change.
+        let (_, s) = step(
+            &format!(
+                "persistent_keepalive_interval=10\npreshared_key={}\npmtu_bootstrap_u=1000",
+                psk(9)
+            ),
+            true,
+            1,
+        );
+        assert_eq!(s.2.bootstrap_u, Some(1000));
+        // A wholly unchanged reload is inert.
+        step(
+            &format!(
+                "persistent_keepalive_interval=10\npreshared_key={}\npmtu_bootstrap_u=1000",
+                psk(9)
+            ),
+            true,
+            0,
+        );
+        // An ordinary change alone is one transition; repeating it is none.
+        step("persistent_keepalive_interval=20", true, 1);
+        step("persistent_keepalive_interval=20", true, 0);
+        step(&format!("preshared_key={}", psk(10)), true, 1);
+        step(&format!("preshared_key={}", psk(10)), true, 0);
+        // Policy and receive allowance with a keepalive change.
+        let (_, s) = step(
+            "pmtu_policy=endpoint_required\npmtu_receive_max_u=1300\npersistent_keepalive_interval=25",
+            true,
+            1,
+        );
+        assert_eq!(
+            (s.2.policy, s.2.receive_max_u, s.4),
+            (crate::pmtu::Policy::Required, 1300, Some((25, 25)))
+        );
+        // Endpoint and allowed IPs with a key and an outer cap.
+        let (_, s) = step(
+            &format!(
+                "endpoint=127.0.0.1:2222\nreplace_allowed_ips=true\nallowed_ip=10.0.0.9/32\n\
+                 preshared_key={}\npmtu_max_outer=1300",
+                psk(11)
+            ),
+            true,
+            1,
+        );
+        assert_eq!(s.6, Some("127.0.0.1:2222".parse().unwrap()));
+        assert_eq!(s.7, (false, true));
+        assert_eq!(s.3, 1272);
+        // A refused section changes none of its fields.
+        let (before, after) = step(
+            &format!(
+                "persistent_keepalive_interval=30\npreshared_key={}\nendpoint=127.0.0.1:3333\n\
+                 replace_allowed_ips=true\nallowed_ip=10.0.0.2/32\npmtu_bootstrap_u=100",
+                psk(12)
+            ),
+            false,
+            0,
+        );
+        assert_eq!(after, before);
+    }
+
+    /// Writable waits end with the blocked work they serve, on a real Device:
+    /// a registration shared by two owners survives the first owner's
+    /// disable and loses that waiter; T-1 keeps it; local expiry at T gives
+    /// the wait up and the due tick's reaper retires it with no readiness
+    /// and no configuration write; an owner that blocks again before the
+    /// reap rejoins the same registration; a late readiness after the last
+    /// waiter left sends nothing; a profile-change section retires it; and
+    /// no strong peer reference is retained.
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "mock-instant"))]
+    fn pmtu_writable_waits_end_with_their_blocked_work() {
+        use crate::device::udp_diagnostics::{FaultRule, Op, Site, Step};
+        use crate::device::{dispatch_one, pmtu, Flow};
+        let _diag = crate::device::udp_diagnostics::diag_lock();
+        let (device, _tun_peer, _api_peer) = socket_device();
+        let process = Arc::new(pmtu::ProcessPmtu::with_manual_clock(0));
+        device
+            .read()
+            .try_writeable(|_| {}, |d| d.set_pmtu_process(Arc::clone(&process)))
+            .unwrap();
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_nonblocking(true).unwrap();
+        let keys: Vec<_> = [2u8, 3]
+            .iter()
+            .map(|b| x25519::PublicKey::from(&x25519::StaticSecret::from([*b; 32])))
+            .collect();
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!("private_key={}\nlisten_port=0\n\n", "01".repeat(32))
+            ),
+            0
+        );
+        let add = |key: &x25519::PublicKey| {
+            assert_eq!(
+                uapi_set(
+                    &device,
+                    &format!(
+                        "public_key={}\nendpoint={}\npmtu_policy=endpoint_preferred\npmtu_activate=true\n\n",
+                        encode_hex(key.as_bytes()),
+                        sink.local_addr().unwrap()
+                    )
+                ),
+                0
+            );
+        };
+        add(&keys[0]);
+        add(&keys[1]);
+        let baseline = device.read().queue.registered_count();
+        let block = |n: usize| {
+            mock_instant::thread_local::MockClock::advance(std::time::Duration::from_secs(6));
+            let d = device.read();
+            d.udp_diag.plan(vec![FaultRule {
+                op: Op::Send,
+                site: Some(Site::PmtuShared),
+                socket: None,
+                dest: None,
+                script: vec![Step::Fail(libc::EAGAIN); n],
+            }]);
+            for key in &keys {
+                if let Some(p) = d.peers.get(key) {
+                    if let Some(o) = p.lock().pmtu.as_mut() {
+                        o.activate(process.now());
+                    }
+                }
+            }
+            d.pmtu_service_round(&mut thread_data(&d));
+        };
+        let service = |dt: u64| {
+            process.advance_manual(dt);
+            let d = device.read();
+            d.pmtu_service_round(&mut thread_data(&d));
+        };
+        let blocked = |key: &x25519::PublicKey| {
+            device
+                .read()
+                .peers
+                .get(key)
+                .unwrap()
+                .lock()
+                .pmtu
+                .as_ref()
+                .unwrap()
+                .output_blocked(pmtu::Class::Ordinary)
+        };
+        let held = |key: &x25519::PublicKey| {
+            device
+                .read()
+                .peers
+                .get(key)
+                .unwrap()
+                .lock()
+                .pmtu
+                .as_ref()
+                .unwrap()
+                .output_bytes(pmtu::Class::Ordinary)
+                .map(<[u8]>::to_vec)
+        };
+        let shared_sem = device.read().pmtu.shared4.as_ref().unwrap().sem;
+        let waits = || {
+            let d = device.read();
+            let w = d.pmtu.waits.lock();
+            (
+                w.len(),
+                w.waiters(shared_sem),
+                w.reap_wanted,
+                d.queue.registered_count() - baseline,
+            )
+        };
+        let reap_due = || pmtu::reap_wanted_waits(&mut device.read());
+        let received = || {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 2048];
+            while let Ok((n, _)) = sink.recv_from(&mut buf) {
+                got.push(buf[..n].to_vec());
+            }
+            got
+        };
+
+        // Two owners blocked on the one shared socket: one registration.
+        block(2);
+        assert!(blocked(&keys[0]) && blocked(&keys[1]));
+        assert_eq!(waits(), (1, 2, false, 1));
+        // Disabling the first keeps the registration for the second.
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!(
+                    "public_key={}\npmtu_policy=disabled\n\n",
+                    encode_hex(keys[0].as_bytes())
+                )
+            ),
+            0
+        );
+        assert_eq!(waits(), (1, 1, false, 1));
+        // T-1 keeps the wait; T gives it up; the due tick's reaper retires
+        // the registration without readiness or a configuration write.
+        let expired = held(&keys[1]).unwrap();
+        service(15_999);
+        assert!(blocked(&keys[1]));
+        assert_eq!(waits(), (1, 1, false, 1));
+        service(1);
+        assert!(!blocked(&keys[1]));
+        assert_eq!(waits(), (1, 0, true, 1), "given up, awaiting the reap");
+        reap_due();
+        assert_eq!(waits(), (0, 0, false, 0), "retired, exactly once");
+        reap_due();
+        assert_eq!(waits(), (0, 0, false, 0));
+        // Blocking again before the reap rejoins the same registration.
+        block(1);
+        assert_eq!(waits(), (1, 1, false, 1));
+        service(16_000);
+        assert_eq!(waits(), (1, 0, true, 1));
+        block(1);
+        assert_eq!(waits(), (1, 1, true, 1), "rejoined, no second registration");
+        reap_due();
+        assert_eq!(waits(), (1, 1, false, 1), "kept while it is needed");
+        // A late readiness after the last waiter left sends nothing.
+        let held_again = held(&keys[1]).unwrap();
+        service(16_000);
+        assert_eq!(waits(), (1, 0, true, 1));
+        {
+            let mut d = device.read();
+            let queue = Arc::clone(&d.queue);
+            let mut t = thread_data(&d);
+            for _ in 0..200 {
+                if d.pmtu.waits.lock().len() == 0 {
+                    break;
+                }
+                assert!(matches!(
+                    dispatch_one(&queue, &mut d, &mut t, -1),
+                    Flow::Continue
+                ));
+            }
+        }
+        reap_due();
+        assert_eq!(waits(), (0, 0, false, 0));
+        let got = received();
+        assert!(
+            !got.iter().any(|g| *g == expired || *g == held_again),
+            "canceled bytes reached the wire"
+        );
+        // A profile-change section retires the wait of the output it cancels.
+        block(1);
+        assert_eq!(waits(), (1, 1, false, 1));
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!(
+                    "public_key={}\npmtu_bootstrap_u=1000\n\n",
+                    encode_hex(keys[1].as_bytes())
+                )
+            ),
+            0
+        );
+        assert!(!blocked(&keys[1]));
+        assert_eq!(waits(), (0, 0, false, 0));
+        // Removal: nothing of the peer is retained by the poller.
+        block(1);
+        let peer = device.read().peers.get(&keys[1]).cloned().unwrap();
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!(
+                    "public_key={}\nremove=true\n\n",
+                    encode_hex(keys[1].as_bytes())
+                )
+            ),
+            0
+        );
+        assert_eq!(waits(), (0, 0, false, 0));
+        assert_eq!(Arc::strong_count(&peer), 1);
     }
 }

@@ -3459,3 +3459,246 @@ fn pmtu_tun_facts_known_only_for_an_existing_interface() {
     assert_eq!((missing.ipv4, missing.ipv6), (None, None));
     assert!(!tun_facts_for(None).known);
 }
+
+// ================================================================ follow-up R2: waits follow blocked work
+
+/// A writable wait lasts exactly as long as blocked work on its socket.
+/// The owner entry that ends the last blocked output on the pinned socket
+/// -- local expiry at T (not T-1), a successful retry, a revoked permission,
+/// a retired session, a profile or path change, a move to another socket --
+/// reports `unwait` for it, once; while another class is still blocked
+/// there, it does not.
+#[test]
+fn pmtu_waits_follow_blocked_work() {
+    let blocked_data = |policy: Policy| {
+        let net = Net::new(Some(policy), Some(policy));
+        let t = net.establish(&ipv4(200, true));
+        fail_sends(&net, Site::PmtuShared, vec![Step::Fail(libc::EAGAIN)]);
+        let f = net.write(true, &ipv4(300, true), t);
+        let socket = f.arm_writable.expect("a blocked output arms a wait");
+        assert!(net.owner(true, |o| o.blocked_on(socket.sem())));
+        (net, t, socket)
+    };
+    // Local expiry: T-1 keeps the wait, T and T+1 end it, exactly once.
+    for (dt, ends) in [(15_999u64, false), (16_000, true), (16_001, true)] {
+        let (net, t, socket) = blocked_data(Policy::Preferred);
+        let f = net.service(true, t + dt);
+        assert_eq!(
+            f.unwait,
+            ends.then_some(socket),
+            "T{:+}",
+            dt as i64 - 16_000
+        );
+        assert_eq!(net.owner(true, |o| o.blocked_on(socket.sem())), !ends);
+        if ends {
+            assert_eq!(net.service(true, t + dt + 1).unwait, None, "once");
+        }
+    }
+    // A successful retry on the writable event ends it.
+    {
+        let (net, t, socket) = blocked_data(Policy::Preferred);
+        assert_eq!(net.writable(true, t + 1).unwait, Some(socket));
+    }
+    // A revoked directional permission (required mode, Activate) ends it.
+    {
+        let (net, t, socket) = blocked_data(Policy::Required);
+        net.owner(true, |o| o.activate(MonotonicMillis(t + 1)));
+        assert_eq!(net.service(true, t + 2).unwait, Some(socket));
+    }
+    // A profile change ends it.
+    {
+        let (net, t, socket) = blocked_data(Policy::Preferred);
+        net.owner(true, |o| {
+            let s = o.settings();
+            o.profile_changed(s, &AmneziaConfig::default(), MonotonicMillis(t + 1), true)
+                .unwrap();
+        });
+        assert_eq!(net.service(true, t + 2).unwait, Some(socket));
+    }
+    // A path change (fwmark) ends it.
+    {
+        let (net, t, socket) = blocked_data(Policy::Preferred);
+        net.fwmark.set(Some(9));
+        assert_eq!(net.service(true, t + 1).unwait, Some(socket));
+    }
+    // A move to the connected socket (the shared one is no longer pinned).
+    {
+        let (net, t, socket) = blocked_data(Policy::Preferred);
+        connect(&net, true);
+        assert_eq!(net.service(true, t + 1).unwait, Some(socket));
+    }
+    // A retired session ends it.
+    #[cfg(feature = "mock-instant")]
+    {
+        let (net, t, socket) = blocked_data(Policy::Preferred);
+        mock_instant::thread_local::MockClock::advance(std::time::Duration::from_secs(181));
+        assert_eq!(net.service(true, t + 1).unwait, Some(socket));
+    }
+    // Several classes blocked on the same socket: the wait outlives each
+    // class that ends and is given up with the last one, once.
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    net.write(true, &ipv4(200, true), 0);
+    let mut t = 0;
+    while t <= 3_000 && !net.a.peer.lock().tunnel.pmtu_has_usable_session() {
+        net.tick(t);
+        t += 250;
+    }
+    fail_sends_to(&net, net.b.addr, vec![Step::Fail(libc::EAGAIN); 64]);
+    let count = |net: &Net| {
+        net.owner(true, |o| {
+            [Class::Initiated, Class::Response, Class::Ordinary]
+                .iter()
+                .filter(|&&c| o.output_blocked(c))
+                .count()
+        })
+    };
+    while t <= 8_000 && count(&net) < 3 {
+        t += 250;
+        net.tick(t);
+        net.write(true, &ipv4(300, true), t);
+    }
+    assert_eq!(count(&net), 3);
+    let socket = net.owner(true, |o| o.pinned_socket()).unwrap();
+    net.diag.plan(Vec::new());
+    let mut partial = false;
+    let mut ended = None;
+    let mut now = t;
+    while ended.is_none() && now < t + 40_000 {
+        now += 250;
+        let f = net.service(true, now);
+        let blocked = count(&net);
+        match f.unwait {
+            Some(s) => {
+                assert_eq!(blocked, 0, "given up with work still blocked");
+                ended = Some(s);
+            }
+            None if blocked > 0 && blocked < 3 => partial = true,
+            None => {}
+        }
+    }
+    assert!(partial, "the classes ended at different times");
+    assert_eq!(ended, Some(socket), "the last blocked output ends the wait");
+    assert_eq!(net.service(true, now + 250).unwait, None, "once");
+}
+
+/// A composite section change -- keepalive and PMTU settings at once --
+/// is one profile transition: the stale blocked output is canceled with
+/// `ProfileChanged`, its bytes never reach the wire, and the transition is
+/// the only one (the generation moves by one).
+#[test]
+fn pmtu_composite_transition_cancels_stale_outputs() {
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let t = net.establish(&ipv4(200, true));
+    fail_sends(&net, Site::PmtuShared, vec![Step::Fail(libc::EAGAIN)]);
+    net.write(true, &ipv4(300, true), t);
+    let held = net.owner(true, |o| o.output_bytes(Class::Ordinary).unwrap().to_vec());
+    let generation = net.owner(true, |o| o.profile_generation());
+    let mut update = PmtuUpdate::default();
+    assert_eq!(update.parse("pmtu_max_outer", "1400"), Some(Ok(())));
+    let plan = net.owner(true, |o| {
+        prepare(
+            &net.process,
+            Some(o),
+            &update,
+            &net.amnezia,
+            None,
+            true,
+            &mut || Ok(()),
+        )
+    });
+    let Ok(Plan::Update(prepared, false)) = plan else {
+        panic!("one prepared transition for the composite change");
+    };
+    net.owner(true, |o| {
+        o.commit_profile(*prepared, MonotonicMillis(t + 1))
+    });
+    assert_eq!(net.owner(true, |o| o.profile_generation()), generation + 1);
+    assert!(
+        net.owner(true, |o| o.output_ids()[2].is_none()),
+        "the stale output is gone"
+    );
+    assert!(matches!(
+        net.owner(true, |o| o.last_cancel().map(|c| c.reason)),
+        Some(Cause::ProfileChanged | Cause::Controller(crate::pmtu::Reason::ProfileChanged))
+    ));
+    let s = net.status(true);
+    assert_eq!(s.configured.get(), 1372);
+    assert_eq!(s.binding.profile, generation + 1);
+    net.writable(true, t + 2);
+    assert!(
+        !net.take(false).iter().any(|(bytes, _, _)| bytes == &held),
+        "canceled bytes reached the wire"
+    );
+    // An ordinary change alone is one transition too; none is no transition.
+    let empty = PmtuUpdate::default();
+    let live = net.owner(true, |o| {
+        prepare(
+            &net.process,
+            Some(o),
+            &empty,
+            &net.amnezia,
+            None,
+            true,
+            &mut || Ok(()),
+        )
+    });
+    assert!(matches!(live, Ok(Plan::Live(..))));
+    let none = net.owner(true, |o| {
+        prepare(
+            &net.process,
+            Some(o),
+            &empty,
+            &net.amnezia,
+            None,
+            false,
+            &mut || Ok(()),
+        )
+    });
+    assert!(matches!(none, Ok(Plan::Keep)));
+    // A plan made stale by a commit in between is never applied.
+    let mut receive = PmtuUpdate::default();
+    assert_eq!(receive.parse("pmtu_receive_max_u", "1300"), Some(Ok(())));
+    let Ok(Plan::Update(stale, _)) = net.owner(true, |o| {
+        prepare(
+            &net.process,
+            Some(o),
+            &receive,
+            &net.amnezia,
+            None,
+            false,
+            &mut || Ok(()),
+        )
+    }) else {
+        panic!("prepared");
+    };
+    let mut other = PmtuUpdate::default();
+    assert_eq!(other.parse("pmtu_bootstrap_u", "1000"), Some(Ok(())));
+    let Ok(Plan::Update(first, _)) = net.owner(true, |o| {
+        prepare(
+            &net.process,
+            Some(o),
+            &other,
+            &net.amnezia,
+            None,
+            false,
+            &mut || Ok(()),
+        )
+    }) else {
+        panic!("prepared");
+    };
+    net.owner(true, |o| o.commit_profile(*first, MonotonicMillis(t + 3)));
+    let generation = net.owner(true, |o| o.profile_generation());
+    net.owner(true, |o| o.commit_profile(*stale, MonotonicMillis(t + 4)));
+    assert_eq!(
+        net.owner(true, |o| o.settings().receive_max_u),
+        crate::noise::pmtu_control::MAX_U,
+        "not applied"
+    );
+    assert_eq!(net.owner(true, |o| o.profile_generation()), generation);
+    assert_eq!(net.status(true).state, crate::pmtu::State::Disabled);
+    let mut text = Vec::new();
+    write_status(&mut net.a.peer.lock(), MonotonicMillis(t + 4), &mut text);
+    assert!(String::from_utf8(text)
+        .unwrap()
+        .contains("pmtu_local_refusal=stale_profile_plan"));
+}

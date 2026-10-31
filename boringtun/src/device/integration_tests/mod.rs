@@ -7012,4 +7012,97 @@ allowed_ip=10.66.66.2/32",
         assert_ne!(after.0, before.0);
         assert_ne!(after.2, before.2, "new qualified identity");
     }
+
+    /// A section that changes the keepalive and the outer cap of a live,
+    /// confirmed peer at once is one profile transition through the
+    /// production handlers: the next generation, U 1372, a fresh
+    /// negotiation to a confirmed capability within the new cap, and data
+    /// still flowing.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pmtu_mixed_section_renegotiates_through_production_handlers() {
+        let process = Arc::new(ProcessPmtu::with_manual_clock(1));
+        let mut a = PairDevice::new(false, &process);
+        let mut b = PairDevice::new(false, &process);
+        let (ip_a, ip_b) = (Ipv4Addr::new(10, 80, 0, 1), Ipv4Addr::new(10, 80, 0, 2));
+        let to_b = format!(
+            "public_key={}\nendpoint=127.0.0.1:{}\nallowed_ip={}/32\n\
+             pmtu_policy=endpoint_preferred\npmtu_activate=true",
+            encode(b.public.as_bytes()),
+            b.port(),
+            ip_b
+        );
+        assert_eq!(a.set(&to_b), UAPI_OK);
+        let to_a = format!(
+            "public_key={}\nendpoint=127.0.0.1:{}\nallowed_ip={}/32\npmtu_policy=endpoint_preferred",
+            encode(a.public.as_bytes()),
+            a.port(),
+            ip_a
+        );
+        assert_eq!(b.set(&to_a), UAPI_OK);
+        let first = packet_v4(ip_a, ip_b, 600, 1);
+        a.tun.send(&first).unwrap();
+        assert_same(&b.tun_packet(&process, 1_500, 100).expect("first"), &first);
+        let confirmed = |a: &mut PairDevice| {
+            for _ in 0..1_500 {
+                let status = a.get();
+                if uapi_value(&status, "pmtu_capability").as_deref() == Some("confirmed") {
+                    return status;
+                }
+                process.advance_manual(100);
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("never confirmed: {}", a.get());
+        };
+        let status = confirmed(&mut a);
+        let generation: u64 = uapi_value(&status, "pmtu_profile_generation")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let section = format!(
+            "public_key={}\npersistent_keepalive_interval=5\npmtu_max_outer=1400",
+            encode(b.public.as_bytes())
+        );
+        assert_eq!(a.set(&section), UAPI_OK);
+        let status = a.get();
+        assert_eq!(
+            uapi_value(&status, "pmtu_profile_generation"),
+            Some((generation + 1).to_string()),
+            "one transition: {}",
+            status
+        );
+        assert_eq!(
+            uapi_value(&status, "pmtu_max_outer").as_deref(),
+            Some("1400")
+        );
+        assert_eq!(
+            uapi_value(&status, "pmtu_configured_u").as_deref(),
+            Some("1372")
+        );
+        assert_eq!(
+            uapi_value(&status, "persistent_keepalive_interval").as_deref(),
+            Some("5")
+        );
+        assert_eq!(
+            uapi_value(&status, "pmtu_local_refusal").as_deref(),
+            Some("none")
+        );
+        let status = confirmed(&mut a);
+        let hard: u32 = uapi_value(&status, "pmtu_hard_max_u")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(hard <= 1372, "{}", status);
+        assert_eq!(
+            uapi_value(&status, "pmtu_profile_generation"),
+            Some((generation + 1).to_string())
+        );
+        let p = packet_v4(ip_a, ip_b, 1000, 2);
+        a.tun.send(&p).unwrap();
+        assert_same(
+            &b.tun_packet(&process, 100, 10)
+                .expect("data after the change"),
+            &p,
+        );
+    }
 }
