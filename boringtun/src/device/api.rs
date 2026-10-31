@@ -3531,4 +3531,72 @@ mod tests {
             w.cap = None;
         }
     }
+
+    // Coordinator diagnostics of the 255b9a0 recheck, committed verbatim.
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn coordinator_valid_mixed_keepalive_and_pmtu_update() {
+        let (device, _tun_peer, _api_peer) = socket_device();
+        let key = x25519::PublicKey::from(&x25519::StaticSecret::from([2; 32]));
+        let k = encode_hex(key.as_bytes());
+        assert_eq!(uapi_set(&device, &format!(
+            "private_key={}\npublic_key={k}\nendpoint=127.0.0.1:1111\npmtu_policy=endpoint_preferred\n\n", "01".repeat(32))), 0);
+        let before = device.read().peers.get(&key).unwrap().lock().pmtu.as_ref().unwrap().profile_generation();
+        assert_eq!(uapi_set(&device, &format!(
+            "public_key={k}\npersistent_keepalive_interval=10\npmtu_max_outer=1400\n\n")), 0);
+        let d=device.read(); let p=d.peers.get(&key).unwrap().lock(); let o=p.pmtu.as_ref().unwrap();
+        assert_eq!(o.profile_generation(), before+1, "one atomic profile transition");
+        assert_eq!(o.controller_status().binding.profile, o.profile_generation());
+        assert_eq!(o.settings().max_outer, 1400);
+        assert_eq!(o.controller_status().configured.get(), 1372);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn coordinator_valid_mixed_psk_and_pmtu_update() {
+        let (device, _tun_peer, _api_peer) = socket_device();
+        let key = x25519::PublicKey::from(&x25519::StaticSecret::from([2; 32]));
+        let k = encode_hex(key.as_bytes());
+        assert_eq!(uapi_set(&device, &format!(
+            "private_key={}\npublic_key={k}\nendpoint=127.0.0.1:1111\npmtu_policy=endpoint_preferred\n\n", "01".repeat(32))), 0);
+        assert_eq!(uapi_set(&device, &format!(
+            "public_key={k}\npreshared_key={}\npmtu_max_outer=1400\n\n", "09".repeat(32))), 0);
+        let d=device.read(); let p=d.peers.get(&key).unwrap().lock(); let o=p.pmtu.as_ref().unwrap();
+        assert_eq!(o.settings().max_outer, 1400);
+        assert_eq!(o.controller_status().configured.get(), 1372);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "mock-instant"))]
+    fn coordinator_expired_output_releases_writable_wait() {
+        use crate::device::{pmtu, udp_diagnostics::{FaultRule, Op, Site, Step}};
+        let _diag = crate::device::udp_diagnostics::diag_lock();
+        let (device, _tun_peer, _api_peer) = socket_device();
+        let process=Arc::new(pmtu::ProcessPmtu::with_manual_clock(0));
+        device.read().try_writeable(|_| {}, |d| d.set_pmtu_process(Arc::clone(&process))).unwrap();
+        let sink=std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let key=x25519::PublicKey::from(&x25519::StaticSecret::from([2;32]));
+        let k=encode_hex(key.as_bytes());
+        assert_eq!(uapi_set(&device,&format!("private_key={}\nlisten_port=0\n\n","01".repeat(32))),0);
+        assert_eq!(uapi_set(&device,&format!("public_key={k}\nendpoint={}\npmtu_policy=endpoint_preferred\npmtu_activate=true\n\n",sink.local_addr().unwrap())),0);
+        {
+            let d=device.read();
+            d.udp_diag.plan(vec![FaultRule{op:Op::Send,site:Some(Site::PmtuShared),socket:None,dest:None,script:vec![Step::Fail(libc::EAGAIN)]}]);
+            d.pmtu_service_round(&mut thread_data(&d));
+            assert_eq!(d.pmtu.waits.lock().len(),1);
+            assert!(d.peers.get(&key).unwrap().lock().pmtu.as_ref().unwrap().output_blocked(pmtu::Class::Ordinary));
+        }
+        process.advance_manual(16_001);
+        {
+            let d=device.read();
+            d.pmtu_service_round(&mut thread_data(&d));
+            assert!(!d.peers.get(&key).unwrap().lock().pmtu.as_ref().unwrap().output_blocked(pmtu::Class::Ordinary));
+        }
+        // Even explicitly running the existing reaper cannot release a wait
+        // when the peer and socket remain live but its last output expired.
+        device.read().try_writeable(|_| {}, |d| d.reap_pmtu_waits()).unwrap();
+        assert_eq!(device.read().pmtu.waits.lock().len(),0,
+            "expired output left an unused writable registration on its live socket");
+    }
 }
