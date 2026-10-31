@@ -42,6 +42,7 @@
 // No production caller until the owning Device/FFI adapters (later tasks).
 #![cfg_attr(not(test), allow(dead_code))]
 
+use std::convert::TryFrom;
 use std::fmt;
 
 use rand_core::{OsRng, RngCore};
@@ -2109,6 +2110,183 @@ fn ack(hook: &mut ReadHook<'_>, h: Header, session: u64, facts: &Authentic) -> D
     }
     hook.report.evidence = Some(evidence);
     Disposition::Evidence
+}
+
+/// The mandatory complete U of every datagram an enabled owner must be able
+/// to emit under its bootstrap and current caps, from this tunnel's actual
+/// profile. Optional padding, trailers and ordinary Jc junk shrink to a
+/// budget and are not here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MandatorySizes {
+    pub(crate) initiation: u32,
+    pub(crate) response: u32,
+    pub(crate) keepalive: u32,
+    pub(crate) cap_req: u32,
+    pub(crate) ack: u32,
+    /// The largest pre-handshake imitation datagram the profile can emit, or 0.
+    pub(crate) imitation: u32,
+    /// Whether `imitation` is a sampled bound (randomized protocol shapes).
+    pub(crate) imitation_sampled: bool,
+}
+
+impl MandatorySizes {
+    /// The largest of them: what activation needs to fit.
+    pub(crate) fn max(&self) -> u32 {
+        self.initiation
+            .max(self.response)
+            .max(self.keepalive)
+            .max(self.cap_req)
+            .max(self.ack)
+            .max(self.imitation)
+    }
+}
+
+/// Samples drawn to bound a randomized pre-handshake imitation sequence.
+const IMITATION_SAMPLES: usize = 16;
+
+/// The mandatory sizes of a profile, for an owner's bootstrap preflight
+/// before any peer state changes. Every value comes from the serializer's
+/// own constants and the configured prefixes; nothing is assumed from a
+/// default. `None` when a size overflows the U domain or the profile cannot
+/// frame E with its mandatory bytes (header protection without a
+/// nonce-sized S4, or a refused header-protection layout).
+pub(crate) fn mandatory_sizes(amnezia: &super::amnezia::AmneziaConfig) -> Option<MandatorySizes> {
+    use super::{HANDSHAKE_INIT_SZ, HANDSHAKE_RESP_SZ};
+    let s4 = u32::try_from(amnezia.transport_junk_size()).ok()?;
+    if amnezia.header_protection_enabled()
+        && (amnezia.transport_junk_size() < NONCE_SIZE
+            || amnezia.check_header_protection_nonce().is_err())
+    {
+        return None;
+    }
+    let to_u = |n: usize| u32::try_from(n).ok().filter(|&u| u <= MAX_U);
+    let initiation = to_u(HANDSHAKE_INIT_SZ.checked_add(amnezia.handshake_init_junk_size())?)?;
+    let response = to_u(HANDSHAKE_RESP_SZ.checked_add(amnezia.handshake_response_junk_size())?)?;
+    // An empty transport frame: the keepalive a response is answered with.
+    let keepalive = OVERHEAD.checked_add(s4).filter(|&u| u <= MAX_U)?;
+    let cap_req = control_u(CAP_REQ_LEN as u32, s4)?;
+    let ack = control_u(ACK_LEN as u32, s4)?;
+    let (imitation, imitation_sampled) = if amnezia.emits_pre_handshake()
+        && amnezia.has_imitation_sequence()
+    {
+        // Randomized protocol shapes have no closed-form bound here; the
+        // largest of several independent draws is the preflight figure.
+        let mut rng = <rand_chacha::ChaCha8Rng as rand_core::SeedableRng>::from_rng(OsRng).ok()?;
+        let mut max = 0u32;
+        for _ in 0..IMITATION_SAMPLES {
+            for (_, datagram) in amnezia.pre_handshake_imitation_datagrams(&mut rng) {
+                max = max.max(to_u(datagram.len())?);
+            }
+        }
+        (max, true)
+    } else {
+        (0, false)
+    };
+    Some(MandatorySizes {
+        initiation,
+        response,
+        keepalive,
+        cap_req,
+        ack,
+        imitation,
+        imitation_sampled,
+    })
+}
+
+impl Tunn {
+    /// The bytes a transport frame adds to its plaintext under this profile:
+    /// the 32-byte header and tag plus the fixed S4 prefix.
+    pub(crate) fn pmtu_transport_overhead(&self) -> u32 {
+        OVERHEAD + self.pmtu_s4()
+    }
+
+    /// The current usable session's serial, or none, without changing
+    /// anything: the owner's readiness check before an application write.
+    pub(crate) fn pmtu_has_usable_session(&self) -> bool {
+        self.pmtu_current().is_ok()
+    }
+
+    /// Commit a packet the owner already authenticated, through the same
+    /// E-aware commit [`Self::pmtu_read`] uses: one authentication and replay
+    /// operation per datagram, then adoption before dispatch, control before
+    /// IP validation and the legacy commit otherwise.
+    ///
+    /// For the Device's anonymous ingress, which must authenticate under the
+    /// candidate peer's lock before it knows which tunnel owns a reading.
+    /// The owner must have authenticated `packet` with
+    /// `authenticate_with_budget(.., ingress.limits.ordinary_budget())`, so
+    /// mandatory response storage was preflighted before any state moved.
+    /// Retired input and stale path tokens must be refused by the owner
+    /// before authenticating; here they are refused again, after the replay
+    /// state the authentication consumed, which is never rolled back.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pmtu_commit_authenticated<'a>(
+        &mut self,
+        ctx: &mut PmtuControl,
+        entropy: &mut dyn ControlEntropy,
+        ingress: Ingress,
+        packet: Authenticated,
+        datagram: &[u8],
+        hint: Option<super::amnezia::AmneziaImitationProtocol>,
+        dst: &'a mut [u8],
+    ) -> (TunnResult<'a>, ReadReport) {
+        let now = ingress.now;
+        let mut report = ReadReport::default();
+        if let Err(refusal) = ctx.advance(now.0) {
+            report.refused = Some(refusal);
+            return (TunnResult::Done, report);
+        }
+        if ingress.retired || ingress.candidate_path < ctx.path {
+            report.refused = Some(Refusal::RetiredInput);
+            return (TunnResult::Done, report);
+        }
+        ctx.sync_session(self.pmtu_current_session());
+        let exact = !ingress.truncated && ingress.original_u as usize == datagram.len();
+        let mut hook = ReadHook {
+            ctx,
+            entropy,
+            report,
+            wire_len: datagram.len(),
+            exact,
+            candidate_path: ingress.candidate_path,
+            now: now.0,
+        };
+        self.meta.begin_receive();
+        let result = self.commit_pmtu(
+            &mut hook,
+            packet,
+            datagram,
+            hint,
+            dst,
+            ingress.limits.ordinary_budget(),
+        );
+        let mut report = hook.report;
+        report.accepted = self.meta.take_receive_input();
+        let current = self.pmtu_current_session();
+        hook.ctx.sync_session(current);
+        (result, report)
+    }
+
+    /// Drain one packet the tunnel already owns (accepted before the owner
+    /// was attached) under a finite budget. A queued packet over the
+    /// transport budget is dropped by the existing queue rule, never sent;
+    /// the returned count says how many the call removed without sending.
+    pub(crate) fn pmtu_drain_queued<'a>(
+        &mut self,
+        dst: &'a mut [u8],
+        limits: Limits,
+    ) -> (TunnResult<'a>, usize) {
+        let before = self.packet_queue.len();
+        let result = self.send_queued_packet(dst, limits.ordinary_budget());
+        let sent = usize::from(matches!(result, TunnResult::WriteToNetwork(_)));
+        let dropped = before.saturating_sub(self.packet_queue.len() + sent);
+        (result, dropped)
+    }
+
+    /// Packets the tunnel's legacy handshake queue holds.
+    pub(crate) fn pmtu_queued_packets(&self) -> usize {
+        self.packet_queue.len()
+    }
 }
 
 #[cfg(test)]
