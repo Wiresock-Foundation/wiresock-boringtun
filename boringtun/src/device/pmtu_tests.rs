@@ -2274,3 +2274,116 @@ fn pmtu_ipv6_paths_negotiate_on_qualified_sockets() {
     assert!(net.owner(true, |o| o.path_generation()) > path);
     assert!(net.attempts(Site::PmtuConnected) >= 1);
 }
+
+// ================================================================ coordinator regressions
+//
+// The five coordinator diagnostics of the 8db33bc review
+// (task4-execution/coordinator-review-8db33bc/diagnostics{,-extra}.rs),
+// committed as regression tests under their original names.
+// Coordinator diagnostics: external export only; no product checkout edited.
+#[test]
+fn coordinator_required_blocked_data_cannot_cross_activate() {
+    let net = Net::new(Some(Policy::Required), Some(Policy::Required));
+    let t = net.establish(&ipv4(200, true));
+    assert!(net.status(true).confirmed.is_some());
+    fail_sends(&net, Site::PmtuShared, vec![Step::Fail(libc::EAGAIN)]);
+    net.write(true, &ipv4(300, true), t);
+    assert!(net.owner(true, |o| o.output_blocked(Class::Ordinary)));
+    let held = net.owner(true, |o| o.output_bytes(Class::Ordinary).unwrap().to_vec());
+    net.owner(true, |o| o.activate(MonotonicMillis(t + 1)));
+    assert!(net.status(true).confirmed.is_none());
+    net.writable(true, t + 2);
+    let sent = net.take(false);
+    assert!(
+        !sent.iter().any(|(bytes, _, _)| bytes == &held),
+        "required-mode data accepted after Activate revoked confirmation"
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn coordinator_tun_entry_refreshes_noise_key_age() {
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    net.establish(&ipv4(200, true));
+    mock_instant::thread_local::MockClock::advance(std::time::Duration::from_secs(179));
+    net.service(true, 179_000);
+    assert!(net.a.peer.lock().tunnel.pmtu_has_usable_session());
+    mock_instant::thread_local::MockClock::advance(std::time::Duration::from_secs(2));
+    net.write(true, &ipv4(300, true), 181_000);
+    assert!(
+        !net.a.peer.lock().tunnel.pmtu_has_usable_session(),
+        "TUN entry left expired Noise keys usable before the next timer callback"
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn coordinator_expired_blocked_ciphertext_never_retried() {
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    net.establish(&ipv4(200, true));
+    mock_instant::thread_local::MockClock::advance(std::time::Duration::from_secs(179));
+    net.service(true, 179_000);
+    assert!(net.a.peer.lock().tunnel.pmtu_has_usable_session());
+    net.take(false);
+    fail_sends(&net, Site::PmtuShared, vec![Step::Fail(libc::EAGAIN)]);
+    net.write(true, &ipv4(300, true), 179_000);
+    let held = net.owner(true, |o| o.output_bytes(Class::Ordinary).unwrap().to_vec());
+    mock_instant::thread_local::MockClock::advance(std::time::Duration::from_secs(2));
+    net.service(true, 181_000);
+    assert!(!net.a.peer.lock().tunnel.pmtu_has_usable_session());
+    net.writable(true, 181_001);
+    assert!(
+        !net.take(false).iter().any(|(bytes, _, _)| bytes == &held),
+        "writable retransmitted ciphertext whose session has retired"
+    );
+}
+#[test]
+fn coordinator_replacement_after_diag_exhaustion_invalidates() {
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let t = net.establish(&ipv4(200, true));
+    let alloc = udp_diagnostics::GenAllocator::starting_at(0);
+    let mut previous = 0;
+    for i in 0..2 {
+        {
+            let mut p = net.a.peer.lock();
+            p.shutdown_endpoint();
+            drop(
+                p.connect_endpoint_with(net.a.addr.port(), None, true)
+                    .unwrap(),
+            );
+            assert_eq!(
+                udp_diagnostics::commit_connected_socket_from(&net.diag, &mut p, &alloc),
+                udp_diagnostics::DiagGen::Untracked
+            );
+            p.set_connected_qualified(true);
+            p.commit_connection_lifetime();
+        }
+        net.service(true, t + 1 + i);
+        let current = net.owner(true, |o| o.path_generation());
+        assert!(
+            current > previous,
+            "replacement socket reused a PMTU pin after diagnostic allocator exhaustion"
+        );
+        previous = current;
+    }
+}
+
+#[test]
+fn coordinator_receive_max_update_reaches_wire_negotiation() {
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let t = net.establish(&ipv4(200, true));
+    net.owner(false, |o| {
+        let mut settings = o.settings();
+        settings.receive_max_u = 1200;
+        o.profile_changed(settings, &net.amnezia, MonotonicMillis(t + 1), true)
+            .unwrap();
+    });
+    net.owner(true, |o| o.activate(MonotonicMillis(t + 1)));
+    net.run(t + 1, t + 6_001, 250);
+    assert_eq!(net.status(true).capability, CapabilityOutcome::Confirmed);
+    assert!(
+        net.status(true).hard_max.get() <= 1200,
+        "new CAP_ACK advertised stale receive_max: {:?}",
+        net.status(true)
+    );
+}
