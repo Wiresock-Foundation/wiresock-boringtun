@@ -101,13 +101,11 @@ for ns in "$nsa" "$nsr" "$nsb"; do
   created+=("$ns")
   ip -n "$ns" link set lo up
 done
-step ip link add "$tag-ar" netns "$nsa" type veth peer name "$tag-ra" netns "$nsr" || exit 1
-step ip link add "$tag-rb" netns "$nsr" type veth peer name "$tag-br" netns "$nsb" || exit 1
-# Short interface names: veth names are limited to 15 bytes.
-ip -n "$nsa" link set "$tag-ar" name eth0
-ip -n "$nsr" link set "$tag-ra" name ra
-ip -n "$nsr" link set "$tag-rb" name rb
-ip -n "$nsb" link set "$tag-br" name eth0
+# Each veth end is created directly inside its namespace (the names only
+# need to be unique there, and are limited to 15 bytes); none ever exists in
+# the namespace this script was started from.
+step ip link add eth0 netns "$nsa" type veth peer name ra netns "$nsr" || exit 1
+step ip link add rb netns "$nsr" type veth peer name eth0 netns "$nsb" || exit 1
 for spec in "$nsa eth0" "$nsr ra" "$nsr rb" "$nsb eth0"; do
   set -- $spec
   ip -n "$1" link set "$2" mtu 1500 up
