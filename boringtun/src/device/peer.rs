@@ -100,6 +100,12 @@ pub struct Peer {
     /// The lifetime of the connected socket last committed to
     /// `endpoint.conn`; current only while `conn` is present.
     conn_lifetime: Option<ConnLifetime>,
+    /// Whether the connected socket last committed was created with the
+    /// DPLPMTUD qualified egress policy (read back before publication).
+    conn_qualified: bool,
+    /// The opt-in DPLPMTUD owner; `None` keeps every legacy path.
+    #[cfg(target_os = "linux")]
+    pub(super) pmtu: Option<Box<super::pmtu::PeerPmtu>>,
 }
 
 /// The lifetime of one connected socket committed to `endpoint.conn`, so its
@@ -162,6 +168,9 @@ impl Peer {
             udp_diag: PeerUdpDiagnostics::default(),
             conn_gen: DiagGen::Untracked,
             conn_lifetime: None,
+            conn_qualified: false,
+            #[cfg(target_os = "linux")]
+            pmtu: None,
         }
     }
 
@@ -262,6 +271,19 @@ impl Peer {
         port: u16,
         fwmark: Option<u32>,
     ) -> Result<socket2::Socket, Error> {
+        self.connect_endpoint_with(port, fwmark, false)
+    }
+
+    /// [`Self::connect_endpoint`], with the DPLPMTUD qualified egress policy
+    /// applied and read back before the bind and connect when `qualified`.
+    /// A policy that does not read back exactly fails the upgrade, so the
+    /// peer stays on its shared qualified socket.
+    pub(crate) fn connect_endpoint_with(
+        &self,
+        port: u16,
+        fwmark: Option<u32>,
+        qualified: bool,
+    ) -> Result<socket2::Socket, Error> {
         let mut endpoint = self.endpoint.write();
 
         if endpoint.conn.is_some() {
@@ -304,6 +326,19 @@ impl Peer {
         if let Some(fwmark) = fwmark {
             udp_conn.set_mark(fwmark)?;
         }
+
+        #[cfg(target_os = "linux")]
+        if qualified {
+            let readback = super::pmtu_socket::qualify(&udp_conn, addr.is_ipv6())?;
+            if !readback.qualified() {
+                return Err(Error::IoError(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "qualified connected socket read-back failed",
+                )));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = qualified;
 
         udp_conn.bind(&bind_addr)?;
         udp_conn.connect(&addr.into())?;
@@ -412,6 +447,16 @@ impl Peer {
         let lifetime = ConnLifetime(Arc::new(()));
         self.conn_lifetime = Some(lifetime.clone());
         lifetime
+    }
+
+    /// Record whether the connected socket just committed is qualified.
+    pub(crate) fn set_connected_qualified(&mut self, qualified: bool) {
+        self.conn_qualified = qualified;
+    }
+
+    /// Whether the connected socket last committed is qualified.
+    pub(crate) fn connected_qualified(&self) -> bool {
+        self.conn_qualified
     }
 
     /// Is `lifetime` the connected socket this peer uses now, still connected

@@ -380,6 +380,9 @@ struct PeerSection {
     keepalive: Option<(u16, u16)>,
     preshared_key: Option<[u8; 32]>,
     allowed_ips: Vec<AllowedIP>,
+    /// The section's `pmtu_*` keys, staged like every other attribute.
+    #[cfg(target_os = "linux")]
+    pmtu: super::pmtu::PmtuUpdate,
 }
 
 fn create_sock_dir(dir: &str) {
@@ -502,6 +505,15 @@ impl Device {
                     }
                 }
 
+                // An opted-in device refreshes the TUN facts its owners
+                // build source feedback from; others read nothing.
+                #[cfg(target_os = "linux")]
+                if !d.pmtu.owners.is_empty() {
+                    if let Ok(name) = d.iface.name() {
+                        *d.pmtu.tun.lock() = super::pmtu::tun_facts_for(Some(&name));
+                    }
+                }
+
                 if let Ok(mtu) = d.iface.mtu() {
                     d.mtu.store(mtu, Ordering::Relaxed);
 
@@ -516,8 +528,14 @@ impl Device {
                             |device| {
                                 device.cancel_yield();
                                 device.config.amnezia.content_padding_mtu = mtu;
+                                #[cfg(target_os = "linux")]
+                                let (amnezia, now) =
+                                    (device.config.amnezia.clone(), device.pmtu.process.now());
                                 for peer in device.peers.values_mut() {
-                                    peer.lock().tunnel.set_content_padding_mtu(mtu);
+                                    let mut p = peer.lock();
+                                    p.tunnel.set_content_padding_mtu(mtu);
+                                    #[cfg(target_os = "linux")]
+                                    super::pmtu::live_profile(&mut p, &amnezia, now);
                                 }
                             },
                         );
@@ -682,7 +700,8 @@ fn api_get(writer: &mut impl Write, d: &Device) -> i32 {
     }
 
     for (k, peer) in d.peers.iter() {
-        let p = peer.lock();
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut p = peer.lock();
         writeln!(writer, "public_key={}", encode_hex(k.as_bytes()));
 
         if let Some(ref key) = p.preshared_key() {
@@ -727,6 +746,13 @@ fn api_get(writer: &mut impl Write, d: &Device) -> i32 {
 
         writeln!(writer, "rx_bytes={}", rx_bytes);
         writeln!(writer, "tx_bytes={}", tx_bytes);
+
+        // Only a peer explicitly opted in has PMTU status; an untouched
+        // default peer's output is unchanged.
+        #[cfg(target_os = "linux")]
+        if p.pmtu.is_some() {
+            super::pmtu::write_status(&mut p, d.pmtu.process.now(), writer);
+        }
     }
     0
 }
@@ -1031,6 +1057,25 @@ fn commit_peer(
         );
         return Ok(());
     }
+    // Every fallible PMTU step -- validation, owner construction, the first
+    // opt-in's qualified sockets -- happens before the section changes the
+    // peer, so a refused PMTU key leaves the section's peer as it was.
+    #[cfg(target_os = "linux")]
+    let plan = if sec.remove {
+        super::pmtu::Plan::Keep
+    } else {
+        match d.pmtu_prepare(&public_key, &sec.pmtu, sec.endpoint) {
+            Ok(plan) => plan,
+            Err(e) => {
+                tracing::error!(
+                    message = "refused a peer's DPLPMTUD settings; the section is not applied",
+                    peer = encode_hex(public_key.as_bytes()).as_str(),
+                    error = ?e
+                );
+                return Err(EINVAL);
+            }
+        }
+    };
     if let Err(e) = d.update_peer(
         public_key,
         sec.remove,
@@ -1047,6 +1092,8 @@ fn commit_peer(
         );
         return Err(EIO);
     }
+    #[cfg(target_os = "linux")]
+    d.pmtu_apply(&public_key, plan);
     Ok(())
 }
 
@@ -1155,6 +1202,14 @@ fn api_set_peer(reader: &mut impl BufRead, d: &mut Device, pub_key: x25519::Publ
                     }
                     sec.update_only = true;
                 }
+                // Additive, per-peer DPLPMTUD opt-in keys (Linux Device).
+                // An invalid value fails the transaction before this
+                // section changes anything, like every other key.
+                #[cfg(target_os = "linux")]
+                k if k.starts_with("pmtu_") => match sec.pmtu.parse(k, val) {
+                    Some(Ok(())) => {}
+                    _ => return EINVAL,
+                },
                 _ => return EINVAL,
             }
         }

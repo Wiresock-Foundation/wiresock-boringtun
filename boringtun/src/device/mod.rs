@@ -10,6 +10,12 @@ mod inner_mtu;
 #[cfg(test)]
 mod integration_tests;
 pub mod peer;
+#[cfg(target_os = "linux")]
+mod pmtu;
+#[cfg(target_os = "linux")]
+mod pmtu_socket;
+#[cfg(all(test, target_os = "linux"))]
+mod pmtu_tests;
 mod probe_budget;
 mod probe_reply;
 mod reply_policy;
@@ -200,6 +206,16 @@ enum Action {
 // Event handler function
 type Handler = Box<dyn Fn(&mut LockReadGuard<Device>, &mut ThreadData) -> Action + Send + Sync>;
 
+/// What a shared-port receive handler's socket is: a legacy listener, or a
+/// DPLPMTUD qualified shared socket in the same reuse-port group, which
+/// receives its share of the port but sends only enabled peers' outputs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ListenerRole {
+    Legacy,
+    #[cfg(target_os = "linux")]
+    Qualified,
+}
+
 pub struct DeviceHandle {
     device: Arc<Lock<Device>>, // The interface this handle owns
     threads: Vec<JoinHandle<()>>,
@@ -340,6 +356,10 @@ pub struct Device {
     /// value; it must not vary per worker, per reply, or per device.
     probe_responder: Option<ProbeResponder>,
     imitation_hints: imitation_auto::ImitationHints,
+    /// The opt-in DPLPMTUD state: no socket, owner or scheduling until a peer
+    /// opts in.
+    #[cfg(target_os = "linux")]
+    pmtu: pmtu::DevicePmtu,
     /// Lets a test stop a connected-socket callback between its receive and
     /// the peer lock, the window a roam can retire the socket in.
     #[cfg(test)]
@@ -377,6 +397,11 @@ pub struct Device {
 enum MarkTarget<'a> {
     Udp4,
     Udp6,
+    /// A DPLPMTUD qualified shared socket, by family.
+    #[cfg(target_os = "linux")]
+    Pmtu4,
+    #[cfg(target_os = "linux")]
+    Pmtu6,
     Peer(&'a Mutex<Peer>),
 }
 
@@ -386,6 +411,10 @@ impl MarkTarget<'_> {
         match self {
             MarkTarget::Udp4 => "IPv4 listener",
             MarkTarget::Udp6 => "IPv6 listener",
+            #[cfg(target_os = "linux")]
+            MarkTarget::Pmtu4 => "IPv4 qualified socket",
+            #[cfg(target_os = "linux")]
+            MarkTarget::Pmtu6 => "IPv6 qualified socket",
             MarkTarget::Peer(_) => "peer connected socket",
         }
     }
@@ -525,6 +554,11 @@ fn authenticate_anonymous<'m>(
             .ok_or(WireGuardError::WrongIndex)?,
     };
     let guard = peer.lock();
+    // An enabled peer authenticates once, under its owner's finite limits,
+    // with mandatory response storage preflighted before any state moves.
+    #[cfg(target_os = "linux")]
+    let packet = pmtu::authenticate(&guard, packet, dst)?;
+    #[cfg(not(target_os = "linux"))]
     let packet = guard.tunnel.authenticate(packet, dst)?;
     Ok((peer, guard, packet))
 }
@@ -862,7 +896,14 @@ impl Device {
         if let Some(peer) = self.peers.remove(pub_key) {
             // Found a peer to remove, now purge all references to it:
             {
-                let p = peer.lock();
+                let mut p = peer.lock();
+                // An enabled peer's owned outputs, retained input and
+                // qualified socket go first, exactly once.
+                #[cfg(target_os = "linux")]
+                if let Some(id) = p.pmtu.as_ref().map(|o| o.id()) {
+                    self.pmtu.owners.remove(&id);
+                    pmtu::disable(&mut p, self.pmtu.process.now());
+                }
                 // The whole cache, not just the current endpoint's hint: the
                 // peer may have left evidence at endpoints it roamed away
                 // from, and a replacement on one of them must not inherit it.
@@ -935,6 +976,11 @@ impl Device {
             }
             if preshared_key.is_some() {
                 p.set_preshared_key(preshared_key);
+            }
+            // Keepalive and key changes are same-path profile changes.
+            #[cfg(target_os = "linux")]
+            if keepalive.is_some() || preshared_key.is_some() {
+                pmtu::live_profile(&mut p, &self.config.amnezia, self.pmtu.process.now());
             }
         }
 
@@ -1118,6 +1164,8 @@ impl Device {
             rate_limiter: None,
             probe_responder,
             imitation_hints: Default::default(),
+            #[cfg(target_os = "linux")]
+            pmtu: pmtu::DevicePmtu::new(Arc::clone(pmtu::ProcessPmtu::global())),
             #[cfg(test)]
             conn_recv_hook: Mutex::new(None),
             #[cfg(target_os = "linux")]
@@ -1221,14 +1269,33 @@ impl Device {
         // reached either before the loop starts (`DeviceHandle::new`) or from
         // `set=1` inside the device's write closure, and a worker dispatches
         // only while holding the device read lock, which the write excludes.
-        let fd4 = self.register_udp_handler(clone4, id4)?;
-        let fd6 = match clone6.map(|clone6| self.register_udp_handler(clone6, id6)) {
+        let fd4 = self.register_udp_handler(clone4, id4, ListenerRole::Legacy)?;
+        let fd6 = match clone6
+            .map(|clone6| self.register_udp_handler(clone6, id6, ListenerRole::Legacy))
+        {
             None => None,
             Some(Ok(fd)) => Some(fd),
             Some(Err(e)) => {
                 unsafe { self.queue.clear_event_by_fd(fd4) };
                 return Err(e);
             }
+        };
+        // An opted-in device's qualified shared sockets move with the
+        // listener pair, prepared in the same transaction: a refused
+        // replacement leaves the current pair and sockets alone.
+        #[cfg(target_os = "linux")]
+        let pmtu_pair = if self.pmtu.has_sockets() {
+            match self.prepare_pmtu_sockets(port, udp6.is_some()) {
+                Ok(pair) => Some(pair),
+                Err(e) => {
+                    for fd in std::iter::once(fd4).chain(fd6) {
+                        unsafe { self.queue.clear_event_by_fd(fd) };
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            None
         };
 
         // COMMIT: nothing below can fail. Remove the previous pair's events by
@@ -1245,6 +1312,10 @@ impl Device {
         self.udp6_gen = id6.gen;
         self.listen_port = port;
         self.imitation_hints.clear();
+        #[cfg(target_os = "linux")]
+        if let Some(pair) = pmtu_pair {
+            self.commit_pmtu_sockets(pair);
+        }
 
         // Peers' connected sockets are bound to the port just given up, so
         // they go with it -- only now, so a refused change leaves them alone.
@@ -1343,12 +1414,17 @@ impl Device {
 
         let rate_limiter = Arc::new(RateLimiter::new(&public_key, HANDSHAKE_RATE_LIMIT));
 
+        #[cfg(target_os = "linux")]
+        let (amnezia, now) = (self.config.amnezia.clone(), self.pmtu.process.now());
         for peer in self.peers.values_mut() {
-            peer.lock().tunnel.set_static_private(
+            let mut p = peer.lock();
+            p.tunnel.set_static_private(
                 private_key.clone(),
                 public_key,
                 Some(Arc::clone(&rate_limiter)),
-            )
+            );
+            #[cfg(target_os = "linux")]
+            pmtu::live_profile(&mut p, &amnezia, now);
         }
 
         self.key_pair = key_pair;
@@ -1385,8 +1461,14 @@ impl Device {
         // any `[Interface]` edit, so this is a routine path, not a corner case.
         let obf = self.config.obf;
         let amnezia = self.config.amnezia.clone();
+        #[cfg(target_os = "linux")]
+        let now = self.pmtu.process.now();
         for peer in self.peers.values_mut() {
-            peer.lock().tunnel.set_obfuscation(obf, amnezia.clone());
+            let mut p = peer.lock();
+            p.tunnel.set_obfuscation(obf, amnezia.clone());
+            // AWG framing is a same-path profile change for an enabled peer.
+            #[cfg(target_os = "linux")]
+            pmtu::live_profile(&mut p, &amnezia, now);
         }
 
         true
@@ -1481,6 +1563,10 @@ impl Device {
         match target {
             MarkTarget::Udp4 => self.udp4.as_ref().map(f).transpose(),
             MarkTarget::Udp6 => self.udp6.as_ref().map(f).transpose(),
+            #[cfg(target_os = "linux")]
+            MarkTarget::Pmtu4 => self.pmtu.shared4.as_ref().map(|s| f(&s.sock)).transpose(),
+            #[cfg(target_os = "linux")]
+            MarkTarget::Pmtu6 => self.pmtu.shared6.as_ref().map(|s| f(&s.sock)).transpose(),
             MarkTarget::Peer(peer) => {
                 let peer = peer.lock();
                 let endpoint = peer.endpoint();
@@ -1509,7 +1595,17 @@ impl Device {
         // failed update need not be the stored one.
         let peers = self.peers.values().map(|peer| MarkTarget::Peer(peer));
         let mut targets = Vec::new();
+        #[cfg(not(target_os = "linux"))]
         let listeners = [MarkTarget::Udp4, MarkTarget::Udp6];
+        // The qualified sockets carry the device's mark too; an enabled
+        // peer's pin includes the mark, so a change is a known path change.
+        #[cfg(target_os = "linux")]
+        let listeners = [
+            MarkTarget::Udp4,
+            MarkTarget::Udp6,
+            MarkTarget::Pmtu4,
+            MarkTarget::Pmtu6,
+        ];
         for target in listeners.iter().copied().chain(peers) {
             if let Some(previous) = self.with_mark_target(target, |s| self.read_mark(s))? {
                 targets.push((target, previous));
@@ -1560,8 +1656,13 @@ impl Device {
         // shut down the sockets before dropping the maps so the poller can
         // reclaim those handlers and stop intercepting replacement traffic.
         for peer in self.peers.values() {
-            peer.lock().shutdown_endpoint();
+            let mut p = peer.lock();
+            #[cfg(target_os = "linux")]
+            pmtu::disable(&mut p, self.pmtu.process.now());
+            p.shutdown_endpoint();
         }
+        #[cfg(target_os = "linux")]
+        self.pmtu.owners.clear();
         self.peers.clear();
         self.peers_by_idx.clear();
         self.peers_by_ip.clear();
@@ -1610,6 +1711,12 @@ impl Device {
                 // Go over each peer and invoke the timer function
                 for peer in peer_map.values() {
                     let mut p = peer.lock();
+                    // Enabled peers are serviced by their owner below, which
+                    // drives the same timers under finite budgets.
+                    #[cfg(target_os = "linux")]
+                    if p.pmtu.is_some() {
+                        continue;
+                    }
                     let endpoint_addr = match p.endpoint().addr {
                         Some(addr) => addr,
                         None => continue,
@@ -1642,6 +1749,8 @@ impl Device {
                         ),
                     };
                 }
+                #[cfg(target_os = "linux")]
+                d.pmtu_service_round(t);
                 Action::Continue
             }),
             std::time::Duration::from_millis(250),
@@ -1668,7 +1777,12 @@ impl Device {
     /// ownership of, and returns the descriptor it is registered under --
     /// what `open_listen_socket` must later clear it by. `id` names the
     /// listener in the diagnostics of the replies the handler sends.
-    fn register_udp_handler(&self, udp: socket2::Socket, id: ListenerId) -> Result<RawFd, Error> {
+    fn register_udp_handler(
+        &self,
+        udp: socket2::Socket,
+        id: ListenerId,
+        role: ListenerRole,
+    ) -> Result<RawFd, Error> {
         let fd = udp.as_raw_fd();
         // Logged at most once per socket. The keyless path is re-dispatched
         // for every batch of arriving datagrams, and a daemon that is never
@@ -1796,6 +1910,25 @@ impl Device {
                 // Interface-wide AmneziaWG tag ranges. `ObfuscationRanges` is
                 // `Copy`, so this is a cheap snapshot for the whole batch.
                 let obf = d.config.obf;
+                // What replies go out on. A qualified socket receives its
+                // share of the port's datagrams, but only enabled peers' own
+                // outputs use the qualified policy: a disabled peer's reply,
+                // and any reply to an unauthenticated source, leaves on the
+                // legacy listener of the same family, as it always did.
+                let (reply_udp, reply_id) = match role {
+                    ListenerRole::Legacy => (&udp, id),
+                    #[cfg(target_os = "linux")]
+                    ListenerRole::Qualified => {
+                        match (id.family, d.udp4.as_ref(), d.udp6.as_ref()) {
+                            (Family::V4, Some(s), _) => (s, d.listener_id(Family::V4)),
+                            (Family::V6, _, Some(s)) => (s, d.listener_id(Family::V6)),
+                            _ => {
+                                drain_datagrams(&udp, &mut t.src_buf);
+                                return Action::Continue;
+                            }
+                        }
+                    }
+                };
 
                 // Loop while we have packets on the anonymous connection
 
@@ -1856,8 +1989,8 @@ impl Device {
                         probe_reply::Ingress::Reply(reply) => {
                             udp_diagnostics::unauthenticated_send_step(
                                 &d.udp_diag,
-                                &udp,
-                                id,
+                                reply_udp,
+                                reply_id,
                                 Site::ProbeReply,
                                 &reply,
                                 from,
@@ -1949,8 +2082,8 @@ impl Device {
                                         if !reply_amplifies(packet_len, out.len()) {
                                             udp_diagnostics::unauthenticated_send_step(
                                                 &d.udp_diag,
-                                                &udp,
-                                                id,
+                                                reply_udp,
+                                                reply_id,
                                                 Site::CookieReply,
                                                 out,
                                                 from,
@@ -2009,34 +2142,71 @@ impl Device {
                         None
                     };
                     let moves_endpoint = packet.moves_endpoint();
-                    match commit_anonymous(&mut p, packet, from, datagram, hint, &mut t.dst_buf[..])
-                    {
-                        TunnResult::Done => {}
-                        TunnResult::Err(_) => continue,
-                        TunnResult::WriteToNetwork(packet) => {
-                            flush = true;
-                            udp_diagnostics::listener_peer_send_step(
-                                &d.udp_diag,
+                    #[cfg(target_os = "linux")]
+                    let enabled = p.pmtu.is_some();
+                    #[cfg(not(target_os = "linux"))]
+                    let enabled = false;
+                    if enabled {
+                        // The E-aware commit of the reading just
+                        // authenticated, once; every output on the pinned
+                        // qualified egress, under finite budgets.
+                        #[cfg(target_os = "linux")]
+                        {
+                            let tun = d.pmtu.tun.lock().clone();
+                            let process = &d.pmtu.process;
+                            let clock = || process.now();
+                            let sink: &TunSocket = &t.iface;
+                            let env = d.pmtu.env(&d.udp_diag, d.fwmark, sink, &tun, &clock);
+                            let owns = |a: IpAddr| d.peer_owns(peer, a);
+                            let f = pmtu::commit_shared(
                                 &mut p,
-                                &udp,
-                                id,
-                                Site::HandshakeReply,
+                                &env,
                                 packet,
                                 from,
-                                &addr,
+                                datagram,
+                                hint,
+                                &owns,
+                                process.now(),
+                                &mut t.dst_buf[..],
                             );
+                            d.pmtu_followup(peer, &mut p, f);
                         }
-                        TunnResult::WriteToTunnelV4(packet, addr) => {
-                            if d.peer_owns(peer, addr.into()) {
-                                t.iface.write4(packet);
+                    } else {
+                        match commit_anonymous(
+                            &mut p,
+                            packet,
+                            from,
+                            datagram,
+                            hint,
+                            &mut t.dst_buf[..],
+                        ) {
+                            TunnResult::Done => {}
+                            TunnResult::Err(_) => continue,
+                            TunnResult::WriteToNetwork(packet) => {
+                                flush = true;
+                                udp_diagnostics::listener_peer_send_step(
+                                    &d.udp_diag,
+                                    &mut p,
+                                    reply_udp,
+                                    reply_id,
+                                    Site::HandshakeReply,
+                                    packet,
+                                    from,
+                                    &addr,
+                                );
                             }
-                        }
-                        TunnResult::WriteToTunnelV6(packet, addr) => {
-                            if d.peer_owns(peer, addr.into()) {
-                                t.iface.write6(packet);
+                            TunnResult::WriteToTunnelV4(packet, addr) => {
+                                if d.peer_owns(peer, addr.into()) {
+                                    t.iface.write4(packet);
+                                }
                             }
-                        }
-                    };
+                            TunnResult::WriteToTunnelV6(packet, addr) => {
+                                if d.peer_owns(peer, addr.into()) {
+                                    t.iface.write6(packet);
+                                }
+                            }
+                        };
+                    }
 
                     if auto_initiation && p.tunnel.imitation_protocol() != P::None {
                         d.imitation_hints.discard(from);
@@ -2050,8 +2220,8 @@ impl Device {
                             udp_diagnostics::listener_peer_send_step(
                                 &d.udp_diag,
                                 &mut p,
-                                &udp,
-                                id,
+                                reply_udp,
+                                reply_id,
                                 Site::ListenerFlush,
                                 packet,
                                 from,
@@ -2106,7 +2276,9 @@ impl Device {
                         // An errno the classifier does not recognise takes the
                         // per-peer path too: still bounded at one attempt per
                         // peer per address, never one per datagram.
-                        let upgrade = p.connect_endpoint(d.listen_port, d.fwmark);
+                        // An enabled peer's connected socket is created with
+                        // the qualified policy, read back before publication.
+                        let upgrade = p.connect_endpoint_with(d.listen_port, d.fwmark, enabled);
                         if let Err(ref e) = upgrade {
                             if !matches!(e, Error::Connect(_)) {
                                 let first = if is_upgrade_exhaustion(e) {
@@ -2129,6 +2301,7 @@ impl Device {
                             // handler exists: nothing can observe it under the
                             // generation it replaces.
                             let gen = udp_diagnostics::commit_connected_socket(&d.udp_diag, &mut p);
+                            p.set_connected_qualified(enabled);
                             // Likewise its lifetime, which its handler checks
                             // before acting on anything it receives.
                             let lifetime = p.commit_connection_lifetime();
@@ -2248,6 +2421,10 @@ impl Device {
                     d.conn_recv_point(ConnRecvPoint::Received, endpoint);
                     let mut flush = false;
                     let mut p = peer.lock();
+                    #[cfg(target_os = "linux")]
+                    let enabled = p.pmtu.is_some();
+                    #[cfg(not(target_os = "linux"))]
+                    let enabled = false;
                     // A datagram received before a roam, an endpoint change or
                     // an expiry retired this socket is stale: acting on it
                     // could restore evidence the move discarded, consume an
@@ -2264,37 +2441,61 @@ impl Device {
                         d.conn_recv_point(ConnRecvPoint::Handled, endpoint);
                         break;
                     }
-                    match receive_on_connection(
-                        &mut p.tunnel,
-                        endpoint,
-                        &t.src_buf[..read_bytes],
-                        &mut t.dst_buf[..],
-                    ) {
-                        TunnResult::Done => {}
-                        TunnResult::Err(e) => log_decapsulate_error(p.index(), &e),
-                        TunnResult::WriteToNetwork(packet) => {
-                            flush = true;
-                            udp_diagnostics::connected_send_step(
-                                &d.udp_diag,
+                    if enabled {
+                        // One authentication through the E-aware read; an
+                        // empty datagram stays a receive no-op.
+                        #[cfg(target_os = "linux")]
+                        {
+                            let tun = d.pmtu.tun.lock().clone();
+                            let process = &d.pmtu.process;
+                            let clock = || process.now();
+                            let sink: &TunSocket = iface;
+                            let env = d.pmtu.env(&d.udp_diag, d.fwmark, sink, &tun, &clock);
+                            let owns = |a: IpAddr| d.peer_owns(&peer, a);
+                            let f = pmtu::ingress_connected(
                                 &mut p,
-                                &udp,
-                                gen,
+                                &env,
+                                &t.src_buf[..read_bytes],
                                 endpoint,
-                                Site::ConnectedReply,
-                                packet,
+                                &owns,
+                                process.now(),
+                                &mut t.dst_buf[..],
                             );
+                            d.pmtu_followup(&peer, &mut p, f);
                         }
-                        TunnResult::WriteToTunnelV4(packet, addr) => {
-                            if d.peer_owns(&peer, addr.into()) {
-                                iface.write4(packet);
+                    } else {
+                        match receive_on_connection(
+                            &mut p.tunnel,
+                            endpoint,
+                            &t.src_buf[..read_bytes],
+                            &mut t.dst_buf[..],
+                        ) {
+                            TunnResult::Done => {}
+                            TunnResult::Err(e) => log_decapsulate_error(p.index(), &e),
+                            TunnResult::WriteToNetwork(packet) => {
+                                flush = true;
+                                udp_diagnostics::connected_send_step(
+                                    &d.udp_diag,
+                                    &mut p,
+                                    &udp,
+                                    gen,
+                                    endpoint,
+                                    Site::ConnectedReply,
+                                    packet,
+                                );
                             }
-                        }
-                        TunnResult::WriteToTunnelV6(packet, addr) => {
-                            if d.peer_owns(&peer, addr.into()) {
-                                iface.write6(packet);
+                            TunnResult::WriteToTunnelV4(packet, addr) => {
+                                if d.peer_owns(&peer, addr.into()) {
+                                    iface.write4(packet);
+                                }
                             }
-                        }
-                    };
+                            TunnResult::WriteToTunnelV6(packet, addr) => {
+                                if d.peer_owns(&peer, addr.into()) {
+                                    iface.write6(packet);
+                                }
+                            }
+                        };
+                    }
 
                     if flush {
                         // Flush pending queue
@@ -2374,10 +2575,25 @@ impl Device {
                         None => continue,
                     };
 
-                    let mut peer = match peers.find(dst_addr) {
-                        Some(peer) => peer.lock(),
+                    let peer_ref = match peers.find(dst_addr) {
+                        Some(peer) => peer,
                         None => continue,
                     };
+                    let mut peer = peer_ref.lock();
+
+                    // An enabled peer owns the packet the TUN read consumed:
+                    // its owner sends, fragments, answers or retains it.
+                    #[cfg(target_os = "linux")]
+                    if peer.pmtu.is_some() {
+                        let tun = d.pmtu.tun.lock().clone();
+                        let process = &d.pmtu.process;
+                        let clock = || process.now();
+                        let sink: &TunSocket = &t.iface;
+                        let env = d.pmtu.env(&d.udp_diag, d.fwmark, sink, &tun, &clock);
+                        let f = pmtu::tun_write(&mut peer, &env, src, process.now());
+                        d.pmtu_followup(peer_ref, &mut peer, f);
+                        continue;
+                    }
 
                     match peer.tunnel.encapsulate(src, &mut t.dst_buf[..]) {
                         TunnResult::Done => {}

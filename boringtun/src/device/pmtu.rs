@@ -1,0 +1,3166 @@
+// Copyright (c) 2026 Vadim Smirnov (doing business as WireSock). All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! The opt-in DPLPMTUD owner of one Linux Device peer (plan Task 4).
+//!
+//! A peer has an owner only while its UAPI policy is `endpoint_preferred` or
+//! `endpoint_required`; a default (disabled) peer has none and keeps every
+//! legacy path byte for byte. The owner lives in the peer, under the peer's
+//! existing mutex, and coordinates:
+//!
+//! * the accepted pure [`Controller`] (one outbound direction),
+//! * the authenticated E codec context ([`PmtuControl`]), whose receive and
+//!   initiation paths are the only places evidence is constructed,
+//! * three bounded transmit classes -- one initiated (CAP_REQ/PROBE), one
+//!   receive-generated response (WG or E) and one ordinary output (data,
+//!   fragments, keepalive, handshake, junk, imitation, drains) -- each with
+//!   owned ciphertext until a terminal completion,
+//! * one retained inner original (an initial packet waiting for readiness or
+//!   one IPv4 fragment cursor), reserved in the process-wide 8 MiB pool
+//!   before it is copied.
+//!
+//! Every output an enabled peer emits is produced under a finite budget and
+//! sent once, through `udp_diagnostics::pmtu_send_step`, on the one egress
+//! path the owner has pinned. The step returns the actual send result; only
+//! the owner interprets it. A full send is `Sent` (never delivery evidence),
+//! a short one terminal `Unknown`, WouldBlock keeps the same bytes until a
+//! real writable event, and a refusal is local and terminal. Nothing here
+//! infers an MTU from an errno, a send success, a kernel estimate or the TUN.
+//!
+//! Lock order: device read lock, then one peer mutex, then -- briefly, as
+//! leaves -- the process admission, feedback or pool locks. No code holds a
+//! leaf lock while taking a peer lock, so workers cannot deadlock on them.
+//!
+//! Time: one process-wide monotonic epoch ([`ProcessPmtu::now`]) shared by
+//! every Device, so the shared buckets see one clock. Owner entry points take
+//! the time explicitly; each processes deadlines and controller ticks at that
+//! time before it uses any cap or evidence, so a late scheduler tick can
+//! expire evidence but never prolong it.
+
+use std::collections::BTreeMap;
+use std::convert::TryFrom;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
+use socket2::Socket;
+
+#[cfg(not(feature = "mock-instant"))]
+use crate::sleepyinstant::Instant;
+#[cfg(feature = "mock-instant")]
+use mock_instant::thread_local::Instant;
+
+use super::inner_mtu::{inject_feedback, FeedbackSink, Injection};
+use super::peer::Peer;
+use super::pmtu_socket::{self, Readback, RouteFacts};
+use super::udp_diagnostics::{self, DeviceUdpDiagnostics, ListenerId, PmtuSocket, SendOutcome};
+use crate::noise::amnezia::AmneziaConfig;
+use crate::noise::budget::transport_plaintext_room;
+use crate::noise::errors::WireGuardError;
+use crate::noise::pmtu_control::{
+    mandatory_sizes, Completion, ControlConfig, Disposition, EncodeInput, Ingress, Limits,
+    MandatorySizes, OsEntropy, PmtuControl, ReadReport, Refusal, SharedAdmission, MAX_U,
+};
+use crate::noise::{Authenticated, Packet, TunnResult};
+use crate::pmtu::inner::{
+    classify_inner, make_feedback, FeedbackContext, FeedbackLimiter, FeedbackOutcome, FragmentStep,
+    InnerDisposition, Ipv4Fragmenter, LinkLayer, SharedFeedbackLimiter,
+};
+use crate::pmtu::{
+    Actions, Binding, CapabilityOutcome, Config, Controller, Event, Family, InnerHandling,
+    InnerIpBytes, IpPacketBytes, LocalFailure, MonotonicMillis, Policy, ProbeRequest,
+    Qualification, Reason, RequestKind, SendHandle, State, Tier, UdpPayloadBytes,
+};
+
+/// The process-wide retained-inner pool (R3 section 9).
+pub(super) const RETAINED_POOL_BYTES: usize = 8 * 1024 * 1024;
+/// The largest original IPv4 packet one peer may retain.
+const MAX_ORIGINAL: usize = 65535;
+/// Pending output-cancellation records an owner may hold.
+const MAX_CANCELLATIONS: usize = 3;
+/// Profile 1 refuses a configured outer cap above this.
+pub(super) const PROFILE_MAX_OUTER: u32 = 1500;
+/// The initial T, and its floor.
+const T_START_MS: u64 = 16000;
+/// The mandatory sizes a live, unfit profile is reported with: larger than
+/// any bootstrap cap, so the controller enters its visible error state.
+const UNFIT_MANDATORY: MandatorySizes = MandatorySizes {
+    initiation: MAX_U,
+    response: MAX_U,
+    keepalive: MAX_U,
+    cap_req: MAX_U,
+    ack: MAX_U,
+    imitation: MAX_U,
+    imitation_sampled: false,
+};
+/// How long an initial packet may wait for a session to exist before it is
+/// dropped: WireGuard's own handshake-attempt horizon (REKEY_ATTEMPT_TIME).
+const INITIAL_SESSION_WAIT_MS: u64 = 90_000;
+
+// ---------------------------------------------------------------- settings
+
+/// A peer's opt-in configuration. Sizes are complete UDP payload bytes (U)
+/// except `max_outer`, which is the outer IP packet cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PmtuSettings {
+    pub(super) policy: Policy,
+    pub(super) max_outer: u32,
+    pub(super) fallback_u: Option<u32>,
+    /// `None`: the family floor (548 / `1280 - headers - 8`).
+    pub(super) bootstrap_u: Option<u32>,
+    pub(super) receive_max_u: u32,
+    pub(super) local_ipv4: Option<Ipv4Addr>,
+    pub(super) local_ipv6: Option<Ipv6Addr>,
+}
+
+impl Default for PmtuSettings {
+    fn default() -> Self {
+        Self {
+            policy: Policy::Disabled,
+            max_outer: PROFILE_MAX_OUTER,
+            fallback_u: None,
+            bootstrap_u: None,
+            receive_max_u: MAX_U,
+            local_ipv4: None,
+            local_ipv6: None,
+        }
+    }
+}
+
+/// The PMTU keys of one staged UAPI peer section. `None` is "omitted":
+/// an existing peer keeps that setting, a new peer gets the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PmtuUpdate {
+    pub(super) policy: Option<Policy>,
+    pub(super) max_outer: Option<u32>,
+    pub(super) fallback_u: Option<Option<u32>>,
+    pub(super) bootstrap_u: Option<Option<u32>>,
+    pub(super) receive_max_u: Option<u32>,
+    pub(super) local_ipv4: Option<Option<Ipv4Addr>>,
+    pub(super) local_ipv6: Option<Option<Ipv6Addr>>,
+    pub(super) activate: bool,
+}
+
+impl PmtuUpdate {
+    pub(super) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(super) fn apply(&self, base: PmtuSettings) -> PmtuSettings {
+        PmtuSettings {
+            policy: self.policy.unwrap_or(base.policy),
+            max_outer: self.max_outer.unwrap_or(base.max_outer),
+            fallback_u: self.fallback_u.unwrap_or(base.fallback_u),
+            bootstrap_u: self.bootstrap_u.unwrap_or(base.bootstrap_u),
+            receive_max_u: self.receive_max_u.unwrap_or(base.receive_max_u),
+            local_ipv4: self.local_ipv4.unwrap_or(base.local_ipv4),
+            local_ipv6: self.local_ipv6.unwrap_or(base.local_ipv6),
+        }
+    }
+
+    /// Stage one `pmtu_*` UAPI key. `None`: not a PMTU key. `Some(Err)`: a
+    /// PMTU key with an invalid value, which fails the transaction before
+    /// the section changes anything.
+    pub(super) fn parse(&mut self, key: &str, val: &str) -> Option<Result<(), ()>> {
+        let ok = |r: Option<()>| Some(r.ok_or(()));
+        match key {
+            "pmtu_policy" => ok(match val {
+                "disabled" => Some(Policy::Disabled),
+                "endpoint_preferred" => Some(Policy::Preferred),
+                "endpoint_required" => Some(Policy::Required),
+                _ => None,
+            }
+            .map(|p| self.policy = Some(p))),
+            "pmtu_max_outer" => {
+                ok(parse_bounded(val, 68, PROFILE_MAX_OUTER).map(|v| self.max_outer = Some(v)))
+            }
+            "pmtu_fallback_u" => ok(parse_optional_u(val).map(|v| self.fallback_u = Some(v))),
+            "pmtu_bootstrap_u" => ok(parse_optional_u(val).map(|v| self.bootstrap_u = Some(v))),
+            "pmtu_receive_max_u" => {
+                ok(parse_bounded(val, 1, MAX_U).map(|v| self.receive_max_u = Some(v)))
+            }
+            "pmtu_local_ipv4" => ok(parse_optional_local(val, |a| match a {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            })
+            .map(|v| self.local_ipv4 = Some(v))),
+            "pmtu_local_ipv6" => ok(parse_optional_local(val, |a| match a {
+                IpAddr::V6(v6) => Some(v6),
+                IpAddr::V4(_) => None,
+            })
+            .map(|v| self.local_ipv6 = Some(v))),
+            "pmtu_activate" => ok((val == "true").then(|| self.activate = true)),
+            _ => None,
+        }
+    }
+}
+
+/// A decimal in `lo..=hi`; zero, overflow, signs and junk are refused.
+fn parse_bounded(val: &str, lo: u32, hi: u32) -> Option<u32> {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    val.parse::<u32>().ok().filter(|v| (lo..=hi).contains(v))
+}
+
+/// A U in `1..=65507`, or `none` to clear it. Zero is never "unbounded".
+fn parse_optional_u(val: &str) -> Option<Option<u32>> {
+    if val == "none" {
+        return Some(None);
+    }
+    parse_bounded(val, 1, MAX_U).map(Some)
+}
+
+fn parse_optional_local<A>(val: &str, family: impl Fn(IpAddr) -> Option<A>) -> Option<Option<A>> {
+    if val == "none" {
+        return Some(None);
+    }
+    let addr: IpAddr = val.parse().ok()?;
+    let unicast = match addr {
+        IpAddr::V4(a) => {
+            !(a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast())
+        }
+        IpAddr::V6(a) => !(a.is_unspecified() || a.is_loopback() || a.is_multicast()),
+    };
+    if !unicast || !local_addresses().contains(&addr) {
+        return None;
+    }
+    family(addr).map(Some)
+}
+
+/// Every address assigned to a local interface now.
+fn local_addresses() -> Vec<IpAddr> {
+    tun_facts_for(None).all
+}
+
+// ---------------------------------------------------------------- process resources
+
+/// Resources shared by every Device and worker of the process: the codec's
+/// admission buckets (the one accounting authority for E rates), the shared
+/// feedback limiter, the retained-inner pool, identity counters and the
+/// fair-scheduling cursor.
+pub(super) struct ProcessPmtu {
+    epoch: Instant,
+    admission: Mutex<SharedAdmission>,
+    feedback: Mutex<SharedFeedbackLimiter>,
+    pool_used: Mutex<usize>,
+    pool_limit: usize,
+    next_owner: AtomicU64,
+    next_output: AtomicU64,
+    /// The owner id last granted an initiation; the next round starts after it.
+    rr_cursor: AtomicU64,
+}
+
+impl ProcessPmtu {
+    pub(super) fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            admission: Mutex::new(SharedAdmission::new()),
+            feedback: Mutex::new(SharedFeedbackLimiter::new()),
+            pool_used: Mutex::new(0),
+            pool_limit: RETAINED_POOL_BYTES,
+            next_owner: AtomicU64::new(1),
+            next_output: AtomicU64::new(1),
+            rr_cursor: AtomicU64::new(0),
+        }
+    }
+
+    /// The process's one instance, shared by every Device.
+    pub(super) fn global() -> &'static Arc<ProcessPmtu> {
+        static GLOBAL: OnceLock<Arc<ProcessPmtu>> = OnceLock::new();
+        GLOBAL.get_or_init(|| Arc::new(ProcessPmtu::new()))
+    }
+
+    /// Milliseconds on the process's monotonic epoch.
+    pub(super) fn now(&self) -> MonotonicMillis {
+        let ms = Instant::now().duration_since(self.epoch).as_millis();
+        MonotonicMillis(u64::try_from(ms).unwrap_or(u64::MAX))
+    }
+
+    fn reserve(&self, bytes: usize) -> bool {
+        let mut used = self.pool_used.lock();
+        match used.checked_add(bytes) {
+            Some(total) if total <= self.pool_limit => {
+                *used = total;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut used = self.pool_used.lock();
+        debug_assert!(*used >= bytes, "pool released more than reserved");
+        *used = used.saturating_sub(bytes);
+    }
+
+    #[cfg(test)]
+    pub(super) fn pool_used(&self) -> usize {
+        *self.pool_used.lock()
+    }
+
+    /// A never-reused identity; `None` once the counter is spent (fail closed).
+    fn next_id(counter: &AtomicU64) -> Option<u64> {
+        counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                if n == 0 {
+                    None
+                } else {
+                    Some(n.checked_add(1).unwrap_or(0))
+                }
+            })
+            .ok()
+            .filter(|&n| n != 0)
+    }
+
+    pub(super) fn rr_cursor(&self) -> u64 {
+        self.rr_cursor.load(Ordering::Relaxed)
+    }
+
+    /// The next owner identity, without spending it.
+    #[cfg(test)]
+    pub(super) fn peek_owner_id(&self) -> u64 {
+        self.next_owner.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_counters(owner: u64, output: u64) -> Self {
+        let p = Self::new();
+        p.next_owner.store(owner, Ordering::Relaxed);
+        p.next_output.store(output, Ordering::Relaxed);
+        p
+    }
+}
+
+/// The order a scheduling round services enabled peers in: after the owner
+/// that last got an initiation, wrapping, so no peer is starved by map order
+/// and the start does not reset every tick.
+pub(super) fn round_robin<T: Clone>(owners: &BTreeMap<u64, T>, cursor: u64) -> Vec<(u64, T)> {
+    owners
+        .range(cursor.saturating_add(1)..)
+        .chain(owners.range(..=cursor))
+        .map(|(k, v)| (*k, v.clone()))
+        .collect()
+}
+
+// ---------------------------------------------------------------- TUN facts
+
+/// Local facts for source feedback, from the actual interface configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct TunFacts {
+    /// The deterministic feedback sources: the numerically lowest global
+    /// unicast address of each family assigned to the TUN interface.
+    pub(super) ipv4: Option<Ipv4Addr>,
+    pub(super) ipv6: Option<Ipv6Addr>,
+    /// IPv4 directed-broadcast addresses of the TUN's prefixes.
+    pub(super) ipv4_broadcasts: Vec<Ipv4Addr>,
+    /// IPv6 prefixes (address, prefix length) of the TUN, for subnet-router
+    /// anycast, and the kernel's local anycast list.
+    pub(super) ipv6_prefixes: Vec<(Ipv6Addr, u8)>,
+    pub(super) ipv6_anycast: Vec<Ipv6Addr>,
+    /// Whether the facts were read at all.
+    pub(super) known: bool,
+    /// Every local address (all interfaces), for override validation.
+    pub(super) all: Vec<IpAddr>,
+}
+
+/// Read the facts of interface `tun` (all interfaces' addresses always).
+pub(super) fn tun_facts_for(tun: Option<&str>) -> TunFacts {
+    let mut facts = TunFacts::default();
+    let Ok(list) = interface_addresses() else {
+        return facts;
+    };
+    facts.known = tun.is_some();
+    for (name, addr, mask) in list {
+        facts.all.push(addr);
+        if Some(name.as_str()) != tun {
+            continue;
+        }
+        match (addr, mask) {
+            (IpAddr::V4(a), Some(IpAddr::V4(m))) => {
+                if !(a.is_loopback() || a.is_unspecified() || a.is_multicast()) {
+                    facts.ipv4 = Some(facts.ipv4.map_or(a, |b| b.min(a)));
+                }
+                let bits = u32::from(m);
+                if bits != u32::MAX && bits != u32::MAX - 1 {
+                    facts
+                        .ipv4_broadcasts
+                        .push(Ipv4Addr::from(u32::from(a) | !bits));
+                }
+            }
+            (IpAddr::V6(a), Some(IpAddr::V6(m))) => {
+                let global = !(a.is_loopback()
+                    || a.is_unspecified()
+                    || a.is_multicast()
+                    || (a.segments()[0] & 0xffc0) == 0xfe80);
+                if global {
+                    facts.ipv6 = Some(facts.ipv6.map_or(a, |b| b.min(a)));
+                }
+                facts
+                    .ipv6_prefixes
+                    .push((a, u128::from(m).count_ones() as u8));
+            }
+            _ => {}
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string("/proc/net/anycast6") {
+        for line in text.lines() {
+            if let Some(hex) = line.split_whitespace().nth(2) {
+                if let Ok(v) = u128::from_str_radix(hex, 16) {
+                    facts.ipv6_anycast.push(Ipv6Addr::from(v));
+                }
+            }
+        }
+    }
+    facts
+}
+
+fn interface_addresses() -> io::Result<Vec<(String, IpAddr, Option<IpAddr>)>> {
+    let mut out = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // Safety: getifaddrs writes a list head freed below exactly once.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let decode = |sa: *const libc::sockaddr| -> Option<IpAddr> {
+        if sa.is_null() {
+            return None;
+        }
+        // Safety: a non-null sockaddr from getifaddrs of the family it names.
+        unsafe {
+            match (*sa).sa_family as libc::c_int {
+                libc::AF_INET => {
+                    let sin = &*(sa as *const libc::sockaddr_in);
+                    Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                        sin.sin_addr.s_addr,
+                    ))))
+                }
+                libc::AF_INET6 => {
+                    let sin6 = &*(sa as *const libc::sockaddr_in6);
+                    Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
+                }
+                _ => None,
+            }
+        }
+    };
+    let mut cur = head;
+    while !cur.is_null() {
+        // Safety: a node of the list getifaddrs returned, not yet freed.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        if ifa.ifa_name.is_null() {
+            continue;
+        }
+        let Some(addr) = decode(ifa.ifa_addr) else {
+            continue;
+        };
+        // Safety: ifa_name is a NUL-terminated interface name.
+        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        out.push((name, addr, decode(ifa.ifa_netmask)));
+    }
+    // Safety: the head getifaddrs returned, freed once.
+    unsafe { libc::freeifaddrs(head) };
+    Ok(out)
+}
+
+impl TunFacts {
+    /// The feedback context for one original packet. A fact that was not
+    /// read stays `None` and suppresses feedback where it matters.
+    fn context(&self, settings: &PmtuSettings, original: &[u8]) -> FeedbackContext {
+        let known = |b: bool| self.known.then_some(b);
+        let (directed, not_unique) = match original.first().map(|b| b >> 4) {
+            Some(4) if original.len() >= 20 => {
+                let src = Ipv4Addr::new(original[12], original[13], original[14], original[15]);
+                let dst = Ipv4Addr::new(original[16], original[17], original[18], original[19]);
+                (
+                    known(self.ipv4_broadcasts.contains(&dst)),
+                    known(self.ipv4_broadcasts.contains(&src)),
+                )
+            }
+            Some(6) if original.len() >= 40 => {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(&original[8..24]);
+                let src = Ipv6Addr::from(b);
+                let router_anycast = self.ipv6_prefixes.iter().any(|&(p, len)| {
+                    len < 128 && {
+                        let mask = if len == 0 {
+                            0
+                        } else {
+                            u128::MAX << (128 - len)
+                        };
+                        u128::from(src) == (u128::from(p) & mask)
+                    }
+                });
+                (
+                    Some(false),
+                    known(router_anycast || self.ipv6_anycast.contains(&src)),
+                )
+            }
+            _ => (None, None),
+        };
+        FeedbackContext {
+            local_ipv4: settings.local_ipv4.or(self.ipv4),
+            local_ipv6: settings.local_ipv6.or(self.ipv6),
+            // The TUN is a layer-3 interface: there is no link-layer delivery
+            // class other than unicast.
+            link_layer: self.known.then_some(LinkLayer::Unicast),
+            ipv4_directed_broadcast_destination: directed,
+            source_not_unique: not_unique,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- environment
+
+/// A device's qualified shared socket of one family.
+pub(super) struct SharedSocket {
+    pub(super) sock: Socket,
+    pub(super) id: ListenerId,
+    pub(super) readback: Readback,
+}
+
+/// What one owner call borrows from its Device.
+pub(super) struct Env<'a> {
+    pub(super) process: &'a ProcessPmtu,
+    pub(super) diag: &'a DeviceUdpDiagnostics,
+    pub(super) shared4: Option<&'a SharedSocket>,
+    pub(super) shared6: Option<&'a SharedSocket>,
+    pub(super) fwmark: Option<u32>,
+    pub(super) sink: &'a dyn FeedbackSink,
+    pub(super) tun: &'a TunFacts,
+    /// Reads the clock after a send, for the actual acceptance time.
+    pub(super) clock: &'a dyn Fn() -> MonotonicMillis,
+}
+
+impl Env<'_> {
+    fn shared(&self, remote: SocketAddr) -> Option<&SharedSocket> {
+        match remote {
+            SocketAddr::V4(_) => self.shared4,
+            SocketAddr::V6(_) => self.shared6,
+        }
+    }
+}
+
+/// What the caller must do after an owner call, outside the owner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Followup {
+    /// Register a one-shot writable wait on the pinned socket.
+    pub(super) arm_writable: Option<PmtuSocket>,
+    /// The tunnel's connection expired: close the connected socket.
+    pub(super) shutdown_endpoint: bool,
+}
+
+// ---------------------------------------------------------------- outputs
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Class {
+    Initiated,
+    Response,
+    Ordinary,
+}
+
+impl Class {
+    fn index(self) -> usize {
+        match self {
+            Class::Initiated => 0,
+            Class::Response => 1,
+            Class::Ordinary => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutState {
+    /// Serialized, not yet attempted (or writable again after WouldBlock).
+    Ready,
+    /// WouldBlock: waiting for a real writable event, same bytes.
+    Blocked,
+    /// Initiated only: fully accepted, metadata kept until ACK or timeout.
+    Accepted { network_deadline: u64 },
+}
+
+/// What an output carries, for status and tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    CapReq,
+    Probe,
+    ControlAck,
+    WgResponse,
+    Data,
+    Fragment,
+    Timer,
+    Drain,
+    Handshake,
+}
+
+/// One live output: owned ciphertext, its Device identity and the
+/// class-specific internal handle and binding it maps to.
+struct Output {
+    id: u64,
+    kind: Kind,
+    /// The controller/codec handle of an initiated output, the codec's
+    /// response handle of an E response; `None` for owner-only outputs.
+    internal: Option<SendHandle>,
+    binding: Option<Binding>,
+    path: u64,
+    bytes: Vec<u8>,
+    state: OutState,
+    /// Local deadline: `now >= deadline` expires an unaccepted output.
+    deadline: u64,
+}
+
+/// Why the owner canceled an output or dropped retained input. The accepted
+/// controller `Reason` covers controller outcomes; these are the owner's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cause {
+    PathChanged,
+    ProfileChanged,
+    SessionChanged,
+    Disabled,
+    /// The local deadline passed before full acceptance.
+    LocalExpiry,
+    /// A retained original whose drain stopped early (R3 `partial_drop`).
+    PartialDrop,
+    /// A controller cancellation or terminal outcome.
+    Controller(Reason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CancelRecord {
+    pub(super) id: u64,
+    pub(super) class: Class,
+    pub(super) reason: Cause,
+}
+
+/// One retained inner original.
+enum Retained {
+    /// A first application packet waiting for readiness or a session.
+    Initial {
+        packet: Vec<u8>,
+        reserved: usize,
+        since: u64,
+    },
+    /// An IPv4 DF=0 original being fragmented, one fragment per dispatch.
+    Fragments {
+        cursor: Ipv4Fragmenter,
+        reserved: usize,
+    },
+}
+
+impl Retained {
+    fn reserved(&self) -> usize {
+        match self {
+            Retained::Initial { reserved, .. } | Retained::Fragments { reserved, .. } => *reserved,
+        }
+    }
+}
+
+/// Bounded local counters; counts only, no bytes or addresses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Counters {
+    pub(super) sent: u64,
+    pub(super) would_block: u64,
+    pub(super) refused: u64,
+    pub(super) emsgsize: u64,
+    pub(super) queue_pressure: u64,
+    pub(super) unknown: u64,
+    pub(super) expired: u64,
+    pub(super) canceled: u64,
+    pub(super) deferred: u64,
+    pub(super) encode_refused: u64,
+    pub(super) gated_drops: u64,
+    pub(super) busy_drops: u64,
+    pub(super) pool_refusals: u64,
+    pub(super) oversize_drops: u64,
+    pub(super) partial_drops: u64,
+    pub(super) feedback_generated: u64,
+    pub(super) feedback_suppressed: u64,
+    pub(super) feedback_injected: u64,
+    pub(super) feedback_incomplete: u64,
+    pub(super) ipv6_unsupported: u64,
+    pub(super) malformed_inner: u64,
+    pub(super) retained_dropped: u64,
+    pub(super) inbound_gated: u64,
+    pub(super) queue_drain_dropped: u64,
+    pub(super) identity_exhausted: u64,
+    pub(super) controller_errors: u64,
+    pub(super) retired_input: u64,
+    pub(super) control_malformed: u64,
+    pub(super) response_dropped: u64,
+}
+
+/// The egress path every producer of this peer uses now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pin {
+    to: SocketAddr,
+    socket: PmtuSocket,
+    fwmark: Option<u32>,
+    route: Option<RouteFacts>,
+    qualified: bool,
+}
+
+// ---------------------------------------------------------------- owner
+
+/// The per-peer owner. See the module documentation.
+pub(super) struct PeerPmtu {
+    id: u64,
+    process: Arc<ProcessPmtu>,
+    settings: PmtuSettings,
+    mandatory: MandatorySizes,
+    controller: Controller,
+    ctx: PmtuControl,
+    entropy: OsEntropy,
+    /// The controller's and context's shared path/profile generations.
+    path_gen: u64,
+    profile_gen: u64,
+    family: Family,
+    pin: Option<Pin>,
+    outputs: [Option<Output>; 3],
+    cancellations: Vec<CancelRecord>,
+    /// The request the controller emitted and when, until serialized.
+    pending_probe: Option<(ProbeRequest, u64)>,
+    retained: Option<Retained>,
+    feedback: FeedbackLimiter,
+    counters: Counters,
+    last_now: u64,
+    last_cancel: Option<CancelRecord>,
+    last_reason: Option<&'static str>,
+    /// When the owner wants its next service (a deadline, a deferral).
+    next_due: Option<u64>,
+    /// A fragment was already encrypted in this entry: at most one per
+    /// scheduling dispatch.
+    fragment_dispatched: bool,
+    /// An explicit activation asked for one bounded handshake cycle while no
+    /// session exists.
+    wants_handshake: bool,
+    /// Every emitted output's kind and length, for the producer tests.
+    #[cfg(test)]
+    pub(super) emitted: Vec<(Kind, usize)>,
+}
+
+impl std::fmt::Debug for PeerPmtu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerPmtu")
+            .field("id", &self.id)
+            .field("settings", &self.settings)
+            .field("path_gen", &self.path_gen)
+            .field("profile_gen", &self.profile_gen)
+            .field(
+                "outputs",
+                &self.outputs.iter().filter(|o| o.is_some()).count(),
+            )
+            .field("counters", &self.counters)
+            .finish()
+    }
+}
+
+/// Why an opt-in or a settings change was refused, before anything changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConfigRefusal {
+    /// The profile cannot carry E's mandatory framing.
+    UnrepresentableProfile,
+    /// A mandatory item does not fit the bootstrap or current cap.
+    BootstrapProfileTooLarge,
+    /// The controller refused the configuration.
+    Invalid,
+    /// No fresh nonce from the OS generator.
+    Entropy,
+    /// The process identity counter is spent.
+    Exhausted,
+}
+
+fn fresh_nonce(entropy: &mut OsEntropy) -> Option<[u8; 16]> {
+    crate::noise::pmtu_control::fresh_nonce(entropy).ok()
+}
+
+/// The family floor U for `headers` actual outer IP header bytes.
+fn family_base(family: Family, headers: u32) -> Option<u32> {
+    match family {
+        Family::Ipv4 => Some(548),
+        Family::Ipv6 => IpPacketBytes(1280)
+            .udp_payload(headers)
+            .ok()
+            .map(UdpPayloadBytes::get),
+    }
+}
+
+fn family_of(addr: Option<SocketAddr>) -> Family {
+    match addr {
+        Some(SocketAddr::V6(_)) => Family::Ipv6,
+        _ => Family::Ipv4,
+    }
+}
+
+/// The controller configuration of `settings` on a path of `family` with
+/// `headers` outer IP bytes, the local interface U and qualification.
+fn controller_config(
+    settings: &PmtuSettings,
+    mandatory: &MandatorySizes,
+    peer: u64,
+    family: Family,
+    headers: u32,
+    local_u: u32,
+    qualified: bool,
+) -> Result<Config, ConfigRefusal> {
+    let u = |v: u32| UdpPayloadBytes::new(v).map_err(|_| ConfigRefusal::Invalid);
+    let (initial, floor) = match family {
+        Family::Ipv4 => (1200, 548),
+        Family::Ipv6 => {
+            let b = family_base(family, headers).ok_or(ConfigRefusal::Invalid)?;
+            (b, b)
+        }
+    };
+    let configured_max = IpPacketBytes(settings.max_outer)
+        .udp_payload(headers)
+        .map_err(|_| ConfigRefusal::Invalid)?;
+    let bootstrap = settings.bootstrap_u.unwrap_or(floor);
+    let mandatory_max = mandatory.max();
+    Ok(Config {
+        policy: settings.policy,
+        tier: Tier::E,
+        family,
+        peer,
+        profile_id: 1,
+        actual_ip_headers: headers,
+        outer_cap: IpPacketBytes(settings.max_outer),
+        initial: u(initial)?,
+        floor: u(floor)?,
+        configured_max,
+        fallback: settings.fallback_u.map(u).transpose()?,
+        bootstrap: u(bootstrap)?,
+        receive_max: u(settings.receive_max_u)?,
+        local_max: u(local_u.min(MAX_U))?,
+        serializer_max: u(MAX_U)?,
+        mandatory_control: u(mandatory_max)?,
+        qualification: if qualified {
+            Qualification::DIRECT_UDP
+        } else {
+            Qualification {
+                direct_udp: true,
+                no_fragmentation: false,
+                cache_bypass: false,
+                one_datagram: true,
+                exact_receive: true,
+            }
+        },
+        // The owner implements feedback injection, encrypted IPv4 fragment
+        // outputs and explicit IPv6-unsupported handling (this module).
+        inner_handling: InnerHandling::SUPPORTED,
+    })
+}
+
+/// Validate a profile's mandatory sizes against `settings` before an opt-in
+/// or update commits: E must be representable and every mandatory item must
+/// fit the bootstrap cap (and the configured outer cap of either family).
+pub(super) fn preflight(
+    settings: &PmtuSettings,
+    amnezia: &AmneziaConfig,
+) -> Result<MandatorySizes, ConfigRefusal> {
+    let mandatory = mandatory_sizes(amnezia).ok_or(ConfigRefusal::UnrepresentableProfile)?;
+    for (family, headers) in [(Family::Ipv4, 20), (Family::Ipv6, 40)] {
+        let floor = family_base(family, headers).ok_or(ConfigRefusal::Invalid)?;
+        let bootstrap = settings.bootstrap_u.unwrap_or(floor);
+        let outer_u = settings
+            .max_outer
+            .checked_sub(headers + 8)
+            .ok_or(ConfigRefusal::Invalid)?;
+        if family == Family::Ipv4 && (mandatory.max() > bootstrap || bootstrap > outer_u) {
+            return Err(ConfigRefusal::BootstrapProfileTooLarge);
+        }
+    }
+    if let Some(f) = settings.fallback_u {
+        if f < mandatory.max() {
+            return Err(ConfigRefusal::BootstrapProfileTooLarge);
+        }
+    }
+    Ok(mandatory)
+}
+
+impl PeerPmtu {
+    /// Build an owner for a peer at `endpoint`. Fallible steps -- preflight,
+    /// controller validation, entropy, identity -- all happen here, before
+    /// the caller changes any peer state.
+    pub(super) fn new(
+        process: &Arc<ProcessPmtu>,
+        settings: PmtuSettings,
+        amnezia: &AmneziaConfig,
+        endpoint: Option<SocketAddr>,
+    ) -> Result<Self, ConfigRefusal> {
+        let mandatory = preflight(&settings, amnezia)?;
+        let mut entropy = OsEntropy;
+        let nonce = fresh_nonce(&mut entropy).ok_or(ConfigRefusal::Entropy)?;
+        let id = ProcessPmtu::next_id(&process.next_owner).ok_or(ConfigRefusal::Exhausted)?;
+        let family = family_of(endpoint);
+        let headers = match family {
+            Family::Ipv4 => pmtu_socket::IPV4_HEADER,
+            Family::Ipv6 => pmtu_socket::IPV6_HEADER,
+        };
+        let config = controller_config(&settings, &mandatory, id, family, headers, MAX_U, false)?;
+        let controller = Controller::new(config, nonce).map_err(|_| ConfigRefusal::Invalid)?;
+        let floor = family_base(family, headers).ok_or(ConfigRefusal::Invalid)?;
+        let ctx = PmtuControl::new(ControlConfig {
+            enabled: true,
+            peer: id,
+            path: 1,
+            profile: 1,
+            supported_versions: crate::noise::pmtu_control::SUPPORTED_V1,
+            receive_max_u: settings.receive_max_u,
+            local_max_u: MAX_U,
+            response_cap_u: settings.bootstrap_u.unwrap_or(floor).max(mandatory.ack),
+            family_floor_u: floor,
+        })
+        .ok_or(ConfigRefusal::Invalid)?;
+        Ok(Self {
+            id,
+            process: Arc::clone(process),
+            settings,
+            mandatory,
+            controller,
+            ctx,
+            entropy,
+            path_gen: 1,
+            profile_gen: 1,
+            family,
+            pin: None,
+            outputs: [None, None, None],
+            cancellations: Vec::new(),
+            pending_probe: None,
+            retained: None,
+            feedback: FeedbackLimiter::new(),
+            counters: Counters::default(),
+            last_now: 0,
+            last_cancel: None,
+            last_reason: None,
+            next_due: None,
+            fragment_dispatched: false,
+            wants_handshake: false,
+            #[cfg(test)]
+            emitted: Vec::new(),
+        })
+    }
+
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+    pub(super) fn settings(&self) -> PmtuSettings {
+        self.settings
+    }
+    #[cfg(test)]
+    pub(super) fn counters(&self) -> Counters {
+        self.counters
+    }
+    #[cfg(test)]
+    pub(super) fn controller_status(&self) -> crate::pmtu::Status {
+        self.controller.status()
+    }
+    #[cfg(test)]
+    pub(super) fn path_generation(&self) -> u64 {
+        self.path_gen
+    }
+    #[cfg(test)]
+    pub(super) fn profile_generation(&self) -> u64 {
+        self.profile_gen
+    }
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.retained.as_ref().map_or(0, Retained::reserved)
+    }
+    pub(super) fn outstanding(&self) -> usize {
+        self.outputs.iter().filter(|o| o.is_some()).count()
+    }
+    /// The live outputs' identities and kinds, indexed by class.
+    #[cfg(test)]
+    pub(super) fn output_ids(&self) -> [Option<(u64, Kind)>; 3] {
+        let f = |o: &Option<Output>| o.as_ref().map(|o| (o.id, o.kind));
+        [
+            f(&self.outputs[0]),
+            f(&self.outputs[1]),
+            f(&self.outputs[2]),
+        ]
+    }
+    #[cfg(test)]
+    pub(super) fn output_bytes(&self, class: Class) -> Option<&[u8]> {
+        self.outputs[class.index()]
+            .as_ref()
+            .map(|o| o.bytes.as_slice())
+    }
+    #[cfg(test)]
+    pub(super) fn pinned_socket(&self) -> Option<PmtuSocket> {
+        self.pin.map(|p| p.socket)
+    }
+    #[cfg(test)]
+    pub(super) fn last_cancel(&self) -> Option<CancelRecord> {
+        self.last_cancel
+    }
+    #[cfg(test)]
+    pub(super) fn inbound_ready(&self) -> bool {
+        self.ctx.inbound_ready()
+    }
+    #[cfg(test)]
+    pub(super) fn next_due(&self) -> Option<u64> {
+        let controller = self.controller.next_deadline().map(|d| d.0);
+        let outputs = self
+            .outputs
+            .iter()
+            .flatten()
+            .map(|o| match o.state {
+                OutState::Accepted { network_deadline } => network_deadline,
+                _ => o.deadline,
+            })
+            .min();
+        IntoIterator::into_iter([controller, outputs, self.next_due])
+            .flatten()
+            .min()
+    }
+
+    // ------------------------------------------------------------ caps
+
+    fn s4_overhead(peer: &Peer) -> u32 {
+        peer.tunnel.pmtu_transport_overhead()
+    }
+
+    /// The host cap: the profile's outer cap and the local interface, as U.
+    fn host_u(&self) -> u32 {
+        let headers = self.headers();
+        let outer = self
+            .settings
+            .max_outer
+            .saturating_sub(headers + pmtu_socket::UDP_HEADER);
+        let local = self.pin.and_then(|p| p.route).map_or(MAX_U, |r| {
+            r.if_mtu.saturating_sub(headers + pmtu_socket::UDP_HEADER)
+        });
+        outer.min(local).min(MAX_U)
+    }
+
+    fn headers(&self) -> u32 {
+        match self.family {
+            Family::Ipv4 => pmtu_socket::IPV4_HEADER,
+            Family::Ipv6 => pmtu_socket::IPV6_HEADER,
+        }
+    }
+
+    fn bootstrap_u(&self) -> u32 {
+        let floor = family_base(self.family, self.headers()).unwrap_or(548);
+        self.settings.bootstrap_u.unwrap_or(floor)
+    }
+
+    /// The finite per-call limits of every non-PROBE output: the operational
+    /// cap when there is one, else the bootstrap cap; never above the host
+    /// cap. `busy_response` makes response-producing receive refuse before
+    /// any state commit, since the one response class is occupied.
+    fn limits(&self, busy_response: bool) -> Limits {
+        let s = self.controller.status();
+        let host = self.host_u().max(1);
+        let base = s
+            .operational
+            .map_or(self.bootstrap_u(), UdpPayloadBytes::get);
+        let ordinary = base.min(host).max(1);
+        let control = if busy_response { 1 } else { ordinary };
+        let candidate = s.hard_max.get().min(host).max(1);
+        Limits::new(ordinary, control, candidate)
+            .unwrap_or_else(|| Limits::new(1, 1, 1).expect("1 is a valid finite limit"))
+    }
+
+    /// The effective inner MPS of the current operational cap.
+    fn inner_mps(&self, peer: &Peer) -> Option<InnerIpBytes> {
+        let s = self.controller.status();
+        let cap = s.operational?.get().min(self.host_u());
+        transport_plaintext_room(cap, Self::s4_overhead(peer).saturating_sub(32) as usize)
+            .filter(|&n| n > 0)
+            .map(|n| InnerIpBytes(n.min(65535)))
+    }
+
+    /// Whether application data may be sent now: preferred needs an
+    /// operational cap; required needs this direction's confirmed base.
+    fn data_permitted(&self) -> bool {
+        let s = self.controller.status();
+        match self.settings.policy {
+            Policy::Disabled => false,
+            Policy::Preferred => s.operational.is_some(),
+            Policy::Required => s.confirmed.is_some() && s.operational.is_some(),
+        }
+    }
+
+    /// Whether received data may reach the TUN: required needs the inbound
+    /// negotiation and a validated base PROBE (inbound observation only).
+    fn inbound_permitted(&self) -> bool {
+        match self.settings.policy {
+            Policy::Required => self.ctx.inbound_ready(),
+            _ => true,
+        }
+    }
+
+    fn capture_t(&self) -> u64 {
+        let srtt = self.controller.status().srtt_ms.unwrap_or(0);
+        T_START_MS.max(srtt.saturating_mul(3))
+    }
+
+    // ------------------------------------------------------------ controller
+
+    fn absorb(&mut self, now: u64, a: Actions) {
+        if a.error.is_some() {
+            self.counters.controller_errors += 1;
+        }
+        if let Some(c) = a.cancellation {
+            // The controller canceled its initiated request: an unsent or
+            // blocked output for that handle is discarded now, before any
+            // further send, and the codec slot released.
+            if self
+                .pending_probe
+                .is_some_and(|(p, _)| p.handle == c.handle)
+            {
+                self.pending_probe = None;
+            }
+            let matches = self.outputs[Class::Initiated.index()]
+                .as_ref()
+                .is_some_and(|o| o.internal == Some(c.handle));
+            if matches {
+                self.cancel_output(Class::Initiated, Cause::Controller(c.reason), now);
+            }
+        }
+        if let Some(p) = a.probe {
+            self.pending_probe = Some((p, now));
+        }
+    }
+
+    fn event(&mut self, now: u64, event: Event) {
+        let a = self.controller.on_event(MonotonicMillis(now), event);
+        self.absorb(now, a);
+    }
+
+    fn nonce(&mut self) -> Option<[u8; 16]> {
+        fresh_nonce(&mut self.entropy)
+    }
+
+    /// Relay a session change the codec observed to the controller, once.
+    fn sync_session(&mut self, peer: &Peer, now: u64) {
+        if let Some(change) = peer.tunnel.pmtu_sync(&mut self.ctx) {
+            match self.nonce() {
+                Some(n) => self.event(
+                    now,
+                    Event::SessionChanged {
+                        session: change.session,
+                        epoch_nonce: n,
+                    },
+                ),
+                None => {
+                    self.counters.controller_errors += 1;
+                    self.last_reason = Some("entropy_failure");
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ path
+
+    /// The egress the peer's state selects now.
+    fn desired_pin(&self, peer: &Peer, env: &Env) -> Option<Pin> {
+        let endpoint = peer.endpoint();
+        let to = endpoint.addr?;
+        let socket = if endpoint.conn.is_some() {
+            PmtuSocket::Connected(peer.assigned_connected_generation())
+        } else {
+            PmtuSocket::Shared(env.shared(to)?.id)
+        };
+        let qualified = match socket {
+            // Connected sockets of an enabled peer are created qualified.
+            PmtuSocket::Connected(_) => peer.connected_qualified(),
+            PmtuSocket::Shared(_) => env.shared(to).is_some_and(|s| s.readback.qualified()),
+        };
+        Some(Pin {
+            to,
+            socket,
+            fwmark: env.fwmark,
+            route: None,
+            qualified,
+        })
+    }
+
+    /// Re-pin when a known path fact changed: endpoint, socket (shared to
+    /// connected, replacement with the same address, retirement), fwmark.
+    /// A change invalidates atomically: new generation, controller and codec
+    /// told, every unsent output bound to the old path canceled.
+    fn refresh_path(&mut self, peer: &Peer, env: &Env, now: u64) -> bool {
+        let desired = self.desired_pin(peer, env);
+        let same = match (self.pin, desired) {
+            (Some(a), Some(b)) => a.to == b.to && a.socket == b.socket && a.fwmark == b.fwmark,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        match desired {
+            Some(mut pin) => {
+                pin.route = pmtu_socket::route_facts(pin.to, pin.fwmark).ok();
+                self.new_path(Some(pin), now, None)
+            }
+            None => self.new_path(None, now, None),
+        }
+    }
+
+    /// Move to a new path generation `adopted` (from an authenticated
+    /// adoption the codec already applied) or the next one.
+    fn new_path(&mut self, pin: Option<Pin>, now: u64, adopted: Option<u64>) -> bool {
+        let gen = match adopted {
+            Some(g) if g > self.path_gen => g,
+            _ => match self.path_gen.checked_add(1) {
+                Some(g) => g,
+                None => {
+                    // Generations never wrap: fail closed.
+                    self.counters.identity_exhausted += 1;
+                    self.last_reason = Some("path_generation_exhausted");
+                    self.event(now, Event::Disable);
+                    return false;
+                }
+            },
+        };
+        self.pin = pin;
+        self.path_gen = gen;
+        self.ctx.path_changed(gen);
+        for class in [Class::Initiated, Class::Response, Class::Ordinary] {
+            if self.outputs[class.index()]
+                .as_ref()
+                .is_some_and(|o| !matches!(o.state, OutState::Accepted { .. }))
+            {
+                self.cancel_output(class, Cause::PathChanged, now);
+            }
+        }
+        self.pending_probe = None;
+        let family = family_of(pin.map(|p| p.to));
+        self.family = family;
+        let headers = self.headers();
+        let local_u = pin.and_then(|p| p.route).map_or(MAX_U, |r| {
+            r.if_mtu.saturating_sub(headers + pmtu_socket::UDP_HEADER)
+        });
+        let qualified = pin.is_some_and(|p| p.qualified);
+        let config = controller_config(
+            &self.settings,
+            &self.mandatory,
+            self.id,
+            family,
+            headers,
+            local_u.max(1),
+            qualified,
+        );
+        match (config, self.nonce()) {
+            (Ok(config), Some(n)) => self.event(
+                now,
+                Event::PathChanged {
+                    path: gen,
+                    config,
+                    epoch_nonce: n,
+                },
+            ),
+            _ => {
+                self.counters.controller_errors += 1;
+                self.last_reason = Some("path_config_refused");
+            }
+        }
+        true
+    }
+
+    /// A same-path profile change (AWG framing, keys, keepalive, settings):
+    /// new profile generation; the controller keeps a non-increasing cap.
+    ///
+    /// `strict` (a UAPI settings change) refuses an unfit profile before
+    /// anything changes. A live device-wide change (AWG framing, keys,
+    /// keepalive, padding clamp) cannot be refused per peer: it is applied,
+    /// and an unfit profile makes the controller report
+    /// `bootstrap_profile_too_large` visibly rather than silently disabling.
+    pub(super) fn profile_changed(
+        &mut self,
+        settings: PmtuSettings,
+        amnezia: &AmneziaConfig,
+        now: MonotonicMillis,
+        strict: bool,
+    ) -> Result<(), ConfigRefusal> {
+        let mandatory = match preflight(&settings, amnezia) {
+            Ok(m) => m,
+            Err(e) if strict => return Err(e),
+            Err(_) => UNFIT_MANDATORY,
+        };
+        let headers = self.headers();
+        let local_u = self.pin.and_then(|p| p.route).map_or(MAX_U, |r| {
+            r.if_mtu.saturating_sub(headers + pmtu_socket::UDP_HEADER)
+        });
+        let config = controller_config(
+            &settings,
+            &mandatory,
+            self.id,
+            self.family,
+            headers,
+            local_u.max(1),
+            self.pin.is_some_and(|p| p.qualified),
+        )?;
+        let gen = self
+            .profile_gen
+            .checked_add(1)
+            .ok_or(ConfigRefusal::Exhausted)?;
+        let nonce = self.nonce().ok_or(ConfigRefusal::Entropy)?;
+        // Dry-run validation on a scratch controller: a refused config
+        // changes nothing on this owner.
+        Controller::new(config, nonce).map_err(|_| ConfigRefusal::Invalid)?;
+        let now = now.0.max(self.last_now);
+        self.settings = settings;
+        self.mandatory = mandatory;
+        self.profile_gen = gen;
+        self.ctx.profile_changed(gen);
+        for class in [Class::Initiated, Class::Response, Class::Ordinary] {
+            if self.outputs[class.index()]
+                .as_ref()
+                .is_some_and(|o| !matches!(o.state, OutState::Accepted { .. }))
+            {
+                self.cancel_output(class, Cause::ProfileChanged, now);
+            }
+        }
+        self.pending_probe = None;
+        let nonce = self.nonce().ok_or(ConfigRefusal::Entropy)?;
+        self.event(
+            now,
+            Event::ProfileChanged {
+                profile: gen,
+                config,
+                epoch_nonce: nonce,
+            },
+        );
+        Ok(())
+    }
+
+    /// Explicit activation (UAPI `pmtu_activate=true`): one bounded demand.
+    pub(super) fn activate(&mut self, now: MonotonicMillis) {
+        let now = now.0.max(self.last_now);
+        if let Some(n) = self.nonce() {
+            self.event(now, Event::Activate { epoch_nonce: n });
+        }
+        // With no session the demand may request one ordinary, bounded WG
+        // handshake cycle; WireGuard's own retry/expiry rules bound it.
+        self.wants_handshake = true;
+    }
+
+    // ------------------------------------------------------------ outputs
+
+    fn cancel_output(&mut self, class: Class, reason: Cause, now: u64) {
+        let Some(out) = self.outputs[class.index()].take() else {
+            return;
+        };
+        match (class, out.internal) {
+            (Class::Initiated, Some(h)) => {
+                self.ctx
+                    .initiated_completion(h, Completion::Canceled, MonotonicMillis(now));
+            }
+            (Class::Response, Some(h)) => {
+                self.ctx
+                    .response_completion(h, Completion::Canceled, MonotonicMillis(now));
+            }
+            _ => {}
+        }
+        if matches!(out.kind, Kind::Fragment) {
+            // An unsent fragment of a retained original: the cursor is
+            // terminated as a partial drop, never replayed.
+            self.drop_retained(Cause::PartialDrop, now);
+        }
+        self.counters.canceled += 1;
+        let record = CancelRecord {
+            id: out.id,
+            class,
+            reason,
+        };
+        self.last_cancel = Some(record);
+        if self.cancellations.len() < MAX_CANCELLATIONS {
+            self.cancellations.push(record);
+        }
+        // The bytes go with `out`: a canceled datagram is never sent.
+    }
+
+    /// Reserve a class and a never-reused output identity, or refuse.
+    fn allocate(&mut self, env: &Env, class: Class) -> Option<u64> {
+        if self.outputs[class.index()].is_some() || !self.cancellations.is_empty() {
+            return None;
+        }
+        match ProcessPmtu::next_id(&env.process.next_output) {
+            Some(id) => Some(id),
+            None => {
+                self.counters.identity_exhausted += 1;
+                self.last_reason = Some("output_identity_exhausted");
+                None
+            }
+        }
+    }
+
+    /// Drain the bounded cancellation records: the owner is its own host,
+    /// so the records are consumed once every canceled byte is discarded.
+    fn drain_cancellations(&mut self) {
+        self.cancellations.clear();
+    }
+
+    /// Expire outputs whose local deadline passed (`now >= deadline`) and
+    /// release initiated metadata whose network deadline passed or whose
+    /// codec request ended.
+    fn expire_outputs(&mut self, now: u64) {
+        for class in [Class::Initiated, Class::Response, Class::Ordinary] {
+            let Some(out) = self.outputs[class.index()].as_ref() else {
+                continue;
+            };
+            match out.state {
+                OutState::Accepted { network_deadline } => {
+                    let live = self.ctx.initiated_handle() == out.internal;
+                    if now >= network_deadline || !live {
+                        self.outputs[class.index()] = None;
+                    }
+                }
+                _ if now >= out.deadline => {
+                    self.counters.expired += 1;
+                    self.cancel_output(class, Cause::LocalExpiry, now);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// One send attempt of a ready output, under peer ownership, with every
+    /// invalidation and deadline processed first.
+    fn transmit(&mut self, peer: &mut Peer, env: &Env, class: Class, now: u64) -> Followup {
+        let follow = Followup::default();
+        let Some(out) = self.outputs[class.index()].as_ref() else {
+            return follow;
+        };
+        if out.state != OutState::Ready {
+            return follow;
+        }
+        if out.path != self.path_gen {
+            self.cancel_output(class, Cause::PathChanged, now);
+            return follow;
+        }
+        if now >= out.deadline {
+            self.counters.expired += 1;
+            self.cancel_output(class, Cause::LocalExpiry, now);
+            return follow;
+        }
+        let eligible = match (class, out.internal) {
+            (Class::Initiated, Some(h)) => self.ctx.may_send_initiated(h, MonotonicMillis(now)),
+            (Class::Response, Some(h)) => self.ctx.may_send_response(h, MonotonicMillis(now)),
+            _ => true,
+        };
+        if !eligible {
+            self.cancel_output(class, Cause::SessionChanged, now);
+            return follow;
+        }
+        let Some(pin) = self.pin else {
+            self.cancel_output(class, Cause::PathChanged, now);
+            return follow;
+        };
+        let shared = env.shared(pin.to).map(|s| &s.sock);
+        let outcome =
+            udp_diagnostics::pmtu_send_step(env.diag, peer, pin.socket, shared, pin.to, &out.bytes);
+        let accepted_at = (env.clock)().0.max(now);
+        self.complete(class, pin.socket, outcome, accepted_at, now)
+    }
+
+    /// The owner's interpretation of one actual attempt's result; the only
+    /// place a send outcome changes controller, codec or slot state.
+    fn complete(
+        &mut self,
+        class: Class,
+        socket: PmtuSocket,
+        outcome: SendOutcome,
+        accepted_at: u64,
+        now: u64,
+    ) -> Followup {
+        let mut follow = Followup::default();
+        let Some(out) = self.outputs[class.index()].as_ref() else {
+            return follow;
+        };
+        let len = out.bytes.len();
+        let (internal, binding, kind) = (out.internal, out.binding, out.kind);
+        match outcome {
+            SendOutcome::Accepted(n) if n == len => {
+                self.counters.sent += 1;
+                match (class, internal, binding) {
+                    (Class::Initiated, Some(h), Some(b)) => {
+                        let bytes = len as u32;
+                        let at = MonotonicMillis(accepted_at);
+                        self.event(
+                            accepted_at,
+                            Event::Sent {
+                                binding: b,
+                                handle: h,
+                                bytes,
+                                accepted_at: at,
+                            },
+                        );
+                        self.ctx.initiated_completion(
+                            h,
+                            Completion::Sent {
+                                bytes,
+                                accepted_at: at,
+                            },
+                            at,
+                        );
+                        let t = self.capture_t();
+                        if let Some(o) = self.outputs[class.index()].as_mut() {
+                            o.state = OutState::Accepted {
+                                network_deadline: accepted_at.saturating_add(t),
+                            };
+                            // Accepted ciphertext is never resent: release it.
+                            o.bytes = Vec::new();
+                        }
+                    }
+                    (Class::Response, Some(h), _) => {
+                        self.ctx.response_completion(
+                            h,
+                            Completion::Sent {
+                                bytes: len as u32,
+                                accepted_at: MonotonicMillis(accepted_at),
+                            },
+                            MonotonicMillis(accepted_at),
+                        );
+                        self.outputs[class.index()] = None;
+                    }
+                    _ => {
+                        self.outputs[class.index()] = None;
+                        if kind == Kind::Fragment {
+                            self.next_due = Some(now);
+                        }
+                    }
+                }
+            }
+            SendOutcome::Accepted(_) => {
+                // A short positive send is a terminal unknown outcome.
+                self.counters.unknown += 1;
+                self.terminal(class, internal, binding, LocalFailure::OutcomeUnknown, now);
+            }
+            SendOutcome::Failed {
+                kind: io::ErrorKind::WouldBlock,
+                ..
+            } => {
+                self.counters.would_block += 1;
+                if let (Class::Initiated, Some(h), Some(b)) = (class, internal, binding) {
+                    self.event(
+                        now,
+                        Event::LocalFailure {
+                            binding: b,
+                            handle: h,
+                            failure: LocalFailure::WouldBlock,
+                        },
+                    );
+                    self.ctx
+                        .initiated_completion(h, Completion::WouldBlock, MonotonicMillis(now));
+                } else if let (Class::Response, Some(h)) = (class, internal) {
+                    self.ctx
+                        .response_completion(h, Completion::WouldBlock, MonotonicMillis(now));
+                }
+                if let Some(o) = self.outputs[class.index()].as_mut() {
+                    o.state = OutState::Blocked;
+                }
+                follow.arm_writable = Some(socket);
+            }
+            SendOutcome::Failed { errno, .. } => {
+                // A bare EMSGSIZE is not a numeric MTU; ENOBUFS is queue
+                // pressure, not loss. Both are local, terminal refusals.
+                match errno {
+                    Some(libc::EMSGSIZE) => self.counters.emsgsize += 1,
+                    Some(libc::ENOBUFS) => self.counters.queue_pressure += 1,
+                    _ => self.counters.refused += 1,
+                }
+                self.terminal(class, internal, binding, LocalFailure::Refused, now);
+            }
+            SendOutcome::Retired => {
+                self.cancel_output(class, Cause::PathChanged, now);
+            }
+        }
+        follow
+    }
+
+    fn terminal(
+        &mut self,
+        class: Class,
+        internal: Option<SendHandle>,
+        binding: Option<Binding>,
+        failure: LocalFailure,
+        now: u64,
+    ) {
+        let completion = match failure {
+            LocalFailure::OutcomeUnknown => Completion::OutcomeUnknown,
+            _ => Completion::Refused,
+        };
+        match (class, internal, binding) {
+            (Class::Initiated, Some(h), Some(b)) => {
+                self.event(
+                    now,
+                    Event::LocalFailure {
+                        binding: b,
+                        handle: h,
+                        failure,
+                    },
+                );
+                self.ctx
+                    .initiated_completion(h, completion, MonotonicMillis(now));
+            }
+            (Class::Response, Some(h), _) => {
+                self.ctx
+                    .response_completion(h, completion, MonotonicMillis(now));
+            }
+            _ => {}
+        }
+        let was_fragment = self.outputs[class.index()]
+            .as_ref()
+            .is_some_and(|o| o.kind == Kind::Fragment);
+        self.outputs[class.index()] = None;
+        if was_fragment {
+            self.drop_retained(Cause::PartialDrop, now);
+        }
+    }
+
+    /// Store owned ciphertext in a reserved class and send it once.
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        &mut self,
+        peer: &mut Peer,
+        env: &Env,
+        id: u64,
+        class: Class,
+        kind: Kind,
+        internal: Option<SendHandle>,
+        binding: Option<Binding>,
+        bytes: Vec<u8>,
+        deadline: Option<u64>,
+        now: u64,
+    ) -> Followup {
+        // An initiated output keeps its request's local deadline; every
+        // other output gets one captured T from now.
+        let deadline = deadline.unwrap_or_else(|| now.saturating_add(self.capture_t()));
+        #[cfg(test)]
+        self.emitted.push((kind, bytes.len()));
+        if kind == Kind::Fragment {
+            self.fragment_dispatched = true;
+        }
+        self.outputs[class.index()] = Some(Output {
+            id,
+            kind,
+            internal,
+            binding,
+            path: self.path_gen,
+            bytes,
+            state: OutState::Ready,
+            deadline,
+        });
+        self.transmit(peer, env, class, now)
+    }
+}
+
+// ---------------------------------------------------------------- owner work
+
+impl Followup {
+    fn merge(&mut self, other: Followup) {
+        self.arm_writable = self.arm_writable.or(other.arm_writable);
+        self.shutdown_endpoint |= other.shutdown_endpoint;
+    }
+}
+
+impl PeerPmtu {
+    /// Deadlines, session and controller time at `now`, before anything
+    /// uses a cap or evidence. Never moves time backwards.
+    fn advance(&mut self, peer: &Peer, now: u64) -> u64 {
+        let now = now.max(self.last_now);
+        self.last_now = now;
+        self.sync_session(peer, now);
+        self.event(now, Event::Tick);
+        self.expire_outputs(now);
+        self.expire_retained(peer, now);
+        now
+    }
+
+    fn enter(&mut self, peer: &Peer, env: &Env, now: u64) -> u64 {
+        let now = now.max(self.last_now);
+        self.fragment_dispatched = false;
+        self.refresh_path(peer, env, now);
+        self.advance(peer, now)
+    }
+
+    fn pin_now(&self, peer: &Peer, env: &Env) -> Option<Pin> {
+        self.desired_pin(peer, env).map(|mut p| {
+            p.route = pmtu_socket::route_facts(p.to, p.fwmark).ok();
+            p
+        })
+    }
+
+    fn ordinary_free(&self) -> bool {
+        self.outputs[Class::Ordinary.index()].is_none() && self.cancellations.is_empty()
+    }
+
+    /// Drive Noise's timers under a finite budget before any E work. With
+    /// the ordinary class busy the timers still run -- key age, expiry and
+    /// session retirement are refreshed -- but with no storage, so no output
+    /// can be produced that nobody owns (a refused demand is given back).
+    fn drive_noise(&mut self, peer: &mut Peer, env: &Env, now: u64) -> Followup {
+        let mut follow = Followup::default();
+        let limits = self.limits(false);
+        let id = if self.ordinary_free() {
+            self.allocate(env, Class::Ordinary)
+        } else {
+            None
+        };
+        let Some(id) = id else {
+            let _ = peer
+                .tunnel
+                .update_timers_with_budget(&mut [], limits.ordinary_budget());
+            return follow;
+        };
+        let mut out = vec![0u8; MAX_U as usize];
+        let bytes = match peer
+            .tunnel
+            .update_timers_with_budget(&mut out, limits.ordinary_budget())
+        {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            TunnResult::Err(WireGuardError::ConnectionExpired) => {
+                follow.shutdown_endpoint = true;
+                return follow;
+            }
+            _ => return follow,
+        };
+        follow.merge(self.emit(
+            peer,
+            env,
+            id,
+            Class::Ordinary,
+            Kind::Timer,
+            None,
+            None,
+            bytes,
+            None,
+            now,
+        ));
+        follow
+    }
+
+    /// Everything that may be sent now, in priority order: the initiated
+    /// request, a queued response, retained inner work, legacy-queue drain.
+    fn pump(&mut self, peer: &mut Peer, env: &Env, now: u64) -> Followup {
+        let mut f = Followup::default();
+        f.merge(self.encode_pending(peer, env, now));
+        f.merge(self.poll_response(peer, env, now));
+        f.merge(self.pump_retained(peer, env, now));
+        f.merge(self.drain_legacy(peer, env, now));
+        f
+    }
+
+    fn encode_pending(&mut self, peer: &mut Peer, env: &Env, now: u64) -> Followup {
+        let Some((request, emitted)) = self.pending_probe else {
+            return Followup::default();
+        };
+        if self.outputs[Class::Initiated.index()].is_some() {
+            return Followup::default();
+        }
+        let Some(id) = self.allocate(env, Class::Initiated) else {
+            return Followup::default();
+        };
+        let limits = self.limits(false);
+        let mut dst = vec![0u8; request.target.get() as usize];
+        let srtt_ms = self.controller.status().srtt_ms;
+        let encoded = {
+            let mut admission = env.process.admission.lock();
+            peer.tunnel
+                .pmtu_encode(
+                    &mut self.ctx,
+                    &mut admission,
+                    EncodeInput {
+                        request: &request,
+                        emitted_at: MonotonicMillis(emitted),
+                        srtt_ms,
+                        limits,
+                        now: MonotonicMillis(now),
+                    },
+                    &mut dst,
+                )
+                .map(|e| (e.bytes.len(), e.serialized(), e.handle, e.binding, e.kind))
+        };
+        match encoded {
+            Ok((len, serialized, handle, binding, kind)) => {
+                dst.truncate(len);
+                self.pending_probe = None;
+                self.event(now, serialized);
+                env.process.rr_cursor.store(self.id, Ordering::Relaxed);
+                let kind = match kind {
+                    RequestKind::Capability => Kind::CapReq,
+                    RequestKind::Probe => Kind::Probe,
+                };
+                self.emit(
+                    peer,
+                    env,
+                    id,
+                    Class::Initiated,
+                    kind,
+                    Some(handle),
+                    Some(binding),
+                    dst,
+                    Some(request.local_deadline.0),
+                    now,
+                )
+            }
+            Err(Refusal::Deferred { retry_at }) => {
+                // Global or per-peer pacing: wait, spend nothing, never spin.
+                self.counters.deferred += 1;
+                self.next_due = Some(retry_at.0);
+                Followup::default()
+            }
+            Err(Refusal::InitiationBusy) => Followup::default(),
+            Err(_) => {
+                // A local refusal before serialization: no nonce or token was
+                // spent. The controller records it as local pressure.
+                self.counters.encode_refused += 1;
+                self.pending_probe = None;
+                self.event(
+                    now,
+                    Event::LocalFailure {
+                        binding: request.binding,
+                        handle: request.handle,
+                        failure: LocalFailure::Refused,
+                    },
+                );
+                Followup::default()
+            }
+        }
+    }
+
+    fn poll_response(&mut self, peer: &mut Peer, env: &Env, now: u64) -> Followup {
+        if !self.ctx.response_pending() || self.outputs[Class::Response.index()].is_some() {
+            return Followup::default();
+        }
+        let Some(id) = self.allocate(env, Class::Response) else {
+            return Followup::default();
+        };
+        let limits = self.limits(false);
+        let mut dst = vec![0u8; self.mandatory.ack as usize];
+        let polled = {
+            let mut admission = env.process.admission.lock();
+            peer.tunnel
+                .pmtu_poll(
+                    &mut self.ctx,
+                    &mut admission,
+                    limits,
+                    MonotonicMillis(now),
+                    &mut dst,
+                )
+                .map(|o| (o.bytes.len(), o.handle))
+        };
+        match polled {
+            Ok((len, handle)) => {
+                dst.truncate(len);
+                self.emit(
+                    peer,
+                    env,
+                    id,
+                    Class::Response,
+                    Kind::ControlAck,
+                    Some(handle),
+                    None,
+                    dst,
+                    None,
+                    now,
+                )
+            }
+            Err(Refusal::Deferred { retry_at }) => {
+                self.counters.deferred += 1;
+                self.next_due = Some(retry_at.0);
+                Followup::default()
+            }
+            Err(Refusal::NothingQueued) => Followup::default(),
+            Err(_) => {
+                self.counters.response_dropped += 1;
+                Followup::default()
+            }
+        }
+    }
+
+    /// Reserve, copy and keep at most one initial application packet while
+    /// readiness or a session is pending. Never refreshes activation.
+    fn retain_initial(&mut self, packet: &[u8], now: u64) {
+        if self.retained.is_some() {
+            self.counters.busy_drops += 1;
+            return;
+        }
+        if packet.len() > MAX_ORIGINAL || !self.process.reserve(packet.len()) {
+            self.counters.pool_refusals += 1;
+            return;
+        }
+        self.retained = Some(Retained::Initial {
+            packet: packet.to_vec(),
+            reserved: packet.len(),
+            since: now,
+        });
+    }
+
+    /// Release the retained original, once, with a visible reason.
+    fn drop_retained(&mut self, reason: Cause, _now: u64) {
+        if let Some(r) = self.retained.take() {
+            self.process.release(r.reserved());
+            match reason {
+                Cause::PartialDrop => self.counters.partial_drops += 1,
+                _ => self.counters.retained_dropped += 1,
+            }
+        }
+    }
+
+    /// Terminate a retained initial packet whose wait can no longer end in
+    /// delivery: activation failed or expired, the handoff expired, or no
+    /// session appeared within WireGuard's handshake-attempt horizon.
+    fn expire_retained(&mut self, peer: &Peer, now: u64) {
+        let Some(Retained::Initial { since, .. }) = self.retained.as_ref() else {
+            return;
+        };
+        let since = *since;
+        let s = self.controller.status();
+        let failed = matches!(s.state, State::Error | State::Disabled)
+            || (matches!(
+                s.reason,
+                Reason::ActivationExpired | Reason::ReadinessHandoffExpired
+            ) && !self.data_permitted());
+        let no_session = !peer.tunnel.pmtu_has_usable_session()
+            && now.saturating_sub(since) >= INITIAL_SESSION_WAIT_MS;
+        if failed || no_session {
+            self.drop_retained(Cause::Controller(s.reason), now);
+        }
+    }
+
+    fn start_handshake(&mut self, peer: &mut Peer, env: &Env, now: u64) -> Followup {
+        if !self.ordinary_free() {
+            return Followup::default();
+        }
+        let Some(id) = self.allocate(env, Class::Ordinary) else {
+            return Followup::default();
+        };
+        let limits = self.limits(false);
+        let mut out = vec![0u8; MAX_U as usize];
+        let bytes = match peer.tunnel.format_handshake_initiation_with_budget(
+            &mut out,
+            false,
+            limits.ordinary_budget(),
+        ) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            _ => return Followup::default(),
+        };
+        self.emit(
+            peer,
+            env,
+            id,
+            Class::Ordinary,
+            Kind::Handshake,
+            None,
+            None,
+            bytes,
+            None,
+            now,
+        )
+    }
+
+    /// One application packet from the TUN, which the host has already
+    /// consumed: sent, fragmented, answered with feedback, retained once, or
+    /// dropped and counted. Never queued in the legacy handshake queue.
+    fn send_application(
+        &mut self,
+        peer: &mut Peer,
+        env: &Env,
+        packet: &[u8],
+        now: u64,
+    ) -> Followup {
+        if !peer.tunnel.pmtu_has_usable_session() {
+            self.event(now, Event::RealTraffic { accepted: false });
+            self.retain_initial(packet, now);
+            return self.start_handshake(peer, env, now);
+        }
+        if !self.data_permitted() {
+            // A valid write blocked by required-mode readiness: one demand,
+            // never a refresh; the packet is held once or dropped.
+            self.event(now, Event::RealTraffic { accepted: false });
+            if self.retained.is_some() {
+                self.counters.gated_drops += 1;
+            } else {
+                self.retain_initial(packet, now);
+            }
+            return Followup::default();
+        }
+        let Some(inner) = self.inner_mps(peer) else {
+            self.counters.gated_drops += 1;
+            return Followup::default();
+        };
+        match classify_inner(packet, inner) {
+            Ok(InnerDisposition::Fits { .. }) => {
+                if !self.ordinary_free() {
+                    self.counters.busy_drops += 1;
+                    return Followup::default();
+                }
+                let Some(id) = self.allocate(env, Class::Ordinary) else {
+                    self.counters.busy_drops += 1;
+                    return Followup::default();
+                };
+                let limits = self.limits(false);
+                let mut out = vec![0u8; MAX_U as usize];
+                let bytes = match peer.tunnel.encapsulate_with_budget(
+                    packet,
+                    &mut out,
+                    limits.ordinary_budget(),
+                ) {
+                    TunnResult::WriteToNetwork(wire) => wire.to_vec(),
+                    _ => {
+                        self.counters.refused += 1;
+                        return Followup::default();
+                    }
+                };
+                self.event(now, Event::RealTraffic { accepted: true });
+                self.emit(
+                    peer,
+                    env,
+                    id,
+                    Class::Ordinary,
+                    Kind::Data,
+                    None,
+                    None,
+                    bytes,
+                    None,
+                    now,
+                )
+            }
+            Ok(InnerDisposition::Ipv4FragmentationRequired { .. }) => {
+                if self.retained.is_some() {
+                    self.counters.busy_drops += 1;
+                    return Followup::default();
+                }
+                if !self.process.reserve(packet.len()) {
+                    self.counters.pool_refusals += 1;
+                    return Followup::default();
+                }
+                match Ipv4Fragmenter::new(packet.to_vec(), inner, self.path_gen) {
+                    Ok(cursor) => {
+                        self.retained = Some(Retained::Fragments {
+                            cursor,
+                            reserved: packet.len(),
+                        });
+                        self.event(now, Event::RealTraffic { accepted: true });
+                        self.pump_retained(peer, env, now)
+                    }
+                    Err(_) => {
+                        self.process.release(packet.len());
+                        self.counters.malformed_inner += 1;
+                        Followup::default()
+                    }
+                }
+            }
+            Ok(InnerDisposition::Ipv4DfDenied { .. }) | Ok(InnerDisposition::Ipv6TooBig { .. }) => {
+                self.counters.oversize_drops += 1;
+                self.feedback(env, packet, inner, now);
+                Followup::default()
+            }
+            Ok(InnerDisposition::Ipv6PathUnsupported { .. }) => {
+                self.counters.ipv6_unsupported += 1;
+                Followup::default()
+            }
+            Err(_) => {
+                self.counters.malformed_inner += 1;
+                Followup::default()
+            }
+        }
+    }
+
+    /// Generate and inject source feedback for `original`, once. Generation
+    /// is not injection; a failed write is recorded, not retried or refunded.
+    fn feedback(&mut self, env: &Env, original: &[u8], inner: InnerIpBytes, now: u64) {
+        let context = env.tun.context(&self.settings, original);
+        let mut buf = [0u8; 1280];
+        let outcome = {
+            let mut shared = env.process.feedback.lock();
+            make_feedback(
+                original,
+                inner,
+                &context,
+                MonotonicMillis(now),
+                &mut self.feedback,
+                &mut shared,
+                &mut buf,
+            )
+        };
+        match outcome {
+            Ok(FeedbackOutcome::Generated { len, .. }) => {
+                self.counters.feedback_generated += 1;
+                match inject_feedback(env.sink, &buf[..len]) {
+                    Ok(Injection::Injected { .. }) => self.counters.feedback_injected += 1,
+                    _ => self.counters.feedback_incomplete += 1,
+                }
+            }
+            _ => self.counters.feedback_suppressed += 1,
+        }
+    }
+
+    /// Retained work: retry the initial packet once readiness permits, or
+    /// encrypt at most one IPv4 fragment, rechecking cap and permission.
+    fn pump_retained(&mut self, peer: &mut Peer, env: &Env, now: u64) -> Followup {
+        match self.retained.take() {
+            None => Followup::default(),
+            Some(Retained::Initial {
+                packet,
+                reserved,
+                since,
+            }) => {
+                if peer.tunnel.pmtu_has_usable_session()
+                    && self.data_permitted()
+                    && self.ordinary_free()
+                {
+                    self.process.release(reserved);
+                    self.send_application(peer, env, &packet, now)
+                } else {
+                    self.retained = Some(Retained::Initial {
+                        packet,
+                        reserved,
+                        since,
+                    });
+                    Followup::default()
+                }
+            }
+            Some(Retained::Fragments {
+                mut cursor,
+                reserved,
+            }) => {
+                if !self.ordinary_free() || self.fragment_dispatched {
+                    self.retained = Some(Retained::Fragments { cursor, reserved });
+                    return Followup::default();
+                }
+                let inner = match (self.data_permitted(), self.inner_mps(peer)) {
+                    (true, Some(inner)) => inner,
+                    _ => {
+                        let _ = cursor.cancel();
+                        self.retained = Some(Retained::Fragments { cursor, reserved });
+                        self.drop_retained(Cause::PartialDrop, now);
+                        return Followup::default();
+                    }
+                };
+                let Some(id) = self.allocate(env, Class::Ordinary) else {
+                    self.retained = Some(Retained::Fragments { cursor, reserved });
+                    return Followup::default();
+                };
+                let mut fragment = vec![0u8; inner.0 as usize];
+                match cursor.next_fragment(inner, self.path_gen, &mut fragment) {
+                    Ok(FragmentStep::Fragment(info)) => {
+                        fragment.truncate(info.len);
+                        let limits = self.limits(false);
+                        let mut out = vec![0u8; MAX_U as usize];
+                        let bytes = match peer.tunnel.encapsulate_with_budget(
+                            &fragment,
+                            &mut out,
+                            limits.ordinary_budget(),
+                        ) {
+                            TunnResult::WriteToNetwork(wire) => Some(wire.to_vec()),
+                            _ => None,
+                        };
+                        if info.final_piece {
+                            self.process.release(reserved);
+                        } else {
+                            self.retained = Some(Retained::Fragments { cursor, reserved });
+                        }
+                        match bytes {
+                            Some(bytes) => self.emit(
+                                peer,
+                                env,
+                                id,
+                                Class::Ordinary,
+                                Kind::Fragment,
+                                None,
+                                None,
+                                bytes,
+                                None,
+                                now,
+                            ),
+                            None => {
+                                self.drop_retained(Cause::PartialDrop, now);
+                                Followup::default()
+                            }
+                        }
+                    }
+                    Ok(FragmentStep::Complete) => {
+                        self.process.release(reserved);
+                        Followup::default()
+                    }
+                    Ok(FragmentStep::Canceled(_)) | Err(_) => {
+                        // A cap or path change mid-drain: the rest is a
+                        // partial drop; accepted fragments are not replayed.
+                        self.process.release(reserved);
+                        self.counters.partial_drops += 1;
+                        Followup::default()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drain a packet the legacy queue already owned when opt-in began,
+    /// under the current finite cap and only while data is permitted.
+    fn drain_legacy(&mut self, peer: &mut Peer, env: &Env, now: u64) -> Followup {
+        if peer.tunnel.pmtu_queued_packets() == 0
+            || !peer.tunnel.pmtu_has_usable_session()
+            || !self.data_permitted()
+            || !self.ordinary_free()
+        {
+            return Followup::default();
+        }
+        let Some(id) = self.allocate(env, Class::Ordinary) else {
+            return Followup::default();
+        };
+        let limits = self.limits(false);
+        let mut out = vec![0u8; MAX_U as usize];
+        let (result, dropped) = peer.tunnel.pmtu_drain_queued(&mut out, limits);
+        self.counters.queue_drain_dropped += dropped as u64;
+        let bytes = match result {
+            TunnResult::WriteToNetwork(wire) => wire.to_vec(),
+            _ => return Followup::default(),
+        };
+        self.emit(
+            peer,
+            env,
+            id,
+            Class::Ordinary,
+            Kind::Drain,
+            None,
+            None,
+            bytes,
+            None,
+            now,
+        )
+    }
+
+    /// The common tail of an enabled receive: adoption before anything
+    /// else, then deliver or gate inner output, own any WG response, feed
+    /// evidence, then pump.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_read(
+        &mut self,
+        peer: &mut Peer,
+        env: &Env,
+        result: TunnResult<'_>,
+        report: ReadReport,
+        owns: &dyn Fn(IpAddr) -> bool,
+        adopted: Option<(SocketAddr, u64)>,
+        now: u64,
+    ) -> Followup {
+        let mut follow = Followup::default();
+        // The old path's identities die before any evidence from this read
+        // reaches the controller (the codec already invalidated its own).
+        if let (true, Some((from, candidate))) = (report.path_adopted, adopted) {
+            peer.tunnel.discard_imitation_hint();
+            peer.adopt_endpoint(from);
+            let pin = self.pin_now(peer, env);
+            self.new_path(pin, now, Some(candidate));
+        }
+        match result {
+            TunnResult::WriteToTunnelV4(packet, addr) => {
+                if owns(addr.into()) && self.inbound_permitted() {
+                    env.sink.write4(packet);
+                } else {
+                    self.counters.inbound_gated += 1;
+                }
+            }
+            TunnResult::WriteToTunnelV6(packet, addr) => {
+                if owns(addr.into()) && self.inbound_permitted() {
+                    env.sink.write6(packet);
+                } else {
+                    self.counters.inbound_gated += 1;
+                }
+            }
+            TunnResult::WriteToNetwork(packet) => {
+                // A receive-generated WG response: the one response class.
+                let bytes = packet.to_vec();
+                match self.allocate(env, Class::Response) {
+                    Some(id) => follow.merge(self.emit(
+                        peer,
+                        env,
+                        id,
+                        Class::Response,
+                        Kind::WgResponse,
+                        None,
+                        None,
+                        bytes,
+                        None,
+                        now,
+                    )),
+                    None => self.counters.response_dropped += 1,
+                }
+            }
+            TunnResult::Done | TunnResult::Err(_) => {}
+        }
+        if report.refused == Some(Refusal::RetiredInput) {
+            self.counters.retired_input += 1;
+        }
+        if matches!(
+            report.control,
+            Some(Disposition::Malformed(_)) | Some(Disposition::UnknownEnvelope)
+        ) {
+            self.counters.control_malformed += 1;
+        }
+        if let Some(evidence) = report.evidence {
+            self.event(now, evidence.event());
+        }
+        self.sync_session(peer, now);
+        follow.merge(self.pump(peer, env, now));
+        follow
+    }
+}
+
+// ---------------------------------------------------------------- device state
+
+/// A Device's DPLPMTUD state: its qualified shared sockets (created with the
+/// first opt-in, rebuilt with the listener pair), the enabled peers by owner
+/// id for fair scheduling, and the TUN facts feedback is built from.
+pub(super) struct DevicePmtu {
+    pub(super) process: Arc<ProcessPmtu>,
+    pub(super) shared4: Option<SharedSocket>,
+    pub(super) shared6: Option<SharedSocket>,
+    /// Descriptors the qualified sockets' receive events are registered under.
+    pub(super) fds: Vec<std::os::unix::io::RawFd>,
+    pub(super) owners: BTreeMap<u64, Arc<Mutex<Peer>>>,
+    pub(super) tun: Mutex<TunFacts>,
+}
+
+impl DevicePmtu {
+    pub(super) fn new(process: Arc<ProcessPmtu>) -> Self {
+        Self {
+            process,
+            shared4: None,
+            shared6: None,
+            fds: Vec::new(),
+            owners: BTreeMap::new(),
+            tun: Mutex::new(TunFacts::default()),
+        }
+    }
+
+    /// Whether any qualified shared socket exists.
+    pub(super) fn has_sockets(&self) -> bool {
+        self.shared4.is_some() || self.shared6.is_some()
+    }
+
+    pub(super) fn env<'a>(
+        &'a self,
+        diag: &'a DeviceUdpDiagnostics,
+        fwmark: Option<u32>,
+        sink: &'a dyn FeedbackSink,
+        tun: &'a TunFacts,
+        clock: &'a dyn Fn() -> MonotonicMillis,
+    ) -> Env<'a> {
+        Env {
+            process: &self.process,
+            diag,
+            shared4: self.shared4.as_ref(),
+            shared6: self.shared6.as_ref(),
+            fwmark,
+            sink,
+            tun,
+            clock,
+        }
+    }
+}
+
+/// A prepared, registered qualified pair not yet committed.
+pub(super) struct PreparedSockets {
+    shared4: Option<SharedSocket>,
+    shared6: Option<SharedSocket>,
+    fds: Vec<std::os::unix::io::RawFd>,
+}
+
+impl super::Device {
+    /// Create, read back, clone and register a qualified shared pair on
+    /// `port`, with the device's fwmark. On any error, everything this call
+    /// registered is removed and the device is unchanged.
+    pub(super) fn prepare_pmtu_sockets(
+        &self,
+        port: u16,
+        ipv6: bool,
+    ) -> Result<PreparedSockets, super::Error> {
+        let mut prepared = PreparedSockets {
+            shared4: None,
+            shared6: None,
+            fds: Vec::new(),
+        };
+        let families: &[bool] = if ipv6 { &[false, true] } else { &[false] };
+        for &v6 in families {
+            let result = (|| -> Result<(), super::Error> {
+                let sock = pmtu_socket::new_shared(v6, port, self.fwmark)?;
+                let readback = pmtu_socket::readback(&sock, v6)?;
+                let clone = sock.try_clone()?;
+                let id = ListenerId {
+                    family: if v6 {
+                        udp_diagnostics::Family::V6
+                    } else {
+                        udp_diagnostics::Family::V4
+                    },
+                    gen: udp_diagnostics::allocate_generation(),
+                };
+                let fd = self.register_udp_handler(clone, id, super::ListenerRole::Qualified)?;
+                prepared.fds.push(fd);
+                let shared = SharedSocket { sock, id, readback };
+                if v6 {
+                    prepared.shared6 = Some(shared);
+                } else {
+                    prepared.shared4 = Some(shared);
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                for fd in prepared.fds.drain(..) {
+                    // Safety (as in `open_listen_socket`): reached only under
+                    // the device write lock or before the loop starts.
+                    unsafe { self.queue.clear_event_by_fd(fd) };
+                }
+                return Err(e);
+            }
+        }
+        Ok(prepared)
+    }
+
+    /// Replace the qualified pair; nothing here can fail. Enabled peers pinned
+    /// to the old pair see a new socket generation at their next entry: a
+    /// known path change, never a silent continuation.
+    pub(super) fn commit_pmtu_sockets(&mut self, prepared: PreparedSockets) {
+        for fd in std::mem::replace(&mut self.pmtu.fds, prepared.fds) {
+            // Safety: as above.
+            unsafe { self.queue.clear_event_by_fd(fd) };
+        }
+        self.pmtu.shared4 = prepared.shared4;
+        self.pmtu.shared6 = prepared.shared6;
+    }
+
+    /// The first opt-in on this device creates its qualified pair.
+    pub(super) fn ensure_pmtu_sockets(&mut self) -> Result<(), super::Error> {
+        if self.pmtu.has_sockets() || self.udp4.is_none() {
+            return Ok(());
+        }
+        let prepared = self.prepare_pmtu_sockets(self.listen_port, self.udp6.is_some())?;
+        self.commit_pmtu_sockets(prepared);
+        Ok(())
+    }
+
+    /// Act on an owner call's follow-up, still under the peer lock.
+    pub(super) fn pmtu_followup(&self, peer: &Arc<Mutex<Peer>>, p: &mut Peer, f: Followup) {
+        if f.shutdown_endpoint {
+            p.shutdown_endpoint();
+        }
+        if let Some(socket) = f.arm_writable {
+            self.arm_pmtu_writable(peer, p, socket);
+        }
+    }
+
+    /// One-shot writable wait for a blocked output, on a duplicate of the
+    /// pinned socket's descriptor: a separate registration, so the socket's
+    /// own read handler is untouched. The handler resends the same bytes
+    /// once and closes itself; the duplicate closes with it.
+    fn arm_pmtu_writable(&self, peer: &Arc<Mutex<Peer>>, p: &Peer, socket: PmtuSocket) {
+        let dup = match socket {
+            PmtuSocket::Shared(id) => [self.pmtu.shared4.as_ref(), self.pmtu.shared6.as_ref()]
+                .iter()
+                .flatten()
+                .find(|s| s.id == id)
+                .and_then(|s| s.sock.try_clone().ok()),
+            PmtuSocket::Connected(gen) if p.assigned_connected_generation() == gen => {
+                p.endpoint().conn.as_ref().and_then(|c| c.try_clone().ok())
+            }
+            PmtuSocket::Connected(_) => None,
+        };
+        let Some(dup) = dup else {
+            return;
+        };
+        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&dup);
+        let peer = Arc::clone(peer);
+        let _ = self.queue.new_write_event(
+            fd,
+            Box::new(move |d, t| {
+                let _owned = &dup;
+                let mut p = peer.lock();
+                let tun = d.pmtu.tun.lock().clone();
+                let process = &d.pmtu.process;
+                let clock = || process.now();
+                let sink: &super::tun::TunSocket = &t.iface;
+                let env = d.pmtu.env(&d.udp_diag, d.fwmark, sink, &tun, &clock);
+                let f = writable(&mut p, &env, socket, process.now());
+                d.pmtu_followup(&peer, &mut p, f);
+                super::Action::Close
+            }),
+        );
+    }
+
+    /// One scheduling round over the enabled peers: owners whose
+    /// confirmation is due first, then the rest, each in round-robin order
+    /// from the process cursor, each at most once per round.
+    pub(super) fn pmtu_service_round(&self, t: &mut super::ThreadData) {
+        if self.pmtu.owners.is_empty() {
+            return;
+        }
+        let tun = self.pmtu.tun.lock().clone();
+        let process = &self.pmtu.process;
+        let clock = || process.now();
+        let order = round_robin(&self.pmtu.owners, process.rr_cursor());
+        let now = process.now();
+        let (first, rest): (Vec<_>, Vec<_>) = order
+            .into_iter()
+            .partition(|(_, peer)| confirmation_due(&peer.lock(), now));
+        for (_, peer) in first.into_iter().chain(rest) {
+            let mut p = peer.lock();
+            if p.pmtu.is_none() {
+                continue;
+            }
+            let sink: &super::tun::TunSocket = &t.iface;
+            let env = self
+                .pmtu
+                .env(&self.udp_diag, self.fwmark, sink, &tun, &clock);
+            let f = service(&mut p, &env, process.now());
+            self.pmtu_followup(&peer, &mut p, f);
+        }
+    }
+
+    /// Resolve a staged section's PMTU keys before the section changes
+    /// anything: owner built, settings validated, first-opt-in sockets made.
+    pub(super) fn pmtu_prepare(
+        &mut self,
+        key: &crate::x25519::PublicKey,
+        update: &PmtuUpdate,
+        endpoint: Option<SocketAddr>,
+    ) -> Result<Plan, ConfigRefusal> {
+        let plan = {
+            let current = self.peers.get(key).cloned();
+            let guard = current.as_ref().map(|p| p.lock());
+            let owner = guard.as_ref().and_then(|g| g.pmtu.as_deref());
+            let endpoint = endpoint.or_else(|| guard.as_ref().and_then(|g| g.endpoint().addr));
+            prepare(
+                &self.pmtu.process,
+                owner,
+                update,
+                &self.config.amnezia,
+                endpoint,
+            )?
+        };
+        if matches!(plan, Plan::Attach(..)) {
+            self.ensure_pmtu_sockets()
+                .map_err(|_| ConfigRefusal::Invalid)?;
+        }
+        Ok(plan)
+    }
+
+    /// Apply a prepared plan; infallible.
+    pub(super) fn pmtu_apply(&mut self, key: &crate::x25519::PublicKey, plan: Plan) {
+        let Some(peer) = self.peers.get(key).cloned() else {
+            return;
+        };
+        let mut p = peer.lock();
+        let now = self.pmtu.process.now();
+        match plan {
+            Plan::Keep => {}
+            Plan::Attach(owner, activate) => {
+                let id = owner.id();
+                // A legacy connected socket would carry the legacy policy:
+                // close it, so the next upgrade is qualified.
+                if p.endpoint().conn.is_some() && !p.connected_qualified() {
+                    p.shutdown_endpoint();
+                }
+                p.pmtu = Some(owner);
+                if activate {
+                    if let Some(o) = p.pmtu.as_mut() {
+                        o.activate(now);
+                    }
+                }
+                self.pmtu.owners.insert(id, Arc::clone(&peer));
+                if let Ok(name) = self.iface.name() {
+                    *self.pmtu.tun.lock() = tun_facts_for(Some(&name));
+                }
+            }
+            Plan::Update(settings, activate) => {
+                if let Some(o) = p.pmtu.as_mut() {
+                    let _ = o.profile_changed(settings, &self.config.amnezia, now, true);
+                    if activate {
+                        o.activate(now);
+                    }
+                }
+            }
+            Plan::Disable => {
+                if let Some(id) = p.pmtu.as_ref().map(|o| o.id()) {
+                    self.pmtu.owners.remove(&id);
+                }
+                disable(&mut p, now);
+            }
+            Plan::Activate => {
+                if let Some(o) = p.pmtu.as_mut() {
+                    o.activate(now);
+                }
+            }
+        }
+    }
+}
+
+/// Whether an enabled peer's confirmation is due at `now`.
+pub(super) fn confirmation_due(peer: &Peer, now: MonotonicMillis) -> bool {
+    peer.pmtu.as_ref().is_some_and(|o| {
+        o.controller
+            .status()
+            .confirmation_due
+            .is_some_and(|d| d <= now)
+    })
+}
+
+/// A live device-wide profile change (AWG framing, keys, keepalive, padding
+/// clamp) for an enabled peer; nothing for a legacy one.
+pub(super) fn live_profile(peer: &mut Peer, amnezia: &AmneziaConfig, now: MonotonicMillis) {
+    if let Some(o) = peer.pmtu.as_mut() {
+        let settings = o.settings();
+        let _ = o.profile_changed(settings, amnezia, now, false);
+    }
+}
+
+/// The plan a staged peer section's PMTU keys resolve to, prepared with
+/// every fallible step done before the section changes any peer state.
+pub(super) enum Plan {
+    /// Nothing PMTU-related to do.
+    Keep,
+    /// Attach a fully built owner.
+    Attach(Box<PeerPmtu>, bool),
+    /// Apply new settings to the existing owner (already validated).
+    Update(PmtuSettings, bool),
+    /// Explicit disable.
+    Disable,
+    /// Only an explicit activation.
+    Activate,
+}
+
+/// Resolve `update` against a peer's current owner settings, building any
+/// new owner and validating any change first. Nothing is changed here.
+pub(super) fn prepare(
+    process: &Arc<ProcessPmtu>,
+    current: Option<&PeerPmtu>,
+    update: &PmtuUpdate,
+    amnezia: &AmneziaConfig,
+    endpoint: Option<SocketAddr>,
+) -> Result<Plan, ConfigRefusal> {
+    if update.is_empty() {
+        return Ok(Plan::Keep);
+    }
+    let base = current.map_or_else(PmtuSettings::default, PeerPmtu::settings);
+    let next = update.apply(base);
+    match (current, next.policy) {
+        (None, Policy::Disabled) => Ok(Plan::Keep),
+        (Some(_), Policy::Disabled) => Ok(Plan::Disable),
+        (None, _) => Ok(Plan::Attach(
+            Box::new(PeerPmtu::new(process, next, amnezia, endpoint)?),
+            update.activate,
+        )),
+        (Some(_), _) if next == base => Ok(if update.activate {
+            Plan::Activate
+        } else {
+            Plan::Keep
+        }),
+        (Some(_), _) => {
+            preflight(&next, amnezia)?;
+            Ok(Plan::Update(next, update.activate))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- entry points
+
+/// Run `f` with the peer's owner taken out, so the owner and the rest of the
+/// peer borrow apart; the owner always goes back. `None` for a legacy peer.
+fn with_owner<R>(peer: &mut Peer, f: impl FnOnce(&mut PeerPmtu, &mut Peer) -> R) -> Option<R> {
+    let mut owner = peer.pmtu.take()?;
+    let r = f(&mut owner, peer);
+    peer.pmtu = Some(owner);
+    Some(r)
+}
+
+/// The scheduled service of one enabled peer: Noise timers first (finite
+/// budget, even with slots busy), then controller deadlines, then whatever
+/// may be sent. Bounded: at most one output per class per call.
+pub(super) fn service(peer: &mut Peer, env: &Env, now: MonotonicMillis) -> Followup {
+    with_owner(peer, |o, p| {
+        let now = o.enter(p, env, now.0);
+        o.next_due = None;
+        let mut f = o.drive_noise(p, env, now);
+        o.sync_session(p, now);
+        o.event(now, Event::Tick);
+        if o.wants_handshake {
+            o.wants_handshake = false;
+            if !p.tunnel.pmtu_has_usable_session() {
+                f.merge(o.start_handshake(p, env, now));
+            }
+        }
+        f.merge(o.pump(p, env, now));
+        o.drain_cancellations();
+        f
+    })
+    .unwrap_or_default()
+}
+
+/// Authenticate one anonymous-ingress reading for an enabled peer, under
+/// its lock: once, with the response-storage preflight of the owner's
+/// finite limits (a busy response class refuses response-producing kinds
+/// before any state moves).
+pub(super) fn authenticate(
+    peer: &Peer,
+    packet: Packet,
+    dst: &mut [u8],
+) -> Result<Authenticated, WireGuardError> {
+    let limits = match peer.pmtu.as_ref() {
+        Some(o) => o.limits(o.outputs[Class::Response.index()].is_some()),
+        None => return peer.tunnel.authenticate(packet, dst),
+    };
+    peer.tunnel
+        .authenticate_with_budget(packet, dst, limits.ordinary_budget())
+}
+
+/// Commit a reading [`authenticate`] accepted on a shared socket, through
+/// the E-aware commit, adopting an authenticated new source before dispatch.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_shared(
+    peer: &mut Peer,
+    env: &Env,
+    packet: Authenticated,
+    from: SocketAddr,
+    datagram: &[u8],
+    hint: Option<crate::noise::amnezia::AmneziaImitationProtocol>,
+    owns: &dyn Fn(IpAddr) -> bool,
+    now: MonotonicMillis,
+    dst: &mut [u8],
+) -> Followup {
+    with_owner(peer, |o, p| {
+        let now = o.enter(p, env, now.0);
+        let from = super::peer::canonical_endpoint(from);
+        let new_source = packet.moves_endpoint() && p.endpoint().addr != Some(from);
+        let candidate = match new_source {
+            true => o.path_gen.checked_add(1).unwrap_or(o.path_gen),
+            false => o.path_gen,
+        };
+        let replaced = new_source.then(|| p.tunnel.begin_new_path());
+        let busy = o.outputs[Class::Response.index()].is_some();
+        let ingress = Ingress {
+            original_u: datagram.len() as u32,
+            truncated: datagram.len() >= super::MAX_UDP_SIZE,
+            retired: false,
+            candidate_path: candidate,
+            source: Some(from),
+            limits: o.limits(busy),
+            now: MonotonicMillis(now),
+        };
+        let (result, report) = p.tunnel.pmtu_commit_authenticated(
+            &mut o.ctx,
+            &mut o.entropy,
+            ingress,
+            packet,
+            datagram,
+            hint,
+            dst,
+        );
+        if !report.path_adopted {
+            if let Some(window) = replaced {
+                p.tunnel.restore_udp_window(window);
+            }
+        }
+        let f = o.finish_read(p, env, result, report, owns, Some((from, candidate)), now);
+        o.drain_cancellations();
+        f
+    })
+    .unwrap_or_default()
+}
+
+/// One datagram from an enabled peer's connected socket: one authentication
+/// through `Tunn::pmtu_read`. An empty datagram is a receive no-op.
+pub(super) fn ingress_connected(
+    peer: &mut Peer,
+    env: &Env,
+    datagram: &[u8],
+    from: SocketAddr,
+    owns: &dyn Fn(IpAddr) -> bool,
+    now: MonotonicMillis,
+    dst: &mut [u8],
+) -> Followup {
+    if datagram.is_empty() {
+        return Followup::default();
+    }
+    with_owner(peer, |o, p| {
+        let now = o.enter(p, env, now.0);
+        let busy = o.outputs[Class::Response.index()].is_some();
+        let ingress = Ingress {
+            original_u: datagram.len() as u32,
+            truncated: datagram.len() >= super::MAX_UDP_SIZE,
+            retired: false,
+            candidate_path: o.path_gen,
+            source: Some(from),
+            limits: o.limits(busy),
+            now: MonotonicMillis(now),
+        };
+        let (result, report) =
+            p.tunnel
+                .pmtu_read(&mut o.ctx, &mut o.entropy, ingress, datagram, dst);
+        let f = o.finish_read(p, env, result, report, owns, None, now);
+        o.drain_cancellations();
+        f
+    })
+    .unwrap_or_default()
+}
+
+/// One packet read from the TUN for an enabled peer.
+pub(super) fn tun_write(
+    peer: &mut Peer,
+    env: &Env,
+    packet: &[u8],
+    now: MonotonicMillis,
+) -> Followup {
+    with_owner(peer, |o, p| {
+        let now = o.enter(p, env, now.0);
+        let mut f = o.send_application(p, env, packet, now);
+        f.merge(o.pump(p, env, now));
+        o.drain_cancellations();
+        f
+    })
+    .unwrap_or_default()
+}
+
+/// A real writable event on `socket`: resend the same bytes of every output
+/// blocked on it, once each, if still valid. No fresh encryption.
+pub(super) fn writable(
+    peer: &mut Peer,
+    env: &Env,
+    socket: PmtuSocket,
+    now: MonotonicMillis,
+) -> Followup {
+    with_owner(peer, |o, p| {
+        let now = o.enter(p, env, now.0);
+        let mut f = Followup::default();
+        if o.pin.map(|pin| pin.socket) != Some(socket) {
+            return f;
+        }
+        for class in [Class::Initiated, Class::Response, Class::Ordinary] {
+            let Some(out) = o.outputs[class.index()].as_mut() else {
+                continue;
+            };
+            if out.state != OutState::Blocked {
+                continue;
+            }
+            out.state = OutState::Ready;
+            let (internal, binding) = (out.internal, out.binding);
+            match (class, internal, binding) {
+                (Class::Initiated, Some(h), Some(b)) => {
+                    o.event(
+                        now,
+                        Event::Writable {
+                            binding: b,
+                            handle: h,
+                        },
+                    );
+                    o.ctx
+                        .initiated_completion(h, Completion::Writable, MonotonicMillis(now));
+                }
+                (Class::Response, Some(h), _) => {
+                    o.ctx
+                        .response_completion(h, Completion::Writable, MonotonicMillis(now));
+                }
+                _ => {}
+            }
+            f.merge(o.transmit(p, env, class, now));
+        }
+        f.merge(o.pump(p, env, now));
+        o.drain_cancellations();
+        f
+    })
+    .unwrap_or_default()
+}
+
+/// Explicit disable: cancel every owned output, release retained input and
+/// the qualified connected socket, and return the peer to legacy behavior.
+pub(super) fn disable(peer: &mut Peer, now: MonotonicMillis) {
+    if let Some(mut o) = peer.pmtu.take() {
+        let now = now.0.max(o.last_now);
+        o.event(now, Event::Disable);
+        o.ctx.disable();
+        for class in [Class::Initiated, Class::Response, Class::Ordinary] {
+            o.cancel_output(class, Cause::Disabled, now);
+        }
+        o.drop_retained(Cause::Disabled, now);
+        o.drain_cancellations();
+        // A qualified connected socket goes; a legacy one replaces it later.
+        peer.shutdown_endpoint();
+    }
+}
+
+impl Drop for PeerPmtu {
+    /// Removal, replacement or teardown releases the pool reservation once.
+    fn drop(&mut self) {
+        if let Some(r) = self.retained.take() {
+            self.process.release(r.reserved());
+        }
+    }
+}
+
+// ---------------------------------------------------------------- status
+
+fn state_name(s: State) -> &'static str {
+    match s {
+        State::Disabled => "disabled",
+        State::Capability => "capability",
+        State::Base => "base",
+        State::Search => "search",
+        State::Complete => "complete",
+        State::Recovery => "recovery",
+        State::Error => "error",
+        State::LocalFallback => "local_fallback",
+    }
+}
+
+fn tier_name(t: Tier) -> &'static str {
+    match t {
+        Tier::None => "none",
+        Tier::E => "e",
+        Tier::R => "r",
+        Tier::I => "i",
+        Tier::L => "l",
+    }
+}
+
+fn capability_name(c: CapabilityOutcome) -> &'static str {
+    match c {
+        CapabilityOutcome::None => "none",
+        CapabilityOutcome::Pending => "pending",
+        CapabilityOutcome::Confirmed => "confirmed",
+        CapabilityOutcome::UnsupportedVersion => "unsupported_version",
+        CapabilityOutcome::Unconfirmed => "unconfirmed",
+    }
+}
+
+pub(super) fn reason_name(r: Reason) -> &'static str {
+    match r {
+        Reason::None => "none",
+        Reason::Config => "config",
+        Reason::PathChanged => "path_changed",
+        Reason::SessionChanged => "session_changed",
+        Reason::EvidenceExpired => "evidence_expired",
+        Reason::ConfirmationDeferred => "confirmation_deferred",
+        Reason::CapabilityUnconfirmed => "capability_unconfirmed",
+        Reason::UnsupportedVersion => "unsupported_version",
+        Reason::TransportNotQualified => "transport_not_qualified",
+        Reason::BootstrapProfileTooLarge => "bootstrap_profile_too_large",
+        Reason::LocalBound => "local_bound",
+        Reason::NoReturnEvidence => "no_return_evidence",
+        Reason::SendOutcomeUnknown => "send_outcome_unknown",
+        Reason::Idle => "idle",
+        Reason::ProfileChanged => "profile_changed",
+        Reason::Disabled => "disabled",
+        Reason::ContradictorySizes => "contradictory_sizes",
+        Reason::ActivationExpired => "activation_expired",
+        Reason::ReadinessHandoffExpired => "readiness_handoff_expired",
+    }
+}
+
+pub(super) fn policy_name(p: Policy) -> &'static str {
+    match p {
+        Policy::Disabled => "disabled",
+        Policy::Preferred => "endpoint_preferred",
+        Policy::Required => "endpoint_required",
+    }
+}
+
+fn opt_u(v: Option<u32>) -> String {
+    v.map_or_else(|| "none".to_owned(), |v| v.to_string())
+}
+
+fn rel_ms(d: Option<MonotonicMillis>, now: u64) -> String {
+    d.map_or_else(
+        || "none".to_owned(),
+        |d| d.0.saturating_sub(now).to_string(),
+    )
+}
+
+/// The `get=1` status of an enabled peer: deadlines and evidence processed
+/// at `now` first, so an expired value is never shown as current. Absent
+/// values are spelled `none`, never zero. No key, plaintext or nonce.
+#[allow(unused_must_use)]
+pub(super) fn write_status(peer: &mut Peer, now: MonotonicMillis, w: &mut impl io::Write) {
+    let _ = with_owner(peer, |o, p| {
+        let now = o.advance(p, now.0);
+        o.drain_cancellations();
+        let s = o.controller.status();
+        let inner = o.inner_mps(p).map(|i| i.0);
+        let set = o.settings;
+        writeln!(w, "pmtu_policy={}", policy_name(set.policy));
+        writeln!(w, "pmtu_max_outer={}", set.max_outer);
+        writeln!(w, "pmtu_fallback_u={}", opt_u(set.fallback_u));
+        writeln!(w, "pmtu_bootstrap_u={}", o.bootstrap_u());
+        writeln!(w, "pmtu_receive_max_u={}", set.receive_max_u);
+        writeln!(w, "pmtu_state={}", state_name(s.state));
+        writeln!(w, "pmtu_tier={}", tier_name(s.tier));
+        writeln!(
+            w,
+            "pmtu_scope={}",
+            match s.scope {
+                crate::pmtu::Scope::None => "none",
+                crate::pmtu::Scope::EndpointForward => "endpoint_forward",
+            }
+        );
+        writeln!(w, "pmtu_capability={}", capability_name(s.capability));
+        writeln!(w, "pmtu_reason={}", reason_name(s.reason));
+        writeln!(
+            w,
+            "pmtu_operational_u={}",
+            opt_u(s.operational.map(|u| u.get()))
+        );
+        writeln!(w, "pmtu_configured_u={}", s.configured.get());
+        writeln!(
+            w,
+            "pmtu_confirmed_u={}",
+            opt_u(s.confirmed.map(|u| u.get()))
+        );
+        writeln!(w, "pmtu_observed_u={}", opt_u(s.observed.map(|u| u.get())));
+        writeln!(w, "pmtu_hard_max_u={}", s.hard_max.get());
+        writeln!(
+            w,
+            "pmtu_operational_provenance={}",
+            s.operational_provenance.0
+        );
+        writeln!(w, "pmtu_inner_mps={}", opt_u(inner));
+        writeln!(
+            w,
+            "pmtu_inner_ipv6_unsupported={}",
+            u8::from(inner.is_some_and(|i| i < 1280))
+        );
+        writeln!(w, "pmtu_path_generation={}", o.path_gen);
+        writeln!(w, "pmtu_profile_generation={}", o.profile_gen);
+        writeln!(w, "pmtu_session_generation={}", s.binding.session);
+        writeln!(w, "pmtu_evidence_generation={}", s.binding.evidence);
+        writeln!(
+            w,
+            "pmtu_confirmation_age_ms={}",
+            s.evidence_age_ms
+                .map_or_else(|| "none".to_owned(), |v| v.to_string())
+        );
+        writeln!(
+            w,
+            "pmtu_next_deadline_in_ms={}",
+            rel_ms(s.next_deadline, now)
+        );
+        writeln!(
+            w,
+            "pmtu_confirmation_due_in_ms={}",
+            rel_ms(s.confirmation_due, now)
+        );
+        writeln!(
+            w,
+            "pmtu_evidence_expiry_in_ms={}",
+            rel_ms(s.evidence_expiry, now)
+        );
+        writeln!(
+            w,
+            "pmtu_activation_deadline_in_ms={}",
+            rel_ms(s.activation_deadline, now)
+        );
+        writeln!(
+            w,
+            "pmtu_readiness_deadline_in_ms={}",
+            rel_ms(s.readiness_deadline, now)
+        );
+        writeln!(w, "pmtu_outbound_ready={}", u8::from(o.data_permitted()));
+        writeln!(w, "pmtu_inbound_ready={}", u8::from(o.ctx.inbound_ready()));
+        writeln!(
+            w,
+            "pmtu_transport_qualified={}",
+            u8::from(o.pin.is_some_and(|pin| pin.qualified))
+        );
+        writeln!(w, "pmtu_queued_inner_bytes={}", o.retained_bytes());
+        writeln!(w, "pmtu_outstanding_outputs={}", o.outstanding());
+        writeln!(w, "pmtu_pending_probes={}", s.pending_count);
+        writeln!(w, "pmtu_accepted_attempts={}", s.accepted_attempts);
+        let c = o.counters;
+        writeln!(
+            w,
+            "pmtu_local_failures=would_block:{},emsgsize:{},queue_pressure:{},refused:{},\
+             unknown:{},expired:{},canceled:{},deferred:{}",
+            c.would_block,
+            c.emsgsize,
+            c.queue_pressure,
+            c.refused,
+            c.unknown,
+            c.expired,
+            c.canceled,
+            c.deferred
+        );
+        writeln!(
+            w,
+            "pmtu_inner_drops=gated:{},busy:{},pool:{},oversize:{},partial:{},\
+             ipv6_unsupported:{},malformed:{},retained:{},inbound_gated:{}",
+            c.gated_drops,
+            c.busy_drops,
+            c.pool_refusals,
+            c.oversize_drops,
+            c.partial_drops,
+            c.ipv6_unsupported,
+            c.malformed_inner,
+            c.retained_dropped,
+            c.inbound_gated
+        );
+        writeln!(
+            w,
+            "pmtu_feedback=generated:{},suppressed:{},injected:{},incomplete:{}",
+            c.feedback_generated, c.feedback_suppressed, c.feedback_injected, c.feedback_incomplete
+        );
+    });
+}
+
+#[cfg(test)]
+impl PeerPmtu {
+    /// Feed a synthetic attempt result through the production completion
+    /// path: UDP never returns a short positive count, so this is how the
+    /// terminal-unknown branch is exercised.
+    pub(super) fn complete_for_test(
+        &mut self,
+        class: Class,
+        outcome: SendOutcome,
+        now: u64,
+    ) -> Followup {
+        let socket = self.pin.map_or(
+            PmtuSocket::Connected(udp_diagnostics::DiagGen::Untracked),
+            |p| p.socket,
+        );
+        self.complete(class, socket, outcome, now, now)
+    }
+
+    pub(super) fn output_blocked(&self, class: Class) -> bool {
+        self.outputs[class.index()]
+            .as_ref()
+            .is_some_and(|o| o.state == OutState::Blocked)
+    }
+
+    pub(super) fn output_accepted(&self, class: Class) -> bool {
+        self.outputs[class.index()]
+            .as_ref()
+            .is_some_and(|o| matches!(o.state, OutState::Accepted { .. }))
+    }
+
+    pub(super) fn has_pending_probe(&self) -> bool {
+        self.pending_probe.is_some()
+    }
+
+    pub(super) fn output_internal(&self, class: Class) -> Option<SendHandle> {
+        self.outputs[class.index()]
+            .as_ref()
+            .and_then(|o| o.internal)
+    }
+
+    pub(super) fn codec(&self) -> &PmtuControl {
+        &self.ctx
+    }
+}
+
+#[cfg(test)]
+impl ProcessPmtu {
+    pub(super) fn feedback_tokens(&self) -> u32 {
+        self.feedback.lock().tokens()
+    }
+
+    pub(super) fn with_pool_limit(limit: usize) -> Self {
+        Self {
+            pool_limit: limit,
+            ..Self::new()
+        }
+    }
+}
