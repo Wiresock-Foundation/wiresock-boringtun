@@ -3275,4 +3275,265 @@ mod tests {
         assert_eq!(after.2, before.2, "the same owner, updated in place");
         assert_eq!(after.3.bootstrap_u, Some(1000));
     }
+
+    /// A worker's thread data for driving a Device's production dispatch.
+    #[cfg(target_os = "linux")]
+    fn thread_data(d: &Device) -> Box<crate::device::ThreadData> {
+        use rand_core::SeedableRng;
+        Box::new(crate::device::ThreadData {
+            src_buf: [0u8; crate::device::MAX_UDP_SIZE],
+            dst_buf: [0u8; crate::device::MAX_UDP_SIZE],
+            junk_rng: rand_chacha::ChaCha8Rng::seed_from_u64(1),
+            probe_rng: rand_chacha::ChaCha8Rng::seed_from_u64(2),
+            iface: Arc::clone(&d.iface),
+        })
+    }
+
+    /// Writable waits through a real Device's production paths -- the
+    /// timer round's service and follow-up, the poller registration and the
+    /// event loop's dispatch body: blocked outputs arm one coalesced,
+    /// owned registration per socket; readiness resends the identical bytes
+    /// with nothing canceled; missing readiness is released with the peer,
+    /// a replaced socket pair or an explicit disable; clone, registration
+    /// and capacity failures cancel the blocked output visibly once; and
+    /// registrations, descriptors and peer references return to baseline.
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "mock-instant"))]
+    fn pmtu_writable_waits_are_owned_coalesced_and_released() {
+        // Each arm below starts a fresh WireGuard handshake; mock time moves
+        // past REKEY_TIMEOUT between them instead of sleeping.
+        let rekey =
+            || mock_instant::thread_local::MockClock::advance(std::time::Duration::from_secs(6));
+        use crate::device::udp_diagnostics::{FaultRule, Op, Site, Step};
+        use crate::device::{dispatch_one, pmtu, Flow};
+        let _diag = crate::device::udp_diagnostics::diag_lock();
+        let (device, _tun_peer, _api_peer) = socket_device();
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_nonblocking(true).unwrap();
+        let key = x25519::PublicKey::from(&x25519::StaticSecret::from([2; 32]));
+        let k = encode_hex(key.as_bytes());
+        let add_peer = || {
+            assert_eq!(
+                uapi_set(
+                    &device,
+                    &format!(
+                        "public_key={k}\nendpoint={}\nallowed_ip=10.0.0.2/32\n\
+                         pmtu_policy=endpoint_preferred\npmtu_activate=true\n\n",
+                        sink.local_addr().unwrap()
+                    )
+                ),
+                0
+            );
+        };
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!("private_key={}\nlisten_port=0\n\n", "01".repeat(32))
+            ),
+            0,
+            "[SETUP]"
+        );
+        add_peer();
+        let baseline = device.read().queue.registered_count();
+        let fds = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let fd_baseline = fds();
+        let block_next_send = |d: &Device| {
+            d.udp_diag.plan(vec![FaultRule {
+                op: Op::Send,
+                site: Some(Site::PmtuShared),
+                socket: None,
+                dest: None,
+                script: vec![Step::Fail(libc::EAGAIN)],
+            }]);
+        };
+        let peer = || device.read().peers.get(&key).cloned().unwrap();
+        let blocked = |d: &Device| {
+            let p = d.peers.get(&key).unwrap().lock();
+            let o = p.pmtu.as_ref().unwrap();
+            IntoIterator::into_iter([
+                pmtu::Class::Initiated,
+                pmtu::Class::Response,
+                pmtu::Class::Ordinary,
+            ])
+            .find_map(|c| {
+                o.output_blocked(c)
+                    .then(|| o.output_bytes(c).unwrap().to_vec())
+            })
+        };
+        // The timer round services the activated owner: its handshake send
+        // would block, and the follow-up arms one registration.
+        let held = {
+            let d = device.read();
+            block_next_send(&d);
+            let mut t = thread_data(&d);
+            d.pmtu_service_round(&mut t);
+            blocked(&d).expect("a blocked output")
+        };
+        let socket = peer()
+            .lock()
+            .pmtu
+            .as_ref()
+            .unwrap()
+            .pinned_socket()
+            .unwrap();
+        {
+            let d = device.read();
+            assert_eq!(d.pmtu.waits.lock().len(), 1);
+            assert_eq!(d.queue.registered_count(), baseline + 1);
+            // Repeated EAGAIN and re-arms coalesce: one registration, one
+            // waiter, one descriptor.
+            let p = peer();
+            for _ in 0..50 {
+                d.arm_pmtu_writable(&p, &mut p.lock(), socket);
+            }
+            assert_eq!(d.pmtu.waits.lock().len(), 1);
+            assert_eq!(d.pmtu.waits.lock().waiters(socket.sem()), 1);
+            assert_eq!(d.queue.registered_count(), baseline + 1);
+            assert_eq!(fds(), fd_baseline + 1);
+        }
+        let canceled = peer().lock().pmtu.as_ref().unwrap().counters().canceled;
+        // Readiness through the event loop's dispatch body: the identical
+        // bytes go out once, nothing is canceled, the registration closes.
+        {
+            let mut d = device.read();
+            let queue = Arc::clone(&d.queue);
+            let mut t = thread_data(&d);
+            for _ in 0..200 {
+                if d.pmtu.waits.lock().len() == 0 {
+                    break;
+                }
+                assert!(matches!(
+                    dispatch_one(&queue, &mut d, &mut *t, -1),
+                    Flow::Continue
+                ));
+            }
+            assert_eq!(d.pmtu.waits.lock().len(), 0, "readiness never dispatched");
+            assert_eq!(d.queue.registered_count(), baseline);
+        }
+        assert_eq!(fds(), fd_baseline, "the duplicate closed");
+        let mut got = [0u8; 2048];
+        let (n, _) = sink.recv_from(&mut got).expect("the retried datagram");
+        assert_eq!(&got[..n], &held[..], "identical bytes on the retry");
+        assert_eq!(
+            peer().lock().pmtu.as_ref().unwrap().counters().canceled,
+            canceled,
+            "zero canceled sends"
+        );
+
+        // Missing readiness, then peer removal: released, and the poller
+        // holds no reference to the peer.
+        let arm = || {
+            rekey();
+            let d = device.read();
+            block_next_send(&d);
+            let p = peer();
+            let mut g = p.lock();
+            g.pmtu.as_mut().unwrap().activate(d.pmtu.process.now());
+            drop(g);
+            let mut t = thread_data(&d);
+            d.pmtu_service_round(&mut t);
+        };
+        while sink.recv_from(&mut got).is_ok() {}
+        arm();
+        let removed = peer();
+        assert_eq!(device.read().pmtu.waits.lock().len(), 1, "armed again");
+        assert_eq!(
+            uapi_set(&device, &format!("public_key={k}\nremove=true\n\n")),
+            0
+        );
+        assert_eq!(device.read().pmtu.waits.lock().len(), 0);
+        assert_eq!(device.read().queue.registered_count(), baseline);
+        assert_eq!(Arc::strong_count(&removed), 1, "no captured peer reference");
+        drop(removed);
+        assert_eq!(fds(), fd_baseline);
+
+        // Missing readiness, then an explicit disable, then a replaced pair.
+        add_peer();
+        let baseline = device.read().queue.registered_count();
+        arm();
+        assert_eq!(device.read().pmtu.waits.lock().len(), 1);
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!("public_key={k}\npmtu_policy=disabled\n\n")
+            ),
+            0
+        );
+        assert_eq!(device.read().pmtu.waits.lock().len(), 0);
+        assert_eq!(device.read().queue.registered_count(), baseline);
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!("public_key={k}\npmtu_policy=endpoint_preferred\n\n")
+            ),
+            0
+        );
+        arm();
+        let stale = peer()
+            .lock()
+            .pmtu
+            .as_ref()
+            .unwrap()
+            .pinned_socket()
+            .unwrap();
+        assert_eq!(device.read().pmtu.waits.lock().waiters(stale.sem()), 1);
+        assert_eq!(uapi_set(&device, "listen_port=0\n\n"), 0, "rebind");
+        assert_eq!(
+            device.read().pmtu.waits.lock().len(),
+            0,
+            "retired socket reaped"
+        );
+        assert_eq!(device.read().queue.registered_count(), baseline);
+        // A stale wake for the retired socket sends nothing: the owner's
+        // entry re-pins first and the wake no longer names its socket.
+        {
+            let d = device.read();
+            let attempts = d.udp_diag.attempts(Site::PmtuShared);
+            let tun = d.pmtu.tun.lock().clone();
+            let process = &d.pmtu.process;
+            let clock = || process.now();
+            let env = d.pmtu.env(&d.udp_diag, d.fwmark, &*d.iface, &tun, &clock);
+            let f = pmtu::writable(&mut peer().lock(), &env, stale, process.now());
+            assert!(f.arm_writable.is_none());
+            assert_eq!(
+                d.udp_diag.attempts(Site::PmtuShared),
+                attempts,
+                "stale resend"
+            );
+            assert_ne!(
+                peer().lock().pmtu.as_ref().unwrap().pinned_socket(),
+                Some(stale)
+            );
+        }
+
+        // Clone failure, registration failure and the bound: each cancels
+        // the blocked output once, visibly, and arms nothing.
+        for fault in 0..3 {
+            let d = device.read();
+            match fault {
+                0 => d.pmtu.waits.lock().fail_clone = true,
+                1 => d.queue.fail_next_registration(),
+                _ => d.pmtu.waits.lock().cap = Some(0),
+            }
+            let failures = d.pmtu.waits.lock().failures;
+            let before = peer().lock().pmtu.as_ref().unwrap().counters();
+            drop(d);
+            arm();
+            let d = device.read();
+            let after = peer().lock().pmtu.as_ref().unwrap().counters();
+            assert_eq!(
+                d.pmtu.waits.lock().failures,
+                failures + 1,
+                "fault {}",
+                fault
+            );
+            assert_eq!(after.wait_failed, before.wait_failed + 1, "fault {}", fault);
+            assert!(blocked(&d).is_none(), "fault {}: output retained", fault);
+            assert_eq!(d.pmtu.waits.lock().len(), 0);
+            assert_eq!(d.queue.registered_count(), baseline, "fault {}", fault);
+            let mut w = d.pmtu.waits.lock();
+            w.fail_clone = false;
+            w.cap = None;
+        }
+    }
 }

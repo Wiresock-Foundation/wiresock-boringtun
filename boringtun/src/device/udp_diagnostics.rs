@@ -952,6 +952,15 @@ pub(super) enum PmtuSocket {
     Shared { sem: u64, id: ListenerId },
 }
 
+impl PmtuSocket {
+    /// The socket's semantic identity.
+    pub(super) fn sem(self) -> u64 {
+        match self {
+            PmtuSocket::Connected { sem, .. } | PmtuSocket::Shared { sem, .. } => sem,
+        }
+    }
+}
+
 /// What one PMTU-owned send attempt returned, copied for the owner after
 /// the observer has seen the same result. `Retired` means the pinned
 /// connected socket is no longer the peer's: no syscall was made.

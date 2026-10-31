@@ -853,33 +853,56 @@ impl DeviceHandle {
             let queue = Arc::clone(&device_lock.queue);
 
             loop {
-                match queue.wait() {
-                    WaitResult::Ok(mut handler) => {
-                        let action = (*handler)(&mut device_lock, &mut thread_local);
-                        match action {
-                            Action::Continue => {}
-                            Action::WaitForRead => handler.notify_writable(false),
-                            Action::WaitForWrite => handler.notify_writable(true),
-                            Action::Close => handler.cancel(),
-                            Action::Yield => break,
-                            Action::Exit => {
-                                device_lock.trigger_exit();
-                                return;
-                            }
-                        }
-                    }
-                    WaitResult::EoF(handler) => {
-                        if uapi_fd >= 0 && uapi_fd == handler.fd() {
-                            device_lock.trigger_exit();
-                            return;
-                        }
-                        handler.cancel();
-                    }
-                    WaitResult::Error(e) => tracing::error!(message = "Poll error", error = ?e),
+                match dispatch_one(&queue, &mut device_lock, &mut thread_local, uapi_fd) {
+                    Flow::Continue => {}
+                    Flow::Yield => break,
+                    Flow::Exit => return,
                 }
             }
         }
     }
+}
+
+/// What the event loop does after one dispatched event.
+enum Flow {
+    Continue,
+    Yield,
+    Exit,
+}
+
+/// Wait for one event and run its handler, acting on the result exactly as
+/// the event loop does: the one dispatch body, also driven by tests.
+fn dispatch_one(
+    queue: &EventPoll<Handler>,
+    device_lock: &mut LockReadGuard<Device>,
+    thread_local: &mut ThreadData,
+    uapi_fd: i32,
+) -> Flow {
+    match queue.wait() {
+        WaitResult::Ok(mut handler) => {
+            let action = (*handler)(device_lock, thread_local);
+            match action {
+                Action::Continue => {}
+                Action::WaitForRead => handler.notify_writable(false),
+                Action::WaitForWrite => handler.notify_writable(true),
+                Action::Close => handler.cancel(),
+                Action::Yield => return Flow::Yield,
+                Action::Exit => {
+                    device_lock.trigger_exit();
+                    return Flow::Exit;
+                }
+            }
+        }
+        WaitResult::EoF(handler) => {
+            if uapi_fd >= 0 && uapi_fd == handler.fd() {
+                device_lock.trigger_exit();
+                return Flow::Exit;
+            }
+            handler.cancel();
+        }
+        WaitResult::Error(e) => tracing::error!(message = "Poll error", error = ?e),
+    }
+    Flow::Continue
 }
 
 impl Drop for DeviceHandle {
@@ -921,6 +944,9 @@ impl Device {
             }
             self.peers_by_ip
                 .remove(&|p: &Arc<Mutex<Peer>>| Arc::ptr_eq(&peer, p));
+            // Its writable waits go with it, under this write lock.
+            #[cfg(target_os = "linux")]
+            self.reap_pmtu_waits();
 
             tracing::info!("Peer removed");
         }
@@ -1665,8 +1691,11 @@ impl Device {
             p.shutdown_endpoint();
         }
         #[cfg(target_os = "linux")]
-        self.pmtu.owners.clear();
-        self.pmtu.forget_all();
+        {
+            self.pmtu.owners.clear();
+            self.pmtu.forget_all();
+            self.reap_pmtu_waits();
+        }
         self.peers.clear();
         self.peers_by_idx.clear();
         self.peers_by_ip.clear();

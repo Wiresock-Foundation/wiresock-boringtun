@@ -890,6 +890,9 @@ pub(super) enum Cause {
     PermissionRevoked,
     /// Application data larger than the current ordinary cap.
     CapReduced,
+    /// No writable wait could be arranged for a blocked output (descriptor
+    /// clone or poller registration refused, or the Device's bound reached).
+    WaitUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -934,6 +937,8 @@ pub(super) struct Counters {
     pub(super) expired: u64,
     pub(super) canceled: u64,
     pub(super) deferred: u64,
+    /// Blocked outputs with no writable wait to wake them (canceled).
+    pub(super) wait_failed: u64,
     pub(super) encode_refused: u64,
     pub(super) gated_drops: u64,
     pub(super) busy_drops: u64,
@@ -1352,6 +1357,10 @@ impl PeerPmtu {
     }
     #[cfg(test)]
     pub(super) fn pinned_socket(&self) -> Option<PmtuSocket> {
+        self.pinned()
+    }
+
+    fn pinned(&self) -> Option<PmtuSocket> {
         self.pin.map(|p| p.socket)
     }
     #[cfg(test)]
@@ -2916,6 +2925,54 @@ pub(super) struct DevicePmtu {
     pub(super) tun: Mutex<TunFacts>,
     /// Coalesced per-owner wakeups.
     pub(super) due: Mutex<DueQueue>,
+    /// Writable waits, one registration per socket identity.
+    pub(super) waits: Mutex<WritableWaits>,
+}
+
+/// One Device's writable waits: at most one poller registration per
+/// qualified socket identity, on a duplicate of its descriptor, whatever
+/// number of owners and blocked outputs wait on it. Waiters are weak: the
+/// poller holds no peer alive. The registration's handler captures only
+/// the duplicate and the identity; it takes the entry, wakes the waiters
+/// and closes itself. An entry whose readiness never comes is retired with
+/// its socket or owners and reaped under the Device write lock.
+#[derive(Default)]
+pub(super) struct WritableWaits {
+    entries: HashMap<u64, WaitEntry>,
+    /// Arms refused: clone or registration failure, or the bound.
+    pub(super) failures: u64,
+    #[cfg(test)]
+    pub(super) fail_clone: bool,
+    #[cfg(test)]
+    pub(super) cap: Option<usize>,
+}
+
+struct WaitEntry {
+    socket: PmtuSocket,
+    fd: std::os::unix::io::RawFd,
+    waiters: HashMap<u64, std::sync::Weak<Mutex<Peer>>>,
+}
+
+impl WritableWaits {
+    /// The most registrations a Device holds: its two shared sockets and one
+    /// connected socket per owner, twice over for retired ones not yet
+    /// reaped.
+    fn cap(&self, owners: usize) -> usize {
+        #[cfg(test)]
+        if let Some(cap) = self.cap {
+            return cap;
+        }
+        2 * (owners + 2) + 8
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiters(&self, sem: u64) -> usize {
+        self.entries.get(&sem).map_or(0, |e| e.waiters.len())
+    }
 }
 
 /// What a Device does with an owner call's follow-up, under the peer lock.
@@ -2931,6 +2988,7 @@ impl DevicePmtu {
             owners: BTreeMap::new(),
             tun: Mutex::new(TunFacts::default()),
             due: Mutex::new(DueQueue::default()),
+            waits: Mutex::new(WritableWaits::default()),
         }
     }
 
@@ -3098,6 +3156,7 @@ impl super::Device {
         }
         self.pmtu.shared4 = prepared.shared4;
         self.pmtu.shared6 = prepared.shared6;
+        self.reap_pmtu_waits();
     }
 
     /// The first opt-in on this device creates its qualified pair.
@@ -3122,12 +3181,33 @@ impl super::Device {
         self.pmtu.note(p, self.pmtu.process.now());
     }
 
-    /// One-shot writable wait for a blocked output, on a duplicate of the
-    /// pinned socket's descriptor: a separate registration, so the socket's
-    /// own read handler is untouched. The handler resends the same bytes
-    /// once and closes itself; the duplicate closes with it.
-    fn arm_pmtu_writable(&self, peer: &Arc<Mutex<Peer>>, p: &Peer, socket: PmtuSocket) {
+    /// Wait for `socket` to become writable on behalf of `p`'s owner, whose
+    /// output on it is blocked. Coalesced: an existing registration for the
+    /// socket's identity gains this owner as a waiter; otherwise one
+    /// one-shot registration is made on a duplicate descriptor, so the
+    /// socket's own read handler is untouched. A clone or registration
+    /// failure, or the Device's bound, is a bounded visible result: the
+    /// owner's blocked outputs are canceled (`WaitUnavailable`) rather than
+    /// retained with nothing to wake them.
+    pub(super) fn arm_pmtu_writable(
+        &self,
+        peer: &Arc<Mutex<Peer>>,
+        p: &mut Peer,
+        socket: PmtuSocket,
+    ) {
+        let Some(owner) = p.pmtu.as_ref().map(|o| o.id()) else {
+            return;
+        };
+        let sem = socket.sem();
+        let mut waits = self.pmtu.waits.lock();
+        if let Some(entry) = waits.entries.get_mut(&sem) {
+            entry.waiters.insert(owner, Arc::downgrade(peer));
+            return;
+        }
         let dup = match socket {
+            _ if waits.entries.len() >= waits.cap(self.pmtu.owners.len()) => None,
+            #[cfg(test)]
+            _ if waits.fail_clone => None,
             PmtuSocket::Shared { sem, .. } => {
                 [self.pmtu.shared4.as_ref(), self.pmtu.shared6.as_ref()]
                     .iter()
@@ -3140,26 +3220,120 @@ impl super::Device {
             }
             PmtuSocket::Connected { .. } => None,
         };
-        let Some(dup) = dup else {
+        let registered = dup.and_then(|dup| {
+            let fd = std::os::unix::io::AsRawFd::as_raw_fd(&dup);
+            let mut waiters = HashMap::new();
+            waiters.insert(owner, Arc::downgrade(peer));
+            // Recorded before the registration: a readiness reported at once
+            // to another worker finds the entry (it waits for this lock).
+            waits.entries.insert(
+                sem,
+                WaitEntry {
+                    socket,
+                    fd,
+                    waiters,
+                },
+            );
+            let handler: super::Handler = Box::new(move |d, t| {
+                let _owned = &dup;
+                d.pmtu_writable_ready(sem, t);
+                super::Action::Close
+            });
+            match self.queue.new_write_event(fd, handler) {
+                Ok(_) => Some(()),
+                Err(_) => {
+                    waits.entries.remove(&sem);
+                    None
+                }
+            }
+        });
+        if registered.is_none() {
+            waits.failures += 1;
+            drop(waits);
+            wait_unavailable(p, socket, self.pmtu.process.now());
+        }
+    }
+
+    /// A writable registration fired: wake every live waiter once, outside
+    /// the registry lock, through the production writable entry.
+    fn pmtu_writable_ready(&self, sem: u64, t: &mut super::ThreadData) {
+        let Some(entry) = self.pmtu.waits.lock().entries.remove(&sem) else {
             return;
         };
-        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&dup);
-        let peer = Arc::clone(peer);
-        let _ = self.queue.new_write_event(
-            fd,
-            Box::new(move |d, t| {
-                let _owned = &dup;
-                let mut p = peer.lock();
-                let tun = d.pmtu.tun.lock().clone();
-                let process = &d.pmtu.process;
-                let clock = || process.now();
-                let sink: &super::tun::TunSocket = &t.iface;
-                let env = d.pmtu.env(&d.udp_diag, d.fwmark, sink, &tun, &clock);
-                let f = writable(&mut p, &env, socket, process.now());
-                d.pmtu_followup(&peer, &mut p, f);
-                super::Action::Close
-            }),
-        );
+        let tun = self.pmtu.tun.lock().clone();
+        let process = &self.pmtu.process;
+        let clock = || process.now();
+        let sink: &super::tun::TunSocket = &t.iface;
+        let env = self
+            .pmtu
+            .env(&self.udp_diag, self.fwmark, sink, &tun, &clock);
+        for (owner, weak) in entry.waiters {
+            let Some(peer) = weak.upgrade() else {
+                continue;
+            };
+            let mut p = peer.lock();
+            if p.pmtu.as_ref().map(|o| o.id()) != Some(owner) {
+                continue;
+            }
+            let f = writable(&mut p, &env, entry.socket, process.now());
+            self.pmtu_followup(&peer, &mut p, f);
+        }
+    }
+
+    /// Release every writable registration nobody can use any more: its
+    /// socket was retired (a replaced shared pair, a connected socket no
+    /// longer assigned), or its waiters are gone, removed or pinned
+    /// elsewhere. Only under the Device write lock, when no handler runs, so
+    /// clearing a registration is safe.
+    pub(super) fn reap_pmtu_waits(&mut self) {
+        type Waiters = Vec<(u64, std::sync::Weak<Mutex<Peer>>)>;
+        let snapshot: Vec<(PmtuSocket, Waiters)> = self
+            .pmtu
+            .waits
+            .lock()
+            .entries
+            .values()
+            .map(|e| {
+                let waiters = e.waiters.iter().map(|(&o, w)| (o, w.clone())).collect();
+                (e.socket, waiters)
+            })
+            .collect();
+        let shared: Vec<u64> = [self.pmtu.shared4.as_ref(), self.pmtu.shared6.as_ref()]
+            .iter()
+            .flatten()
+            .map(|s| s.sem)
+            .collect();
+        let mut dead = Vec::new();
+        for (socket, waiters) in snapshot {
+            let sem = socket.sem();
+            let live = waiters.into_iter().any(|(owner, weak)| {
+                self.pmtu.owners.contains_key(&owner)
+                    && weak.upgrade().is_some_and(|peer| {
+                        let p = peer.lock();
+                        let current = match socket {
+                            PmtuSocket::Shared { .. } => shared.contains(&sem),
+                            PmtuSocket::Connected { .. } => {
+                                p.assigned_connected_semantic() == Some(sem)
+                            }
+                        };
+                        current
+                            && p.pmtu.as_ref().is_some_and(|o| {
+                                o.id() == owner && o.pinned().map(PmtuSocket::sem) == Some(sem)
+                            })
+                    })
+            });
+            if !live {
+                dead.push(sem);
+            }
+        }
+        let mut waits = self.pmtu.waits.lock();
+        for sem in dead {
+            if let Some(entry) = waits.entries.remove(&sem) {
+                // Safety: under the Device write lock (`&mut self`), so no
+                // handler of this registration is running.
+                unsafe { self.queue.clear_event_by_fd(entry.fd) };
+            }
+        }
     }
 
     /// The 250 ms round over every enabled peer ([`DevicePmtu::service_round`]).
@@ -3255,6 +3429,9 @@ impl super::Device {
                     self.pmtu.forget(id);
                 }
                 disable(&mut p, now);
+                drop(p);
+                self.reap_pmtu_waits();
+                return;
             }
             Plan::Activate => {
                 if let Some(o) = p.pmtu.as_mut() {
@@ -3527,7 +3704,9 @@ pub(super) fn writable(
         let now = o.enter(p, env, now.0);
         let mut f = Followup::default();
         if o.pin.map(|pin| pin.socket) != Some(socket) {
-            return f;
+            // A stale wake: nothing to resend, but the entry's own work
+            // (cancellations, a connection expiry) still completes.
+            return o.finish(f);
         }
         for class in [Class::Initiated, Class::Response, Class::Ordinary] {
             let Some(out) = o.outputs[class.index()].as_mut() else {
@@ -3562,6 +3741,26 @@ pub(super) fn writable(
         o.finish(f)
     })
     .unwrap_or_default()
+}
+
+/// No writable wait can be arranged for `socket`: every output of the owner
+/// still blocked on it is canceled, once, and counted.
+pub(super) fn wait_unavailable(peer: &mut Peer, socket: PmtuSocket, now: MonotonicMillis) {
+    with_owner(peer, |o, _| {
+        let now = now.0.max(o.last_now);
+        o.counters.wait_failed += 1;
+        if o.pin.map(|pin| pin.socket) == Some(socket) {
+            for class in [Class::Initiated, Class::Response, Class::Ordinary] {
+                if o.outputs[class.index()]
+                    .as_ref()
+                    .is_some_and(|out| out.state == OutState::Blocked)
+                {
+                    o.cancel_output(class, Cause::WaitUnavailable, now);
+                }
+            }
+        }
+        o.drain_cancellations();
+    });
 }
 
 /// Explicit disable: cancel every owned output, release retained input and
@@ -3773,7 +3972,7 @@ pub(super) fn write_status(peer: &mut Peer, now: MonotonicMillis, w: &mut impl i
         writeln!(
             w,
             "pmtu_local_failures=would_block:{},emsgsize:{},queue_pressure:{},refused:{},\
-             unknown:{},expired:{},canceled:{},deferred:{}",
+             unknown:{},expired:{},canceled:{},deferred:{},wait_failed:{}",
             c.would_block,
             c.emsgsize,
             c.queue_pressure,
@@ -3781,7 +3980,8 @@ pub(super) fn write_status(peer: &mut Peer, now: MonotonicMillis, w: &mut impl i
             c.unknown,
             c.expired,
             c.canceled,
-            c.deferred
+            c.deferred,
+            c.wait_failed
         );
         writeln!(
             w,
