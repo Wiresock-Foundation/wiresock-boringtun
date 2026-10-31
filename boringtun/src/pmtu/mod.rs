@@ -30,6 +30,7 @@
 //! ```
 
 mod controller;
+pub(crate) mod inner;
 mod types;
 pub use controller::Controller;
 pub use types::*;
