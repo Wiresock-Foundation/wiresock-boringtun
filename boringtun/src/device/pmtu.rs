@@ -60,8 +60,8 @@ use crate::noise::amnezia::AmneziaConfig;
 use crate::noise::budget::transport_plaintext_room;
 use crate::noise::errors::WireGuardError;
 use crate::noise::pmtu_control::{
-    mandatory_sizes, Completion, ControlConfig, Disposition, EncodeInput, Ingress, Limits,
-    MandatorySizes, OsEntropy, PmtuControl, ReadReport, Refusal, SharedAdmission, MAX_U,
+    mandatory_sizes, Completion, ControlConfig, ControlSizes, Disposition, EncodeInput, Ingress,
+    Limits, MandatorySizes, OsEntropy, PmtuControl, ReadReport, Refusal, SharedAdmission, MAX_U,
 };
 use crate::noise::{Authenticated, Packet, TunnResult};
 use crate::pmtu::inner::{
@@ -872,6 +872,32 @@ fn controller_config(
     })
 }
 
+/// The codec sizes for a family's path under `settings` and a profile's
+/// mandatory sizes: the advertised receive allowance, the local send bound
+/// (`local_u`: the outer cap and interface as U), the response cap (the
+/// family's bootstrap cap, raised to hold the mandatory ACK) and the family
+/// floor. The one source of the codec's configuration at creation and at
+/// every path or profile change.
+fn codec_sizes(
+    settings: &PmtuSettings,
+    mandatory: &MandatorySizes,
+    family: Family,
+    headers: u32,
+    local_u: u32,
+) -> Result<ControlSizes, ConfigRefusal> {
+    let floor = family_base(family, headers).ok_or(ConfigRefusal::Invalid)?;
+    Ok(ControlSizes {
+        receive_max_u: settings.receive_max_u,
+        local_max_u: local_u.clamp(1, MAX_U),
+        response_cap_u: settings
+            .bootstrap_u
+            .unwrap_or(floor)
+            .max(mandatory.ack)
+            .min(MAX_U),
+        family_floor_u: floor,
+    })
+}
+
 /// Validate a profile's mandatory sizes against `settings` before an opt-in
 /// or update commits: E must be representable and every mandatory item must
 /// fit the bootstrap cap (and the configured outer cap of either family).
@@ -920,17 +946,20 @@ impl PeerPmtu {
         };
         let config = controller_config(&settings, &mandatory, id, family, headers, MAX_U, false)?;
         let controller = Controller::new(config, nonce).map_err(|_| ConfigRefusal::Invalid)?;
-        let floor = family_base(family, headers).ok_or(ConfigRefusal::Invalid)?;
+        let outer_u = settings
+            .max_outer
+            .saturating_sub(headers + pmtu_socket::UDP_HEADER);
+        let sizes = codec_sizes(&settings, &mandatory, family, headers, outer_u)?;
         let ctx = PmtuControl::new(ControlConfig {
             enabled: true,
             peer: id,
             path: 1,
             profile: 1,
             supported_versions: crate::noise::pmtu_control::SUPPORTED_V1,
-            receive_max_u: settings.receive_max_u,
-            local_max_u: MAX_U,
-            response_cap_u: settings.bootstrap_u.unwrap_or(floor).max(mandatory.ack),
-            family_floor_u: floor,
+            receive_max_u: sizes.receive_max_u,
+            local_max_u: sizes.local_max_u,
+            response_cap_u: sizes.response_cap_u,
+            family_floor_u: sizes.family_floor_u,
         })
         .ok_or(ConfigRefusal::Invalid)?;
         Ok(Self {
@@ -978,6 +1007,10 @@ impl PeerPmtu {
         self.controller.status()
     }
     #[cfg(test)]
+    pub(super) fn codec_sizes(&self) -> ControlSizes {
+        self.ctx.sizes()
+    }
+    #[cfg(test)]
     pub(super) fn path_generation(&self) -> u64 {
         self.path_gen
     }
@@ -1018,6 +1051,10 @@ impl PeerPmtu {
     #[cfg(test)]
     pub(super) fn inbound_ready(&self) -> bool {
         self.ctx.inbound_ready()
+    }
+    #[cfg(test)]
+    pub(super) fn has_inbound_negotiation(&self) -> bool {
+        self.ctx.has_inbound_negotiation()
     }
     #[cfg(test)]
     pub(super) fn next_due(&self) -> Option<u64> {
@@ -1268,6 +1305,7 @@ impl PeerPmtu {
             r.if_mtu.saturating_sub(headers + pmtu_socket::UDP_HEADER)
         });
         let qualified = pin.is_some_and(|p| p.qualified);
+        self.reconfigure_codec(now);
         let config = controller_config(
             &self.settings,
             &self.mandatory,
@@ -1340,6 +1378,7 @@ impl PeerPmtu {
         self.mandatory = mandatory;
         self.profile_gen = gen;
         self.ctx.profile_changed(gen);
+        self.reconfigure_codec(now);
         for class in [Class::Initiated, Class::Response, Class::Ordinary] {
             if self.outputs[class.index()]
                 .as_ref()
@@ -1359,6 +1398,26 @@ impl PeerPmtu {
             },
         );
         Ok(())
+    }
+
+    /// Give the codec the sizes of the current settings, profile, family and
+    /// route, after the path or profile generation moved (the codec has
+    /// already ended the old discovery state). Sizes it cannot hold
+    /// disable E visibly rather than leaving it on stale facts.
+    fn reconfigure_codec(&mut self, now: u64) {
+        let sizes = codec_sizes(
+            &self.settings,
+            &self.mandatory,
+            self.family,
+            self.headers(),
+            self.host_u(),
+        );
+        if !sizes.is_ok_and(|sizes| self.ctx.reconfigure(sizes)) {
+            self.counters.controller_errors += 1;
+            self.last_reason = Some("codec_config_refused");
+            self.ctx.disable();
+            self.event(now, Event::Disable);
+        }
     }
 
     /// Explicit activation (UAPI `pmtu_activate=true`): one bounded demand.

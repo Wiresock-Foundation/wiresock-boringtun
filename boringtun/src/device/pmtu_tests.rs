@@ -2449,3 +2449,104 @@ fn pmtu_connected_without_semantic_identity_sends_nothing() {
     assert_eq!(net.attempts(Site::PmtuConnected), before);
     assert!(net.take(false).is_empty());
 }
+
+// ================================================================ F4 codec configuration
+
+/// Replace both ends' owners with owners built for `endpoint`'s family, as
+/// a peer configured before its endpoint moved would hold them.
+fn reowner(net: &Net, policy: Policy, endpoint: SocketAddr) {
+    for end in [&net.a, &net.b] {
+        let o =
+            PeerPmtu::new(&net.process, settings(policy), &net.amnezia, Some(endpoint)).unwrap();
+        end.peer.lock().pmtu = Some(Box::new(o));
+    }
+}
+
+/// An owner created for one family and migrated to the other gives the
+/// codec the new family's floor, response cap and local bound, and the
+/// required inbound gate and capability are then earned afresh on the new
+/// path: IPv4 to IPv6 raises the floor, IPv6 to IPv4 lowers it.
+#[test]
+fn pmtu_codec_follows_family_migration() {
+    assert!(ipv6_available(), "this test needs IPv6 loopback");
+    let v6_floor = 1280 - 40 - 8;
+    for (ipv6, created_for, before, after) in [
+        (true, "192.0.2.1:51820", 548, v6_floor),
+        (false, "[2001:db8::1]:51820", v6_floor, 548),
+    ] {
+        let net = Net::with(
+            Some(Policy::Required),
+            Some(Policy::Required),
+            AmneziaConfig::default(),
+            ipv6,
+        );
+        reowner(&net, Policy::Required, created_for.parse().unwrap());
+        for a in [true, false] {
+            let sizes = net.owner(a, |o| o.codec_sizes());
+            assert_eq!(sizes.family_floor_u, before);
+            assert_eq!(sizes.response_cap_u, before);
+        }
+        net.establish(&ipv4(600, true));
+        let headers = if ipv6 { 40 } else { 20 };
+        for a in [true, false] {
+            let sizes = net.owner(a, |o| o.codec_sizes());
+            assert_eq!(sizes.family_floor_u, after, "ipv6={}", ipv6);
+            assert_eq!(sizes.response_cap_u, after, "ipv6={}", ipv6);
+            assert_eq!(sizes.local_max_u, PROFILE_MAX_OUTER - headers - 8);
+            assert_eq!(sizes.receive_max_u, crate::noise::pmtu_control::MAX_U);
+        }
+        let a = net.status(true);
+        assert_eq!(a.capability, CapabilityOutcome::Confirmed, "ipv6={}", ipv6);
+        assert!(a.confirmed.unwrap().get() >= after);
+        assert!(net.owner(false, |o| o.inbound_ready()), "ipv6={}", ipv6);
+    }
+}
+
+/// Bootstrap and receive-allowance increases and reductions, and an S4
+/// profile change, reach the codec at once and end the old negotiation;
+/// a fresh one confirms under the new sizes, and the same-path cap never
+/// rises.
+#[test]
+fn pmtu_codec_follows_profile_changes() {
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let mut t = net.establish(&ipv4(200, true));
+    let cap = net.status(true).operational.unwrap();
+    let steps: [(Option<u32>, u32, AmneziaConfig); 4] = [
+        (
+            Some(1000),
+            crate::noise::pmtu_control::MAX_U,
+            AmneziaConfig::default(),
+        ),
+        (Some(1000), 1300, AmneziaConfig::new(0, 0, 0, 32)),
+        (None, 1400, AmneziaConfig::new(0, 0, 0, 32)),
+        (
+            None,
+            crate::noise::pmtu_control::MAX_U,
+            AmneziaConfig::default(),
+        ),
+    ];
+    for (bootstrap, receive_max, amnezia) in steps {
+        net.owner(false, |o| {
+            let s = PmtuSettings {
+                bootstrap_u: bootstrap,
+                receive_max_u: receive_max,
+                ..o.settings()
+            };
+            o.profile_changed(s, &amnezia, MonotonicMillis(t + 1), true)
+                .unwrap();
+            let ack = mandatory_sizes(&amnezia).unwrap().ack;
+            let sizes = o.codec_sizes();
+            assert_eq!(sizes.receive_max_u, receive_max);
+            assert_eq!(sizes.response_cap_u, bootstrap.unwrap_or(548).max(ack));
+            assert_eq!(sizes.family_floor_u, 548);
+            assert!(!o.has_inbound_negotiation(), "old negotiation survived");
+        });
+        net.owner(true, |o| o.activate(MonotonicMillis(t + 1)));
+        net.run(t + 1, t + 6_001, 250);
+        t += 6_001;
+        let a = net.status(true);
+        assert_eq!(a.capability, CapabilityOutcome::Confirmed);
+        assert!(a.hard_max.get() <= receive_max, "{:?}", a);
+        assert!(a.operational.unwrap() <= cap, "same-path cap rose");
+    }
+}

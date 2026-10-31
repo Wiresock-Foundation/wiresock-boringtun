@@ -4278,3 +4278,96 @@ fn noise_timer_path_retires_aged_sessions_before_e() {
     assert_eq!((report.accepted, report.control), (None, None));
     assert!(!b.ctx.response_pending() && !b.ctx.has_inbound_negotiation());
 }
+
+/// The owner's size reconfiguration: invalid sizes change nothing, unchanged
+/// sizes keep discovery, and changed sizes end every negotiation, inbound
+/// observation and queued response made under the old ones while handles
+/// carry on. The next CAP_ACK advertises the new receive allowance and the
+/// next inbound observation uses the new family floor.
+#[test]
+fn control_reconfigure_ends_discovery_and_keeps_handles() {
+    let (mut a, mut b) = ends(AmneziaConfig::default());
+    let old = b.ctx.sizes();
+    assert_eq!(old, control(2, 3).sizes());
+    negotiate(&mut a, &mut b, 1, 1000);
+    assert!(b.ctx.has_inbound_negotiation());
+
+    // Invalid: nothing changes.
+    let bad = ControlSizes {
+        receive_max_u: 0,
+        ..old
+    };
+    assert!(!b.ctx.reconfigure(bad));
+    assert_eq!(b.ctx.sizes(), old);
+    assert!(b.ctx.has_inbound_negotiation());
+    // Unchanged: discovery kept.
+    assert!(b.ctx.reconfigure(old));
+    assert!(b.ctx.has_inbound_negotiation());
+
+    // A queued response under the old sizes dies with them.
+    let s4 = s4_of(&a.tun);
+    let r = cap_request(2, s4, 1, 2000);
+    let wire = a.send(&r, 2000);
+    let (_, report) = b.read(&wire, 2000);
+    assert_eq!(report.control, Some(Disposition::Responded));
+    assert!(b.ctx.response_pending());
+    let (old_handle, _, _) = b.poll(2000).expect("queued response");
+    assert!(b
+        .ctx
+        .response_completion(old_handle, Completion::WouldBlock, at(2000)));
+    let new = ControlSizes {
+        receive_max_u: 1300,
+        local_max_u: 1400,
+        response_cap_u: 1300,
+        family_floor_u: 1232,
+    };
+    assert!(b.ctx.reconfigure(new));
+    assert_eq!(b.ctx.sizes(), new);
+    assert!(!b.ctx.has_inbound_negotiation());
+    assert!(!b.ctx.response_pending());
+    assert!(!b.ctx.may_send_response(old_handle, at(2001)));
+
+    // A's unanswered request ends with its own reconfiguration.
+    assert!(a.ctx.initiated_handle().is_some());
+    let a_sizes = ControlSizes {
+        local_max_u: 1471,
+        ..a.ctx.sizes()
+    };
+    assert!(a.ctx.reconfigure(a_sizes));
+    assert_eq!(a.ctx.initiated_handle(), None);
+
+    // A fresh negotiation advertises the new allowance, under a new handle.
+    let r = cap_request(3, s4, 1, 3000);
+    let wire = a.send(&r, 3000);
+    let (_, report) = b.read(&wire, 3000);
+    assert_eq!(report.control, Some(Disposition::Responded));
+    let (handle, _, ack) = b.poll(3000).expect("fresh response");
+    assert!(
+        handle.0 > old_handle.0,
+        "{:?} after {:?}",
+        handle,
+        old_handle
+    );
+    assert!(b.ctx.response_completion(
+        handle,
+        Completion::Sent {
+            bytes: ack.len() as u32,
+            accepted_at: at(3000)
+        },
+        at(3000)
+    ));
+    let (_, report) = a.read(&ack, 3000);
+    let evidence = format!("{:?}", report.evidence);
+    assert!(
+        evidence.contains("receive_max: UdpPayloadBytes(1300)"),
+        "{}",
+        evidence
+    );
+    let rx = b.entropy.last();
+
+    // Inbound observation uses the new floor: 1000 is below it, 1232 is not.
+    probe_exchange(&mut a, &mut b, 4, 1000, rx, 4000);
+    assert!(!b.ctx.inbound_ready(), "old IPv4 floor still applied");
+    probe_exchange(&mut a, &mut b, 5, 1232, rx, 5000);
+    assert!(b.ctx.inbound_ready());
+}

@@ -651,7 +651,35 @@ pub(crate) struct ControlConfig {
     pub(crate) family_floor_u: u32,
 }
 
+/// The owner-held sizes of a context's configuration: what changes with the
+/// owner's settings, profile, path family and route, as opposed to its
+/// identity (peer, versions) and generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ControlSizes {
+    pub(crate) receive_max_u: u32,
+    pub(crate) local_max_u: u32,
+    pub(crate) response_cap_u: u32,
+    pub(crate) family_floor_u: u32,
+}
+
 impl ControlConfig {
+    pub(crate) fn sizes(&self) -> ControlSizes {
+        ControlSizes {
+            receive_max_u: self.receive_max_u,
+            local_max_u: self.local_max_u,
+            response_cap_u: self.response_cap_u,
+            family_floor_u: self.family_floor_u,
+        }
+    }
+
+    fn with_sizes(mut self, sizes: ControlSizes) -> Self {
+        self.receive_max_u = sizes.receive_max_u;
+        self.local_max_u = sizes.local_max_u;
+        self.response_cap_u = sizes.response_cap_u;
+        self.family_floor_u = sizes.family_floor_u;
+        self
+    }
+
     fn valid(&self) -> bool {
         let u_ok = |u: u32| (1..=MAX_U).contains(&u);
         self.peer != 0
@@ -1095,6 +1123,30 @@ impl PmtuControl {
     pub(crate) fn disable(&mut self) {
         self.clear_discovery();
         self.config.enabled = false;
+    }
+
+    /// The sizes the context negotiates and observes with now.
+    pub(crate) fn sizes(&self) -> ControlSizes {
+        self.config.sizes()
+    }
+
+    /// Adopt the owner's current sizes: receive allowance, local bound,
+    /// response cap and family floor. Invalid sizes change nothing and
+    /// return `false`. Changed sizes end every negotiation, inbound
+    /// observation and queued response made under the old ones first --
+    /// none of them may be published again -- while the handle counters
+    /// carry on, so no internal identity is ever reused. Unchanged sizes
+    /// keep the discovery state.
+    pub(crate) fn reconfigure(&mut self, sizes: ControlSizes) -> bool {
+        let next = self.config.with_sizes(sizes);
+        if !next.valid() {
+            return false;
+        }
+        if next != self.config {
+            self.clear_discovery();
+            self.config = next;
+        }
+        true
     }
 
     /// Track the current usable session. A change -- rekey, expiry, exhaustion
