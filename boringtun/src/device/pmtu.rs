@@ -280,6 +280,10 @@ pub(super) struct ProcessPmtu {
     rr_cursor: AtomicU64,
     /// Initiation arbitration across every Device and worker.
     init: Mutex<InitQueue>,
+    /// A test's manual clock, shared by every worker (`u64::MAX`: off).
+    /// Mock time is per thread and frozen in a Device's workers.
+    #[cfg(test)]
+    manual_clock: AtomicU64,
 }
 
 /// One waiting initiator.
@@ -486,6 +490,8 @@ impl ProcessPmtu {
             next_output: AtomicU64::new(1),
             rr_cursor: AtomicU64::new(0),
             init: Mutex::new(InitQueue::default()),
+            #[cfg(test)]
+            manual_clock: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -522,6 +528,13 @@ impl ProcessPmtu {
 
     /// Milliseconds on the process's monotonic epoch.
     pub(super) fn now(&self) -> MonotonicMillis {
+        #[cfg(test)]
+        {
+            let manual = self.manual_clock.load(Ordering::Relaxed);
+            if manual != u64::MAX {
+                return MonotonicMillis(manual);
+            }
+        }
         let ms = Instant::now().duration_since(self.epoch).as_millis();
         MonotonicMillis(u64::try_from(ms).unwrap_or(u64::MAX))
     }
@@ -619,7 +632,10 @@ pub(super) fn tun_facts_for(tun: Option<&str>) -> TunFacts {
     let Ok(list) = interface_addresses() else {
         return facts;
     };
-    facts.known = tun.is_some();
+    // Known only when the named interface exists: a descriptor the Device
+    // was handed (no interface of that name) has no truthful local facts,
+    // and feedback is then suppressed rather than sourced from a guess.
+    facts.known = tun.is_some_and(|t| list.iter().any(|(name, _, _)| name == t));
     for (name, addr, mask) in list {
         facts.all.push(addr);
         if Some(name.as_str()) != tun {
@@ -2927,6 +2943,11 @@ pub(super) struct DevicePmtu {
     pub(super) due: Mutex<DueQueue>,
     /// Writable waits, one registration per socket identity.
     pub(super) waits: Mutex<WritableWaits>,
+    /// Datagrams the shared-port receive handlers took, by role (legacy
+    /// listener, qualified socket): which members of the reuse-port group
+    /// a test's traffic reached.
+    #[cfg(test)]
+    pub(super) received: [std::sync::atomic::AtomicUsize; 2],
 }
 
 /// One Device's writable waits: at most one poller registration per
@@ -2989,6 +3010,8 @@ impl DevicePmtu {
             tun: Mutex::new(TunFacts::default()),
             due: Mutex::new(DueQueue::default()),
             waits: Mutex::new(WritableWaits::default()),
+            #[cfg(test)]
+            received: Default::default(),
         }
     }
 
@@ -3157,6 +3180,14 @@ impl super::Device {
         self.pmtu.shared4 = prepared.shared4;
         self.pmtu.shared6 = prepared.shared6;
         self.reap_pmtu_waits();
+    }
+
+    /// Give this Device another process's PMTU resources (a test's manual
+    /// clock) before any peer opts in.
+    #[cfg(test)]
+    pub(super) fn set_pmtu_process(&mut self, process: Arc<ProcessPmtu>) {
+        assert!(self.pmtu.owners.is_empty());
+        self.pmtu.process = process;
     }
 
     /// The first opt-in on this device creates its qualified pair.
@@ -4056,6 +4087,18 @@ impl PeerPmtu {
 
 #[cfg(test)]
 impl ProcessPmtu {
+    /// A process whose clock only the test moves, for Devices whose
+    /// workers would otherwise see frozen per-thread mock time.
+    pub(super) fn with_manual_clock(start: u64) -> Self {
+        let p = Self::new();
+        p.manual_clock.store(start, Ordering::Relaxed);
+        p
+    }
+
+    pub(super) fn advance_manual(&self, ms: u64) -> u64 {
+        self.manual_clock.fetch_add(ms, Ordering::Relaxed) + ms
+    }
+
     /// Spend every initiation token at `now`, as other peers would.
     pub(super) fn exhaust_initiation(&self, now: MonotonicMillis) {
         self.admission.lock().exhaust_initiation(now);

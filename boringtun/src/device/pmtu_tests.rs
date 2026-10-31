@@ -3207,3 +3207,212 @@ fn pmtu_unpreparable_live_profile_fails_closed() {
         "the refusal is visible in status"
     );
 }
+
+// ================================================================ F8 adversarial coverage
+
+/// All three transmit classes owned at once -- a CAP_REQ, a CAP_ACK and
+/// data -- with their identities asserted before anything is received.
+/// The controller's and the codec's first handles carry the same value in
+/// their own namespaces and the Device identity keeps them apart. Data
+/// ingress still progresses, and a mandatory WG response is refused before
+/// any handshake state is consumed: the same initiation, delivered again
+/// once the response class is free, is answered (a consumed one would be a
+/// replay).
+#[test]
+fn pmtu_all_classes_busy_equal_handles_and_response_refusal() {
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    net.write(true, &ipv4(200, true), 0);
+    let mut t = 0;
+    while t <= 3_000 && !net.a.peer.lock().tunnel.pmtu_has_usable_session() {
+        net.tick(t);
+        t += 250;
+    }
+    assert!(net.a.peer.lock().tunnel.pmtu_has_usable_session());
+    fail_sends_to(&net, net.b.addr, vec![Step::Fail(libc::EAGAIN); 64]);
+    let mut busy = false;
+    while t <= 8_000 && !busy {
+        t += 250;
+        net.tick(t);
+        net.write(true, &ipv4(300, true), t);
+        busy = net.owner(true, |o| {
+            [Class::Initiated, Class::Response, Class::Ordinary]
+                .iter()
+                .all(|&c| o.output_blocked(c))
+        });
+    }
+    assert!(busy, "{:?}", net.owner(true, |o| o.output_ids()));
+    let ids = net.owner(true, |o| o.output_ids());
+    let [(i, ik), (r, rk), (d, dk)] = [ids[0].unwrap(), ids[1].unwrap(), ids[2].unwrap()];
+    assert!(matches!(ik, Kind::CapReq | Kind::Probe), "{:?}", ik);
+    assert_eq!(rk, Kind::ControlAck);
+    assert!(matches!(dk, Kind::Data | Kind::Timer), "{:?}", dk);
+    assert!(
+        i != r && r != d && i != d,
+        "Device identities never collide"
+    );
+    let handles = net.owner(true, |o| {
+        (
+            o.output_internal(Class::Initiated).unwrap(),
+            o.output_internal(Class::Response).unwrap(),
+        )
+    });
+    assert_eq!(handles.0, handles.1, "equal values in separate namespaces");
+    // Data ingress progresses with every class owned.
+    let delivered = net.a.sink.v4.borrow().len();
+    net.write(false, &ipv4(500, true), t + 1);
+    for (data, from, connected) in net.take(true) {
+        net.ingress(true, &data, from, connected, t + 1);
+    }
+    assert_eq!(net.a.sink.v4.borrow().len(), delivered + 1);
+    // A mandatory WG response cannot take the occupied response class.
+    let init = {
+        let mut buf = vec![0u8; 2048];
+        match net
+            .b
+            .peer
+            .lock()
+            .tunnel
+            .format_handshake_initiation(&mut buf, true)
+        {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("{:?}", other),
+        }
+    };
+    let responses = |net: &Net| {
+        net.owner(true, |o| {
+            o.emitted
+                .iter()
+                .filter(|(k, _)| *k == Kind::WgResponse)
+                .count()
+        })
+    };
+    let before = responses(&net);
+    net.ingress(true, &init, net.b.addr, false, t + 2);
+    assert_eq!(responses(&net), before, "a response displaced an owned one");
+    assert_eq!(
+        net.owner(true, |o| o.output_ids()),
+        ids,
+        "nothing overwritten"
+    );
+    // Free the classes: each completion reaches only its own class.
+    net.diag.plan(Vec::new());
+    net.writable(true, t + 3);
+    net.owner(true, |o| {
+        assert!(o.output_ids()[1].is_none(), "the response completed");
+        assert!(o.output_accepted(Class::Initiated) || o.output_ids()[0].is_none());
+    });
+    net.ingress(true, &init, net.b.addr, false, t + 4);
+    assert_eq!(
+        responses(&net),
+        before + 1,
+        "the refused initiation was consumed"
+    );
+}
+
+/// Every producer of a non-default profile -- protocol-shaped Jc junk, the
+/// DNS imitation sequence, the S1-padded initiation -- leaves through the
+/// owner within the cap, on the selected egress.
+#[test]
+fn pmtu_junk_and_imitation_producers_are_owned() {
+    use crate::noise::amnezia::AmneziaImitationProtocol as P;
+    let amnezia = AmneziaConfig::new(32, 0, 0, 0)
+        .with_pre_handshake_junk(2, 100, 200, 0)
+        .with_protocol_imitation(P::Dns, Some("example.com".to_owned()));
+    let m = mandatory_sizes(&amnezia).unwrap();
+    let net = Net::with(
+        Some(Policy::Preferred),
+        Some(Policy::Preferred),
+        amnezia,
+        false,
+    );
+    net.write(true, &ipv4(200, true), 0);
+    // The burst keeps its protocol-natural spacing on Noise's own clock.
+    let mut t = 0;
+    while t <= 6_000 && !net.a.peer.lock().tunnel.pmtu_has_usable_session() {
+        #[cfg(feature = "mock-instant")]
+        mock_instant::thread_local::MockClock::advance(std::time::Duration::from_millis(250));
+        #[cfg(not(feature = "mock-instant"))]
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        net.tick(t);
+        t += 250;
+    }
+    assert!(
+        net.a.peer.lock().tunnel.pmtu_has_usable_session(),
+        "{:?}",
+        emitted(&net, true)
+    );
+    let out = emitted(&net, true);
+    let pre: Vec<usize> = out
+        .iter()
+        .filter(|(k, _)| matches!(k, Kind::Handshake | Kind::Timer))
+        .map(|&(_, len)| len)
+        .collect();
+    assert!(
+        pre.contains(&(148 + 32)),
+        "the padded initiation: {:?}",
+        pre
+    );
+    assert!(
+        pre.contains(&(m.imitation as usize)),
+        "the imitation: {:?}",
+        pre
+    );
+    assert!(
+        pre.iter()
+            .any(|&l| l >= m.junk as usize && l != 180 && l != m.imitation as usize),
+        "protocol-shaped junk: {:?} (min {})",
+        pre,
+        m.junk
+    );
+    for (k, len) in &out {
+        assert!(*len <= 1472, "{:?} {}", k, len);
+    }
+    for (site, socket) in attempts_to(&net, net.b.addr) {
+        assert_eq!(site, Site::PmtuShared);
+        assert_eq!(
+            socket,
+            udp_diagnostics::SocketRef::Listener(net.a.shared.id)
+        );
+    }
+}
+
+/// The shared source-feedback limiter is process-wide: ten peers spend its
+/// burst at ten each, and an eleventh peer -- with its own burst untouched
+/// -- is suppressed by the shared exhaustion, not its own limit.
+#[test]
+fn pmtu_shared_feedback_exhaustion_across_peers() {
+    let first = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let mut nets = vec![];
+    for _ in 0..10 {
+        nets.push(first.sibling(Some(Policy::Preferred), Some(Policy::Preferred)));
+    }
+    let t = first.establish(&ipv4(200, true));
+    for n in &nets {
+        n.establish(&ipv4(200, true));
+    }
+    let t = t + 10;
+    let full = first.process.feedback_tokens();
+    for n in std::iter::once(&first).chain(&nets[..9]) {
+        for i in 0..10 {
+            n.write(true, &ipv4(1400, true), t + i);
+        }
+        assert_eq!(n.counters(true).feedback_generated, 10);
+    }
+    assert_eq!(first.process.feedback_tokens(), full - 100);
+    let last = &nets[9];
+    last.write(true, &ipv4(1400, true), t + 9);
+    let c = last.counters(true);
+    assert_eq!(c.feedback_generated, 0, "{:?}", c);
+    assert_eq!(c.feedback_suppressed, 1);
+}
+
+/// TUN facts are known only for an interface that exists: a provided
+/// descriptor's name finds nothing, and feedback is then suppressed.
+#[test]
+fn pmtu_tun_facts_known_only_for_an_existing_interface() {
+    assert!(tun_facts_for(Some("lo")).known);
+    let missing = tun_facts_for(Some("pmtu-no-such-if"));
+    assert!(!missing.known);
+    assert_eq!((missing.ipv4, missing.ipv6), (None, None));
+    assert!(!tun_facts_for(None).known);
+}

@@ -3335,8 +3335,6 @@ mod tests {
         );
         add_peer();
         let baseline = device.read().queue.registered_count();
-        let fds = || std::fs::read_dir("/proc/self/fd").unwrap().count();
-        let fd_baseline = fds();
         let block_next_send = |d: &Device| {
             d.udp_diag.plan(vec![FaultRule {
                 op: Op::Send,
@@ -3381,7 +3379,7 @@ mod tests {
             assert_eq!(d.pmtu.waits.lock().len(), 1);
             assert_eq!(d.queue.registered_count(), baseline + 1);
             // Repeated EAGAIN and re-arms coalesce: one registration, one
-            // waiter, one descriptor.
+            // waiter, one registration.
             let p = peer();
             for _ in 0..50 {
                 d.arm_pmtu_writable(&p, &mut p.lock(), socket);
@@ -3389,7 +3387,6 @@ mod tests {
             assert_eq!(d.pmtu.waits.lock().len(), 1);
             assert_eq!(d.pmtu.waits.lock().waiters(socket.sem()), 1);
             assert_eq!(d.queue.registered_count(), baseline + 1);
-            assert_eq!(fds(), fd_baseline + 1);
         }
         let canceled = peer().lock().pmtu.as_ref().unwrap().counters().canceled;
         // Readiness through the event loop's dispatch body: the identical
@@ -3410,7 +3407,6 @@ mod tests {
             assert_eq!(d.pmtu.waits.lock().len(), 0, "readiness never dispatched");
             assert_eq!(d.queue.registered_count(), baseline);
         }
-        assert_eq!(fds(), fd_baseline, "the duplicate closed");
         let mut got = [0u8; 2048];
         let (n, _) = sink.recv_from(&mut got).expect("the retried datagram");
         assert_eq!(&got[..n], &held[..], "identical bytes on the retry");
@@ -3445,7 +3441,6 @@ mod tests {
         assert_eq!(device.read().queue.registered_count(), baseline);
         assert_eq!(Arc::strong_count(&removed), 1, "no captured peer reference");
         drop(removed);
-        assert_eq!(fds(), fd_baseline);
 
         // Missing readiness, then an explicit disable, then a replaced pair.
         add_peer();

@@ -1999,6 +1999,9 @@ impl Device {
                         break;
                     };
                     iter -= 1;
+                    #[cfg(all(test, target_os = "linux"))]
+                    d.pmtu.received[usize::from(role != ListenerRole::Legacy)]
+                        .fetch_add(1, Ordering::Relaxed);
 
                     // Resolved once, here, rather than twice further down behind
                     // `unwrap()`. A `SockAddr` whose family is neither AF_INET
