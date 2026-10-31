@@ -1,0 +1,108 @@
+# DPLPMTUD on the Linux Device (opt-in)
+
+Status: implementation of DPLPMTUD plan Task 4 under the approved R3 contract. It is **opt-in per peer, default disabled, Linux Device only**. A peer without PMTU configuration keeps every existing path exactly as before. This document describes configuration, units, status, limits and the measured Linux scope. It is not a platform-support announcement: the broader qualification matrix (plan Task 6) and the C FFI owner (plan Task 5) do not exist yet.
+
+## What it does
+
+For an opted-in peer the Device runs an owner that:
+
+- negotiates the private E capability with the remote BoringTun peer inside the authenticated transport, independently per direction;
+- discovers a usable complete UDP payload size (U) with authenticated full-size probes and small acknowledgments, without relying on ICMP;
+- bounds every datagram the peer emits by a finite cap (data, fragments, keepalives, handshakes, junk, imitation, receive replies, queued drains); only an exact probe may use the one-call candidate cap;
+- handles inner packets that do not fit: DF=0 IPv4 is fragmented before encryption, one fragment per dispatch; DF=1 IPv4 and IPv6 above an inner MTU of 1280 get ICMP/ICMPv6 feedback toward the original source; IPv6 below an inner MTU of 1280 is reported as unsupported;
+- in `endpoint_required` mode, blocks application data in each direction until that direction is confirmed.
+
+No global TUN MTU, route, firewall or sysctl is changed.
+
+## Units
+
+| Quantity | Meaning |
+| --- | --- |
+| U | Complete BoringTun UDP payload, including the fixed S4 prefix, excluding the outer IP and UDP headers. 1..=65507. |
+| Outer cap (`pmtu_max_outer`) | Outer IP packet size. Converted once to U with the actual header size: IPv4 `U = cap - 20 - 8`, IPv6 `U = cap - 40 - 8` (qualified sockets add no IP options or extension headers). Profile 1 refuses a cap above 1500. |
+| Inner MPS | The largest inner IP packet that fits U: `U - 32 - S4` (16-byte transport header, 16-byte tag, S4). Optional content padding shrinks to fit. |
+
+Profile 1 bases: IPv4 initial/floor U 1200/548; IPv6 initial/floor `1280 - 40 - 8 = 1232`. Neither base is evidence of delivery. With an IPv4 base of 1200 and S4 0, the inner MPS is 1168 — below 1280, so inner IPv6 is unsupported until a larger size is confirmed (at least U 1312 with S4 0).
+
+## Per-peer UAPI keys
+
+All keys are additive, per peer, and staged with the rest of the peer section. Omission keeps an existing peer's setting and leaves a new peer disabled. An invalid value fails the transaction with `EINVAL` before the section changes anything; the existing section semantics apply (earlier sections of the same `set=1` are not rolled back).
+
+| Key | Values | Default |
+| --- | --- | --- |
+| `pmtu_policy` | `disabled`, `endpoint_preferred`, `endpoint_required` | `disabled` |
+| `pmtu_max_outer` | outer IP bytes, 68..=1500 | 1500 |
+| `pmtu_fallback_u` | U 1..=65507, or `none` | `none` |
+| `pmtu_bootstrap_u` | U 1..=65507, or `none` (the family floor) | family floor (548 / 1232) |
+| `pmtu_receive_max_u` | U 1..=65507 advertised to the peer | 65507 |
+| `pmtu_local_ipv4`, `pmtu_local_ipv6` | a unicast address assigned to a local interface, or `none` | from the TUN |
+| `pmtu_activate` | `true` (an action, not a setting) | — |
+
+Zero is never "unbounded"; signs, overflow, unknown `pmtu_` keys and unknown policy names are refused. `endpoint_preferred` falls back only to the configured `pmtu_fallback_u` (L) when E is unavailable; without it, fallback is unavailable rather than unbounded. `endpoint_required` never falls back.
+
+Opt-in is refused (`EINVAL`, nothing changed) when the AmneziaWG profile cannot frame E (header protection without a nonce-sized S4) or a mandatory datagram — handshake initiation and response with S1/S2, the empty transport keepalive with S4, CAP_REQ and ACK frames, and pre-handshake imitation datagrams — does not fit the bootstrap cap or the configured outer cap. Imitation datagram sizes are randomized; the preflight takes the largest of 16 independent draws and does not claim a closed-form bound.
+
+A raw UAPI opt-in (stock `wg`/`awg` tools are not known to understand these keys; use the UAPI socket directly):
+
+```
+set=1
+public_key=<hex>
+pmtu_policy=endpoint_preferred
+pmtu_max_outer=1420
+pmtu_fallback_u=1200
+pmtu_activate=true
+
+```
+
+Disable by sending `pmtu_policy=disabled` for the peer: owned outputs are canceled, retained input released, the qualified connected socket closed, and the peer returns to legacy behavior. An error never silently disables required mode.
+
+## Sockets and paths
+
+On the first opt-in the Device creates one qualified shared socket per available family, bound to the listen port in the listener's reuse-port group. A qualified socket reads back `IP_MTU_DISCOVER=IP_PMTUDISC_PROBE` (IPv4) or `IPV6_MTU_DISCOVER=IPV6_PMTUDISC_PROBE` plus `IPV6_DONTFRAG=1` (IPv6), `UDP_SEGMENT=0` and `UDP_GRO=0` before it is published; a mismatch refuses it. These settings are fixed for the socket's lifetime and never toggled around a send. An enabled peer's connected socket is created the same way. Legacy listeners and disabled peers' connected sockets are never changed.
+
+Because the qualified shared socket shares the port, the kernel delivers part of the port's datagrams to it. Its receive handler runs the same anonymous ingress as the listener; a disabled peer's replies, cookie replies and probe replies still leave on the legacy listener. Exact receive: every Device receive buffer is 65535 bytes, at least the largest non-jumbogram UDP payload (65527), and receive coalescing is verified off, so a received length is the original U.
+
+Every producer of an enabled peer uses one pinned egress: the qualified connected socket when one is committed, otherwise the qualified shared socket of the endpoint's family. A change of endpoint, socket (including shared to connected and a replacement at the same address), fwmark or listen port is a known path change: a new path generation, evidence and pending identities invalidated, unsent outputs canceled. A route change the Device cannot see is bounded only by the confirmation lease (below). The local interface MTU of the route toward the endpoint (the interface that owns the selected source address) is the local ceiling; neither the TUN MTU nor a cached kernel path MTU is used.
+
+## Bounded state
+
+- Three transmit classes per peer: one initiated request, one receive-generated response (WG or E) and one ordinary output. Ciphertext is owned until a full send, a terminal failure, cancellation or the local deadline T (16 s, or 3 × SRTT if larger).
+- WouldBlock keeps the same bytes until a real writable event (a one-shot write wait on a duplicate descriptor); nothing is re-encrypted, and no timer resends. A short send is a terminal unknown outcome. EMSGSIZE is never read as a numeric MTU, ENOBUFS is queue pressure, not loss.
+- At most three pending cancellation records; no new output identity is allocated while one is pending. Output, owner and path identities never wrap; exhaustion fails closed.
+- One retained inner original per peer (an initial packet waiting for readiness or a session, or one IPv4 fragment cursor), at most 65535 bytes, reserved in one process-wide 8 MiB pool shared by every Device before it is copied. A blocked peer's further packets are dropped and counted; other peers are unaffected. An initial packet waiting for a session is dropped after 90 s (WireGuard's handshake-attempt horizon).
+- Process-wide initiation admission 10 packets/s and 16 KiB/s, response 100 packets/s and 64 KiB/s, per-peer response 2/s, per-peer initiation pacing max(1 s, SRTT); inner feedback 10/s per peer and 100/s process-wide. Every Device shares one accounting authority.
+
+## Scheduling and time
+
+Enabled peers are serviced from the Device's 250 ms timer round in round-robin order that starts after the owner most recently granted an initiation, so map order cannot starve a peer; owners whose confirmation is due go first. Each owner entry processes deadlines at the current time before it uses any cap or evidence, so a late round can expire evidence but never prolong it. A deferred initiation waits for the admission's retry time; an expired deadline never causes a busy loop. Under the plan's assumptions (16 s T, ≤1 s scheduler tick, no deferral) a failed confirmation clamps the cap within 82 s. The global budget cannot keep 1000 peers confirmed at once (10 probes/s); under that pressure evidence expires, it is never extended.
+
+Only real application traffic updates activity. E control in either direction never counts as application bytes, never extends activity and never starts a handshake. An explicit `pmtu_activate=true` or the first real packet creates one bounded activation demand; repeated blocked packets do not refresh it.
+
+## Status
+
+For an opted-in peer, `get=1` appends `pmtu_*` lines after the peer's existing lines; a default peer's output is unchanged. Deadlines are processed at the read time first, so an expired value is never shown as current; an absent value is `none`, never 0. No key, plaintext or nonce is printed.
+
+| Line | Meaning |
+| --- | --- |
+| `pmtu_policy`, `pmtu_max_outer`, `pmtu_fallback_u`, `pmtu_bootstrap_u`, `pmtu_receive_max_u` | effective configuration |
+| `pmtu_state` | `capability`, `base`, `search`, `complete`, `recovery`, `error`, `local_fallback`, `disabled` |
+| `pmtu_tier`, `pmtu_scope` | `e`/`l`/`none`; `endpoint_forward` when E evidence scopes the cap |
+| `pmtu_capability`, `pmtu_reason` | capability outcome and the R3 reason name |
+| `pmtu_operational_u`, `pmtu_configured_u`, `pmtu_confirmed_u`, `pmtu_observed_u`, `pmtu_hard_max_u` | caps in U; confirmed and observed only while valid |
+| `pmtu_inner_mps`, `pmtu_inner_ipv6_unsupported` | effective inner MPS and whether inner IPv6 is unsupported |
+| `pmtu_path_generation`, `pmtu_profile_generation`, `pmtu_session_generation`, `pmtu_evidence_generation` | identities |
+| `pmtu_*_in_ms`, `pmtu_confirmation_age_ms` | relative deadlines and evidence age |
+| `pmtu_outbound_ready`, `pmtu_inbound_ready` | the directional gates |
+| `pmtu_transport_qualified` | whether the pinned socket read back qualified |
+| `pmtu_queued_inner_bytes`, `pmtu_outstanding_outputs`, `pmtu_pending_probes`, `pmtu_accepted_attempts` | bounded state |
+| `pmtu_local_failures`, `pmtu_inner_drops`, `pmtu_feedback` | local counters |
+
+## Source feedback
+
+Feedback uses the TUN interface's own addresses: the numerically lowest global unicast address of each family assigned to it (refreshed each second while any peer is opted in), or a validated `pmtu_local_ipv4`/`pmtu_local_ipv6` override. The TUN is a layer-3 interface, so the link layer is unicast. Directed-broadcast destinations and sources are checked against the TUN's IPv4 prefixes; IPv6 anycast sources are checked against the TUN's subnet-router anycast addresses and the kernel's local anycast list. When the TUN facts were not read, feedback is suppressed rather than guessed. Generated IPv4 feedback is atomic (DF=1, identification 0, Task 3 policy): a return hop smaller than the message (at most 576 bytes) drops it, and nothing reports that loss. A feedback write that is short or zero is recorded and not retried; it never counts as application traffic.
+
+## Linux evidence and limits
+
+- Deterministic owner tests (`device::pmtu_tests`) drive the production entry points with two real tunnels, real loopback qualified sockets and the existing single-attempt diagnostics seam.
+- The isolated real-socket smoke (`tests/pmtu/task4_socket_smoke.sh`) runs only in dedicated network namespaces it creates. It primes a stale cached PMTU through a bottleneck, restores the link, proves the cache is still stale, and then shows the production qualified shared and connected sockets sending whole datagrams above the stale estimate and below the local interface ceiling, the exact interface-ceiling U, and a local refusal one byte above it, for IPv4 and IPv6, with captures decoded independently. Its results qualify only the measured Linux kernel and socket profile.
+- Not covered: macOS/BSD Device (the owner is compiled on Linux only; the keys are refused elsewhere), Windows, the C FFI and JNI (Task 5), relays, SOCKS, TCP, GSO, jumbograms, ICMP/error-queue hint ingestion and the R/I tiers (Task 7), and the full network matrix (Task 6).
