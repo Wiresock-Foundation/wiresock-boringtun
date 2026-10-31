@@ -50,7 +50,14 @@ def cmd_testbin(path):
             if msg.get("reason") != "compiler-artifact" or not msg.get("executable"):
                 continue
             target = msg.get("target", {})
-            if target.get("name") == "boringtun" and "lib" in target.get("kind", []):
+            # The library test harness: boringtun's lib target is built as
+            # staticlib/cdylib/rlib, so match any library kind, test profile.
+            lib_kinds = {"lib", "rlib", "staticlib", "cdylib"}
+            if (
+                target.get("name") == "boringtun"
+                and msg.get("profile", {}).get("test")
+                and lib_kinds & set(target.get("kind", []))
+            ):
                 exe = msg["executable"]
     if not exe:
         return 1
