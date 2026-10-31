@@ -65,7 +65,9 @@ cleanup() {
     ip netns del "$ns" 2>/dev/null && echo "cleanup: deleted namespace $ns"
   done
 }
-trap cleanup EXIT INT TERM
+# An interrupt exits, and the exit runs the cleanup exactly once.
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 step() { echo "+ $*"; "$@"; local rc=$?; echo "  exit=$rc"; return $rc; }
 in_a() { ip netns exec "$nsa" "$@"; }
@@ -139,9 +141,11 @@ run_family() {
   # 1. Prime a smaller PMTU through the bottleneck, then restore it.
   ip -n "$nsr" link set rb mtu 1280
   in_b python3 "$py" sink --bind "$dst" --port 38999 --seconds 3 > /dev/null &
+  local prime_sink=$!
   sleep 0.5
   step in_a python3 "$py" prime --dst "$dst" --port 38999 --size 1400 | tee "$evidence/$fam-prime.json"
-  wait
+  # A specific PID: a bare `wait` would also wait for the logging `tee`.
+  wait "$prime_sink"
   ip -n "$nsa" route get "$dst" | tee "$evidence/$fam-route-primed.txt"
   if ! grep -q "mtu 1280" "$evidence/$fam-route-primed.txt"; then
     echo "{\"family\":\"$fam\",\"check\":\"cache_primed\",\"result\":\"FAILED\"}" >> "$results"
