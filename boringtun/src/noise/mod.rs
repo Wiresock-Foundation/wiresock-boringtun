@@ -1604,10 +1604,10 @@ impl Tunn {
                 // failing as a replay. The rate limiter's mac1 and load checks
                 // have already passed (`inbound::receive`); a trailer is
                 // optional and shrinks to what is left.
-                budget::admit(
-                    Some(HANDSHAKE_RESP_SZ + self.amnezia.handshake_response_junk_size()),
+                self.admit_answer(
+                    AuthenticatedPacketKind::HandshakeInitiation,
                     dst.len(),
-                    budget.control_for(ControlOutput::Other),
+                    budget,
                 )?;
                 self.handshake
                     .authenticate_initiation(&p)
@@ -1631,10 +1631,10 @@ impl Tunn {
                 // Unlike the data path, whose equivalent error is retryable,
                 // that would cost the keepalive for good. The same holds for
                 // the transport budget, checked first.
-                budget::admit(
-                    budget::transport_frame(0, self.amnezia.transport_junk_size()),
+                self.admit_answer(
+                    AuthenticatedPacketKind::HandshakeResponse,
                     dst.len(),
-                    budget.transport,
+                    budget,
                 )?;
 
                 self.handshake
@@ -1667,6 +1667,34 @@ impl Tunn {
                     counter,
                 })
             }
+        }
+    }
+
+    /// Admit the datagram an accepted handshake message of `kind` must be
+    /// answered with -- the response to an initiation (`HANDSHAKE_RESP_SZ`
+    /// plus its S2 prefix, control budget), the keepalive completing a
+    /// response (an empty transport frame plus S4, transport budget) --
+    /// against `budget` and `dst_len`. Other kinds are answered with nothing.
+    fn admit_answer(
+        &self,
+        kind: AuthenticatedPacketKind,
+        dst_len: usize,
+        budget: OutputBudget,
+    ) -> Result<(), WireGuardError> {
+        match kind {
+            AuthenticatedPacketKind::HandshakeInitiation => budget::admit(
+                Some(HANDSHAKE_RESP_SZ + self.amnezia.handshake_response_junk_size()),
+                dst_len,
+                budget.control_for(ControlOutput::Other),
+            )
+            .map(drop),
+            AuthenticatedPacketKind::HandshakeResponse => budget::admit(
+                budget::transport_frame(0, self.amnezia.transport_junk_size()),
+                dst_len,
+                budget.transport,
+            )
+            .map(drop),
+            AuthenticatedPacketKind::Transport | AuthenticatedPacketKind::CookieReply => Ok(()),
         }
     }
 

@@ -978,6 +978,9 @@ pub(super) struct Counters {
     pub(super) retired_input: u64,
     pub(super) control_malformed: u64,
     pub(super) response_dropped: u64,
+    /// Mandatory WG responses refused before their handshake commit: no
+    /// response class or identity to own them (the reading can be retried).
+    pub(super) response_refused: u64,
 }
 
 /// The egress path every producer of this peer uses now.
@@ -1022,6 +1025,10 @@ pub(super) struct PeerPmtu {
     queued: bool,
     /// The socket this owner asked a writable wait on, while it waits.
     waiting: Option<PmtuSocket>,
+    /// A never-reused output identity held for the next mandatory WG
+    /// response, so a receive is admitted only when that response can be
+    /// owned; replenished before the next receive, never reused.
+    response_spare: Option<u64>,
     /// A fragment was already encrypted in this entry: at most one per
     /// scheduling dispatch.
     fragment_dispatched: bool,
@@ -1031,6 +1038,12 @@ pub(super) struct PeerPmtu {
     /// A Noise refresh reported the connection expired; reported as a
     /// follow-up by the entry that saw it.
     connection_expired: bool,
+    /// The terminal stop that disabled this owner's codec and controller,
+    /// latched until an explicit `pmtu_policy=disabled` and a fresh opt-in.
+    stopped: Option<&'static str>,
+    /// A one-shot preparation failure the next profile preparation reports.
+    #[cfg(test)]
+    inject_failure: Mutex<Option<ConfigRefusal>>,
     /// Every emitted output's kind and length, for the producer tests.
     #[cfg(test)]
     pub(super) emitted: Vec<(Kind, usize)>,
@@ -1067,6 +1080,9 @@ pub(super) enum ConfigRefusal {
     Entropy,
     /// The process identity counter is spent.
     Exhausted,
+    /// The peer's owner is stopped (`pmtu_stopped`): PMTU stays stopped
+    /// until `pmtu_policy=disabled` and a fresh opt-in.
+    RestartRequired,
 }
 
 fn fresh_nonce(entropy: &mut OsEntropy) -> Option<[u8; 16]> {
@@ -1247,6 +1263,10 @@ impl PeerPmtu {
         // Everything that can refuse runs first under a placeholder identity:
         // a refused configuration spends no owner identity.
         Self::validate(&settings, amnezia, endpoint)?;
+        // The identity its first mandatory WG response is owned under: an
+        // owner that could never own one is refused before it exists.
+        let response_spare =
+            ProcessPmtu::next_id(&process.next_output).ok_or(ConfigRefusal::Exhausted)?;
         let id = ProcessPmtu::next_id(&process.next_owner).ok_or(ConfigRefusal::Exhausted)?;
         let (mandatory, family, controller, ctx) = Self::parts(&settings, amnezia, endpoint, id)?;
         let entropy = OsEntropy;
@@ -1274,9 +1294,13 @@ impl PeerPmtu {
             next_due: None,
             queued: false,
             waiting: None,
+            response_spare: Some(response_spare),
             fragment_dispatched: false,
             wants_handshake: false,
             connection_expired: false,
+            stopped: None,
+            #[cfg(test)]
+            inject_failure: Mutex::new(None),
             #[cfg(test)]
             emitted: Vec::new(),
         })
@@ -1354,6 +1378,10 @@ impl PeerPmtu {
     #[cfg(test)]
     pub(super) fn set_profile_generation(&mut self, gen: u64) {
         self.profile_gen = gen;
+    }
+    #[cfg(test)]
+    pub(super) fn set_path_generation(&mut self, gen: u64) {
+        self.path_gen = gen;
     }
     pub(super) fn retained_bytes(&self) -> usize {
         self.retained.as_ref().map_or(0, Retained::reserved)
@@ -1463,8 +1491,11 @@ impl PeerPmtu {
 
     /// The finite per-call limits of every non-PROBE output: the operational
     /// cap when there is one, else the bootstrap cap; never above the host
-    /// cap. `busy_response` makes response-producing receive refuse before
-    /// any state commit, since the one response class is occupied.
+    /// cap. `busy_response` (a receive whose mandatory WG response could not
+    /// be owned) lowers both caps that admit one to 1 -- control for the
+    /// response to an initiation, transport for the keepalive completing a
+    /// handshake response -- so such a reading is refused before any
+    /// handshake state moves. Receive budgets nothing else.
     fn limits(&self, busy_response: bool) -> Limits {
         let s = self.controller.status();
         let host = self.host_u().max(1);
@@ -1472,9 +1503,9 @@ impl PeerPmtu {
             .operational
             .map_or(self.bootstrap_u(), UdpPayloadBytes::get);
         let ordinary = base.min(host).max(1);
-        let control = if busy_response { 1 } else { ordinary };
+        let answer = if busy_response { 1 } else { ordinary };
         let candidate = s.hard_max.get().min(host).max(1);
-        Limits::new(ordinary, control, candidate)
+        Limits::new(answer, answer, candidate)
             .unwrap_or_else(|| Limits::new(1, 1, 1).expect("1 is a valid finite limit"))
     }
 
@@ -1490,6 +1521,9 @@ impl PeerPmtu {
     /// Whether application data may be sent now: preferred needs an
     /// operational cap; required needs this direction's confirmed base.
     fn data_permitted(&self) -> bool {
+        if self.stopped.is_some() {
+            return false;
+        }
         let s = self.controller.status();
         match self.settings.policy {
             Policy::Disabled => false,
@@ -1502,7 +1536,7 @@ impl PeerPmtu {
     /// negotiation and a validated base PROBE (inbound observation only).
     fn inbound_permitted(&self) -> bool {
         match self.settings.policy {
-            Policy::Required => self.ctx.inbound_ready(),
+            Policy::Required => self.stopped.is_none() && self.ctx.inbound_ready(),
             _ => true,
         }
     }
@@ -1541,6 +1575,10 @@ impl PeerPmtu {
     }
 
     fn event(&mut self, now: u64, event: Event) {
+        // A stopped owner's controller stays disabled: nothing resumes it.
+        if self.stopped.is_some() {
+            return;
+        }
         let a = self.controller.on_event(MonotonicMillis(now), event);
         self.absorb(now, a);
     }
@@ -1635,10 +1673,9 @@ impl PeerPmtu {
             _ => match self.path_gen.checked_add(1) {
                 Some(g) => g,
                 None => {
-                    // Generations never wrap: fail closed.
+                    // Generations never wrap: a terminal stop.
                     self.counters.identity_exhausted += 1;
-                    self.last_reason = Some("path_generation_exhausted");
-                    self.event(now, Event::Disable);
+                    self.stop(now, "path_generation_exhausted");
                     return false;
                 }
             },
@@ -1775,6 +1812,10 @@ impl PeerPmtu {
             .profile_gen
             .checked_add(1)
             .ok_or(ConfigRefusal::Exhausted)?;
+        #[cfg(test)]
+        if let Some(refusal) = self.inject_failure.lock().take() {
+            return Err(refusal);
+        }
         let nonce = fresh_nonce(&mut OsEntropy).ok_or(ConfigRefusal::Entropy)?;
         // Dry run on a scratch controller: the very configuration and nonce
         // the commit applies.
@@ -1793,6 +1834,9 @@ impl PeerPmtu {
     /// is stale -- something committed in between -- and is never applied:
     /// E stops fail-closed and visibly (`stale_profile_plan`) instead.
     pub(super) fn commit_profile(&mut self, p: PreparedProfile, now: MonotonicMillis) {
+        if self.stopped.is_some() {
+            return;
+        }
         if Some(p.gen) != self.profile_gen.checked_add(1) {
             self.fail_closed(now, "stale_profile_plan");
             return;
@@ -1828,6 +1872,15 @@ impl PeerPmtu {
     pub(super) fn fail_closed(&mut self, now: MonotonicMillis, reason: &'static str) {
         let now = now.0.max(self.last_now);
         self.counters.controller_errors += 1;
+        self.stop(now, reason);
+    }
+
+    /// The terminal stop: codec and controller disabled, unsent outputs
+    /// canceled, the retained original released, and the stop latched --
+    /// no later event reaches the controller and no profile or activation
+    /// applies -- until the operator disables PMTU for the peer and opts in
+    /// again, which builds a new owner. The first cause is kept.
+    fn stop(&mut self, now: u64, reason: &'static str) {
         self.last_reason = Some(reason);
         self.ctx.disable();
         for class in [Class::Initiated, Class::Response, Class::Ordinary] {
@@ -1839,7 +1892,10 @@ impl PeerPmtu {
             }
         }
         self.pending_probe = None;
+        self.drop_retained(Cause::Disabled, now);
+        self.wants_handshake = false;
         self.event(now, Event::Disable);
+        self.stopped.get_or_insert(reason);
     }
 
     /// Give the codec the sizes of the current settings, profile, family and
@@ -1856,14 +1912,15 @@ impl PeerPmtu {
         );
         if !sizes.is_ok_and(|sizes| self.ctx.reconfigure(sizes)) {
             self.counters.controller_errors += 1;
-            self.last_reason = Some("codec_config_refused");
-            self.ctx.disable();
-            self.event(now, Event::Disable);
+            self.stop(now, "codec_config_refused");
         }
     }
 
     /// Explicit activation (UAPI `pmtu_activate=true`): one bounded demand.
     pub(super) fn activate(&mut self, now: MonotonicMillis) {
+        if self.stopped.is_some() {
+            return;
+        }
         let now = now.0.max(self.last_now);
         if let Some(n) = self.nonce() {
             self.event(now, Event::Activate { epoch_nonce: n });
@@ -1929,6 +1986,24 @@ impl PeerPmtu {
     /// so the records are consumed once every canceled byte is discarded.
     fn drain_cancellations(&mut self) {
         self.cancellations.clear();
+    }
+
+    /// Whether a receive may admit a mandatory WG response: the response
+    /// class free and an identity reserved for it (taken from the process
+    /// now if the last one was used; a spent allocator leaves none, and the
+    /// response-producing reading is refused before its commit).
+    fn response_admissible(&mut self) -> bool {
+        if self.outputs[Class::Response.index()].is_some() {
+            return false;
+        }
+        if self.response_spare.is_none() {
+            self.response_spare = ProcessPmtu::next_id(&self.process.next_output);
+            if self.response_spare.is_none() {
+                self.counters.identity_exhausted += 1;
+                self.last_reason = Some("output_identity_exhausted");
+            }
+        }
+        self.response_spare.is_some()
     }
 
     /// The ordinary transport cap now: what data must still fit.
@@ -2624,6 +2699,12 @@ impl PeerPmtu {
         packet: &[u8],
         now: u64,
     ) -> Followup {
+        if self.stopped.is_some() {
+            // Outbound data stays blocked until an explicit restart; nothing
+            // is held for it.
+            self.counters.gated_drops += 1;
+            return Followup::default();
+        }
         if !peer.tunnel.pmtu_has_usable_session() {
             self.event(now, Event::RealTraffic { accepted: false });
             self.retain_initial(packet, now);
@@ -2925,9 +3006,20 @@ impl PeerPmtu {
                 }
             }
             TunnResult::WriteToNetwork(packet) => {
-                // A receive-generated WG response: the one response class.
+                // A receive-generated WG response, admitted before the commit
+                // with the response class free and its identity reserved.
+                // Cancellation records this entry made (an expiry, an
+                // adoption's invalidation) are consumed first: the owner is
+                // their host, and their bytes are already discarded.
                 let bytes = packet.to_vec();
-                match self.allocate(env, Class::Response) {
+                let reserved = match self.outputs[Class::Response.index()] {
+                    None => self.response_spare.take(),
+                    Some(_) => None,
+                };
+                if reserved.is_some() {
+                    self.drain_cancellations();
+                }
+                match reserved {
                     Some(id) => follow.merge(self.emit(
                         peer,
                         env,
@@ -2942,6 +3034,11 @@ impl PeerPmtu {
                     )),
                     None => self.counters.response_dropped += 1,
                 }
+            }
+            TunnResult::Err(WireGuardError::OutputBudgetExceeded) => {
+                // A mandatory response that could not be owned: refused
+                // before its commit, so the same datagram can be retried.
+                self.counters.response_refused += 1;
             }
             TunnResult::Done | TunnResult::Err(_) => {}
         }
@@ -3608,7 +3705,7 @@ pub(super) fn confirmation_due(peer: &Peer, now: MonotonicMillis) -> bool {
 /// refused per peer: an unfit profile is applied and reported by the
 /// controller; one that cannot even be prepared stops E fail-closed.
 pub(super) fn live_profile(peer: &mut Peer, amnezia: &AmneziaConfig, now: MonotonicMillis) {
-    if let Some(o) = peer.pmtu.as_mut() {
+    if let Some(o) = peer.pmtu.as_mut().filter(|o| o.stopped.is_none()) {
         let settings = o.settings();
         match o.prepare_profile(settings, amnezia, false, None) {
             Ok(prepared) => o.commit_profile(prepared, now),
@@ -3668,6 +3765,18 @@ pub(super) fn prepare(
     ordinary: bool,
     ensure: &mut dyn FnMut() -> Result<(), ConfigRefusal>,
 ) -> Result<Plan, ConfigRefusal> {
+    if let Some(o) = current.filter(|o| o.stopped.is_some()) {
+        // A stopped owner: only an explicit disable changes it. Ordinary or
+        // unchanged values make no transition; any PMTU change or activation
+        // is refused before the section changes anything.
+        let base = o.settings();
+        let next = update.apply(base);
+        return match next.policy {
+            Policy::Disabled => Ok(Plan::Disable),
+            _ if next == base && !update.activate => Ok(Plan::Keep),
+            _ => Err(ConfigRefusal::RestartRequired),
+        };
+    }
     // No PMTU setting changes: only an ordinary change of an enabled peer
     // makes a transition, with its current settings.
     let unchanged = |activate: bool| match current {
@@ -3737,8 +3846,8 @@ pub(super) fn service(peer: &mut Peer, env: &Env, now: MonotonicMillis) -> Follo
 
 /// Authenticate one anonymous-ingress reading for an enabled peer, under
 /// its lock: once, with the response-storage preflight of the owner's
-/// finite limits (a busy response class refuses response-producing kinds
-/// before any state moves).
+/// finite limits (a response that could not be owned -- the class busy, no
+/// identity -- refuses response-producing kinds before any state moves).
 pub(super) fn authenticate(
     peer: &mut Peer,
     packet: Packet,
@@ -3751,8 +3860,13 @@ pub(super) fn authenticate(
     // Key age first: reject-after-time holds for this reading even when no
     // timer callback has run since the session aged out.
     o.refresh_noise(tunnel);
-    let limits = o.limits(o.outputs[Class::Response.index()].is_some());
-    tunnel.authenticate_with_budget(packet, dst, limits.ordinary_budget())
+    let busy = !o.response_admissible();
+    let limits = o.limits(busy);
+    let result = tunnel.authenticate_with_budget(packet, dst, limits.ordinary_budget());
+    if matches!(result, Err(WireGuardError::OutputBudgetExceeded)) {
+        o.counters.response_refused += 1;
+    }
+    result
 }
 
 /// Commit a reading [`authenticate`] accepted on a shared socket, through
@@ -3778,7 +3892,9 @@ pub(super) fn commit_shared(
             false => o.path_gen,
         };
         let replaced = new_source.then(|| p.tunnel.begin_new_path());
-        let busy = o.outputs[Class::Response.index()].is_some();
+        // Admitted again after this entry's own expiry, path and cap
+        // changes: the commit re-admits the answer under these limits.
+        let busy = !o.response_admissible();
         let ingress = Ingress {
             original_u: datagram.len() as u32,
             truncated: datagram.len() >= super::MAX_UDP_SIZE,
@@ -3824,7 +3940,7 @@ pub(super) fn ingress_connected(
     }
     with_owner(peer, |o, p| {
         let now = o.enter(p, env, now.0);
-        let busy = o.outputs[Class::Response.index()].is_some();
+        let busy = !o.response_admissible();
         let ingress = Ingress {
             original_u: datagram.len() as u32,
             truncated: datagram.len() >= super::MAX_UDP_SIZE,
@@ -4063,7 +4179,13 @@ pub(super) fn write_status(peer: &mut Peer, now: MonotonicMillis, w: &mut impl i
                 crate::pmtu::Scope::EndpointForward => "endpoint_forward",
             }
         );
-        writeln!(w, "pmtu_capability={}", capability_name(s.capability));
+        // A stopped owner claims no capability, whatever its disabled
+        // controller last recorded.
+        let capability = match o.stopped {
+            Some(_) => CapabilityOutcome::None,
+            None => s.capability,
+        };
+        writeln!(w, "pmtu_capability={}", capability_name(capability));
         writeln!(w, "pmtu_reason={}", reason_name(s.reason));
         writeln!(
             w,
@@ -4170,6 +4292,13 @@ pub(super) fn write_status(peer: &mut Peer, now: MonotonicMillis, w: &mut impl i
             c.feedback_generated, c.feedback_suppressed, c.feedback_injected, c.feedback_incomplete
         );
         writeln!(w, "pmtu_local_refusal={}", o.last_reason.unwrap_or("none"));
+        writeln!(w, "pmtu_stopped={}", o.stopped.unwrap_or("none"));
+        writeln!(
+            w,
+            "pmtu_errors=encode_refused:{},response_dropped:{},response_refused:{},\
+             controller_errors:{}",
+            c.encode_refused, c.response_dropped, c.response_refused, c.controller_errors
+        );
     });
 }
 
@@ -4219,6 +4348,17 @@ impl PeerPmtu {
     pub(super) fn codec(&self) -> &PmtuControl {
         &self.ctx
     }
+
+    /// The latched terminal stop cause, if any.
+    pub(super) fn stopped(&self) -> Option<&'static str> {
+        self.stopped
+    }
+
+    /// Make the next profile preparation of this owner fail with `refusal`,
+    /// once: a failed live preparation, injected at its real call site.
+    pub(super) fn inject_prepare_failure(&self, refusal: ConfigRefusal) {
+        *self.inject_failure.lock() = Some(refusal);
+    }
 }
 
 #[cfg(test)]
@@ -4242,6 +4382,11 @@ impl ProcessPmtu {
 
     pub(super) fn feedback_tokens(&self) -> u32 {
         self.feedback.lock().tokens()
+    }
+
+    /// The next output identity, without spending it (0: spent).
+    pub(super) fn peek_output_id(&self) -> u64 {
+        self.next_output.load(Ordering::Relaxed)
     }
 
     pub(super) fn with_pool_limit(limit: usize) -> Self {

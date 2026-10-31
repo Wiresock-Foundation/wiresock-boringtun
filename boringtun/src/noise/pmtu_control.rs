@@ -2357,7 +2357,10 @@ impl Tunn {
     /// candidate peer's lock before it knows which tunnel owns a reading.
     /// The owner must have authenticated `packet` with
     /// `authenticate_with_budget(.., ingress.limits.ordinary_budget())`, so
-    /// mandatory response storage was preflighted before any state moved.
+    /// mandatory response storage was preflighted before any state moved;
+    /// the owner's limits may have changed since (its own entry runs in
+    /// between), so the mandatory answer is admitted again here, under
+    /// `ingress.limits`, before anything is adopted or consumed.
     /// Retired input and stale path tokens must be refused by the owner
     /// before authenticating; here they are refused again, after the replay
     /// state the authentication consumed, which is never rolled back.
@@ -2381,6 +2384,13 @@ impl Tunn {
         if ingress.retired || ingress.candidate_path < ctx.path {
             report.refused = Some(Refusal::RetiredInput);
             return (TunnResult::Done, report);
+        }
+        // A refused answer leaves the authenticated handshake unconsumed: the
+        // same datagram can be retried once the answer can be owned.
+        if let Err(e) =
+            self.admit_answer(packet.kind(), dst.len(), ingress.limits.ordinary_budget())
+        {
+            return (TunnResult::Err(e), report);
         }
         ctx.sync_session(self.pmtu_current_session());
         let exact = !ingress.truncated && ingress.original_u as usize == datagram.len();
