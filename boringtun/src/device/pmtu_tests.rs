@@ -2598,14 +2598,23 @@ fn pmtu_init_queue_is_fifo_windowed_and_rotates_stale() {
 #[test]
 fn pmtu_due_queue_coalesces_and_stays_bounded() {
     let mut d = DueQueue::default();
+    // A later due time never replaces an earlier one...
     d.arm(1, 100);
     d.arm(1, 200);
     d.arm(2, 50);
-    d.arm(1, 80);
     assert_eq!(d.armed(), 2);
     assert!(d.take_due(49).is_empty());
     assert_eq!(d.take_due(100), vec![2, 1]);
     assert_eq!(d.armed(), 0);
+    assert!(
+        d.take_due(250).is_empty(),
+        "the superseded entry is skipped"
+    );
+    // ...and an earlier one does.
+    d.arm(3, 300);
+    d.arm(3, 150);
+    assert_eq!(d.take_due(150), vec![3]);
+    assert!(d.take_due(u64::MAX).is_empty());
     for i in 0..10_000u64 {
         d.arm(7, 1_000_000 - i);
     }
