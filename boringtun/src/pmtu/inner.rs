@@ -679,9 +679,11 @@ enum Upper {
     Unsupported,
 }
 
-/// Bounded RFC 8200 extension-header walk to the upper-layer header.
+/// Bounded RFC 8200 extension-header walk to the upper-layer header. A
+/// header that is truncated, an AH of impossible length, an option escaping
+/// its Options header or an unaligned nonfinal fragment is malformed.
 fn ipv6_upper(packet: &[u8], first: u8) -> Result<Upper, InnerError> {
-    let truncated = InnerError::Malformed(Malformed::Ipv6ExtensionChain);
+    let malformed = InnerError::Malformed(Malformed::Ipv6ExtensionChain);
     let mut next = first;
     let mut at = IPV6_HEADER;
     let mut count = 0;
@@ -696,13 +698,19 @@ fn ipv6_upper(packet: &[u8], first: u8) -> Result<Upper, InnerError> {
             0 if count != 0 => return Ok(Upper::Unsupported),
             // Hop-by-hop, routing, destination options, mobility, HIP, shim6.
             0 | 43 | 60 | 135 | 139 | 140 => {
-                let units = packet.get(at + 1).ok_or(truncated)?;
+                let units = packet.get(at + 1).ok_or(malformed)?;
                 (usize::from(*units) + 1) * 8
             }
-            // Authentication header: 4-byte units, minus two.
+            // Authentication header (RFC 4302 sections 2-2.2): 4-byte units,
+            // minus two. Its 12 fixed bytes must fit, and in IPv6 its length
+            // must be a multiple of 8.
             51 => {
-                let units = packet.get(at + 1).ok_or(truncated)?;
-                (usize::from(*units) + 2) * 4
+                let units = packet.get(at + 1).ok_or(malformed)?;
+                let len = (usize::from(*units) + 2) * 4;
+                if len < 12 || len % 8 != 0 {
+                    return Err(malformed);
+                }
+                len
             }
             44 => 8,
             _ => return Ok(Upper::Other),
@@ -712,15 +720,46 @@ fn ipv6_upper(packet: &[u8], first: u8) -> Result<Upper, InnerError> {
         }
         let end = at + header_len;
         if end > packet.len() {
-            return Err(truncated);
+            return Err(malformed);
         }
-        if next == 44 && be16(packet, at + 2) & 0xfff8 != 0 {
-            return Ok(Upper::NonInitialFragment);
+        match next {
+            0 | 60 if !ipv6_options_valid(&packet[at + 2..end]) => return Err(malformed),
+            44 => {
+                let field = be16(packet, at + 2);
+                // RFC 8200 section 4.5: with M set, the fragment data after
+                // this header is a multiple of 8 bytes.
+                if field & 1 != 0 && (packet.len() - end) % 8 != 0 {
+                    return Err(malformed);
+                }
+                if field & 0xfff8 != 0 {
+                    return Ok(Upper::NonInitialFragment);
+                }
+            }
+            _ => {}
         }
         next = packet[at];
         at = end;
         count += 1;
     }
+}
+
+/// RFC 8200 section 4.2 option framing within one Hop-by-Hop or
+/// Destination Options header: Pad1 is a single byte, every other option
+/// has a length byte and all of its data inside this header. Option types
+/// and their semantics are not interpreted.
+fn ipv6_options_valid(options: &[u8]) -> bool {
+    let mut i = 0;
+    while i < options.len() {
+        if options[i] == 0 {
+            i += 1;
+            continue;
+        }
+        match options.get(i + 1) {
+            Some(len) if i + 2 + usize::from(*len) <= options.len() => i += 2 + usize::from(*len),
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// RFC 4443 2.4(e). A noninitial fragment is suppressed conservatively,

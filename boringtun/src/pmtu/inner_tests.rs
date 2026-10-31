@@ -2130,3 +2130,309 @@ fn inner_debug_omits_packet_payload() {
     assert!(texts[2].contains("len"), "{}", texts[2]);
     assert!(texts[3].contains("emitted"), "{}", texts[3]);
 }
+
+// Structural IPv6 extension regressions (coordinator review of a02c113,
+// findings F1-F3). Each malformed fixture differs from an eligible control
+// only in the field under test; the source, context, declared lengths,
+// limiters and storage are all eligible.
+
+/// Refuse `packet` as malformed: no output, unchanged input, unchanged
+/// admission state; the same limiters then still admit a valid packet.
+fn refused_as_malformed(packet: &[u8], label: &str) {
+    let (mut peer, mut shared) = limiters();
+    let mut dst = vec![GUARD; 2048];
+    let copy = packet.to_vec();
+    assert!(
+        matches!(
+            classify_inner(packet, inner(1280)),
+            Ok(InnerDisposition::Ipv6TooBig { .. })
+        ),
+        "{}: size classification is unchanged",
+        label
+    );
+    let r = make_feedback(
+        packet,
+        inner(1280),
+        &ctx(),
+        T0,
+        &mut peer,
+        &mut shared,
+        &mut dst,
+    );
+    assert_eq!(
+        r,
+        Err(InnerError::Malformed(Malformed::Ipv6ExtensionChain)),
+        "{}",
+        label
+    );
+    assert_eq!(packet, &copy[..], "{}: input unchanged", label);
+    assert!(dst.iter().all(|b| *b == GUARD), "{}: no output", label);
+    assert_eq!(peer.tokens(), PEER_FEEDBACK_BURST, "{}: peer", label);
+    assert_eq!(shared.tokens(), SHARED_FEEDBACK_BURST, "{}: shared", label);
+    let valid = v6(17, &[], 1400);
+    let r = make_feedback(
+        &valid,
+        inner(1280),
+        &ctx(),
+        T0,
+        &mut peer,
+        &mut shared,
+        &mut dst,
+    );
+    assert!(
+        matches!(r, Ok(FeedbackOutcome::Generated { len: 1280, .. })),
+        "{}: later admission",
+        label
+    );
+    assert_eq!(peer.tokens(), PEER_FEEDBACK_BURST - 1);
+    assert_eq!(shared.tokens(), SHARED_FEEDBACK_BURST - 1);
+}
+
+/// An authentication header with Payload Len `units` ((units + 2) * 4
+/// bytes) carrying `next`.
+fn ah(next: u8, units: u8) -> Vec<u8> {
+    let mut h = vec![0u8; (usize::from(units) + 2) * 4];
+    h[0] = next;
+    h[1] = units;
+    // SPI and sequence number: arbitrary nonzero values.
+    if h.len() >= 12 {
+        h[4..8].copy_from_slice(&[0, 0, 1, 0]);
+        h[8..12].copy_from_slice(&[0, 0, 0, 9]);
+    }
+    h
+}
+
+#[test]
+fn ipv6_ah_payload_len_zero_is_malformed() {
+    // Coordinator reproducer: an eight-byte AH cannot hold Next Header,
+    // Payload Len, Reserved, SPI and Sequence Number (RFC 4302 section 2).
+    assert!(!generated(&v6(51, &ah(17, 4), 1400), 1280, &ctx()).is_empty());
+    assert!(!generated(&v6(51, &ah(17, 2), 1400), 1280, &ctx()).is_empty());
+    refused_as_malformed(&v6(51, &ah(17, 0), 1400), "8-byte AH");
+}
+
+#[test]
+fn ipv6_ah_payload_len_one_is_malformed() {
+    // Coordinator reproducer: twelve bytes are not a multiple of eight, as
+    // IPv6 requires (RFC 4302 section 2.2).
+    refused_as_malformed(&v6(51, &ah(17, 1), 1400), "12-byte AH");
+}
+
+#[test]
+fn ipv6_ah_structure_bounds_and_controls() {
+    // Larger misaligned AHs next to aligned ones.
+    for units in [3u8, 5, 255] {
+        let label = format!("{}-byte AH", (usize::from(units) + 2) * 4);
+        refused_as_malformed(&v6(51, &ah(17, units), 1400), &label);
+    }
+    for units in [2u8, 4, 6, 254] {
+        let p = v6(51, &ah(17, units), 1400);
+        assert!(!generated(&p, 1280, &ctx()).is_empty(), "units {}", units);
+    }
+    // An aligned 24-byte AH cut by the packet end: 1296 bytes of
+    // destination options, then 20 of the AH's 24 bytes.
+    let mut chain = ext(51, 161);
+    let mut cut = ah(17, 4);
+    cut.truncate(20);
+    chain.extend(cut);
+    refused_as_malformed(&v6(60, &chain, 0), "truncated AH");
+    // A valid AH does not hide an ICMPv6 error or redirect behind it.
+    for (kind, expected) in [
+        (1u8, Suppression::ErrorMessage),
+        (137, Suppression::Redirect),
+    ] {
+        let mut p = v6(51, &ah(58, 4), 1400);
+        p[40 + 24] = kind;
+        assert_eq!(suppressed(&p, 1280, &ctx()), expected);
+        p[40 + 24] = 128;
+        assert!(!generated(&p, 1280, &ctx()).is_empty());
+    }
+    // AH after another extension header is checked the same way.
+    let mut chain = ext(51, 0);
+    chain.extend(ah(17, 1));
+    refused_as_malformed(&v6(60, &chain, 1400), "AH after options");
+    let mut chain = ext(51, 0);
+    chain.extend(ah(17, 4));
+    assert!(!generated(&v6(60, &chain, 1400), 1280, &ctx()).is_empty());
+}
+
+/// An Options header carrying `next` and exactly `options` (whose length
+/// plus two must be a multiple of eight).
+fn options_hdr(next: u8, options: &[u8]) -> Vec<u8> {
+    let len = options.len() + 2;
+    assert_eq!(len % 8, 0, "fixture length");
+    let mut h = vec![next, (len / 8 - 1) as u8];
+    h.extend_from_slice(options);
+    h
+}
+
+/// (label, eligible control, malformed variant differing in one byte).
+type OptionPair = (&'static str, Vec<u8>, Vec<u8>);
+
+fn option_pairs() -> Vec<OptionPair> {
+    vec![
+        // Coordinator reproducer: PadN at offset 2 with 4 data bytes fills the
+        // eight-byte header; 5 would take a byte of the following header.
+        (
+            "PadN overrun",
+            vec![1, 4, 0, 0, 0, 0],
+            vec![1, 5, 0, 0, 0, 0],
+        ),
+        // A final Pad1 is complete; any other type needs a length byte.
+        (
+            "missing length byte",
+            vec![1, 3, 0, 0, 0, 0],
+            vec![1, 3, 0, 0, 0, 0x1e],
+        ),
+        // An unknown skippable option (action bits 00) ending exactly at the
+        // header end is valid; one more declared data byte is not.
+        (
+            "unknown option overrun",
+            vec![0x1e, 4, 0xaa, 0xbb, 0xcc, 0xdd],
+            vec![0x1e, 5, 0xaa, 0xbb, 0xcc, 0xdd],
+        ),
+        // Consecutive padding, then an option overrunning by one byte.
+        (
+            "padding then overrun",
+            vec![0, 0, 1, 2, 0, 0],
+            vec![0, 0, 1, 3, 0, 0],
+        ),
+        // A sixteen-byte header: the second word's option must also fit.
+        (
+            "two-word header",
+            vec![1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1e, 0],
+            vec![1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1e, 1],
+        ),
+    ]
+}
+
+fn options_header_regressions(first: u8, name: &str) {
+    for (label, control, malformed) in option_pairs() {
+        let label = format!("{} {}", name, label);
+        let good = v6(first, &options_hdr(17, &control), 1400);
+        assert!(
+            !generated(&good, 1280, &ctx()).is_empty(),
+            "{} control",
+            label
+        );
+        let bad = v6(first, &options_hdr(17, &malformed), 1400);
+        // Same declared lengths: only the option bytes differ.
+        assert_eq!(good.len(), bad.len());
+        refused_as_malformed(&bad, &label);
+    }
+    // Pad1-only headers of one and two words remain eligible.
+    assert!(!generated(&v6(first, &ext(17, 0), 1400), 1280, &ctx()).is_empty());
+    assert!(!generated(&v6(first, &ext(17, 1), 1400), 1280, &ctx()).is_empty());
+    // A valid options header does not hide a following ICMPv6 error or
+    // redirect.
+    for (kind, expected) in [
+        (1u8, Suppression::ErrorMessage),
+        (137, Suppression::Redirect),
+    ] {
+        let mut p = v6(first, &options_hdr(58, &[0x1e, 4, 1, 2, 3, 4]), 1400);
+        p[48] = kind;
+        assert_eq!(suppressed(&p, 1280, &ctx()), expected, "{}", name);
+    }
+}
+
+#[test]
+fn ipv6_hop_by_hop_options_stay_within_header() {
+    options_header_regressions(0, "hop-by-hop");
+    // Hop-by-hop after another header is still out of place.
+    let mut chain = ext(0, 0);
+    chain.extend(options_hdr(17, &[1, 4, 0, 0, 0, 0]));
+    assert_eq!(
+        suppressed(&v6(60, &chain, 1400), 1280, &ctx()),
+        Suppression::Ineligible
+    );
+}
+
+#[test]
+fn ipv6_destination_options_stay_within_header() {
+    options_header_regressions(60, "destination options");
+    // Hop-by-hop then destination options, malformed in the second header.
+    let mut chain = ext(60, 0);
+    chain.extend(options_hdr(17, &[1, 5, 0, 0, 0, 0]));
+    refused_as_malformed(&v6(0, &chain, 1400), "second options header");
+    // The header-count limit still applies to valid options headers.
+    let mut long = Vec::new();
+    for _ in 0..8 {
+        long.extend(options_hdr(60, &[1, 4, 0, 0, 0, 0]));
+    }
+    long.extend(ext(17, 0));
+    assert_eq!(
+        suppressed(&v6(60, &long, 1400), 1280, &ctx()),
+        Suppression::Ineligible
+    );
+}
+
+#[test]
+fn ipv6_nonfinal_fragment_data_is_aligned() {
+    // Coordinator reproducer: offset 0, M=1, 1400 fragment-data bytes are
+    // aligned; 1401 are not (RFC 8200 section 4.5).
+    let first = frag_hdr(17, 0, true);
+    assert!(!generated(&v6(44, &first, 1400), 1280, &ctx()).is_empty());
+    refused_as_malformed(&v6(44, &first, 1401), "M=1 with 1401 bytes");
+    for body in [1403usize, 1404, 1407] {
+        refused_as_malformed(&v6(44, &first, body), "unaligned M=1");
+    }
+    // The data length is counted after the Fragment header wherever it is:
+    // a 16-byte destination options header in front changes nothing.
+    let mut chain = ext(44, 1);
+    chain.extend(frag_hdr(17, 0, true));
+    assert!(!generated(&v6(60, &chain, 1400), 1280, &ctx()).is_empty());
+    refused_as_malformed(&v6(60, &chain, 1401), "unaligned M=1 after options");
+    refused_as_malformed(&v6(60, &chain, 1404), "unaligned M=1 after options, 1404");
+    // Atomic fragments (offset 0, M=0) need no alignment.
+    for body in [1400usize, 1401, 1403] {
+        let atomic = frag_hdr(17, 0, false);
+        assert!(
+            !generated(&v6(44, &atomic, body), 1280, &ctx()).is_empty(),
+            "atomic {}",
+            body
+        );
+    }
+    // ICMPv6 errors and redirects behind an aligned first fragment stay
+    // suppressed; informational ICMPv6 is answered.
+    for (kind, expected) in [
+        (1u8, Suppression::ErrorMessage),
+        (137, Suppression::Redirect),
+    ] {
+        let mut p = v6(44, &frag_hdr(58, 0, true), 1400);
+        p[48] = kind;
+        assert_eq!(suppressed(&p, 1280, &ctx()), expected);
+    }
+    let mut p = v6(44, &frag_hdr(58, 0, true), 1400);
+    p[48] = 128;
+    assert!(!generated(&p, 1280, &ctx()).is_empty());
+    // Noninitial fragments stay suppressed and are never read as ICMPv6.
+    for (body, more) in [(1400usize, true), (1401, false)] {
+        let mut p = v6(44, &frag_hdr(58, 185, more), body);
+        p[48] = 128;
+        assert_eq!(
+            suppressed(&p, 1280, &ctx()),
+            Suppression::NonInitialFragment
+        );
+    }
+    // An unaligned nonfinal noninitial fragment gets no feedback either.
+    let p = v6(44, &frag_hdr(58, 185, true), 1401);
+    let (mut peer, mut shared) = limiters();
+    let mut dst = vec![GUARD; 2048];
+    let r = make_feedback(
+        &p,
+        inner(1280),
+        &ctx(),
+        T0,
+        &mut peer,
+        &mut shared,
+        &mut dst,
+    );
+    assert!(
+        !matches!(r, Ok(FeedbackOutcome::Generated { .. })),
+        "{:?}",
+        r
+    );
+    assert!(dst.iter().all(|b| *b == GUARD));
+    assert_eq!(peer.tokens(), PEER_FEEDBACK_BURST);
+    assert_eq!(shared.tokens(), SHARED_FEEDBACK_BURST);
+}
