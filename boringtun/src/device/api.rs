@@ -3162,4 +3162,117 @@ mod tests {
         assert!(warnings[0].contains("60s"), "{}", warnings[0]);
         assert!(warnings[1].contains("50s"), "{}", warnings[1]);
     }
+
+    /// A refused DPLPMTUD key refuses its whole peer section before anything
+    /// in it changes: the section's endpoint, allowed IP and preshared key
+    /// are not applied, the peer's PMTU settings and owner stay, no owner
+    /// identity is spent, and a refused new peer is not created. The
+    /// connection's earlier sections stay applied (whole-connection UAPI
+    /// semantics are unchanged; atomicity is per section).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pmtu_refused_section_changes_nothing_in_it() {
+        let (device, _tun_peer, _api_peer) = socket_device();
+        let peer = x25519::PublicKey::from(&x25519::StaticSecret::from([2; 32]));
+        let other = x25519::PublicKey::from(&x25519::StaticSecret::from([3; 32]));
+        let (k, o) = (encode_hex(peer.as_bytes()), encode_hex(other.as_bytes()));
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!(
+                    "private_key={}\npublic_key={k}\nendpoint=127.0.0.1:1111\n\
+                     allowed_ip=10.0.0.2/32\npreshared_key={}\n\
+                     pmtu_policy=endpoint_preferred\n\n",
+                    "01".repeat(32),
+                    "07".repeat(32)
+                )
+            ),
+            0,
+            "[SETUP]"
+        );
+        let snapshot = |d: &Device| {
+            let p = d.peers.get(&peer).unwrap().lock();
+            let o = p.pmtu.as_ref().expect("enabled");
+            let addr = p.endpoint().addr;
+            let snapshot = (
+                addr,
+                p.preshared_key().copied(),
+                o.id(),
+                o.settings(),
+                d.peers_by_ip.find("10.0.0.2".parse().unwrap()).is_some(),
+                d.peers_by_ip.find("10.0.0.9".parse().unwrap()).is_some(),
+            );
+            snapshot
+        };
+        let before = snapshot(&device.read());
+        let next_owner = device.read().pmtu.process.peek_owner_id();
+        for refused in [
+            // Below the profile's mandatory sizes.
+            "pmtu_bootstrap_u=100",
+            // An invalid outer cap for the bootstrap.
+            "pmtu_bootstrap_u=1400\npmtu_max_outer=1000",
+        ] {
+            let errno = uapi_set(
+                &device,
+                &format!(
+                    "public_key={k}\nendpoint=127.0.0.1:2222\nreplace_allowed_ips=true\n\
+                     allowed_ip=10.0.0.9/32\npreshared_key={}\n{refused}\n\n",
+                    "08".repeat(32)
+                ),
+            );
+            assert_ne!(errno, 0, "{}", refused);
+            assert_eq!(snapshot(&device.read()), before, "{}", refused);
+        }
+        // A refused new peer is not created and spends no owner identity.
+        let errno = uapi_set(
+            &device,
+            &format!(
+                "public_key={o}\nendpoint=127.0.0.1:3333\nallowed_ip=10.0.0.3/32\n\
+                 pmtu_policy=endpoint_required\npmtu_bootstrap_u=100\n\n"
+            ),
+        );
+        assert_ne!(errno, 0);
+        assert!(!device.read().peers.contains_key(&other));
+        assert!(device
+            .read()
+            .peers_by_ip
+            .find("10.0.0.3".parse().unwrap())
+            .is_none());
+        assert_eq!(device.read().pmtu.process.peek_owner_id(), next_owner);
+        // An imitation profile with no provable mandatory bound refuses the
+        // opt-in the same way; the device profile itself is unchanged.
+        let set_profile = |amnezia: AmneziaConfig| {
+            device
+                .read()
+                .try_writeable(|_| {}, |d| d.config.amnezia = amnezia)
+                .unwrap();
+        };
+        let plain = device.read().config.amnezia.clone();
+        set_profile(plain.clone().with_protocol_imitation(
+            crate::noise::amnezia::AmneziaImitationProtocol::Quic,
+            Some("example.com".to_owned()),
+        ));
+        let errno = uapi_set(
+            &device,
+            &format!("public_key={o}\nallowed_ip=10.0.0.3/32\npmtu_policy=endpoint_preferred\n\n"),
+        );
+        assert_ne!(errno, 0);
+        assert!(!device.read().peers.contains_key(&other));
+        assert_eq!(device.read().pmtu.process.peek_owner_id(), next_owner);
+        // A valid update in the same shape applies every field.
+        set_profile(plain);
+        let errno = uapi_set(
+            &device,
+            &format!(
+                "public_key={k}\nendpoint=127.0.0.1:2222\nreplace_allowed_ips=true\n\
+                 allowed_ip=10.0.0.9/32\npmtu_bootstrap_u=1000\n\n"
+            ),
+        );
+        assert_eq!(errno, 0);
+        let after = snapshot(&device.read());
+        assert_eq!(after.0, Some("127.0.0.1:2222".parse().unwrap()));
+        assert_eq!((after.4, after.5), (false, true));
+        assert_eq!(after.2, before.2, "the same owner, updated in place");
+        assert_eq!(after.3.bootstrap_u, Some(1000));
+    }
 }

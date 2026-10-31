@@ -1155,6 +1155,11 @@ impl PmtuControl {
         self.config.sizes()
     }
 
+    /// Whether [`Self::reconfigure`] would adopt `sizes`, changing nothing.
+    pub(crate) fn accepts(&self, sizes: ControlSizes) -> bool {
+        self.config.with_sizes(sizes).valid()
+    }
+
     /// Adopt the owner's current sizes: receive allowance, local bound,
     /// response cap and family floor. Invalid sizes change nothing and
     /// return `false`. Changed sizes end every negotiation, inbound
@@ -2203,8 +2208,10 @@ pub(crate) struct MandatorySizes {
     pub(crate) ack: u32,
     /// The largest pre-handshake imitation datagram the profile can emit, or 0.
     pub(crate) imitation: u32,
-    /// Whether `imitation` is a sampled bound (randomized protocol shapes).
-    pub(crate) imitation_sampled: bool,
+    /// The smallest protocol-shaped Jc junk datagram the profile must emit
+    /// whole (its protocol minimum), or 0: ordinary junk is clamped to the
+    /// budget at both ends and is optional.
+    pub(crate) junk: u32,
 }
 
 #[cfg_attr(not(feature = "device"), allow(dead_code))]
@@ -2217,60 +2224,103 @@ impl MandatorySizes {
             .max(self.cap_req)
             .max(self.ack)
             .max(self.imitation)
+            .max(self.junk)
     }
 }
 
-/// Samples drawn to bound a randomized pre-handshake imitation sequence.
+/// Why a profile has no mandatory-size bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MandatoryRefusal {
+    /// E cannot carry its mandatory framing (header protection without a
+    /// nonce-sized S4, a refused layout, a size outside the U domain).
+    Unrepresentable,
+    /// The pre-handshake imitation sequence has no upper bound provable from
+    /// the serializers' exposed facts: QUIC (its ClientHello length varies
+    /// with the draw), SIP and STUN (private shape tables), and DNS with no
+    /// configured domain (a generated host). Refused rather than estimated.
+    ImitationUnbounded,
+}
+
+/// The exact largest datagram of the DNS imitation sequence for `domain`:
+/// the real serializer run once on a fixed seed. Its lengths do not depend
+/// on the draw -- `build_query` draws only the two-byte transaction id; the
+/// question is the configured name, its type and class -- so this one run
+/// is the bound for every run (checked across seeds and adversarial names
+/// by the tests).
 #[cfg_attr(not(feature = "device"), allow(dead_code))]
-const IMITATION_SAMPLES: usize = 16;
+fn dns_imitation_bound(domain: &str) -> Option<u32> {
+    let mut rng = <rand_chacha::ChaCha8Rng as rand_core::SeedableRng>::seed_from_u64(0);
+    super::imitation::dns::generate(domain, &mut rng)
+        .iter()
+        .map(|d| u32::try_from(d.len()).ok())
+        .try_fold(0u32, |max, len| Some(max.max(len?)))
+}
 
 /// The mandatory sizes of a profile, for an owner's bootstrap preflight
-/// before any peer state changes. Every value comes from the serializer's
-/// own constants and the configured prefixes; nothing is assumed from a
-/// default. `None` when a size overflows the U domain or the profile cannot
-/// frame E with its mandatory bytes (header protection without a
-/// nonce-sized S4, or a refused header-protection layout).
+/// before any peer state changes. Every value is a deterministic upper
+/// bound from the serializers' own constants and the configured prefixes --
+/// the same profile always gets the same answer, and no draw can exceed it
+/// -- or the profile is refused. Optional bytes (content padding, random
+/// trailers, ordinary Jc junk) are clamped to the budget when produced and
+/// are not mandatory; Auto imitation emits no pre-handshake datagrams.
 #[cfg_attr(not(feature = "device"), allow(dead_code))]
-pub(crate) fn mandatory_sizes(amnezia: &super::amnezia::AmneziaConfig) -> Option<MandatorySizes> {
+pub(crate) fn mandatory_sizes(
+    amnezia: &super::amnezia::AmneziaConfig,
+) -> Result<MandatorySizes, MandatoryRefusal> {
+    use super::amnezia::AmneziaImitationProtocol as P;
     use super::{HANDSHAKE_INIT_SZ, HANDSHAKE_RESP_SZ};
-    let s4 = u32::try_from(amnezia.transport_junk_size()).ok()?;
+    use MandatoryRefusal::{ImitationUnbounded, Unrepresentable};
+    let s4 = u32::try_from(amnezia.transport_junk_size()).map_err(|_| Unrepresentable)?;
     if amnezia.header_protection_enabled()
         && (amnezia.transport_junk_size() < NONCE_SIZE
             || amnezia.check_header_protection_nonce().is_err())
     {
-        return None;
+        return Err(Unrepresentable);
     }
-    let to_u = |n: usize| u32::try_from(n).ok().filter(|&u| u <= MAX_U);
-    let initiation = to_u(HANDSHAKE_INIT_SZ.checked_add(amnezia.handshake_init_junk_size())?)?;
-    let response = to_u(HANDSHAKE_RESP_SZ.checked_add(amnezia.handshake_response_junk_size())?)?;
-    // An empty transport frame: the keepalive a response is answered with.
-    let keepalive = OVERHEAD.checked_add(s4).filter(|&u| u <= MAX_U)?;
-    let cap_req = control_u(CAP_REQ_LEN as u32, s4)?;
-    let ack = control_u(ACK_LEN as u32, s4)?;
-    let (imitation, imitation_sampled) = if amnezia.emits_pre_handshake()
-        && amnezia.has_imitation_sequence()
-    {
-        // Randomized protocol shapes have no closed-form bound here; the
-        // largest of several independent draws is the preflight figure.
-        let mut rng = <rand_chacha::ChaCha8Rng as rand_core::SeedableRng>::from_rng(OsRng).ok()?;
-        let mut max = 0u32;
-        for _ in 0..IMITATION_SAMPLES {
-            for (_, datagram) in amnezia.pre_handshake_imitation_datagrams(&mut rng) {
-                max = max.max(to_u(datagram.len())?);
-            }
-        }
-        (max, true)
-    } else {
-        (0, false)
+    let to_u = |n: Option<usize>| {
+        n.and_then(|n| u32::try_from(n).ok())
+            .filter(|&u| u <= MAX_U)
+            .ok_or(Unrepresentable)
     };
-    Some(MandatorySizes {
+    let initiation = to_u(HANDSHAKE_INIT_SZ.checked_add(amnezia.handshake_init_junk_size()))?;
+    let response = to_u(HANDSHAKE_RESP_SZ.checked_add(amnezia.handshake_response_junk_size()))?;
+    // An empty transport frame: the keepalive a response is answered with.
+    let keepalive = to_u(OVERHEAD.checked_add(s4).map(|u| u as usize))?;
+    let cap_req = control_u(CAP_REQ_LEN as u32, s4).ok_or(Unrepresentable)?;
+    let ack = control_u(ACK_LEN as u32, s4).ok_or(Unrepresentable)?;
+    let burst = amnezia.emits_pre_handshake();
+    let protocol = amnezia.imitation.protocol;
+    let imitation = if burst && amnezia.has_imitation_sequence() {
+        match protocol {
+            P::Dns => {
+                let domain = amnezia.imitation.domain().ok_or(ImitationUnbounded)?;
+                let bound = dns_imitation_bound(domain).ok_or(Unrepresentable)?;
+                to_u(Some(bound as usize))?
+            }
+            P::Quic | P::Sip | P::Stun => return Err(ImitationUnbounded),
+            P::None | P::Auto => 0,
+        }
+    } else {
+        0
+    };
+    // Protocol-shaped Jc junk keeps its protocol minimum under any budget
+    // (`budget::junk_range`); the unbounded range's low end is that minimum.
+    let junk = if burst && protocol != P::None && amnezia.pre_handshake_junk.is_enabled() {
+        let (lo, _) = amnezia
+            .pre_handshake_junk_range_within(OutputBudget::UNBOUNDED)
+            .map_err(|_| Unrepresentable)?;
+        to_u(Some(lo))?
+    } else {
+        0
+    };
+    Ok(MandatorySizes {
         initiation,
         response,
         keepalive,
         cap_req,
         ack,
         imitation,
-        imitation_sampled,
+        junk,
     })
 }
 

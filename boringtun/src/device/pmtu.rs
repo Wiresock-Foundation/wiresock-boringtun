@@ -72,7 +72,8 @@ use crate::noise::budget::transport_plaintext_room;
 use crate::noise::errors::WireGuardError;
 use crate::noise::pmtu_control::{
     mandatory_sizes, Completion, ControlConfig, ControlSizes, Disposition, EncodeInput, Ingress,
-    Limits, MandatorySizes, OsEntropy, PmtuControl, ReadReport, Refusal, SharedAdmission, MAX_U,
+    Limits, MandatoryRefusal, MandatorySizes, OsEntropy, PmtuControl, ReadReport, Refusal,
+    SharedAdmission, MAX_U,
 };
 use crate::noise::{Authenticated, Packet, TunnResult};
 use crate::pmtu::inner::{
@@ -119,7 +120,7 @@ const UNFIT_MANDATORY: MandatorySizes = MandatorySizes {
     cap_req: MAX_U,
     ack: MAX_U,
     imitation: MAX_U,
-    imitation_sampled: false,
+    junk: MAX_U,
 };
 /// How long an initial packet may wait for a session to exist before it is
 /// dropped: WireGuard's own handshake-attempt horizon (REKEY_ATTEMPT_TIME).
@@ -1030,6 +1031,8 @@ impl std::fmt::Debug for PeerPmtu {
 pub(super) enum ConfigRefusal {
     /// The profile cannot carry E's mandatory framing.
     UnrepresentableProfile,
+    /// The profile's pre-handshake imitation has no provable size bound.
+    ImitationUnbounded,
     /// A mandatory item does not fit the bootstrap or current cap.
     BootstrapProfileTooLarge,
     /// The controller refused the configuration.
@@ -1052,6 +1055,13 @@ fn family_base(family: Family, headers: u32) -> Option<u32> {
             .udp_payload(headers)
             .ok()
             .map(UdpPayloadBytes::get),
+    }
+}
+
+fn headers_of(family: Family) -> u32 {
+    match family {
+        Family::Ipv4 => pmtu_socket::IPV4_HEADER,
+        Family::Ipv6 => pmtu_socket::IPV6_HEADER,
     }
 }
 
@@ -1153,7 +1163,10 @@ pub(super) fn preflight(
     settings: &PmtuSettings,
     amnezia: &AmneziaConfig,
 ) -> Result<MandatorySizes, ConfigRefusal> {
-    let mandatory = mandatory_sizes(amnezia).ok_or(ConfigRefusal::UnrepresentableProfile)?;
+    let mandatory = mandatory_sizes(amnezia).map_err(|e| match e {
+        MandatoryRefusal::Unrepresentable => ConfigRefusal::UnrepresentableProfile,
+        MandatoryRefusal::ImitationUnbounded => ConfigRefusal::ImitationUnbounded,
+    })?;
     for (family, headers) in [(Family::Ipv4, 20), (Family::Ipv6, 40)] {
         let floor = family_base(family, headers).ok_or(ConfigRefusal::Invalid)?;
         let bootstrap = settings.bootstrap_u.unwrap_or(floor);
@@ -1173,6 +1186,28 @@ pub(super) fn preflight(
     Ok(mandatory)
 }
 
+/// The bootstrap rule on the family a peer actually uses: every mandatory
+/// item fits the family's bootstrap cap, and that cap fits the family's
+/// outer cap ([`preflight`] applies it to IPv4 for every opt-in; an IPv6
+/// endpoint also needs it for IPv6, whose floor is 1232).
+fn family_fit(
+    settings: &PmtuSettings,
+    mandatory: &MandatorySizes,
+    family: Family,
+) -> Result<(), ConfigRefusal> {
+    let headers = headers_of(family);
+    let floor = family_base(family, headers).ok_or(ConfigRefusal::Invalid)?;
+    let bootstrap = settings.bootstrap_u.unwrap_or(floor);
+    let outer_u = settings
+        .max_outer
+        .checked_sub(headers + pmtu_socket::UDP_HEADER)
+        .ok_or(ConfigRefusal::Invalid)?;
+    if mandatory.max() > bootstrap || bootstrap > outer_u {
+        return Err(ConfigRefusal::BootstrapProfileTooLarge);
+    }
+    Ok(())
+}
+
 impl PeerPmtu {
     /// Build an owner for a peer at `endpoint`. Fallible steps -- preflight,
     /// controller validation, entropy, identity -- all happen here, before
@@ -1183,33 +1218,12 @@ impl PeerPmtu {
         amnezia: &AmneziaConfig,
         endpoint: Option<SocketAddr>,
     ) -> Result<Self, ConfigRefusal> {
-        let mandatory = preflight(&settings, amnezia)?;
-        let mut entropy = OsEntropy;
-        let nonce = fresh_nonce(&mut entropy).ok_or(ConfigRefusal::Entropy)?;
+        // Everything that can refuse runs first under a placeholder identity:
+        // a refused configuration spends no owner identity.
+        Self::validate(&settings, amnezia, endpoint)?;
         let id = ProcessPmtu::next_id(&process.next_owner).ok_or(ConfigRefusal::Exhausted)?;
-        let family = family_of(endpoint);
-        let headers = match family {
-            Family::Ipv4 => pmtu_socket::IPV4_HEADER,
-            Family::Ipv6 => pmtu_socket::IPV6_HEADER,
-        };
-        let config = controller_config(&settings, &mandatory, id, family, headers, MAX_U, false)?;
-        let controller = Controller::new(config, nonce).map_err(|_| ConfigRefusal::Invalid)?;
-        let outer_u = settings
-            .max_outer
-            .saturating_sub(headers + pmtu_socket::UDP_HEADER);
-        let sizes = codec_sizes(&settings, &mandatory, family, headers, outer_u)?;
-        let ctx = PmtuControl::new(ControlConfig {
-            enabled: true,
-            peer: id,
-            path: 1,
-            profile: 1,
-            supported_versions: crate::noise::pmtu_control::SUPPORTED_V1,
-            receive_max_u: sizes.receive_max_u,
-            local_max_u: sizes.local_max_u,
-            response_cap_u: sizes.response_cap_u,
-            family_floor_u: sizes.family_floor_u,
-        })
-        .ok_or(ConfigRefusal::Invalid)?;
+        let (mandatory, family, controller, ctx) = Self::parts(&settings, amnezia, endpoint, id)?;
+        let entropy = OsEntropy;
         Ok(Self {
             id,
             process: Arc::clone(process),
@@ -1241,6 +1255,49 @@ impl PeerPmtu {
         })
     }
 
+    /// Every fallible step of [`Self::new`] -- preflight, controller and
+    /// codec validation, entropy -- with nothing spent and nothing changed.
+    pub(super) fn validate(
+        settings: &PmtuSettings,
+        amnezia: &AmneziaConfig,
+        endpoint: Option<SocketAddr>,
+    ) -> Result<(), ConfigRefusal> {
+        Self::parts(settings, amnezia, endpoint, u64::MAX).map(|_| ())
+    }
+
+    fn parts(
+        settings: &PmtuSettings,
+        amnezia: &AmneziaConfig,
+        endpoint: Option<SocketAddr>,
+        id: u64,
+    ) -> Result<(MandatorySizes, Family, Controller, PmtuControl), ConfigRefusal> {
+        let mandatory = preflight(settings, amnezia)?;
+        let family = family_of(endpoint);
+        family_fit(settings, &mandatory, family)?;
+        let mut entropy = OsEntropy;
+        let nonce = fresh_nonce(&mut entropy).ok_or(ConfigRefusal::Entropy)?;
+        let headers = headers_of(family);
+        let config = controller_config(settings, &mandatory, id, family, headers, MAX_U, false)?;
+        let controller = Controller::new(config, nonce).map_err(|_| ConfigRefusal::Invalid)?;
+        let outer_u = settings
+            .max_outer
+            .saturating_sub(headers + pmtu_socket::UDP_HEADER);
+        let sizes = codec_sizes(settings, &mandatory, family, headers, outer_u)?;
+        let ctx = PmtuControl::new(ControlConfig {
+            enabled: true,
+            peer: id,
+            path: 1,
+            profile: 1,
+            supported_versions: crate::noise::pmtu_control::SUPPORTED_V1,
+            receive_max_u: sizes.receive_max_u,
+            local_max_u: sizes.local_max_u,
+            response_cap_u: sizes.response_cap_u,
+            family_floor_u: sizes.family_floor_u,
+        })
+        .ok_or(ConfigRefusal::Invalid)?;
+        Ok((mandatory, family, controller, ctx))
+    }
+
     pub(super) fn id(&self) -> u64 {
         self.id
     }
@@ -1266,6 +1323,10 @@ impl PeerPmtu {
     #[cfg(test)]
     pub(super) fn profile_generation(&self) -> u64 {
         self.profile_gen
+    }
+    #[cfg(test)]
+    pub(super) fn set_profile_generation(&mut self, gen: u64) {
+        self.profile_gen = gen;
     }
     pub(super) fn retained_bytes(&self) -> usize {
         self.retained.as_ref().map_or(0, Retained::reserved)
@@ -1612,6 +1673,24 @@ impl PeerPmtu {
         now: MonotonicMillis,
         strict: bool,
     ) -> Result<(), ConfigRefusal> {
+        let prepared = self.prepare_profile(settings, amnezia, strict, None)?;
+        self.commit_profile(prepared, now);
+        Ok(())
+    }
+
+    /// Every fallible step of a profile change, with nothing on this owner
+    /// changed: preflight, the controller configuration for the current
+    /// path and -- when the section moves the endpoint to the other family
+    /// -- for that family too, the codec sizes, the next generation and a
+    /// fresh epoch nonce (from local entropy), all validated. Committing the
+    /// result cannot fail.
+    pub(super) fn prepare_profile(
+        &self,
+        settings: PmtuSettings,
+        amnezia: &AmneziaConfig,
+        strict: bool,
+        endpoint: Option<SocketAddr>,
+    ) -> Result<PreparedProfile, ConfigRefusal> {
         let mandatory = match preflight(&settings, amnezia) {
             Ok(m) => m,
             Err(e) if strict => return Err(e),
@@ -1630,19 +1709,61 @@ impl PeerPmtu {
             local_u.max(1),
             self.pin.is_some_and(|p| p.qualified),
         )?;
+        if !self.ctx.accepts(codec_sizes(
+            &settings,
+            &mandatory,
+            self.family,
+            headers,
+            self.host_u(),
+        )?) {
+            return Err(ConfigRefusal::Invalid);
+        }
+        let installed = family_of(endpoint);
+        if strict {
+            family_fit(&settings, &mandatory, self.family)?;
+        }
+        if endpoint.is_some() && installed != self.family {
+            if strict {
+                family_fit(&settings, &mandatory, installed)?;
+            }
+            let headers = headers_of(installed);
+            controller_config(
+                &settings, &mandatory, self.id, installed, headers, MAX_U, false,
+            )?;
+            let outer_u = settings
+                .max_outer
+                .saturating_sub(headers + pmtu_socket::UDP_HEADER);
+            if !self.ctx.accepts(codec_sizes(
+                &settings, &mandatory, installed, headers, outer_u,
+            )?) {
+                return Err(ConfigRefusal::Invalid);
+            }
+        }
         let gen = self
             .profile_gen
             .checked_add(1)
             .ok_or(ConfigRefusal::Exhausted)?;
-        let nonce = self.nonce().ok_or(ConfigRefusal::Entropy)?;
-        // Dry-run validation on a scratch controller: a refused config
-        // changes nothing on this owner.
+        let nonce = fresh_nonce(&mut OsEntropy).ok_or(ConfigRefusal::Entropy)?;
+        // Dry run on a scratch controller: the very configuration and nonce
+        // the commit applies.
         Controller::new(config, nonce).map_err(|_| ConfigRefusal::Invalid)?;
+        Ok(PreparedProfile {
+            settings,
+            mandatory,
+            gen,
+            config,
+            nonce,
+        })
+    }
+
+    /// Apply a prepared profile change exactly as validated; infallible.
+    pub(super) fn commit_profile(&mut self, p: PreparedProfile, now: MonotonicMillis) {
         let now = now.0.max(self.last_now);
-        self.settings = settings;
-        self.mandatory = mandatory;
-        self.profile_gen = gen;
-        self.ctx.profile_changed(gen);
+        debug_assert_eq!(Some(p.gen), self.profile_gen.checked_add(1));
+        self.settings = p.settings;
+        self.mandatory = p.mandatory;
+        self.profile_gen = p.gen.max(self.profile_gen);
+        self.ctx.profile_changed(self.profile_gen);
         self.reconfigure_codec(now);
         for class in [Class::Initiated, Class::Response, Class::Ordinary] {
             if self.outputs[class.index()]
@@ -1653,16 +1774,34 @@ impl PeerPmtu {
             }
         }
         self.pending_probe = None;
-        let nonce = self.nonce().ok_or(ConfigRefusal::Entropy)?;
         self.event(
             now,
             Event::ProfileChanged {
-                profile: gen,
-                config,
-                epoch_nonce: nonce,
+                profile: self.profile_gen,
+                config: p.config,
+                epoch_nonce: p.nonce,
             },
         );
-        Ok(())
+    }
+
+    /// A live device-wide change this owner could not prepare: E stops
+    /// visibly (controller and codec disabled, unsent outputs canceled)
+    /// rather than continuing on the old profile's facts.
+    fn fail_closed(&mut self, now: MonotonicMillis, reason: &'static str) {
+        let now = now.0.max(self.last_now);
+        self.counters.controller_errors += 1;
+        self.last_reason = Some(reason);
+        self.ctx.disable();
+        for class in [Class::Initiated, Class::Response, Class::Ordinary] {
+            if self.outputs[class.index()]
+                .as_ref()
+                .is_some_and(|o| !matches!(o.state, OutState::Accepted { .. }))
+            {
+                self.cancel_output(class, Cause::ProfileChanged, now);
+            }
+        }
+        self.pending_probe = None;
+        self.event(now, Event::Disable);
     }
 
     /// Give the codec the sizes of the current settings, profile, family and
@@ -3063,24 +3202,16 @@ impl super::Device {
         update: &PmtuUpdate,
         endpoint: Option<SocketAddr>,
     ) -> Result<Plan, ConfigRefusal> {
-        let plan = {
-            let current = self.peers.get(key).cloned();
-            let guard = current.as_ref().map(|p| p.lock());
-            let owner = guard.as_ref().and_then(|g| g.pmtu.as_deref());
-            let endpoint = endpoint.or_else(|| guard.as_ref().and_then(|g| g.endpoint().addr));
-            prepare(
-                &self.pmtu.process,
-                owner,
-                update,
-                &self.config.amnezia,
-                endpoint,
-            )?
-        };
-        if matches!(plan, Plan::Attach(..)) {
+        let current = self.peers.get(key).cloned();
+        let guard = current.as_ref().map(|p| p.lock());
+        let owner = guard.as_ref().and_then(|g| g.pmtu.as_deref());
+        let endpoint = endpoint.or_else(|| guard.as_ref().and_then(|g| g.endpoint().addr));
+        let process = Arc::clone(&self.pmtu.process);
+        let amnezia = self.config.amnezia.clone();
+        prepare(&process, owner, update, &amnezia, endpoint, &mut || {
             self.ensure_pmtu_sockets()
-                .map_err(|_| ConfigRefusal::Invalid)?;
-        }
-        Ok(plan)
+                .map_err(|_| ConfigRefusal::Invalid)
+        })
     }
 
     /// Apply a prepared plan; infallible.
@@ -3110,9 +3241,9 @@ impl super::Device {
                     *self.pmtu.tun.lock() = tun_facts_for(Some(&name));
                 }
             }
-            Plan::Update(settings, activate) => {
+            Plan::Update(prepared, activate) => {
                 if let Some(o) = p.pmtu.as_mut() {
-                    let _ = o.profile_changed(settings, &self.config.amnezia, now, true);
+                    o.commit_profile(*prepared, now);
                     if activate {
                         o.activate(now);
                     }
@@ -3146,12 +3277,26 @@ pub(super) fn confirmation_due(peer: &Peer, now: MonotonicMillis) -> bool {
 }
 
 /// A live device-wide profile change (AWG framing, keys, keepalive, padding
-/// clamp) for an enabled peer; nothing for a legacy one.
+/// clamp) for an enabled peer; nothing for a legacy one. It cannot be
+/// refused per peer: an unfit profile is applied and reported by the
+/// controller; one that cannot even be prepared stops E fail-closed.
 pub(super) fn live_profile(peer: &mut Peer, amnezia: &AmneziaConfig, now: MonotonicMillis) {
     if let Some(o) = peer.pmtu.as_mut() {
         let settings = o.settings();
-        let _ = o.profile_changed(settings, amnezia, now, false);
+        match o.prepare_profile(settings, amnezia, false, None) {
+            Ok(prepared) => o.commit_profile(prepared, now),
+            Err(_) => o.fail_closed(now, "profile_refused"),
+        }
     }
+}
+
+/// A validated profile change, ready to commit.
+pub(super) struct PreparedProfile {
+    settings: PmtuSettings,
+    mandatory: MandatorySizes,
+    gen: u64,
+    config: Config,
+    nonce: [u8; 16],
 }
 
 /// The plan a staged peer section's PMTU keys resolve to, prepared with
@@ -3161,8 +3306,8 @@ pub(super) enum Plan {
     Keep,
     /// Attach a fully built owner.
     Attach(Box<PeerPmtu>, bool),
-    /// Apply new settings to the existing owner (already validated).
-    Update(PmtuSettings, bool),
+    /// Commit a profile change already prepared against the existing owner.
+    Update(Box<PreparedProfile>, bool),
     /// Explicit disable.
     Disable,
     /// Only an explicit activation.
@@ -3171,12 +3316,19 @@ pub(super) enum Plan {
 
 /// Resolve `update` against a peer's current owner settings, building any
 /// new owner and validating any change first. Nothing is changed here.
+///
+/// `endpoint` is the endpoint the section installs (its own, else the
+/// peer's), so the family that will actually be used is the one validated.
+/// `ensure` makes the Device's qualified sockets for a first opt-in; it runs
+/// only after the new owner's configuration validated, and before an owner
+/// identity is spent.
 pub(super) fn prepare(
     process: &Arc<ProcessPmtu>,
     current: Option<&PeerPmtu>,
     update: &PmtuUpdate,
     amnezia: &AmneziaConfig,
     endpoint: Option<SocketAddr>,
+    ensure: &mut dyn FnMut() -> Result<(), ConfigRefusal>,
 ) -> Result<Plan, ConfigRefusal> {
     if update.is_empty() {
         return Ok(Plan::Keep);
@@ -3186,19 +3338,23 @@ pub(super) fn prepare(
     match (current, next.policy) {
         (None, Policy::Disabled) => Ok(Plan::Keep),
         (Some(_), Policy::Disabled) => Ok(Plan::Disable),
-        (None, _) => Ok(Plan::Attach(
-            Box::new(PeerPmtu::new(process, next, amnezia, endpoint)?),
-            update.activate,
-        )),
+        (None, _) => {
+            PeerPmtu::validate(&next, amnezia, endpoint)?;
+            ensure()?;
+            Ok(Plan::Attach(
+                Box::new(PeerPmtu::new(process, next, amnezia, endpoint)?),
+                update.activate,
+            ))
+        }
         (Some(_), _) if next == base => Ok(if update.activate {
             Plan::Activate
         } else {
             Plan::Keep
         }),
-        (Some(_), _) => {
-            preflight(&next, amnezia)?;
-            Ok(Plan::Update(next, update.activate))
-        }
+        (Some(owner), _) => Ok(Plan::Update(
+            Box::new(owner.prepare_profile(next, amnezia, true, endpoint)?),
+            update.activate,
+        )),
     }
 }
 
@@ -3646,6 +3802,7 @@ pub(super) fn write_status(peer: &mut Peer, now: MonotonicMillis, w: &mut impl i
             "pmtu_feedback=generated:{},suppressed:{},injected:{},incomplete:{}",
             c.feedback_generated, c.feedback_suppressed, c.feedback_injected, c.feedback_incomplete
         );
+        writeln!(w, "pmtu_local_refusal={}", o.last_reason.unwrap_or("none"));
     });
 }
 

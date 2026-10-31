@@ -564,13 +564,13 @@ fn pmtu_default_disabled_is_legacy() {
     let amnezia = AmneziaConfig::default();
     let empty = PmtuUpdate::default();
     assert!(matches!(
-        prepare(&process, None, &empty, &amnezia, None),
+        prepare(&process, None, &empty, &amnezia, None, &mut || Ok(())),
         Ok(Plan::Keep)
     ));
     let mut disabled = PmtuUpdate::default();
     assert_eq!(disabled.parse("pmtu_policy", "disabled"), Some(Ok(())));
     assert!(matches!(
-        prepare(&process, None, &disabled, &amnezia, None),
+        prepare(&process, None, &disabled, &amnezia, None, &mut || Ok(())),
         Ok(Plan::Keep)
     ));
     assert!(!DevicePmtu::new(Arc::clone(&process)).has_sockets());
@@ -649,7 +649,7 @@ fn pmtu_peer_config_validation_is_atomic() {
         ..PmtuUpdate::default()
     };
     assert!(matches!(
-        prepare(&process, Some(&owner), &bad, &amnezia, None),
+        prepare(&process, Some(&owner), &bad, &amnezia, None, &mut || Ok(())),
         Err(ConfigRefusal::BootstrapProfileTooLarge)
     ));
     assert_eq!(owner.settings(), before);
@@ -660,7 +660,7 @@ fn pmtu_peer_config_validation_is_atomic() {
         ..PmtuUpdate::default()
     };
     let next_id_before = process.peek_owner_id();
-    assert!(prepare(&process, None, &too_small, &amnezia, None).is_err());
+    assert!(prepare(&process, None, &too_small, &amnezia, None, &mut || Ok(())).is_err());
     assert_eq!(process.peek_owner_id(), next_id_before);
 }
 
@@ -3077,4 +3077,133 @@ fn pmtu_status_during_cancellation() {
     assert_eq!(net.attempts(Site::PmtuShared), attempts, "status sent");
     let after = net.status(true);
     assert!(after.evidence_expiry <= before.evidence_expiry);
+}
+
+// ================================================================ F6 preflight and atomic apply
+
+/// cap-1 / cap / cap+1 for non-default profiles, each decision repeated:
+/// the deterministic bound gives the same answer every time.
+#[test]
+fn pmtu_mandatory_cap_boundaries_non_default_profiles() {
+    use crate::noise::amnezia::AmneziaImitationProtocol as P;
+    let profiles = [
+        AmneziaConfig::new(200, 120, 0, 32),
+        AmneziaConfig::new(16, 20, 24, 28)
+            .with_header_protection([9u8; 32])
+            .with_random_trailers(true),
+        AmneziaConfig::new(16, 20, 24, 64)
+            .with_pre_handshake_junk(3, 40, 1400, 0)
+            .with_protocol_imitation(P::Dns, Some("a".repeat(63) + ".example.com")),
+    ];
+    for amnezia in profiles {
+        let m = mandatory_sizes(&amnezia).unwrap();
+        assert!(m.max() > 548 || m.max() > 160, "{:?}", m);
+        for (bootstrap, ok) in [(m.max() - 1, false), (m.max(), true), (m.max() + 1, true)] {
+            let s = PmtuSettings {
+                policy: Policy::Required,
+                bootstrap_u: Some(bootstrap),
+                ..PmtuSettings::default()
+            };
+            for _ in 0..16 {
+                assert_eq!(preflight(&s, &amnezia).is_ok(), ok, "{} {:?}", bootstrap, m);
+            }
+        }
+    }
+    // No provable bound: an explicit refusal at every door.
+    let quic = AmneziaConfig::new(16, 20, 24, 64)
+        .with_protocol_imitation(P::Quic, Some("example.com".to_owned()));
+    assert_eq!(
+        preflight(&settings(Policy::Preferred), &quic).err(),
+        Some(ConfigRefusal::ImitationUnbounded)
+    );
+    let process = Arc::new(ProcessPmtu::new());
+    let id = process.peek_owner_id();
+    assert!(PeerPmtu::new(&process, settings(Policy::Preferred), &quic, None).is_err());
+    assert_eq!(
+        process.peek_owner_id(),
+        id,
+        "no identity spent on a refusal"
+    );
+}
+
+/// A refused update prepares nothing and changes nothing on the owner,
+/// including one valid on the current family but not on the family the
+/// section installs; an accepted one commits exactly what it validated.
+#[test]
+fn pmtu_failed_update_changes_nothing() {
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let t = net.establish(&ipv4(200, true));
+    let fingerprint = |o: &PeerPmtu| {
+        (
+            o.settings(),
+            o.profile_generation(),
+            o.path_generation(),
+            o.codec_sizes(),
+            o.output_ids(),
+            o.counters(),
+            o.controller_status(),
+        )
+    };
+    let before = net.owner(true, |o| fingerprint(o));
+    let v6: SocketAddr = "[2001:db8::1]:51820".parse().unwrap();
+    let ipv4_only = PmtuSettings {
+        max_outer: 1270,
+        ..net.owner(true, |o| o.settings())
+    };
+    for (settings, endpoint) in [
+        (
+            PmtuSettings {
+                bootstrap_u: Some(100),
+                ..net.owner(true, |o| o.settings())
+            },
+            None,
+        ),
+        (ipv4_only, Some(v6)),
+    ] {
+        let refused = net.owner(true, |o| {
+            o.prepare_profile(settings, &net.amnezia, true, endpoint)
+                .err()
+        });
+        assert!(refused.is_some(), "{:?} {:?}", settings, endpoint);
+        assert_eq!(net.owner(true, |o| fingerprint(o)), before);
+    }
+    // Valid on the current family: prepared, then committed as validated.
+    let prepared = net
+        .owner(true, |o| {
+            o.prepare_profile(ipv4_only, &net.amnezia, true, None)
+        })
+        .unwrap();
+    assert_eq!(
+        net.owner(true, |o| fingerprint(o)),
+        before,
+        "prepare is pure"
+    );
+    net.owner(true, |o| o.commit_profile(prepared, MonotonicMillis(t + 1)));
+    assert_eq!(net.owner(true, |o| o.settings()), ipv4_only);
+    assert_eq!(net.owner(true, |o| o.profile_generation()), before.1 + 1);
+}
+
+/// A live device-wide change that cannot even be prepared stops E
+/// fail-closed and visibly, instead of continuing on the old facts.
+#[test]
+fn pmtu_unpreparable_live_profile_fails_closed() {
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let t = net.establish(&ipv4(200, true));
+    assert!(net.status(true).confirmed.is_some());
+    net.owner(true, |o| o.set_profile_generation(u64::MAX));
+    live_profile(
+        &mut net.a.peer.lock(),
+        &AmneziaConfig::new(0, 0, 0, 16),
+        MonotonicMillis(t + 1),
+    );
+    let s = net.status(true);
+    assert_eq!(s.state, crate::pmtu::State::Disabled, "{:?}", s);
+    assert_eq!(s.confirmed, None);
+    assert!(net.counters(true).controller_errors >= 1);
+    let mut text = Vec::new();
+    write_status(&mut net.a.peer.lock(), MonotonicMillis(t + 1), &mut text);
+    assert!(
+        String::from_utf8(text).unwrap().contains("profile_refused"),
+        "the refusal is visible in status"
+    );
 }

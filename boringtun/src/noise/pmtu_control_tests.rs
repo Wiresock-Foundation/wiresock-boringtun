@@ -4371,3 +4371,95 @@ fn control_reconfigure_ends_discovery_and_keeps_handles() {
     probe_exchange(&mut a, &mut b, 5, 1232, rx, 5000);
     assert!(b.ctx.inbound_ready());
 }
+
+/// The mandatory sizes are a deterministic bound: the same profile always
+/// gets the same answer; DNS imitation with a configured name is exact for
+/// every draw (adversarial maximum names included); randomized shapes with
+/// no provable bound are refused; protocol-shaped Jc junk contributes its
+/// protocol minimum and ordinary junk, optional padding and Auto nothing.
+#[test]
+fn mandatory_sizes_are_deterministic_bounds() {
+    use rand_core::SeedableRng;
+    let key = [0x5a; 32];
+    let label = "a".repeat(63);
+    let longest = format!("{l}.{l}.{l}.{}", "b".repeat(61), l = label);
+    assert_eq!(longest.len(), 253);
+    for domain in ["example.com", "a.b", longest.as_str()] {
+        for base in [
+            AmneziaConfig::new(16, 20, 24, 64),
+            AmneziaConfig::new(16, 20, 24, 28).with_header_protection(key),
+        ] {
+            let amnezia = base.with_protocol_imitation(P::Dns, Some(domain.to_owned()));
+            assert_eq!(amnezia.imitation.domain(), Some(domain));
+            let m = mandatory_sizes(&amnezia).unwrap();
+            for _ in 0..8 {
+                assert_eq!(mandatory_sizes(&amnezia).unwrap(), m, "repeatable");
+            }
+            let mut seen = 0;
+            for seed in 0..256u64 {
+                let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+                for (_, d) in amnezia.pre_handshake_imitation_datagrams(&mut rng) {
+                    assert!(
+                        d.len() as u32 <= m.imitation,
+                        "{} > {}",
+                        d.len(),
+                        m.imitation
+                    );
+                    seen = seen.max(d.len() as u32);
+                }
+            }
+            assert_eq!(seen, m.imitation, "exact for {}", domain);
+            assert_eq!(m.junk, 0, "no Jc configured");
+        }
+    }
+    // No provable bound: refused, not estimated.
+    for amnezia in [
+        AmneziaConfig::new(16, 20, 24, 64).with_protocol_imitation(P::Dns, None),
+        AmneziaConfig::new(16, 20, 24, 64)
+            .with_protocol_imitation(P::Quic, Some("example.com".to_owned())),
+        AmneziaConfig::new(16, 20, 24, 64)
+            .with_protocol_imitation(P::Sip, Some("example.com".to_owned())),
+        AmneziaConfig::new(16, 20, 24, 64).with_protocol_imitation(P::Stun, None),
+    ] {
+        assert_eq!(
+            mandatory_sizes(&amnezia),
+            Err(MandatoryRefusal::ImitationUnbounded),
+            "{:?}",
+            amnezia.imitation.protocol
+        );
+        // A responder emits no burst: nothing to bound.
+        let responder = amnezia.as_responder();
+        assert_eq!(mandatory_sizes(&responder).unwrap().imitation, 0);
+    }
+    // Auto selects a shape later and emits no pre-handshake burst.
+    let auto = AmneziaConfig::new(16, 20, 24, 64).with_protocol_imitation(P::Auto, None);
+    let m = mandatory_sizes(&auto).unwrap();
+    assert_eq!((m.imitation, m.junk), (0, 0));
+    // Jc: ordinary junk is optional; protocol-shaped junk keeps its minimum.
+    let ordinary = AmneziaConfig::new(16, 20, 24, 64).with_pre_handshake_junk(3, 40, 1400, 0);
+    assert_eq!(mandatory_sizes(&ordinary).unwrap().junk, 0);
+    let shaped = AmneziaConfig::new(16, 20, 24, 64)
+        .with_pre_handshake_junk(3, 40, 1400, 0)
+        .with_protocol_imitation(P::Dns, Some("example.com".to_owned()));
+    let m = mandatory_sizes(&shaped).unwrap();
+    let (lo, _) = shaped
+        .pre_handshake_junk_range_within(OutputBudget::UNBOUNDED)
+        .unwrap();
+    assert_eq!(m.junk, lo as u32);
+    assert!(m.junk > 0);
+    assert!(shaped
+        .pre_handshake_junk_range_within(OutputBudget {
+            transport: 0,
+            control: m.junk - 1,
+            ordinary_junk_only: false,
+        })
+        .is_err());
+    assert_eq!(m.max(), m.max().max(m.junk));
+    // Optional padding and trailers never change a mandatory size.
+    let plain = AmneziaConfig::new(16, 20, 24, 28).with_header_protection(key);
+    let padded = plain
+        .clone()
+        .with_random_trailers(true)
+        .with_content_padding_addition(8, 64, 0);
+    assert_eq!(mandatory_sizes(&plain), mandatory_sizes(&padded));
+}
