@@ -168,10 +168,14 @@ run_family() {
   for mode in shared connected legacy; do
     port=$((port + 1))
     local pcap="$evidence/$fam-$mode.pcap"
-    in_b tcpdump -i eth0 -n -s 0 -U -w "$pcap" "udp port $port or (ip[6:2] & 0x3fff != 0) or (ip6 and ip6[6] == 44)" \
+    # Started with `ip netns exec` directly, not through a shell function,
+    # so `$!` is the capture's own PID and this mode's capture really ends.
+    ip netns exec "$nsb" tcpdump -i eth0 -n -s 0 -U -w "$pcap" \
+      "udp port $port or (ip[6:2] & 0x3fff != 0) or (ip6 and ip6[6] == 44)" \
       > "$evidence/$fam-$mode.tcpdump.txt" 2>&1 &
     local tpid=$!
-    in_b python3 "$py" sink --bind "$dst" --port "$port" --seconds 4 > "$evidence/$fam-$mode.received.json" &
+    ip netns exec "$nsb" python3 "$py" sink --bind "$dst" --port "$port" --seconds 4 \
+      > "$evidence/$fam-$mode.received.json" &
     local spid=$!
     sleep 1
     local sizes expect
@@ -190,7 +194,7 @@ run_family() {
     wait "$spid"
     sleep 0.5
     kill "$tpid" 2>/dev/null; wait "$tpid" 2>/dev/null
-    python3 "$py" verify --family "$fam" --mode "$mode" --rust-exit "$rc" \
+    python3 "$py" verify --family "$fam" --mode "$mode" --port "$port" --rust-exit "$rc" \
       --rust-log "$evidence/$fam-$mode.rust.log" \
       --received "$evidence/$fam-$mode.received.json" --pcap "$pcap" \
       --sizes "$sizes" --expect "$expect" | tee -a "$results"

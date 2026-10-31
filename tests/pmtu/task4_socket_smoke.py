@@ -79,7 +79,10 @@ def cmd_sink(bind, port, seconds):
     end = time.monotonic() + float(seconds)
     while time.monotonic() < end:
         try:
-            data, flags, _, _ = s.recvmsg(65535, 0, socket.MSG_TRUNC)
+            # recvmsg returns (data, ancdata, msg_flags, address); a 65535
+            # buffer holds any non-jumbogram datagram, and MSG_TRUNC in
+            # msg_flags would report a truncation.
+            data, _ancdata, flags, _address = s.recvmsg(65535)
         except socket.timeout:
             continue
         lengths.append({"len": len(data), "truncated": bool(flags & socket.MSG_TRUNC)})
@@ -140,7 +143,7 @@ def pcap_packets(path):
 
 
 def decode(frame, linktype):
-    """Return (family, udp_payload_len_or_None, is_fragment) for one frame."""
+    """Return (family, udp_payload_len_or_None, is_fragment, dport_or_None)."""
     if linktype == 1:  # Ethernet
         if len(frame) < 14:
             return None
@@ -155,32 +158,37 @@ def decode(frame, linktype):
         ihl = (ip[0] & 0x0F) * 4
         frag = struct.unpack("!H", ip[6:8])[0]
         is_frag = bool(frag & 0x2000) or (frag & 0x1FFF) != 0
-        udp = None
+        udp = dport = None
         if ip[9] == 17 and (frag & 0x1FFF) == 0 and not (frag & 0x2000):
+            dport = struct.unpack("!H", ip[ihl + 2:ihl + 4])[0]
             udp = struct.unpack("!H", ip[ihl + 4:ihl + 6])[0] - 8
-        return ("ipv4", udp, is_frag)
+        return ("ipv4", udp, is_frag, dport)
     if ethertype == 0x86DD and len(ip) >= 40:
         nh = ip[6]
         if nh == 44:
-            return ("ipv6", None, True)
-        udp = None
+            return ("ipv6", None, True, None)
+        udp = dport = None
         if nh == 17:
+            dport = struct.unpack("!H", ip[42:44])[0]
             udp = struct.unpack("!H", ip[44:46])[0] - 8
-        return ("ipv6", udp, False)
+        return ("ipv6", udp, False, dport)
     return None
 
 
 def cmd_verify(args):
     opts = dict(zip(args[0::2], args[1::2]))
     fam, mode = opts["--family"], opts["--mode"]
+    port = int(opts["--port"])
     sizes = [int(x) for x in opts["--sizes"].split(",")]
     expect = opts["--expect"].split(",")
     rust_exit = int(opts["--rust-exit"])
     rust_line = None
     with open(opts["--rust-log"], encoding="utf-8", errors="replace") as f:
         for line in f:
-            if line.startswith("PMTU_SMOKE_RESULT "):
-                rust_line = json.loads(line[len("PMTU_SMOKE_RESULT "):])
+            # libtest prints the line after the test name on the same line.
+            marker = line.find("PMTU_SMOKE_RESULT ")
+            if marker >= 0:
+                rust_line = json.loads(line[marker + len("PMTU_SMOKE_RESULT "):])
     try:
         with open(opts["--received"], encoding="utf-8") as f:
             received = json.load(f)["datagrams"]
@@ -194,8 +202,10 @@ def cmd_verify(args):
                 frames.append(d)
     except OSError:
         pass
+    # The capture runs only for this mode; fragments carry no port, so any
+    # fragment in its window counts against it.
     fragments = sum(1 for d in frames if d[2])
-    whole = [d[1] for d in frames if d[1] is not None]
+    whole = [d[1] for d in frames if d[1] is not None and d[3] == port]
     sent = [s for s, e in zip(sizes, expect) if e == "sent"]
     got = [r["len"] for r in received]
     truncated = any(r["truncated"] for r in received)
