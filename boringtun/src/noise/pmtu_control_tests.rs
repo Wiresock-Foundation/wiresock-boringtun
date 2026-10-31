@@ -175,15 +175,6 @@ fn inject(
     t.meta.unique_slot_serial(slot)
 }
 
-/// Make `idx`'s session strictly older than the current one, as a rekey
-/// leaves it: an authenticated receive on it no longer reselects it.
-fn retire(t: &mut Tunn, idx: u32) {
-    t.timers[TimerName::TimeCurrent] += Duration::from_secs(1);
-    let current = t.current % N_SESSIONS;
-    t.timers.session_timers[current] = t.timers[TimerName::TimeCurrent];
-    t.timers.session_timers[idx as usize % N_SESSIONS] = Duration::ZERO;
-}
-
 fn pair_with(amnezia: AmneziaConfig, obf: ObfuscationRanges) -> (Tunn, Tunn) {
     let mut a = tunnel_with(amnezia.clone(), obf);
     let mut b = tunnel_with(amnezia, obf);
@@ -480,8 +471,13 @@ fn ends_obf(amnezia: AmneziaConfig, obf: ObfuscationRanges) -> (End, End) {
 
 /// A -> B capability exchange at `now` with request `seq`; returns B's challenge.
 fn negotiate(a: &mut End, b: &mut End, seq: u64, now: u64) -> [u8; 16] {
+    negotiate_on(a, b, seq, 1, now)
+}
+
+/// [`negotiate`] on the session pair with serial `session`.
+fn negotiate_on(a: &mut End, b: &mut End, seq: u64, session: u64, now: u64) -> [u8; 16] {
     let s4 = s4_of(&a.tun);
-    let r = cap_request(seq, s4, 1, now);
+    let r = cap_request(seq, s4, session, now);
     let wire = a.send(&r, now);
     let (res, report) = b.read(&wire, now);
     assert!(matches!(res, Res::Done), "{:?}", res);
@@ -700,17 +696,16 @@ fn r3_capability_vectors() {
     assert_eq!(s.confirmed, None, "a capability never confirms a size");
     assert_eq!(s.observed, None);
 
-    // C3: a responder offering only protocol 2 answers selected 0.
-    let (mut a, mut b) = ends(AmneziaConfig::default());
-    b.ctx = PmtuControl::new(ControlConfig {
-        supported_versions: 2,
-        ..control(2, 3)
-    })
-    .unwrap();
+    // C3: a responder offering only protocol 2 answers selected 0. This build
+    // implements protocol 1 only and never offers 2, so that responder is an
+    // external peer: it opens the C1 request and answers the C3 plaintext,
+    // sealed on B's genuine session through the production exact-size path.
+    let (mut a, b) = ends(AmneziaConfig::default());
+    let mut external = b.tun;
     let (mut c, cap) = fixture_controller(Policy::Preferred, 0, 1);
     let wire = owner_send(&mut a, &mut c, &cap, 0);
-    b.read(&wire, 10);
-    let ack = b.respond(10);
+    assert_eq!(oracle_open(&K_AB, 0, &wire[16..]), c1);
+    let ack = external.pmtu_seal_raw(&c3);
     assert_eq!(
         ack,
         oracle_frame(&K_BA, IDX_A, 0, &c3),
@@ -820,6 +815,18 @@ fn r3_probe_ack_vectors() {
             c.status().confirmed,
             None,
             "{}: ACK before Sent is held",
+            name
+        );
+        assert!(
+            a.ctx.initiated_completion(
+                probe.handle,
+                Completion::Sent {
+                    bytes: 1200,
+                    accepted_at: at(1005)
+                },
+                at(1030)
+            ),
+            "{}: the delayed Sent completes the same request",
             name
         );
         assert_eq!(c.on_event(at(1030), sent_event(&probe, 1005)).error, None);
@@ -1200,6 +1207,12 @@ fn original_length_and_candidate_provenance() {
         let (res, report) = b.read(&wire[1..], 1000);
         assert!(matches!(res, Res::Err(_)), "{:?}", res);
         assert_eq!(report.accepted, None);
+        // The genuine bytes still complete the request.
+        let (_, report) = b.read(&wire, 1000);
+        assert_eq!(report.control, Some(Disposition::Responded));
+        let ack = b.respond(1000);
+        let (_, report) = a.read(&ack, 1000);
+        assert_eq!(report.evidence, Some(expected_ack(&r, 1000, 1200)));
         // A host that trimmed the datagram it hands over -- claiming the
         // original was longer -- gets authentication but no evidence.
         for extra in [1u32, 16, 64] {
@@ -1225,7 +1238,8 @@ fn original_length_and_candidate_provenance() {
             let (res, _) = b.read(&wire, 2000 * u64::from(extra));
             assert!(matches!(res, Res::Err(_)), "{:?}", res);
         }
-        // Truncated: authenticated, consumed, no evidence.
+        // Truncated: authenticated, consumed, no evidence. Each unanswered
+        // probe holds the initiated slot until its timeout.
         let r = probe_request(100, 1200, rx, 1, 200_000);
         let wire = a.send(&r, 200_000);
         let mut ingress = b.ingress(wire.len(), 200_000);
@@ -1236,20 +1250,20 @@ fn original_length_and_candidate_provenance() {
             Some(Disposition::Ignored(Ignored::NotExact))
         );
         // Retired socket: dropped before authentication, nothing consumed.
-        let r = probe_request(101, 1200, rx, 1, 201_000);
-        let wire = a.send(&r, 201_000);
-        let mut ingress = b.ingress(wire.len(), 201_000);
+        let r = probe_request(101, 1200, rx, 1, 216_000);
+        let wire = a.send(&r, 216_000);
+        let mut ingress = b.ingress(wire.len(), 216_000);
         ingress.retired = true;
         let (_, report) = b.read_with(&wire, ingress);
         assert_eq!(report.refused, Some(Refusal::RetiredInput));
         assert_eq!(report.accepted, None);
-        let (_, report) = b.read(&wire, 201_000);
+        let (_, report) = b.read(&wire, 216_000);
         assert_eq!(
             report.control,
             Some(Disposition::Responded),
             "still unconsumed"
         );
-        b.respond(201_000);
+        b.respond(216_000);
     }
 
     // Mixed candidates: an E datagram that also fits an initiation reading
@@ -1706,44 +1720,45 @@ fn capability_version_and_silence_outcomes() {
 #[test]
 fn capability_counter_reordering() {
     let (mut a, mut b) = ends(AmneziaConfig::default());
+    // The older request times out at 16000 unanswered; the newer one follows.
     let older = a.send(&cap_request(1, 0, 1, 0), 0);
-    let newer = a.send(&cap_request(2, 0, 1, 1000), 1000);
+    let newer = a.send(&cap_request(2, 0, 1, 16000), 16000);
     assert!(counter_of(&a.tun, &older) < counter_of(&a.tun, &newer));
     b.entropy = Script::scripted(&[[0x21; 16], [0x22; 16]]);
-    let (_, report) = b.read(&newer, 1000);
+    let (_, report) = b.read(&newer, 16000);
     assert_eq!(report.control, Some(Disposition::Responded));
-    let ack = b.respond(1000);
+    let ack = b.respond(16000);
     // The older request arrives late: authenticated, but it cannot replace.
-    let (_, report) = b.read(&older, 1001);
+    let (_, report) = b.read(&older, 16001);
     assert_eq!(
         report.control,
         Some(Disposition::Ignored(Ignored::Reordered))
     );
     assert!(!b.ctx.response_pending());
-    let (res, _) = b.read(&newer, 1002);
+    let (res, _) = b.read(&newer, 16002);
     assert_eq!(res.err(), "DuplicateCounter");
     // The newer challenge is the live one; the reordered one never existed.
-    let (_, report) = a.read(&ack, 1003);
+    let (_, report) = a.read(&ack, 16003);
     assert_eq!(report.control, Some(Disposition::Evidence));
     let mut stale = h(3, 1168, 3, 1200, 0, 0, 1, 0);
     stale.truncate(1168);
     stale[32..48].copy_from_slice(&[0x23; 16]);
     let wire = a.tun.pmtu_seal_raw(&stale);
-    let (_, report) = b.read(&wire, 1500);
+    let (_, report) = b.read(&wire, 16500);
     assert_eq!(
         report.control,
         Some(Disposition::Ignored(Ignored::NotNegotiated))
     );
-    let (_, _, report) = probe_exchange(&mut a, &mut b, 3, 1200, [0x21; 16], 2000);
+    let (_, _, report) = probe_exchange(&mut a, &mut b, 3, 1200, [0x21; 16], 17000);
     assert_eq!(report.control, Some(Disposition::Evidence));
     // A third, newer request replaces the record: the old challenge dies.
     b.entropy = Script::scripted(&[[0x24; 16]]);
-    negotiate(&mut a, &mut b, 4, 3000);
+    negotiate(&mut a, &mut b, 4, 18000);
     let mut old = h(3, 1168, 5, 1200, 0, 0, 1, 0);
     old.truncate(1168);
     old[32..48].copy_from_slice(&[0x21; 16]);
     let wire = a.tun.pmtu_seal_raw(&old);
-    let (_, report) = b.read(&wire, 3500);
+    let (_, report) = b.read(&wire, 18500);
     assert_eq!(
         report.control,
         Some(Disposition::Ignored(Ignored::NotNegotiated))
@@ -1753,19 +1768,28 @@ fn capability_counter_reordering() {
 #[test]
 fn ack_matches_pending_identity_and_actual_session() {
     let (mut a, mut b) = ends(AmneziaConfig::default());
-    let rx = negotiate(&mut a, &mut b, 1, 0);
-    let r = probe_request(2, 1200, rx, 1, 1000);
+    // Both ends rekey first, at one cached timer stamp: everything below runs
+    // on pair 2, and pair 1 is a genuinely retired session.
+    assert_eq!(
+        inject(&mut a.tun, IDX_A + 2, IDX_B + 2, K_BA, K_AB, true),
+        Some(2)
+    );
+    inject(&mut b.tun, IDX_B + 2, IDX_A + 2, K_AB, K_BA, true);
+    let rx = negotiate_on(&mut a, &mut b, 1, 2, 0);
+    let r = probe_request(2, 1200, rx, 2, 1000);
     let wire = a.send(&r, 1000);
     b.read(&wire, 1000);
     let genuine = b.respond(1000);
-    let good = mutate(&h(4, 104, 2, 1200, 1200, 0, 1, 0), |b| {
-        b[32..48].copy_from_slice(&rx)
-    });
+    let on_pair_2 = |b: &mut Vec<u8>| {
+        b[32..48].copy_from_slice(&rx);
+        b[56..64].copy_from_slice(&2u64.to_le_bytes());
+    };
+    let good = mutate(&h(4, 104, 2, 1200, 1200, 0, 1, 0), on_pair_2);
     let wrong: Vec<(&str, Vec<u8>)> = vec![
         ("origin nonce", mutate(&good, |b| b[16] ^= 1)),
         ("receiver nonce", mutate(&good, |b| b[32] ^= 1)),
         ("sequence", mutate(&good, |b| b[48] = 3)),
-        ("origin session", mutate(&good, |b| b[56] = 2)),
+        ("origin session", mutate(&good, |b| b[56] = 1)),
         ("origin path", mutate(&good, |b| b[64] = 1)),
         ("origin profile", mutate(&good, |b| b[72] = 4)),
         (
@@ -1775,12 +1799,7 @@ fn ack_matches_pending_identity_and_actual_session() {
                 b[84..88].copy_from_slice(&1192u32.to_le_bytes());
             }),
         ),
-        (
-            "kind",
-            mutate(&h(2, 104, 2, 0, 0, 1, 1, 1472), |b| {
-                b[32..48].copy_from_slice(&rx)
-            }),
-        ),
+        ("kind", mutate(&h(2, 104, 2, 0, 0, 1, 1, 1472), on_pair_2)),
     ];
     for (name, bytes) in &wrong {
         let wire = b.tun.pmtu_seal_raw(bytes);
@@ -1793,18 +1812,18 @@ fn ack_matches_pending_identity_and_actual_session() {
         );
         assert_eq!(report.evidence, None, "{}", name);
     }
-    // The right bytes on the wrong session: another real pair, not current.
-    let other_a = inject(&mut a.tun, IDX_A + 2, IDX_B + 2, K_BA, K_AB, false);
-    inject(&mut b.tun, IDX_B + 2, IDX_A + 2, K_AB, K_BA, false);
-    assert_eq!(other_a, Some(2));
-    retire(&mut a.tun, IDX_A + 2);
-    let wire = b
-        .tun
-        .pmtu_seal_raw_on((IDX_B + 2) as usize % N_SESSIONS, &good);
+    // The right bytes on the wrong session: the retired real pair, its timer
+    // stamp equal to the current one's.
+    assert_eq!(
+        a.tun.timers.session_timers[slot(IDX_A)],
+        a.tun.timers.session_timers[slot(IDX_A + 2)]
+    );
+    let wire = b.tun.pmtu_seal_raw_on(slot(IDX_B), &good);
     let (res, report) = a.read(&wire, 1200);
     assert!(matches!(res, Res::Done), "{:?}", res);
     assert_eq!(report.control, Some(Disposition::Ignored(Ignored::Session)));
     assert_eq!(report.evidence, None);
+    assert_eq!(a.tun.pmtu_current_session(), Some(2), "not reselected");
     // The genuine ACK: identity and local binding come from the request.
     let (_, report) = a.read(&genuine, 1300);
     assert_eq!(report.evidence, Some(expected_ack(&r, 1300, 1200)));
@@ -1830,10 +1849,9 @@ fn invalidation_precedes_control_dispatch() {
     let wire = a.send(&r, 1000);
     b.read(&wire, 1000);
     let old_ack = b.respond(1000);
+    // The rekey lands at the same cached timer stamp as pair 1.
     inject(&mut a.tun, IDX_A + 2, IDX_B + 2, K_BA, K_AB, true);
     inject(&mut b.tun, IDX_B + 2, IDX_A + 2, K_AB, K_BA, true);
-    retire(&mut a.tun, IDX_A);
-    retire(&mut b.tun, IDX_B);
     assert_eq!(
         a.tun.pmtu_sync(&mut a.ctx),
         Some(SessionChange { session: Some(2) })
@@ -1875,16 +1893,17 @@ fn invalidation_precedes_control_dispatch() {
     assert!(!b.ctx.response_pending() && !b.ctx.has_inbound_negotiation());
     assert_eq!(b.ctx.diagnostics().response_canceled, 1);
 
-    // Disable: legacy plaintext rules from then on.
+    // Disable: legacy plaintext rules from then on. A's unanswered request 4
+    // held its slot until its timeout.
     b.ctx.disable();
     let wire = a.send(
         &ProbeRequest {
             binding: binding(2),
-            ..cap_request(5, 0, 2, 4000)
+            ..cap_request(5, 0, 2, 19000)
         },
-        4000,
+        19000,
     );
-    let (res, report) = b.read(&wire, 4000);
+    let (res, report) = b.read(&wire, 19000);
     assert_eq!(res.err(), "InvalidPacket");
     assert_eq!(report.control, None);
 
@@ -1916,8 +1935,9 @@ fn invalidation_precedes_control_dispatch() {
         Some(Disposition::Ignored(Ignored::NotNegotiated)),
         "old-path probe"
     );
-    let wire = a.send(&cap_request(3, 0, 1, 2000), 2000);
-    let (_, report) = b.read(&wire, 2000);
+    // A's unanswered probe holds its slot until its timeout at 17000.
+    let wire = a.send(&cap_request(3, 0, 1, 17000), 17000);
+    let (_, report) = b.read(&wire, 17000);
     assert_eq!(
         report.control,
         Some(Disposition::Responded),
@@ -1925,7 +1945,7 @@ fn invalidation_precedes_control_dispatch() {
     );
     assert!(b.ctx.has_inbound_negotiation());
     // A stale token for the old path is dropped before authentication.
-    let mut ingress = b.ingress(wire.len(), 2000);
+    let mut ingress = b.ingress(wire.len(), 17000);
     ingress.candidate_path = 2;
     let (_, report) = b.read_with(&wire, ingress);
     assert_eq!(report.refused, Some(Refusal::RetiredInput));
@@ -2027,29 +2047,39 @@ fn ack_before_sent_and_expiry_boundaries() {
         "no second copy of the early ACK"
     );
     assert_eq!(report.evidence, None);
+    let sent = |accepted: u64| Completion::Sent {
+        bytes: 1200,
+        accepted_at: at(accepted),
+    };
+    assert!(a
+        .ctx
+        .initiated_completion(probe.handle, sent(1050), at(1150)));
     c.on_event(at(1150), sent_event(&probe, 1050));
     assert_eq!(c.status().confirmed, Some(u(1200)));
+    assert_eq!(a.ctx.initiated_handle(), None);
 
     // ACK before its own acceptance time cannot be released by that Sent.
     let (mut a, _b, mut c, probe, ack) = staged();
     let (_, report) = a.read(&ack, 1100);
     owner_evidence(&mut c, &report, 1100);
+    assert!(a
+        .ctx
+        .initiated_completion(probe.handle, sent(1120), at(1150)));
     c.on_event(at(1150), sent_event(&probe, 1120));
     assert_eq!(c.status().confirmed, None, "arrival precedes acceptance");
+    // Both layers keep the attempt to its network deadline, then drop it.
+    assert_eq!(a.ctx.initiated_handle(), Some(probe.handle));
+    assert!(!a.ctx.may_send_initiated(probe.handle, at(17120)));
+    assert_eq!(a.ctx.initiated_handle(), None);
 
     // Network deadline equality: the ACK one millisecond early confirms;
     // exactly at accepted_at + T it is expired at both layers.
     for (arrival, confirms) in [(16999u64, true), (17000, false)] {
         let (mut a, _b, mut c, probe, ack) = staged();
         c.on_event(at(1000), sent_event(&probe, 1000));
-        a.ctx.initiated_completion(
-            probe.handle,
-            Completion::Sent {
-                bytes: 1200,
-                accepted_at: at(1000),
-            },
-            at(1000),
-        );
+        assert!(a
+            .ctx
+            .initiated_completion(probe.handle, sent(1000), at(1000)));
         let (_, report) = a.read(&ack, arrival);
         if confirms {
             owner_evidence(&mut c, &report, arrival);
@@ -2177,9 +2207,14 @@ fn would_block_reuses_exact_ciphertext() {
     );
     let (_, report) = b.read(&resent, 6);
     assert_eq!(report.control, Some(Disposition::Responded));
-    // The next encode takes the next nonce: nothing was re-encrypted.
-    let (next, _) = a.encode(&cap_request(2, 0, 1, 1000), 1000, 1000).unwrap();
+    // Once that request times out unanswered (accepted at 6, T = 16000), the
+    // next encode takes the next nonce: nothing was re-encrypted.
+    let r = cap_request(2, 0, 1, 16006);
+    let (next, _) = a.encode(&r, 16006, 16006).unwrap();
     assert_eq!(counter_of(&a.tun, &next), counter_of(&a.tun, &wire) + 1);
+    assert!(a
+        .ctx
+        .initiated_completion(r.handle, Completion::Canceled, at(16006)));
 
     // Cancellation, unknown outcome and expiry prohibit any retry.
     for (seq, end) in [
@@ -2187,7 +2222,7 @@ fn would_block_reuses_exact_ciphertext() {
         (4, Some(Completion::OutcomeUnknown)),
         (5, None),
     ] {
-        let now = seq * 2000;
+        let now = seq * 20_000;
         let r = cap_request(seq, 0, 1, now);
         a.encode(&r, now, now).unwrap();
         a.ctx
@@ -2226,31 +2261,33 @@ fn would_block_reuses_exact_ciphertext() {
         at(23)
     ));
     assert!(!b.ctx.response_pending());
-    let (_, report) = a.read(&bytes, 30_000);
+    let (_, report) = a.read(&bytes, 120_000);
     assert_eq!(
         report.control,
         Some(Disposition::Ignored(Ignored::Unmatched)),
-        "its request was replaced"
+        "its request is long over"
     );
 }
 
 #[test]
 fn bounded_response_slot_and_expiry() {
     let (mut a, mut b) = ends(AmneziaConfig::default());
-    // B initiates its own capability toward A first.
+    // A's first CAP_REQ goes out at 0 and is delayed in the network; A's
+    // second follows its first one's timeout at 16000.
+    let first = a.send(&cap_request(1, 0, 1, 0), 0);
+    let second = a.send(&cap_request(2, 0, 1, 16000), 16000);
+    // B initiates its own capability toward A.
     let b_cap = ProbeRequest {
         binding: binding(1),
-        ..cap_request(1, 0, 1, 0)
+        ..cap_request(1, 0, 1, 15000)
     };
-    let b_wire = b.send(&b_cap, 0);
-    // A's CAP_REQ occupies B's one response slot ...
-    let first = a.send(&cap_request(1, 0, 1, 0), 0);
+    let b_wire = b.send(&b_cap, 15000);
+    // A's first CAP_REQ, arriving late, occupies B's one response slot ...
     b.entropy = Script::scripted(&[[0x31; 16], [0x32; 16]]);
-    let (_, report) = b.read(&first, 0);
+    let (_, report) = b.read(&first, 15000);
     assert_eq!(report.control, Some(Disposition::Responded));
-    // ... so a newer one still replaces the record but its response drops.
-    let second = a.send(&cap_request(2, 0, 1, 1000), 1000);
-    let (_, report) = b.read(&second, 1000);
+    // ... so the newer one still replaces the record but its response drops.
+    let (_, report) = b.read(&second, 16000);
     assert_eq!(
         report.control,
         Some(Disposition::ResponseDropped(Dropped::Busy))
@@ -2258,32 +2295,32 @@ fn bounded_response_slot_and_expiry() {
     assert_eq!(b.ctx.diagnostics().response_busy, 1);
     // A answers B's request; B processes that ACK although its slot is busy,
     // and an ACK is never answered.
-    let (_, report) = a.read(&b_wire, 1000);
+    let (_, report) = a.read(&b_wire, 16000);
     assert_eq!(report.control, Some(Disposition::Responded));
-    let a_ack = a.respond(1000);
-    let (_, report) = b.read(&a_ack, 1001);
+    let a_ack = a.respond(16000);
+    let (_, report) = b.read(&a_ack, 16001);
     assert_eq!(report.control, Some(Disposition::Evidence));
     assert!(b.ctx.response_pending());
-    let (handle, kind, queued) = b.poll(1002).unwrap();
+    let (handle, kind, queued) = b.poll(16002).unwrap();
     assert_eq!(kind, Kind::CapAck);
     assert_eq!(le32(&queued, 0), 4);
     b.ctx.response_completion(
         handle,
         Completion::Sent {
             bytes: queued.len() as u32,
-            accepted_at: at(1002),
+            accepted_at: at(16002),
         },
-        at(1002),
+        at(16002),
     );
     // That queued CAP_ACK answered the replaced request: A cannot match it.
-    let (_, report) = a.read(&queued, 1003);
+    let (_, report) = a.read(&queued, 16003);
     assert_eq!(
         report.control,
         Some(Disposition::Ignored(Ignored::Unmatched))
     );
     // An unmatched ACK at an idle responder queues nothing.
     let stray = a.tun.pmtu_seal_raw(&h(4, 104, 9, 1200, 1200, 0, 1, 0));
-    let (_, report) = b.read(&stray, 1004);
+    let (_, report) = b.read(&stray, 16004);
     assert_eq!(
         report.control,
         Some(Disposition::Ignored(Ignored::Unmatched))
@@ -2402,8 +2439,12 @@ fn control_rate_budgets_are_separate_and_shared() {
         "exact refill"
     );
 
-    // Per-peer pacing: max(1000 ms, SRTT).
+    // Per-peer pacing: max(1000 ms, SRTT). The owner first cancels the unsent
+    // request, freeing the initiated slot; pacing still runs from its emission.
     let p = &mut peers[0];
+    assert!(p
+        .ctx
+        .initiated_completion(r.handle, Completion::Canceled, at(500)));
     let r2 = cap_request(2, 0, 1, 500);
     assert_eq!(
         p.encode_with(&r2, 500, 500, limits(), 2048, Some(&mut shared))
@@ -2413,6 +2454,9 @@ fn control_rate_budgets_are_separate_and_shared() {
     assert!(p
         .encode_with(&r2, 500, 1000, limits(), 2048, Some(&mut shared))
         .is_ok());
+    assert!(p
+        .ctx
+        .initiated_completion(r2.handle, Completion::Canceled, at(1500)));
     let r3 = cap_request(3, 0, 1, 1500);
     let mut input_srtt = |now: u64| {
         let mut dst = vec![0u8; 2048];
@@ -2493,10 +2537,11 @@ fn control_rate_budgets_are_separate_and_shared() {
         "responses keep their own budget"
     );
 
-    // Per-peer response: 2/s, burst 2.
+    // Per-peer response: 2/s, burst 2. A's three requests each follow the
+    // previous one's timeout; B receives them together.
     let (mut a, mut b) = ends(AmneziaConfig::default());
     let wires: Vec<Vec<u8>> = (0..3)
-        .map(|i| a.send(&cap_request(i + 1, 0, 1, i * 1000), i * 1000))
+        .map(|i| a.send(&cap_request(i + 1, 0, 1, i * 16000), i * 16000))
         .collect();
     for (i, w) in wires.iter().enumerate() {
         let now = 2000 + i as u64;
@@ -2538,14 +2583,18 @@ fn control_rate_budgets_are_separate_and_shared() {
     let mut shared = SharedAdmission::new();
     let mut responders: Vec<End> = (0..5)
         .map(|_| {
+            // Every bound on a 16136-byte ACK raised: A's advertised receive
+            // allowance, and B's response cap and local send bound.
             let (mut a, mut b) = ends(AmneziaConfig::new(0, 0, 0, 16000));
             a.ctx = PmtuControl::new(ControlConfig {
                 local_max_u: MAX_U,
+                receive_max_u: MAX_U,
                 ..control(2, 3)
             })
             .unwrap();
             b.ctx = PmtuControl::new(ControlConfig {
                 response_cap_u: MAX_U,
+                local_max_u: MAX_U,
                 ..control(2, 3)
             })
             .unwrap();
@@ -2755,7 +2804,13 @@ fn mandatory_bootstrap_budget_boundaries() {
     let (wire, _) = a.encode_with(&cap, 0, 0, lim(192), 4096, None).unwrap();
     assert_eq!(wire.len(), 192);
     assert_eq!(counter_of(&a.tun, &wire), 0);
-    let wire2 = a.send(&cap_request(2, 32, 1, 1000), 1000);
+    let sent = Completion::Sent {
+        bytes: 192,
+        accepted_at: at(0),
+    };
+    assert!(a.ctx.initiated_completion(cap.handle, sent, at(0)));
+    // Its answer is lost below; the next request follows its timeout.
+    let wire2 = a.send(&cap_request(2, 32, 1, 16000), 16000);
     assert_eq!(counter_of(&a.tun, &wire2), 1);
     // CAP_ACK, 136 + S4 = 168: over the cap it is suppressed, not retried.
     b.read(&wire, 0);
@@ -2958,8 +3013,9 @@ fn control_obeys_session_age_and_nonce_limits() {
         .set_sending_counter(REJECT_AFTER_MESSAGES - 1);
     let (wire, _) = a.encode(&cap_request(1, 0, 1, 0), 0, 0).unwrap();
     assert_eq!(counter_of(&a.tun, &wire), REJECT_AFTER_MESSAGES - 1);
+    // After that request's local deadline frees the slot:
     assert_eq!(
-        a.encode(&cap_request(2, 0, 1, 1000), 1000, 1000)
+        a.encode(&cap_request(2, 0, 1, 16000), 16000, 16000)
             .unwrap_err(),
         Refusal::TransportCounterExhausted
     );
@@ -2969,7 +3025,6 @@ fn control_obeys_session_age_and_nonce_limits() {
     let (mut a, mut b) = ends(AmneziaConfig::default());
     let wire = a.send(&cap_request(1, 0, 1, 0), 0);
     inject(&mut b.tun, IDX_B + 2, IDX_A + 2, K_AB, K_BA, true);
-    retire(&mut b.tun, IDX_B);
     let (_, report) = b.read(&wire, 0);
     assert_eq!(report.control, Some(Disposition::Ignored(Ignored::Session)));
     assert!(!b.ctx.response_pending());
@@ -3026,81 +3081,84 @@ fn control_obeys_session_age_and_nonce_limits() {
     assert!(!b.ctx.response_pending());
 }
 
-#[test]
-fn preferred_required_fake_owner_exchange() {
-    /// Drive A's outbound controller until its capability and base settle or
-    /// `until`; `respond` is false for an old/silent peer.
-    fn drive(policy: Policy, respond: bool) -> (End, End, Controller, Vec<bool>) {
-        let (a, b) = handshake_pair();
-        let mut a = End::new(a, control(1, 1));
-        let mut b = End::new(b, control(1, 1));
-        let mut c = Controller::new(ctl_config(policy, 0), [0x51; 16]).unwrap();
-        let mut gate = Vec::new();
-        let change = a.tun.pmtu_sync(&mut a.ctx).expect("first usable session");
-        let mut probe = c
-            .on_event(
-                at(0),
-                Event::SessionChanged {
-                    session: change.session,
-                    epoch_nonce: [0x52; 16],
-                },
-            )
-            .probe;
-        let mut now = 0;
-        while now <= 200_000 {
-            // The owner's required-mode gate: a valid write is refused, and
-            // reported truthfully, until outbound confirmation.
-            let ready = c.status().confirmed.is_some()
-                || (policy == Policy::Preferred && c.status().state == State::LocalFallback);
-            gate.push(ready);
-            if !ready {
-                c.on_event(at(now), Event::RealTraffic { accepted: false });
-            }
-            if let Some(r) = probe.take() {
-                let wire = owner_send(&mut a, &mut c, &r, now);
-                if respond {
-                    let (_, report) = b.read(&wire, now + 5);
-                    assert!(report.control.is_some());
-                    if let Ok((h, _, ack)) = b.poll(now + 5) {
-                        b.ctx.response_completion(
-                            h,
-                            Completion::Sent {
-                                bytes: ack.len() as u32,
-                                accepted_at: at(now + 5),
-                            },
-                            at(now + 5),
-                        );
-                        let (_, report) = a.read(&ack, now + 10);
-                        if report.evidence.is_some() {
-                            probe = owner_evidence(&mut c, &report, now + 10).probe;
-                        }
-                    }
-                } else {
-                    let mut dst = vec![0u8; 2048];
-                    assert!(
-                        matches!(
-                            b.tun.decapsulate(None, &wire, &mut dst),
-                            TunnResult::Err(super::errors::WireGuardError::InvalidPacket)
-                        ),
-                        "an old peer drops E as an invalid packet"
+/// Drive A's outbound controller through a real handshake pair until its
+/// capability and base settle; `respond` is false for an old/silent peer.
+/// Returns the gate history and the time of the last evidence.
+fn drive_owner(policy: Policy, respond: bool) -> (End, End, Controller, Vec<bool>, u64) {
+    let (a, b) = handshake_pair();
+    let mut a = End::new(a, control(1, 1));
+    let mut b = End::new(b, control(1, 1));
+    let mut c = Controller::new(ctl_config(policy, 0), [0x51; 16]).unwrap();
+    let mut gate = Vec::new();
+    let change = a.tun.pmtu_sync(&mut a.ctx).expect("first usable session");
+    let mut probe = c
+        .on_event(
+            at(0),
+            Event::SessionChanged {
+                session: change.session,
+                epoch_nonce: [0x52; 16],
+            },
+        )
+        .probe;
+    let mut now = 0;
+    let mut done = 0;
+    while now <= 200_000 {
+        // The owner's required-mode gate: a valid write is refused, and
+        // reported truthfully, until outbound confirmation.
+        let ready = c.status().confirmed.is_some()
+            || (policy == Policy::Preferred && c.status().state == State::LocalFallback);
+        gate.push(ready);
+        if !ready {
+            c.on_event(at(now), Event::RealTraffic { accepted: false });
+        }
+        if let Some(r) = probe.take() {
+            let wire = owner_send(&mut a, &mut c, &r, now);
+            if respond {
+                let (_, report) = b.read(&wire, now + 5);
+                assert!(report.control.is_some());
+                if let Ok((h, _, ack)) = b.poll(now + 5) {
+                    b.ctx.response_completion(
+                        h,
+                        Completion::Sent {
+                            bytes: ack.len() as u32,
+                            accepted_at: at(now + 5),
+                        },
+                        at(now + 5),
                     );
+                    let (_, report) = a.read(&ack, now + 10);
+                    if report.evidence.is_some() {
+                        probe = owner_evidence(&mut c, &report, now + 10).probe;
+                        done = now + 10;
+                    }
                 }
-            }
-            if c.status().confirmed.is_some()
-                || matches!(c.status().state, State::Error | State::LocalFallback)
-            {
-                break;
-            }
-            now += 500;
-            if probe.is_none() {
-                probe = c.on_event(at(now), Event::Tick).probe;
+            } else {
+                let mut dst = vec![0u8; 2048];
+                assert!(
+                    matches!(
+                        b.tun.decapsulate(None, &wire, &mut dst),
+                        TunnResult::Err(super::errors::WireGuardError::InvalidPacket)
+                    ),
+                    "an old peer drops E as an invalid packet"
+                );
             }
         }
-        (a, b, c, gate)
+        if c.status().confirmed.is_some()
+            || matches!(c.status().state, State::Error | State::LocalFallback)
+        {
+            break;
+        }
+        now += 500;
+        if probe.is_none() {
+            probe = c.on_event(at(now), Event::Tick).probe;
+        }
     }
+    (a, b, c, gate, done)
+}
 
+#[test]
+fn preferred_required_fake_owner_exchange() {
     // Required with a capable peer: writes blocked, then exactly ready.
-    let (mut a, mut b, mut c, gate) = drive(Policy::Required, true);
+    let (mut a, mut b, mut c, gate, done) = drive_owner(Policy::Required, true);
     let s = c.status();
     assert_eq!(s.capability, CapabilityOutcome::Confirmed);
     assert_eq!(s.confirmed, Some(u(1200)));
@@ -3109,19 +3167,14 @@ fn preferred_required_fake_owner_exchange() {
         "blocked until confirmation"
     );
     assert_eq!(a.tun.stats().1, 0, "no application byte before readiness");
-    let mut dst = vec![0u8; 4096];
-    let mut data = vec![0u8; 1000];
-    data[0] = 0x45;
-    data[2..4].copy_from_slice(&1000u16.to_be_bytes());
-    let budget = Limits::new(s.operational.unwrap().get(), 1472, 1472)
-        .unwrap()
-        .ordinary_budget();
-    let Res::Network(wire) = Res::from(a.tun.encapsulate_with_budget(&data, &mut dst, budget))
-    else {
-        panic!()
-    };
-    c.on_event(at(60_000), Event::RealTraffic { accepted: true });
-    let (res, report) = b.read(&wire, 60_000);
+    // The first write, at the confirming evidence's own time: the controller
+    // is advanced there, the gate checked, and the readiness handoff consumed
+    // while it is still valid (see the expiry test for the closed side).
+    let deadline = s.readiness_deadline.expect("a bounded handoff").0;
+    assert!(done < deadline);
+    let wire = owner_write(&mut a, &mut c, &ip_packet(1000), done)
+        .expect("the first application write is admitted");
+    let (res, report) = b.read(&wire, done);
     assert!(
         matches!(res, Res::Tunnel(ref t) if t.len() == 1000),
         "{:?}",
@@ -3149,7 +3202,7 @@ fn preferred_required_fake_owner_exchange() {
     );
 
     // Preferred with an old peer: three silent attempts, visible bounded fallback.
-    let (_, _, c, gate) = drive(Policy::Preferred, false);
+    let (_, _, c, gate, _) = drive_owner(Policy::Preferred, false);
     let s = c.status();
     assert_eq!(s.capability, CapabilityOutcome::Unconfirmed);
     assert_eq!(s.reason, Reason::CapabilityUnconfirmed);
@@ -3163,7 +3216,7 @@ fn preferred_required_fake_owner_exchange() {
     assert!(*gate.last().unwrap());
 
     // Required with an old peer: no alternate tier, data stays blocked.
-    let (_, _, c, gate) = drive(Policy::Required, false);
+    let (_, _, c, gate, _) = drive_owner(Policy::Required, false);
     let s = c.status();
     assert_eq!(s.capability, CapabilityOutcome::Unconfirmed);
     assert_eq!(s.state, State::Error);
@@ -3221,4 +3274,1007 @@ fn control_debug_redacts_nonce_material() {
         assert!(!text.contains("249, 66, 84"), "plaintext leaked: {}", text);
     }
     assert!(rendered[0].contains("<redacted>"));
+}
+
+// ===========================================================================
+// Corrections to 0368a06 (coordinator review F1-F5).
+
+fn slot(idx: u32) -> usize {
+    idx as usize % N_SESSIONS
+}
+
+/// A U = 1200 PROBE plaintext at S4 = 0 under the R3 fixture identity.
+fn probe_plain(seq: u64, rx: [u8; 16]) -> Vec<u8> {
+    mutate(&h(3, 1168, seq, 1200, 0, 0, 1, 0), |b| {
+        b[32..48].copy_from_slice(&rx)
+    })
+}
+
+/// The transport nonce `t` claims next, read off a keepalive it sends.
+fn next_counter(t: &mut Tunn) -> u64 {
+    let mut dst = vec![0u8; 4096];
+    let Res::Network(k) = Res::from(t.encapsulate(&[], &mut dst)) else {
+        panic!("keepalive")
+    };
+    counter_of(t, &k)
+}
+
+fn ip_packet(len: u16) -> Vec<u8> {
+    let mut p = vec![0u8; usize::from(len)];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&len.to_be_bytes());
+    p
+}
+
+#[test]
+fn retired_session_equal_stamp_cannot_reselect_for_e() {
+    let (mut a, mut b) = ends(AmneziaConfig::default());
+    assert_eq!(
+        b.tun.pmtu_sync(&mut b.ctx),
+        Some(SessionChange { session: Some(1) })
+    );
+    let rx = negotiate(&mut a, &mut b, 1, 0);
+    let p = probe_request(2, 1200, rx, 1, 1000);
+    let wire = a.send(&p, 1000);
+    b.read(&wire, 1000);
+    let old_ack = b.respond(1000);
+    // Old-pair traffic still in flight at the rekey: a CAP_REQ, a PROBE, data.
+    let old_cap = a.tun.pmtu_seal_raw(&h(1, 128, 7, 0, 0, 1, 0, 1472));
+    let old_probe = a.tun.pmtu_seal_raw(&probe_plain(8, rx));
+    let mut dst = vec![0u8; 4096];
+    let Res::Network(old_data) = Res::from(a.tun.encapsulate(&ip_packet(100), &mut dst)) else {
+        panic!("data")
+    };
+    // The rekey lands between two timer polls: one cached stamp for both pairs.
+    assert_eq!(
+        inject(&mut a.tun, IDX_A + 2, IDX_B + 2, K_BA, K_AB, true),
+        Some(2)
+    );
+    assert_eq!(
+        inject(&mut b.tun, IDX_B + 2, IDX_A + 2, K_AB, K_BA, true),
+        Some(2)
+    );
+    for (t, old, new) in [(&a.tun, IDX_A, IDX_A + 2), (&b.tun, IDX_B, IDX_B + 2)] {
+        assert_eq!(
+            t.timers.session_timers[slot(old)],
+            t.timers.session_timers[slot(new)],
+            "equal stamps"
+        );
+    }
+    assert_eq!(
+        a.tun.pmtu_sync(&mut a.ctx),
+        Some(SessionChange { session: Some(2) })
+    );
+    assert_eq!(
+        b.tun.pmtu_sync(&mut b.ctx),
+        Some(SessionChange { session: Some(2) })
+    );
+    // Live discovery state on the newer pair.
+    let wire = a.send(&cap_request(3, 0, 2, 2000), 2000);
+    let (_, report) = b.read(&wire, 2000);
+    assert_eq!(report.control, Some(Disposition::Responded));
+    let ack = b.respond(2000);
+    let (_, report) = a.read(&ack, 2000);
+    assert_eq!(report.control, Some(Disposition::Evidence));
+    let rx2 = b.entropy.last();
+
+    // Each delayed old-pair message authenticates, but selects nothing,
+    // invalidates nothing and answers nothing.
+    for (name, wire, now) in [("CAP_REQ", &old_cap, 2100), ("PROBE", &old_probe, 2200)] {
+        let (_, report) = b.read(wire, now);
+        assert_eq!(
+            report.accepted,
+            Some(super::AuthenticatedPacketKind::Transport),
+            "{}",
+            name
+        );
+        assert_eq!(
+            report.control,
+            Some(Disposition::Ignored(Ignored::Session)),
+            "{}",
+            name
+        );
+        assert_eq!(b.tun.pmtu_current_session(), Some(2), "{}", name);
+        assert_eq!(b.ctx.take_session_change(), None, "{}", name);
+        assert!(b.ctx.has_inbound_negotiation(), "{}", name);
+        assert!(
+            !b.ctx.inbound_ready() && !b.ctx.response_pending(),
+            "{}",
+            name
+        );
+    }
+    let (_, report) = a.read(&old_ack, 2300);
+    assert_eq!(report.control, Some(Disposition::Ignored(Ignored::Session)));
+    assert_eq!(report.evidence, None);
+    assert_eq!(a.tun.pmtu_current_session(), Some(2));
+    assert_eq!(a.ctx.take_session_change(), None);
+    // Old-pair data is still delivered, but in enabled operation it does not
+    // reselect the retired pair either.
+    let (res, report) = b.read(&old_data, 2400);
+    assert!(matches!(res, Res::Tunnel(_)), "{:?}", res);
+    assert_eq!(report.control, None);
+    assert_eq!(b.tun.pmtu_current_session(), Some(2));
+    assert_eq!(b.ctx.take_session_change(), None);
+    // The newer negotiation survived all of it.
+    let probe = probe_request(4, 1200, rx2, 2, 3000);
+    let wire = a.send(&probe, 3000);
+    let (_, report) = b.read(&wire, 3000);
+    assert_eq!(report.control, Some(Disposition::Responded));
+    assert!(b.ctx.inbound_ready());
+    let ack = b.respond(3000);
+    let (_, report) = a.read(&ack, 3000);
+    assert_eq!(report.evidence, Some(expected_ack(&probe, 3000, 1200)));
+
+    // Disabled, and without a context, the legacy tie rule is unchanged.
+    for disabled in [true, false] {
+        let (mut a, mut b) = ends(AmneziaConfig::default());
+        let Res::Network(old_data) = Res::from(a.tun.encapsulate(&ip_packet(100), &mut dst)) else {
+            panic!("data")
+        };
+        inject(&mut b.tun, IDX_B + 2, IDX_A + 2, K_AB, K_BA, true);
+        assert_eq!(b.tun.pmtu_current_session(), Some(2));
+        let res = if disabled {
+            b.ctx = PmtuControl::new(ControlConfig {
+                enabled: false,
+                ..control(2, 3)
+            })
+            .unwrap();
+            b.read(&old_data, 0).0
+        } else {
+            Res::from(b.tun.decapsulate(None, &old_data, &mut dst))
+        };
+        assert!(matches!(res, Res::Tunnel(_)), "{:?}", res);
+        assert_eq!(
+            b.tun.pmtu_current_session(),
+            Some(1),
+            "legacy reselects on a tie"
+        );
+    }
+}
+
+#[test]
+fn newer_session_still_becomes_current_through_e() {
+    let (mut a, mut b) = ends(AmneziaConfig::default());
+    assert_eq!(
+        b.tun.pmtu_sync(&mut b.ctx),
+        Some(SessionChange { session: Some(1) })
+    );
+    negotiate(&mut a, &mut b, 1, 0);
+    assert!(b.ctx.has_inbound_negotiation());
+    // A completed a rekey; B stored the new pair as responder and has not yet
+    // received on it. The stamps are equal, as in the retired case.
+    inject(&mut a.tun, IDX_A + 2, IDX_B + 2, K_BA, K_AB, true);
+    inject(&mut b.tun, IDX_B + 2, IDX_A + 2, K_AB, K_BA, false);
+    assert_eq!(
+        b.tun.timers.session_timers[slot(IDX_B)],
+        b.tun.timers.session_timers[slot(IDX_B + 2)]
+    );
+    assert_eq!(
+        a.tun.pmtu_sync(&mut a.ctx),
+        Some(SessionChange { session: Some(2) })
+    );
+    assert_eq!(b.tun.pmtu_sync(&mut b.ctx), None);
+    let wire = a.send(&cap_request(2, 0, 2, 1000), 1000);
+    let (_, report) = b.read(&wire, 1000);
+    assert_eq!(report.control, Some(Disposition::Responded));
+    assert_eq!(b.tun.pmtu_current_session(), Some(2));
+    assert_eq!(
+        b.ctx.take_session_change(),
+        Some(SessionChange { session: Some(2) }),
+        "the forward change is reported once"
+    );
+    assert!(
+        b.ctx.has_inbound_negotiation(),
+        "the record now bound to the new pair"
+    );
+    let ack = b.respond(1000);
+    assert_eq!(le32(&ack, 4), IDX_A + 2, "answered on the new pair");
+    let (_, report) = a.read(&ack, 1000);
+    assert_eq!(report.control, Some(Disposition::Evidence));
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn real_rekey_cannot_reselect_retired_same_tick() {
+    use mock_instant::thread_local::MockClock;
+    let (a, b) = handshake_pair();
+    let mut a = End::new(a, control(1, 1));
+    let mut b = End::new(b, control(1, 1));
+    let bind = |session: u64| Binding {
+        peer: 1,
+        path: 1,
+        session,
+        profile: 1,
+        evidence: 1,
+    };
+    let old_a = a.tun.pmtu_current_session().unwrap();
+    let old_b = b.tun.pmtu_current_session().unwrap();
+    let old_slot = b.tun.current % N_SESSIONS;
+    assert_eq!(
+        b.tun.pmtu_sync(&mut b.ctx),
+        Some(SessionChange {
+            session: Some(old_b)
+        })
+    );
+    let cap = ProbeRequest {
+        binding: bind(old_a),
+        ..cap_request(1, 0, old_a, 0)
+    };
+    let delayed = a.send(&cap, 0);
+    // A real second handshake between two timer polls: time moves for the
+    // handshake, but the cached Noise stamp does not.
+    let stamp = b.tun.timers[TimerName::TimeCurrent];
+    MockClock::advance(Duration::from_secs(1));
+    let mut dst = vec![0u8; 2048];
+    let Res::Network(init) = Res::from(a.tun.format_handshake_initiation(&mut dst, true)) else {
+        panic!("initiation")
+    };
+    let Res::Network(reply) = Res::from(b.tun.decapsulate(None, &init, &mut dst)) else {
+        panic!("response")
+    };
+    let Res::Network(keepalive) = Res::from(a.tun.decapsulate(None, &reply, &mut dst)) else {
+        panic!("keepalive")
+    };
+    assert!(matches!(
+        Res::from(b.tun.decapsulate(None, &keepalive, &mut dst)),
+        Res::Done
+    ));
+    let new_b = b.tun.pmtu_current_session().unwrap();
+    let new_slot = b.tun.current % N_SESSIONS;
+    assert!(new_b > old_b);
+    assert_eq!(b.tun.timers[TimerName::TimeCurrent], stamp);
+    assert_eq!(
+        b.tun.timers.session_timers[old_slot], b.tun.timers.session_timers[new_slot],
+        "the equal-tick rekey"
+    );
+    assert_eq!(
+        b.tun.pmtu_sync(&mut b.ctx),
+        Some(SessionChange {
+            session: Some(new_b)
+        })
+    );
+    let (_, report) = b.read(&delayed, 100);
+    assert_eq!(report.control, Some(Disposition::Ignored(Ignored::Session)));
+    assert_eq!(b.tun.pmtu_current_session(), Some(new_b));
+    assert_eq!(b.ctx.take_session_change(), None);
+    assert!(!b.ctx.response_pending() && !b.ctx.has_inbound_negotiation());
+    // The newer pair negotiates normally.
+    let new_a = a.tun.pmtu_current_session().unwrap();
+    assert_eq!(
+        a.tun.pmtu_sync(&mut a.ctx),
+        Some(SessionChange {
+            session: Some(new_a)
+        })
+    );
+    let cap = ProbeRequest {
+        binding: bind(new_a),
+        ..cap_request(2, 0, new_a, 1000)
+    };
+    let wire = a.send(&cap, 1000);
+    let (_, report) = b.read(&wire, 1000);
+    assert_eq!(report.control, Some(Disposition::Responded));
+    let ack = b.respond(1000);
+    let (_, report) = a.read(&ack, 1000);
+    assert_eq!(report.control, Some(Disposition::Evidence));
+}
+
+/// The one response bound a case pins; every other bound stays wider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pinned {
+    /// The responder's local send bound.
+    Local,
+    /// The requester's advertised receive allowance.
+    Peer,
+    /// The responder's conservative response cap.
+    Cap,
+    /// The host's per-call control cap at serialization.
+    Call,
+}
+
+fn pinned_ends(amnezia: AmneziaConfig, pinned: Pinned, u: u32) -> (End, End) {
+    let (mut a, mut b) = ends(amnezia);
+    let pick = |p: Pinned| if pinned == p { u } else { MAX_U };
+    let wide_config = ControlConfig {
+        receive_max_u: MAX_U,
+        local_max_u: MAX_U,
+        response_cap_u: MAX_U,
+        ..control(2, 3)
+    };
+    a.ctx = PmtuControl::new(ControlConfig {
+        receive_max_u: pick(Pinned::Peer),
+        ..wide_config
+    })
+    .unwrap();
+    b.ctx = PmtuControl::new(ControlConfig {
+        local_max_u: pick(Pinned::Local),
+        response_cap_u: pick(Pinned::Cap),
+        ..wide_config
+    })
+    .unwrap();
+    a.limits = wide();
+    b.limits = wide();
+    (a, b)
+}
+
+#[test]
+fn response_bounds_cap_ack_through_receive_and_poll() {
+    for s4 in [0u32, 64] {
+        let ack_u = 136 + s4;
+        for pinned in [Pinned::Local, Pinned::Peer, Pinned::Cap, Pinned::Call] {
+            for limit in [ack_u - 1, ack_u, ack_u + 1] {
+                let case = format!("S4 {} {:?} {}", s4, pinned, limit);
+                let (mut a, mut b) =
+                    pinned_ends(AmneziaConfig::new(0, 0, 0, s4 as u16), pinned, limit);
+                let call_u = if pinned == Pinned::Call { limit } else { MAX_U };
+                let call = Limits::new(MAX_U, call_u, MAX_U).unwrap();
+                let wire = a.send(&cap_request(1, s4, 1, 0), 0);
+                let (_, report) = b.read(&wire, 0);
+                if limit < ack_u {
+                    if pinned == Pinned::Call {
+                        assert_eq!(report.control, Some(Disposition::Responded), "{}", case);
+                        assert_eq!(
+                            b.poll_with(0, call, None).unwrap_err(),
+                            Refusal::ExceedsLimit {
+                                required: ack_u,
+                                allowed: limit
+                            },
+                            "{}",
+                            case
+                        );
+                    } else {
+                        assert_eq!(
+                            report.control,
+                            Some(Disposition::ResponseDropped(Dropped::Oversize)),
+                            "{}",
+                            case
+                        );
+                    }
+                    assert!(!b.ctx.response_pending(), "{}", case);
+                    assert_eq!(b.ctx.diagnostics().response_oversize, 1, "{}", case);
+                    assert_eq!(next_counter(&mut b.tun), 0, "{}: no nonce claimed", case);
+                } else {
+                    assert_eq!(report.control, Some(Disposition::Responded), "{}", case);
+                    let (_, kind, ack) = b.poll_with(0, call, None).unwrap();
+                    assert_eq!((kind, ack.len() as u32), (Kind::CapAck, ack_u), "{}", case);
+                    assert_eq!(counter_of(&b.tun, &ack), 0, "{}", case);
+                    let (_, report) = a.read(&ack, 1);
+                    assert_eq!(report.control, Some(Disposition::Evidence), "{}", case);
+                }
+            }
+        }
+    }
+    // Too small a destination stays a retryable refusal, distinct from a drop.
+    let (mut a, mut b) = ends(AmneziaConfig::default());
+    let wire = a.send(&cap_request(1, 0, 1, 0), 0);
+    b.read(&wire, 0);
+    let mut dst = vec![0u8; 135];
+    assert_eq!(
+        b.tun
+            .pmtu_poll(&mut b.ctx, &mut b.shared, limits(), at(0), &mut dst)
+            .unwrap_err(),
+        Refusal::DestinationTooSmall {
+            required: 136,
+            allowed: 135
+        }
+    );
+    assert!(b.ctx.response_pending());
+    let (_, _, ack) = b.poll(0).unwrap();
+    assert_eq!(counter_of(&b.tun, &ack), 0);
+}
+
+#[test]
+fn response_bounds_probe_ack_and_retained_peer_allowance() {
+    // The per-call control cap, through receive, queue and poll.
+    for limit in [135u32, 136, 137] {
+        let (mut a, mut b) = ends(AmneziaConfig::default());
+        let rx = negotiate(&mut a, &mut b, 1, 0);
+        let wire = a.send(&probe_request(2, 1200, rx, 1, 1000), 1000);
+        let (_, report) = b.read(&wire, 1000);
+        assert_eq!(report.control, Some(Disposition::Responded));
+        let call = Limits::new(1472, limit, 1472).unwrap();
+        if limit < 136 {
+            assert_eq!(
+                b.poll_with(1000, call, None).unwrap_err(),
+                Refusal::ExceedsLimit {
+                    required: 136,
+                    allowed: limit
+                }
+            );
+            assert!(!b.ctx.response_pending());
+            assert_eq!(
+                next_counter(&mut b.tun),
+                1,
+                "CAP_ACK took 0, the refusal none"
+            );
+        } else {
+            let (_, kind, ack) = b.poll_with(1000, call, None).unwrap();
+            assert_eq!((kind, ack.len()), (Kind::ProbeAck, 136), "{}", limit);
+            assert_eq!(counter_of(&b.tun, &ack), 1);
+            let (_, report) = a.read(&ack, 1000);
+            assert_eq!(report.control, Some(Disposition::Evidence));
+        }
+    }
+    // The configured bounds and the allowance the requester advertised in its
+    // CAP_REQ still bound a later PROBE_ACK. So that one bound decides, both
+    // ends grow S4 0 -> 8 (PROBE_ACK 144) after the 136-byte CAP_ACK, as an
+    // owner that has not yet reported the profile change would leave them.
+    for pinned in [Pinned::Local, Pinned::Peer, Pinned::Cap] {
+        for limit in [143u32, 144, 145] {
+            let case = format!("{:?} {}", pinned, limit);
+            let (mut a, mut b) = pinned_ends(AmneziaConfig::default(), pinned, limit);
+            let rx = negotiate(&mut a, &mut b, 1, 0);
+            let grown = AmneziaConfig::new(0, 0, 0, 8);
+            a.tun
+                .apply_obfuscation(ObfuscationRanges::default(), grown.clone());
+            b.tun.apply_obfuscation(ObfuscationRanges::default(), grown);
+            let wire = a.send(&probe_request(2, 1200, rx, 1, 1000), 1000);
+            let (_, report) = b.read(&wire, 1000);
+            if limit < 144 {
+                assert_eq!(
+                    report.control,
+                    Some(Disposition::ResponseDropped(Dropped::Oversize)),
+                    "{}",
+                    case
+                );
+                assert!(!b.ctx.response_pending(), "{}", case);
+                assert_eq!(b.ctx.diagnostics().response_oversize, 1, "{}", case);
+                assert_eq!(next_counter(&mut b.tun), 1, "{}: no nonce claimed", case);
+            } else {
+                assert_eq!(report.control, Some(Disposition::Responded), "{}", case);
+                let (_, kind, ack) = b.poll(1000).unwrap();
+                assert_eq!((kind, ack.len()), (Kind::ProbeAck, 144), "{}", case);
+                assert_eq!(counter_of(&b.tun, &ack), 1, "{}", case);
+                let (_, report) = a.read(&ack, 1000);
+                assert_eq!(report.control, Some(Disposition::Evidence), "{}", case);
+            }
+        }
+    }
+}
+
+/// Stage A's capability with the unchanged controller: CAP_REQ serialized at
+/// 0 (no Sent yet), B's CAP_ACK read by A at 20 and handed to the controller.
+fn early_cap_ack() -> (End, End, Controller, ProbeRequest) {
+    let (mut a, mut b) = ends(AmneziaConfig::default());
+    let (mut c, cap) = fixture_controller(Policy::Required, 0, 1);
+    let (wire, serialized) = a.encode(&cap, 0, 0).unwrap();
+    assert_eq!(c.on_event(at(0), serialized).error, None);
+    b.read(&wire, 10);
+    let ack = b.respond(10);
+    let (_, report) = a.read(&ack, 20);
+    assert_eq!(report.control, Some(Disposition::Evidence));
+    assert_eq!(owner_evidence(&mut c, &report, 20).error, None);
+    assert_eq!(c.status().capability, CapabilityOutcome::Pending);
+    (a, b, c, cap)
+}
+
+/// After a full capability, stage the base probe the same way: serialized at
+/// 1000, its PROBE_ACK read by A at 1010 before any Sent.
+fn early_probe_ack() -> (End, End, Controller, ProbeRequest) {
+    let (mut a, mut b) = ends(AmneziaConfig::default());
+    let (mut c, cap) = fixture_controller(Policy::Required, 0, 1);
+    let wire = owner_send(&mut a, &mut c, &cap, 0);
+    b.read(&wire, 10);
+    let ack = b.respond(10);
+    let (_, report) = a.read(&ack, 20);
+    owner_evidence(&mut c, &report, 20);
+    let probe = c.on_event(at(1000), Event::Tick).probe.expect("base probe");
+    let (wire, serialized) = a.encode(&probe, 1000, 1000).unwrap();
+    assert_eq!(c.on_event(at(1000), serialized).error, None);
+    b.read(&wire, 1005);
+    let ack = b.respond(1005);
+    let (_, report) = a.read(&ack, 1010);
+    assert_eq!(report.evidence, Some(expected_ack(&probe, 1010, 1200)));
+    assert_eq!(owner_evidence(&mut c, &report, 1010).error, None);
+    assert_eq!(c.status().confirmed, None, "held until its Sent");
+    (a, b, c, probe)
+}
+
+#[test]
+fn early_acks_keep_initiated_completion_live() {
+    // CAP_ACK before Sent.
+    let (mut a, mut b, mut c, cap) = early_cap_ack();
+    assert_eq!(
+        a.ctx.initiated_handle(),
+        Some(cap.handle),
+        "the request still awaits its Sent"
+    );
+    // An authentic second copy of that CAP_ACK is no second evidence.
+    let copy = b
+        .tun
+        .pmtu_seal_raw(&h(2, 104, cap.id.sequence, 0, 0, 1, 1, 1472));
+    let (_, report) = a.read(&copy, 21);
+    assert_eq!(
+        report.control,
+        Some(Disposition::Ignored(Ignored::Duplicate))
+    );
+    assert_eq!(report.evidence, None);
+    // The delayed full Sent: accepted at 5, reported at 25, to both owners.
+    let sent = Completion::Sent {
+        bytes: 160,
+        accepted_at: at(5),
+    };
+    assert!(
+        a.ctx.initiated_completion(cap.handle, sent, at(25)),
+        "a valid delayed completion"
+    );
+    assert_eq!(c.on_event(at(25), sent_event(&cap, 5)).error, None);
+    assert_eq!(c.status().capability, CapabilityOutcome::Confirmed);
+    assert_eq!(a.ctx.initiated_handle(), None, "evidence and Sent: done");
+    assert!(
+        !a.ctx.initiated_completion(cap.handle, sent, at(26)),
+        "once"
+    );
+
+    // PROBE_ACK before Sent, on the negotiation that Sent confirmed.
+    let probe = c.on_event(at(1000), Event::Tick).probe.expect("base probe");
+    let (wire, serialized) = a.encode(&probe, 1000, 1000).unwrap();
+    assert_eq!(c.on_event(at(1000), serialized).error, None);
+    b.read(&wire, 1005);
+    let ack = b.respond(1005);
+    let (_, report) = a.read(&ack, 1010);
+    assert_eq!(report.evidence, Some(expected_ack(&probe, 1010, 1200)));
+    assert_eq!(owner_evidence(&mut c, &report, 1010).error, None);
+    assert_eq!(c.status().confirmed, None, "no promotion before Sent");
+    assert_eq!(a.ctx.initiated_handle(), Some(probe.handle));
+    let copy = b
+        .tun
+        .pmtu_seal_raw(&h(4, 104, probe.id.sequence, 1200, 1200, 0, 1, 0));
+    let (_, report) = a.read(&copy, 1011);
+    assert_eq!(
+        report.control,
+        Some(Disposition::Ignored(Ignored::Duplicate))
+    );
+    assert_eq!(report.evidence, None);
+    let sent = Completion::Sent {
+        bytes: 1200,
+        accepted_at: at(1002),
+    };
+    assert!(a.ctx.initiated_completion(probe.handle, sent, at(1020)));
+    assert_eq!(c.on_event(at(1020), sent_event(&probe, 1002)).error, None);
+    assert_eq!(c.status().confirmed, Some(u(1200)));
+    assert_eq!(a.ctx.initiated_handle(), None);
+    assert!(!a.ctx.initiated_completion(probe.handle, sent, at(1021)));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Outcome {
+    Refused,
+    Unknown,
+    Canceled,
+    Short,
+    Deadline,
+    Invalidated,
+    /// A Sent whose acceptance follows the early ACK's arrival.
+    AcceptedAfterArrival,
+}
+
+/// Report `outcome` for the early-acknowledged `r` (emitted at `emitted`, its
+/// ACK read at `arrival`) to both the context and the controller, checking the
+/// context's return value. Returns the time from which the slot is free.
+fn finish(
+    a: &mut End,
+    c: &mut Controller,
+    r: &ProbeRequest,
+    emitted: u64,
+    arrival: u64,
+    outcome: Outcome,
+) -> u64 {
+    let t = arrival + 5;
+    let bytes = r.target.get();
+    let sent = |bytes: u32, accepted: u64| Completion::Sent {
+        bytes,
+        accepted_at: at(accepted),
+    };
+    let fail = |c: &mut Controller, failure: LocalFailure| {
+        let event = Event::LocalFailure {
+            binding: r.binding,
+            handle: r.handle,
+            failure,
+        };
+        assert_eq!(c.on_event(at(t), event).error, None);
+    };
+    match outcome {
+        Outcome::Refused => {
+            assert!(a
+                .ctx
+                .initiated_completion(r.handle, Completion::Refused, at(t)));
+            fail(c, LocalFailure::Refused);
+            t
+        }
+        Outcome::Unknown => {
+            assert!(a
+                .ctx
+                .initiated_completion(r.handle, Completion::OutcomeUnknown, at(t)));
+            fail(c, LocalFailure::OutcomeUnknown);
+            t
+        }
+        Outcome::Canceled => {
+            assert!(a
+                .ctx
+                .initiated_completion(r.handle, Completion::Canceled, at(t)));
+            t
+        }
+        Outcome::Short => {
+            assert!(a
+                .ctx
+                .initiated_completion(r.handle, sent(bytes - 1, emitted), at(t)));
+            let event = Event::Sent {
+                binding: r.binding,
+                handle: r.handle,
+                bytes: bytes - 1,
+                accepted_at: at(emitted),
+            };
+            assert_eq!(c.on_event(at(t), event).error, None);
+            t
+        }
+        Outcome::Deadline => {
+            let d = r.local_deadline.0;
+            assert!(
+                !a.ctx
+                    .initiated_completion(r.handle, sent(bytes, emitted), at(d)),
+                "dead exactly at its deadline"
+            );
+            c.on_event(at(d), sent_event(r, emitted));
+            c.on_event(at(d), Event::Tick);
+            d
+        }
+        Outcome::Invalidated => {
+            assert!(a.ctx.path_changed(5));
+            assert!(!a
+                .ctx
+                .initiated_completion(r.handle, sent(bytes, emitted), at(t)));
+            let event = Event::PathChanged {
+                path: 5,
+                config: ctl_config(Policy::Required, 0),
+                epoch_nonce: [0x77; 16],
+            };
+            assert_eq!(c.on_event(at(t), event).error, None);
+            t
+        }
+        Outcome::AcceptedAfterArrival => {
+            assert!(a
+                .ctx
+                .initiated_completion(r.handle, sent(bytes, arrival + 1), at(t)));
+            c.on_event(at(t), sent_event(r, arrival + 1));
+            assert_eq!(
+                a.ctx.initiated_handle(),
+                Some(r.handle),
+                "the attempt stays live to its network deadline"
+            );
+            arrival + 1 + (r.local_deadline.0 - emitted)
+        }
+    }
+}
+
+#[test]
+fn early_acks_then_terminal_outcomes_revive_nothing() {
+    use Outcome::*;
+    for outcome in [
+        Refused,
+        Unknown,
+        Canceled,
+        Short,
+        Deadline,
+        Invalidated,
+        AcceptedAfterArrival,
+    ] {
+        // Early CAP_ACK: its tentative negotiation dies with its send.
+        let (mut a, _b, mut c, cap) = early_cap_ack();
+        let free = finish(&mut a, &mut c, &cap, 0, 20, outcome);
+        assert_ne!(
+            c.status().capability,
+            CapabilityOutcome::Confirmed,
+            "{:?}",
+            outcome
+        );
+        let later = free + 1000;
+        assert!(
+            !a.ctx.initiated_completion(
+                cap.handle,
+                Completion::Sent {
+                    bytes: 160,
+                    accepted_at: at(5)
+                },
+                at(later)
+            ),
+            "{:?}: no late revival",
+            outcome
+        );
+        assert_eq!(a.ctx.initiated_handle(), None, "{:?}", outcome);
+        let mut p = probe_request(50, 1200, RECEIVER, 1, later);
+        p.binding.path = a.ctx.path();
+        assert_eq!(
+            a.encode(&p, later, later).unwrap_err(),
+            Refusal::NotNegotiated,
+            "{:?}: the early receipt left nothing usable",
+            outcome
+        );
+
+        // Early PROBE_ACK: never promoted.
+        let (mut a, _b, mut c, probe) = early_probe_ack();
+        let free = finish(&mut a, &mut c, &probe, 1000, 1010, outcome);
+        let later = free + 1000;
+        c.on_event(at(later), Event::Tick);
+        assert_eq!(c.status().confirmed, None, "{:?}", outcome);
+        assert!(
+            !a.ctx.initiated_completion(
+                probe.handle,
+                Completion::Sent {
+                    bytes: 1200,
+                    accepted_at: at(1002)
+                },
+                at(later)
+            ),
+            "{:?}",
+            outcome
+        );
+        assert_eq!(a.ctx.initiated_handle(), None, "{:?}", outcome);
+    }
+}
+
+#[test]
+fn occupied_initiated_slot_refuses_other_handles() {
+    let (mut a, mut b) = ends(AmneziaConfig::default());
+    let first = cap_request(1, 0, 1, 0);
+    let (wire, _) = a.encode(&first, 0, 0).unwrap();
+    let shared = a.shared.clone();
+    let second = cap_request(2, 0, 1, 1000);
+    assert_eq!(
+        a.encode(&second, 1000, 1000).unwrap_err(),
+        Refusal::InitiationBusy
+    );
+    assert_eq!(a.shared, shared, "no shared rate accounting");
+    assert_eq!(a.ctx.initiated_handle(), Some(first.handle));
+    assert_eq!(
+        a.encode(&first, 0, 1000).unwrap_err(),
+        Refusal::AlreadySerialized
+    );
+    // Sent but unacknowledged is still occupied.
+    assert!(a.ctx.initiated_completion(
+        first.handle,
+        Completion::Sent {
+            bytes: 160,
+            accepted_at: at(1000)
+        },
+        at(1000)
+    ));
+    assert_eq!(
+        a.encode(&second, 1000, 1000).unwrap_err(),
+        Refusal::InitiationBusy
+    );
+    // The original bytes still complete the original request.
+    b.read(&wire, 1000);
+    let ack = b.respond(1000);
+    let (_, report) = a.read(&ack, 1001);
+    assert_eq!(report.control, Some(Disposition::Evidence));
+    let (next, _) = a.encode(&second, 1000, 1001).unwrap();
+    assert_eq!(
+        counter_of(&a.tun, &next),
+        1,
+        "the refusals claimed no nonce"
+    );
+    // A released handle is never re-encrypted.
+    assert!(a
+        .ctx
+        .initiated_completion(second.handle, Completion::Canceled, at(1001)));
+    assert_eq!(
+        a.encode(&first, 1000, 1001).unwrap_err(),
+        Refusal::AlreadySerialized
+    );
+
+    // Each legitimate end of a request frees the slot for the next one.
+    let mut now = 10_000;
+    for (seq, end) in [
+        (3u64, Some(Completion::Canceled)),
+        (4, Some(Completion::Refused)),
+        (5, Some(Completion::OutcomeUnknown)),
+        (
+            6,
+            Some(Completion::Sent {
+                bytes: 159,
+                accepted_at: at(0),
+            }),
+        ),
+        (7, None),
+    ] {
+        let r = cap_request(seq, 0, 1, now);
+        a.encode(&r, now, now).unwrap();
+        let blocked = cap_request(seq + 100, 0, 1, now);
+        assert_eq!(
+            a.encode(&blocked, now, now).unwrap_err(),
+            Refusal::InitiationBusy,
+            "seq {}",
+            seq
+        );
+        now = match end {
+            Some(Completion::Sent { bytes, .. }) => {
+                let short = Completion::Sent {
+                    bytes,
+                    accepted_at: at(now),
+                };
+                assert!(a.ctx.initiated_completion(r.handle, short, at(now)));
+                now
+            }
+            Some(end) => {
+                assert!(a.ctx.initiated_completion(r.handle, end, at(now)));
+                now
+            }
+            None => r.local_deadline.0,
+        };
+        assert!(!a.ctx.may_send_initiated(r.handle, at(now)), "seq {}", seq);
+        assert_eq!(a.ctx.initiated_handle(), None, "seq {}", seq);
+        now += 1000;
+    }
+}
+
+#[test]
+fn unimplemented_versions_are_never_offered_or_activated() {
+    for mask in [0u32, 2, 3, 0x8000_0000, u32::MAX] {
+        let config = ControlConfig {
+            supported_versions: mask,
+            ..control(2, 3)
+        };
+        assert!(PmtuControl::new(config).is_none(), "mask {:#x}", mask);
+    }
+    assert!(PmtuControl::new(control(2, 3)).is_some());
+
+    // An external peer offering only protocol 2: authenticated
+    // no-common-version, and its challenge opens no protocol-1 gate.
+    let (mut a, mut b) = ends(AmneziaConfig::default());
+    let offer = a.tun.pmtu_seal_raw(&h(1, 128, 1, 0, 0, 2, 0, 1472));
+    let (_, report) = b.read(&offer, 0);
+    assert_eq!(report.control, Some(Disposition::Responded));
+    assert!(!b.ctx.has_inbound_negotiation());
+    let ack = b.respond(0);
+    let reply = parse(&oracle_open(&K_BA, le64(&ack, 8), &ack[16..])).unwrap();
+    assert_eq!((reply.supported_versions, reply.selected_version), (1, 0));
+    let wire = a.tun.pmtu_seal_raw(&probe_plain(2, b.entropy.last()));
+    let (_, report) = b.read(&wire, 1000);
+    assert_eq!(
+        report.control,
+        Some(Disposition::Ignored(Ignored::NotNegotiated))
+    );
+    assert!(!b.ctx.inbound_ready() && !b.ctx.response_pending());
+
+    // An external peer offering {1, 2}: the only implemented one is selected.
+    let offer = a.tun.pmtu_seal_raw(&h(1, 128, 3, 0, 0, 3, 0, 1472));
+    let (_, report) = b.read(&offer, 2000);
+    assert_eq!(report.control, Some(Disposition::Responded));
+    let ack = b.respond(2000);
+    let reply = parse(&oracle_open(&K_BA, le64(&ack, 8), &ack[16..])).unwrap();
+    assert_eq!(reply.selected_version, 1);
+    let wire = a.tun.pmtu_seal_raw(&probe_plain(4, b.entropy.last()));
+    let (_, report) = b.read(&wire, 3000);
+    assert_eq!(report.control, Some(Disposition::Responded));
+    assert!(b.ctx.inbound_ready());
+
+    // An external responder claiming to select protocol 2 activates nothing.
+    let (mut a, mut b) = ends(AmneziaConfig::default());
+    let _ = a.send(&cap_request(1, 0, 1, 0), 0);
+    for (now, lie) in [
+        (1, h(2, 104, 1, 0, 0, 3, 2, 1472)),
+        (2, h(2, 104, 1, 0, 0, 2, 2, 1472)),
+    ] {
+        let wire = b.tun.pmtu_seal_raw(&lie);
+        let (_, report) = a.read(&wire, now);
+        assert_eq!(
+            report.control,
+            Some(Disposition::Ignored(Ignored::InconsistentVersion))
+        );
+        assert_eq!(report.evidence, None);
+    }
+    let p = probe_request(2, 1200, RECEIVER, 1, 16000);
+    assert_eq!(
+        a.encode(&p, 16000, 16000).unwrap_err(),
+        Refusal::NotNegotiated
+    );
+}
+
+/// The required-mode owner's application write at `now`: advance the
+/// controller first, then encrypt only while the current gate is open, and
+/// report the write truthfully either way.
+fn owner_write(a: &mut End, c: &mut Controller, data: &[u8], now: u64) -> Option<Vec<u8>> {
+    assert_eq!(c.on_event(at(now), Event::Tick).error, None);
+    let s = c.status();
+    let Some(cap) = s.confirmed.and(s.operational) else {
+        c.on_event(at(now), Event::RealTraffic { accepted: false });
+        return None;
+    };
+    let budget = Limits::new(cap.get(), 1472, 1472)
+        .unwrap()
+        .ordinary_budget();
+    let mut dst = vec![0u8; 4096];
+    let Res::Network(wire) = Res::from(a.tun.encapsulate_with_budget(data, &mut dst, budget))
+    else {
+        panic!("an admitted write")
+    };
+    c.on_event(at(now), Event::RealTraffic { accepted: true });
+    Some(wire)
+}
+
+#[test]
+fn required_write_at_or_after_readiness_expiry_is_blocked() {
+    let data = ip_packet(1000);
+    for (offset, open) in [(-1i64, true), (0, false), (1, false)] {
+        let (mut a, mut b, mut c, _, _) = drive_owner(Policy::Required, true);
+        let deadline = c.status().readiness_deadline.expect("a bounded handoff").0;
+        let now = (deadline as i64 + offset) as u64;
+        // Bracket the write with two keepalives: their counters show whether
+        // anything was encrypted in between.
+        let before = next_counter(&mut a.tun);
+        let bytes = a.tun.stats().1;
+        let data_sent = a.tun.timers[TimerName::TimeLastDataPacketSent];
+        let wire = owner_write(&mut a, &mut c, &data, now);
+        let s = c.status();
+        if open {
+            let wire = wire.expect("one millisecond inside the handoff");
+            let (res, _) = b.read(&wire, now);
+            assert!(matches!(res, Res::Tunnel(ref t) if t.len() == 1000));
+            assert_eq!(s.confirmed, Some(u(1200)));
+            assert_eq!(next_counter(&mut a.tun), before + 2);
+        } else {
+            assert!(wire.is_none(), "offset {}", offset);
+            assert_eq!(s.confirmed, None, "offset {}", offset);
+            assert_eq!(s.effective_inner, None);
+            assert_eq!(s.reason, Reason::ReadinessHandoffExpired);
+            // A retained operational cap is recovery input, not permission.
+            assert_eq!(a.tun.stats().1, bytes, "no application byte counted");
+            assert_eq!(a.tun.timers[TimerName::TimeLastDataPacketSent], data_sent);
+            assert_eq!(next_counter(&mut a.tun), before + 1, "nothing encrypted");
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn noise_timer_path_retires_aged_sessions_before_e() {
+    use mock_instant::thread_local::MockClock;
+    let (a, b) = handshake_pair();
+    let mut a = End::new(a, control(1, 1));
+    let mut b = End::new(b, control(1, 1));
+    let s = a.tun.pmtu_current_session().unwrap();
+    let bind = Binding {
+        peer: 1,
+        path: 1,
+        session: s,
+        profile: 1,
+        evidence: 1,
+    };
+    let delayed = a.send(
+        &ProbeRequest {
+            binding: bind,
+            ..cap_request(1, 0, s, 0)
+        },
+        0,
+    );
+    MockClock::advance(Duration::from_secs(181));
+    // A later control time is not Noise's key-age clock: E reads the cached
+    // TimeCurrent, which only the timer path refreshes. The owner's
+    // prerequisite is to drive that path, under its finite budget.
+    let mut dst = vec![0u8; 2048];
+    for t in [&mut a.tun, &mut b.tun] {
+        let _ = t.update_timers_with_budget(&mut dst, limits().ordinary_budget());
+    }
+    assert_eq!(a.tun.pmtu_current_session(), None, "aged out");
+    assert_eq!(
+        a.encode(
+            &ProbeRequest {
+                binding: bind,
+                ..cap_request(2, 0, s, 181_000)
+            },
+            181_000,
+            181_000
+        )
+        .unwrap_err(),
+        Refusal::NoUsableSession
+    );
+    assert_eq!(
+        a.tun.pmtu_sync(&mut a.ctx),
+        Some(SessionChange { session: None }),
+        "the owner learns the loss once"
+    );
+    assert_eq!(a.tun.pmtu_sync(&mut a.ctx), None);
+    let (_, report) = b.read(&delayed, 181_000);
+    assert_eq!((report.accepted, report.control), (None, None));
+    assert!(!b.ctx.response_pending() && !b.ctx.has_inbound_negotiation());
 }

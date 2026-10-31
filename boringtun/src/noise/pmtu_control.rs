@@ -26,6 +26,19 @@
 //! The context owns copies of small metadata only: one initiated request, one
 //! outbound negotiation, one inbound negotiation with its highest accepted
 //! CAP_REQ counter, and one response slot. Time is always the caller's.
+//!
+//! Two clocks meet here. `Ingress::now` and `EncodeInput::now` are the control
+//! clock: deadlines, budgets and receipts. Session key age is Noise's cached
+//! `TimeCurrent`, which only the timer path (`update_timers_with_budget`)
+//! refreshes and which also retires aged sessions; passing a later control
+//! time does not refresh it. The owner must drive that finite-budget timer
+//! path as any WireGuard owner does, before E work, for reject-after-time to
+//! hold.
+//!
+//! Sessions are told apart by their never-reused serials, not by ring index
+//! or timer stamp. An enabled receive never moves the current session to an
+//! older serial, so a delayed message on a retired pair -- E or data -- cannot
+//! reselect it when the cached timer stamps tie.
 // No production caller until the owning Device/FFI adapters (later tasks).
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -54,6 +67,8 @@ pub(crate) const CAP_REQ_LEN: usize = 128;
 pub(crate) const ACK_LEN: usize = 104;
 /// Bit 0 is protocol 1, the only one implemented.
 pub(crate) const SUPPORTED_V1: u32 = 1;
+/// Every protocol this build implements: a context offers a subset only.
+const IMPLEMENTED_VERSIONS: u32 = SUPPORTED_V1;
 /// The absolute U ceiling, and the serializer's (`MAX_SENDABLE_DATAGRAM`).
 pub(crate) const MAX_U: u32 = 65507;
 /// Transport header (16) plus AEAD tag (16).
@@ -576,7 +591,8 @@ pub(crate) enum Refusal {
     TransportCounterExhausted,
     /// The session's serial is ambiguous (saturated) and cannot bind evidence.
     SessionIdentityExhausted,
-    /// A PROBE before this direction's matched CAP_ACK.
+    /// A PROBE before this direction's matched CAP_ACK, or before the full
+    /// Sent of a CAP_REQ whose CAP_ACK arrived first.
     NotNegotiated,
     /// The target is not the U this kind and profile serialize to.
     SizeMismatch,
@@ -598,8 +614,11 @@ pub(crate) enum Refusal {
     },
     /// The cost exceeds a burst and can never be admitted.
     NeverAdmissible,
-    /// This handle was already serialized; a retry resends its bytes.
+    /// This handle, or a later one, was already serialized; a retry resends
+    /// its bytes, never a re-encryption.
     AlreadySerialized,
+    /// Another initiated request still occupies the one initiated slot.
+    InitiationBusy,
     /// The response slot holds nothing serializable.
     NothingQueued,
     /// Input on a retired socket, or a stale candidate path token.
@@ -617,11 +636,13 @@ pub(crate) struct ControlConfig {
     /// Initial adopted path and wire-profile generations; never zero.
     pub(crate) path: u64,
     pub(crate) profile: u64,
-    /// Versions offered in CAP_REQ and CAP_ACK.
+    /// Versions offered in CAP_REQ and CAP_ACK: a nonzero subset of those
+    /// this build implements, so today exactly protocol 1.
     pub(crate) supported_versions: u32,
     /// This endpoint's advertised receive allowance.
     pub(crate) receive_max_u: u32,
-    /// This endpoint's local bound on its own E sends (interface/serializer).
+    /// This endpoint's local bound on its own E sends (interface/serializer),
+    /// requests and responses alike.
     pub(crate) local_max_u: u32,
     /// The responder's conservative control cap for ACKs.
     pub(crate) response_cap_u: u32,
@@ -636,6 +657,7 @@ impl ControlConfig {
             && self.path != 0
             && self.profile != 0
             && self.supported_versions != 0
+            && self.supported_versions & !IMPLEMENTED_VERSIONS == 0
             && u_ok(self.receive_max_u)
             && u_ok(self.local_max_u)
             && u_ok(self.response_cap_u)
@@ -688,6 +710,8 @@ pub(crate) enum Ignored {
     Session,
     /// No live initiated request matches its identity, size or binding.
     Unmatched,
+    /// It matches a request whose evidence was already produced.
+    Duplicate,
     /// A PROBE outside a live inbound negotiation.
     NotNegotiated,
     /// A CAP_REQ whose WG counter does not exceed the accepted one.
@@ -703,7 +727,8 @@ pub(crate) enum Ignored {
 pub(crate) enum Dropped {
     /// The one response slot is occupied.
     Busy,
-    /// Its U would exceed the request U or the responder's control cap.
+    /// Its U would exceed the request U, the responder's control cap or local
+    /// send bound, or the requester's advertised receive allowance.
     Oversize,
     EntropyFailure,
 }
@@ -824,6 +849,10 @@ pub(crate) struct Ingress {
     pub(crate) now: MonotonicMillis,
 }
 
+/// The one initiated request. It occupies the slot until its lifecycle ends:
+/// evidence after its full Sent, a terminal completion, expiry or
+/// invalidation. Evidence that arrives first is produced once and remembered
+/// here, so the delayed Sent still completes the same request.
 #[derive(Clone, Copy)]
 struct Initiated {
     request: ProbeRequest,
@@ -832,6 +861,8 @@ struct Initiated {
     timeout: u64,
     accepted_at: Option<u64>,
     blocked: bool,
+    /// The arrival of the evidence already produced, before any Sent.
+    evidence_at: Option<u64>,
 }
 
 /// This direction's matched CAP_ACK: what a PROBE must carry.
@@ -843,6 +874,9 @@ struct Outbound {
     profile: u64,
     receiver_nonce: [u8; 16],
     peer_receive_max: u32,
+    /// Matched before its CAP_REQ's full Sent: unusable until that Sent
+    /// confirms it, and gone with the request otherwise.
+    tentative: bool,
 }
 
 /// The one inbound negotiation, bound to our actual receiving session and the
@@ -852,11 +886,15 @@ struct Inbound {
     session: u64,
     path: u64,
     profile: u64,
+    /// The negotiated protocol; only protocol 1 ever creates a record.
+    version: u16,
     origin_nonce: [u8; 16],
     origin_session: u64,
     origin_path: u64,
     origin_profile: u64,
     receiver_nonce: [u8; 16],
+    /// The requester's advertised receive allowance, bounding every response.
+    peer_max: u32,
     base_seen: bool,
 }
 
@@ -883,6 +921,8 @@ struct Response {
     path: u64,
     profile: u64,
     request_u: u32,
+    /// The requester's advertised receive allowance.
+    peer_max: u32,
     expires_at: u64,
     state: ResponseState,
 }
@@ -894,8 +934,12 @@ pub(crate) struct PmtuControl {
     profile: u64,
     now: Option<u64>,
     session: Option<u64>,
+    /// The newest session serial ever current: an older one is retired.
+    session_floor: u64,
     session_change: Option<SessionChange>,
     initiated: Option<Initiated>,
+    /// The latest handle serialized; handles are never re-encrypted.
+    last_handle: u64,
     outbound: Option<Outbound>,
     inbound: Option<Inbound>,
     /// (receiving session serial, highest accepted CAP_REQ transport counter).
@@ -937,8 +981,10 @@ impl PmtuControl {
             profile: config.profile,
             now: None,
             session: None,
+            session_floor: 0,
             session_change: None,
             initiated: None,
+            last_handle: 0,
             outbound: None,
             inbound: None,
             cap_counter: None,
@@ -997,12 +1043,21 @@ impl PmtuControl {
                 None => i.request.local_deadline.0,
             };
             if now >= deadline {
-                self.initiated = None;
+                self.release_initiated();
             }
         }
         if self.response.is_some_and(|r| now >= r.expires_at) {
             self.response = None;
             bump(&mut self.diagnostics.response_expired);
+        }
+    }
+
+    /// End the initiated request's lifecycle without a confirming Sent: a
+    /// negotiation its early CAP_ACK left tentative dies with it.
+    fn release_initiated(&mut self) {
+        self.initiated = None;
+        if self.outbound.is_some_and(|o| o.tentative) {
+            self.outbound = None;
         }
     }
 
@@ -1043,10 +1098,16 @@ impl PmtuControl {
 
     /// Track the current usable session. A change -- rekey, expiry, exhaustion
     /// -- discards every identity and record bound to another session, and is
-    /// queued once for the owner.
+    /// queued once for the owner. Serials only move forward: a session older
+    /// than the newest one ever current is retired, never current again, so
+    /// discovery state is never rolled back to it.
     fn sync_session(&mut self, current: Option<u64>) {
+        let current = current.filter(|&s| s >= self.session_floor);
         if current == self.session {
             return;
+        }
+        if let Some(s) = current {
+            self.session_floor = s;
         }
         self.session = current;
         self.session_change = Some(SessionChange { session: current });
@@ -1055,7 +1116,7 @@ impl PmtuControl {
             .initiated
             .is_some_and(|i| !keep(i.request.binding.session))
         {
-            self.initiated = None;
+            self.release_initiated();
         }
         if self.outbound.is_some_and(|o| !keep(o.session)) {
             self.outbound = None;
@@ -1072,8 +1133,15 @@ impl PmtuControl {
         }
     }
 
-    /// Report a send attempt of the initiated handle. A stale or unknown
-    /// handle changes nothing.
+    /// Report a send attempt of the initiated handle; `true` when it was this
+    /// live request's to report. A stale or unknown handle changes nothing.
+    ///
+    /// The evidence policy stays the controller's: this only keeps the
+    /// context's own lifecycle in step with it. A full Sent after early
+    /// evidence ends the request; it confirms an early CAP_ACK's negotiation
+    /// only when that ACK arrived at or after the acceptance, as the
+    /// controller will apply it, and otherwise drops that negotiation while
+    /// the request stays live to its network deadline.
     pub(crate) fn initiated_completion(
         &mut self,
         handle: SendHandle,
@@ -1090,16 +1158,29 @@ impl PmtuControl {
             Completion::Sent { bytes, accepted_at } if i.accepted_at.is_none() => {
                 if bytes != i.sent_u || accepted_at.0 < i.emitted_at || accepted_at.0 > now.0 {
                     // A short or impossible send is unknown, and terminal.
-                    self.initiated = None;
+                    self.release_initiated();
                     return true;
                 }
                 i.accepted_at = Some(accepted_at.0);
                 i.blocked = false;
+                if let Some(arrival) = i.evidence_at {
+                    if arrival >= accepted_at.0 {
+                        if let Some(o) = self.outbound.as_mut() {
+                            o.tentative = false;
+                        }
+                        self.initiated = None;
+                        return true;
+                    }
+                    // Evidence older than the send itself confirms nothing.
+                    if self.outbound.is_some_and(|o| o.tentative) {
+                        self.outbound = None;
+                    }
+                }
             }
             Completion::WouldBlock if i.accepted_at.is_none() => i.blocked = true,
             Completion::Writable => i.blocked = false,
             Completion::Refused | Completion::OutcomeUnknown | Completion::Canceled => {
-                self.initiated = None;
+                self.release_initiated();
                 return true;
             }
             _ => return false,
@@ -1109,13 +1190,18 @@ impl PmtuControl {
     }
 
     /// Whether the retained initiated bytes may be sent (again) now: live,
-    /// unaccepted, not blocked, before its local deadline.
+    /// unaccepted, not blocked, not already answered, before its local
+    /// deadline.
     pub(crate) fn may_send_initiated(&mut self, handle: SendHandle, now: MonotonicMillis) -> bool {
         if self.advance(now.0).is_err() {
             return false;
         }
-        self.initiated
-            .is_some_and(|i| i.request.handle == handle && i.accepted_at.is_none() && !i.blocked)
+        self.initiated.is_some_and(|i| {
+            i.request.handle == handle
+                && i.accepted_at.is_none()
+                && i.evidence_at.is_none()
+                && !i.blocked
+        })
     }
 
     pub(crate) fn response_completion(
@@ -1252,6 +1338,17 @@ pub(crate) fn response_fits(request_u: u32, response_u: u32, response_cap_u: u32
     response_u <= request_u && response_u <= response_cap_u
 }
 
+/// Every finite bound a response must also fit besides its request: the
+/// responder's conservative cap and local send bound, the requester's
+/// advertised receive allowance and the absolute ceiling.
+fn response_cap(config: &ControlConfig, peer_max: u32) -> u32 {
+    config
+        .response_cap_u
+        .min(config.local_max_u)
+        .min(peer_max)
+        .min(MAX_U)
+}
+
 /// The authenticated facts one receive hands to control dispatch.
 struct Authentic {
     session: Option<u64>,
@@ -1298,6 +1395,38 @@ impl Tunn {
     fn pmtu_current(&self) -> Result<(usize, u64), Refusal> {
         let slot = self.current % N_SESSIONS;
         self.pmtu_session(slot).map(|serial| (slot, serial))
+    }
+
+    /// [`Self::pmtu_current`], unless `ctx` has seen a newer session: a
+    /// retired pair is never E's current one.
+    fn pmtu_live(&self, ctx: &PmtuControl) -> Result<(usize, u64), Refusal> {
+        let (slot, serial) = self.pmtu_current()?;
+        if serial < ctx.session_floor {
+            return Err(Refusal::NoUsableSession);
+        }
+        Ok((slot, serial))
+    }
+
+    /// Undo a reselection that an enabled receive made of an older session
+    /// than the one current at `before`. The legacy selector reselects on a
+    /// timer-stamp tie; serials are never reused and only grow, so a lower
+    /// one is a retired pair. A newer serial, or a `before` slot that has
+    /// since emptied, stands. A saturated serial has no unique value: it is
+    /// the newest allocation, so it is older than nothing.
+    fn pmtu_keep_newer(&mut self, before: usize) {
+        let after = self.current;
+        if after == before || self.sessions[before % N_SESSIONS].is_none() {
+            return;
+        }
+        let serial = |slot: usize| self.meta.unique_slot_serial(slot % N_SESSIONS);
+        let older = match (serial(before), serial(after)) {
+            (Some(b), Some(a)) => a < b,
+            (None, Some(_)) => true,
+            (_, None) => false,
+        };
+        if older {
+            self.current = before;
+        }
     }
 
     /// The current usable session's serial, for the owner and for invalidation.
@@ -1384,10 +1513,11 @@ impl Tunn {
     /// Serialize the controller's `request` as CAP_REQ or PROBE, exactly at its
     /// target U, on the current session it is bound to.
     ///
-    /// Every refusal precedes the nonce, the framing draws and any context
-    /// mutation except the time. On success the context owns the request's
-    /// metadata; the caller owns the bytes until a terminal completion and
-    /// reports them with [`Encoded::serialized`].
+    /// Every refusal precedes the nonce, the framing draws, the rate budgets
+    /// and any context mutation except the time -- among them a different
+    /// request while the one initiated slot is occupied. On success the
+    /// context owns the request's metadata; the caller owns the bytes until a
+    /// terminal completion and reports them with [`Encoded::serialized`].
     pub(crate) fn pmtu_encode<'a>(
         &mut self,
         ctx: &mut PmtuControl,
@@ -1411,8 +1541,13 @@ impl Tunn {
         {
             return Err(Refusal::InvalidRequest);
         }
-        if ctx.initiated.is_some_and(|i| i.request.handle == r.handle) {
+        // Handles only grow: a retry of a serialized one resends its bytes.
+        if r.handle.0 <= ctx.last_handle {
             return Err(Refusal::AlreadySerialized);
+        }
+        // One initiated slot: a different request waits for this one to end.
+        if ctx.initiated.is_some() {
+            return Err(Refusal::InitiationBusy);
         }
         if r.binding.peer != ctx.config.peer
             || r.binding.path != ctx.path
@@ -1420,7 +1555,7 @@ impl Tunn {
         {
             return Err(Refusal::StaleBinding);
         }
-        let (slot, serial) = self.pmtu_current()?;
+        let (slot, serial) = self.pmtu_live(ctx)?;
         if r.binding.session != serial {
             return Err(Refusal::StaleBinding);
         }
@@ -1454,7 +1589,8 @@ impl Tunn {
             }
             RequestKind::Probe => {
                 let Some(o) = ctx.outbound.filter(|o| {
-                    o.epoch_nonce == r.id.epoch_nonce
+                    !o.tentative
+                        && o.epoch_nonce == r.id.epoch_nonce
                         && o.session == serial
                         && o.path == ctx.path
                         && o.profile == ctx.profile
@@ -1505,6 +1641,7 @@ impl Tunn {
         encode_plaintext(&header, &mut plaintext).map_err(|_| Refusal::InvalidRequest)?;
         ctx.admit_initiation(shared, now, target, input.srtt_ms)?;
         let bytes = self.seal_pmtu(slot, &plaintext, dst)?;
+        ctx.last_handle = r.handle.0;
         ctx.initiated = Some(Initiated {
             request: r,
             sent_u: target,
@@ -1512,6 +1649,7 @@ impl Tunn {
             timeout: r.local_deadline.0 - input.emitted_at.0,
             accepted_at: None,
             blocked: false,
+            evidence_at: None,
         });
         Ok(Encoded {
             bytes,
@@ -1591,24 +1729,33 @@ impl Tunn {
             hook.ctx.path_changed(hook.candidate_path);
             hook.report.path_adopted = true;
         }
+        if !hook.ctx.config.enabled {
+            return self.commit_with_imitation_and_budget(packet, datagram, hint, dst, budget);
+        }
         if let Authenticated::Data {
             receiver_idx,
             len,
             counter,
         } = packet
         {
-            if hook.ctx.config.enabled && dst.get(..len).is_some_and(is_control) {
+            if dst.get(..len).is_some_and(is_control) {
                 self.commit_control(hook, receiver_idx, len, counter, dst);
                 return TunnResult::Done;
             }
         }
-        self.commit_with_imitation_and_budget(packet, datagram, hint, dst, budget)
+        // Data on a retired pair is still delivered, but does not reselect it.
+        let before = self.current;
+        let result = self.commit_with_imitation_and_budget(packet, datagram, hint, dst, budget);
+        self.pmtu_keep_newer(before);
+        result
     }
 
     /// Authenticated control: the packet-level side of `commit_data` (session
     /// selection, the received-packet timer, the accepted-input record), but
     /// no data timer, byte count, UDP-window observation or TUN output. The
     /// replay state the AEAD consumed is final whatever the dispatch finds.
+    /// Selection is by serial: a newer pair becomes current as it would for
+    /// data, a retired one never does, whatever the timer stamps say.
     fn commit_control(
         &mut self,
         hook: &mut ReadHook<'_>,
@@ -1617,14 +1764,16 @@ impl Tunn {
         counter: u64,
         dst: &[u8],
     ) {
+        let before = self.current;
         self.set_current_session(receiver_idx as usize);
+        self.pmtu_keep_newer(before);
         self.timer_tick(TimerName::TimeLastPacketReceived);
         self.meta.note_input(
             ReportKind::TransportData,
             AuthenticatedPacketKind::Transport,
         );
-        let current = self.pmtu_current_session();
-        hook.ctx.sync_session(current);
+        hook.ctx.sync_session(self.pmtu_current_session());
+        let current = hook.ctx.session;
         let slot = receiver_idx as usize % N_SESSIONS;
         // Responses go back on the session pair that authenticated the request,
         // only while it is the current usable one.
@@ -1658,10 +1807,11 @@ impl Tunn {
     }
 
     /// Serialize the queued response, if it may go now: its session still
-    /// current, its U within the request, the responder cap, this call's
-    /// control cap and `dst`, and the response budgets granting it. An
-    /// unfittable response is dropped with a local reason; a rate refusal
-    /// keeps it queued until its deadline.
+    /// current, its U within the request, the responder cap and local send
+    /// bound, the requester's receive allowance, this call's control cap and
+    /// `dst`, and the response budgets granting it. An unfittable response is
+    /// dropped with a local reason; a short `dst` or a rate refusal keeps it
+    /// queued until its deadline. Each refusal precedes the nonce.
     pub(crate) fn pmtu_poll<'a>(
         &mut self,
         ctx: &mut PmtuControl,
@@ -1678,7 +1828,7 @@ impl Tunn {
         let Some(mut r) = ctx.response.filter(|r| r.state == ResponseState::Queued) else {
             return Err(Refusal::NothingQueued);
         };
-        let (slot, serial) = self.pmtu_current()?;
+        let (slot, serial) = self.pmtu_live(ctx)?;
         if serial != r.session || r.path != ctx.path || r.profile != ctx.profile {
             ctx.response = None;
             bump(&mut ctx.diagnostics.response_canceled);
@@ -1687,7 +1837,7 @@ impl Tunn {
         let u = control_u(ACK_LEN as u32, self.pmtu_s4()).ok_or(Refusal::SizeMismatch)?;
         let allowed = r
             .request_u
-            .min(ctx.config.response_cap_u)
+            .min(response_cap(&ctx.config, r.peer_max))
             .min(limits.control_u);
         if u > allowed {
             ctx.response = None;
@@ -1756,16 +1906,20 @@ fn cap_req(hook: &mut ReadHook<'_>, h: Header, session: u64, facts: &Authentic) 
         bump(&mut ctx.diagnostics.entropy_failures);
         return Disposition::ResponseDropped(Dropped::EntropyFailure);
     };
-    if selected != 0 {
+    // Only a protocol this build runs opens a record for its probes. The
+    // offer is validated as a subset of those, so this is protocol 1.
+    if selected != 0 && IMPLEMENTED_VERSIONS & (1 << (selected - 1)) != 0 {
         ctx.inbound = Some(Inbound {
             session,
             path: ctx.path,
             profile: ctx.profile,
+            version: selected,
             origin_nonce: h.origin_nonce,
             origin_session: h.origin_session,
             origin_path: h.origin_path,
             origin_profile: h.origin_profile,
             receiver_nonce,
+            peer_max: h.receive_max_u,
             base_seen: false,
         });
     }
@@ -1780,13 +1934,15 @@ fn cap_req(hook: &mut ReadHook<'_>, h: Header, session: u64, facts: &Authentic) 
         receive_max_u: ctx.config.receive_max_u,
         ..h
     };
-    respond(ctx, reply, session, facts)
+    respond(ctx, reply, session, h.receive_max_u, facts)
 }
 
 fn probe(hook: &mut ReadHook<'_>, h: Header, session: u64, facts: &Authentic) -> Disposition {
     let ctx = &mut *hook.ctx;
+    // A version-1 PROBE is answered only inside a version-1 negotiation.
     let Some(mut record) = ctx.inbound.filter(|i| {
-        i.session == session
+        i.version == h.selected_version
+            && i.session == session
             && i.path == ctx.path
             && i.profile == ctx.profile
             && i.origin_nonce == h.origin_nonce
@@ -1811,15 +1967,24 @@ fn probe(hook: &mut ReadHook<'_>, h: Header, session: u64, facts: &Authentic) ->
         observed_u: facts.original_u,
         ..h
     };
-    respond(ctx, reply, session, facts)
+    respond(ctx, reply, session, record.peer_max, facts)
 }
 
-fn respond(ctx: &mut PmtuControl, reply: Header, session: u64, facts: &Authentic) -> Disposition {
+/// Queue `reply` if it fits its request and every bound known now, the
+/// requester's allowance `peer_max` included; the per-call cap and `dst` are
+/// checked again at [`Tunn::pmtu_poll`]. Nothing here claims a nonce.
+fn respond(
+    ctx: &mut PmtuControl,
+    reply: Header,
+    session: u64,
+    peer_max: u32,
+    facts: &Authentic,
+) -> Disposition {
     let Some(u) = control_u(ACK_LEN as u32, facts.s4) else {
         bump(&mut ctx.diagnostics.response_oversize);
         return Disposition::ResponseDropped(Dropped::Oversize);
     };
-    if !response_fits(facts.original_u, u, ctx.config.response_cap_u) {
+    if !response_fits(facts.original_u, u, response_cap(&ctx.config, peer_max)) {
         bump(&mut ctx.diagnostics.response_oversize);
         return Disposition::ResponseDropped(Dropped::Oversize);
     }
@@ -1841,6 +2006,7 @@ fn respond(ctx: &mut PmtuControl, reply: Header, session: u64, facts: &Authentic
         path: ctx.path,
         profile: ctx.profile,
         request_u: facts.original_u,
+        peer_max,
         expires_at,
         state: ResponseState::Queued,
     });
@@ -1849,7 +2015,7 @@ fn respond(ctx: &mut PmtuControl, reply: Header, session: u64, facts: &Authentic
 
 fn ack(hook: &mut ReadHook<'_>, h: Header, session: u64, facts: &Authentic) -> Disposition {
     let ctx = &mut *hook.ctx;
-    let Some(i) = ctx.initiated.filter(|i| {
+    let Some(mut i) = ctx.initiated.filter(|i| {
         let r = &i.request;
         let kind = match r.kind {
             RequestKind::Capability => Kind::CapAck,
@@ -1867,6 +2033,11 @@ fn ack(hook: &mut ReadHook<'_>, h: Header, session: u64, facts: &Authentic) -> D
     }) else {
         return Disposition::Ignored(Ignored::Unmatched);
     };
+    // One live request yields evidence once, however many copies arrive.
+    if i.evidence_at.is_some() {
+        return Disposition::Ignored(Ignored::Duplicate);
+    }
+    let early = i.accepted_at.is_none();
     let r = i.request;
     let receipt = Receipt {
         id: ProbeId {
@@ -1898,6 +2069,7 @@ fn ack(hook: &mut ReadHook<'_>, h: Header, session: u64, facts: &Authentic) -> D
                     profile: ctx.profile,
                     receiver_nonce: h.receiver_nonce,
                     peer_receive_max: h.receive_max_u,
+                    tentative: early,
                 });
             } else {
                 ctx.outbound = None;
@@ -1927,8 +2099,14 @@ fn ack(hook: &mut ReadHook<'_>, h: Header, session: u64, facts: &Authentic) -> D
             ControlEvidence::Ack(VerifiedAck::new(receipt, observed, h.receiver_nonce))
         }
     };
-    // One live request yields evidence once.
-    ctx.initiated = None;
+    if early {
+        // Before its full Sent the request is not over: the delayed Sent
+        // still completes it, and the controller decides the evidence then.
+        i.evidence_at = Some(facts.now);
+        ctx.initiated = Some(i);
+    } else {
+        ctx.initiated = None;
+    }
     hook.report.evidence = Some(evidence);
     Disposition::Evidence
 }
