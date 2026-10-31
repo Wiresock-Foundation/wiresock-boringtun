@@ -88,6 +88,7 @@ fn shared_socket(ipv6: bool) -> SharedSocket {
     let readback = pmtu_socket::readback(&sock, ipv6).unwrap();
     SharedSocket {
         sock,
+        sem: pmtu_socket::semantic_id().expect("semantic identity"),
         id: ListenerId {
             family: if ipv6 {
                 udp_diagnostics::Family::V6
@@ -787,7 +788,10 @@ fn pmtu_peer_removal_releases_every_owned_resource() {
     let f = writable(
         &mut net.a.peer.lock(),
         &env,
-        PmtuSocket::Shared(net.a.shared.id),
+        PmtuSocket::Shared {
+            sem: net.a.shared.sem,
+            id: net.a.shared.id,
+        },
         MonotonicMillis(20),
     );
     assert_eq!(f, Followup::default());
@@ -1322,7 +1326,8 @@ fn pmtu_noise_clock_expires_keys_while_slots_busy() {
     net.write(true, &ipv4(300, true), t);
     assert!(net.owner(true, |o| o.output_blocked(Class::Ordinary)));
     let held = net.owner(true, |o| o.output_ids()[2]);
-    let attempts = net.attempts(Site::PmtuShared);
+    let held_bytes = net.owner(true, |o| o.output_bytes(Class::Ordinary).unwrap().to_vec());
+    net.take(false);
     // Noise's clock passes reject-after-time while the owner's clock stays
     // inside the blocked output's local deadline.
     MockClock::advance(std::time::Duration::from_secs(181));
@@ -1331,16 +1336,29 @@ fn pmtu_noise_clock_expires_keys_while_slots_busy() {
         !net.a.peer.lock().tunnel.pmtu_has_usable_session(),
         "keys aged out"
     );
-    assert_eq!(
+    // The refresh ran with the ordinary class occupied and produced nothing
+    // unowned; the blocked frame was sealed by the retired session, so it is
+    // canceled, never kept as if still sendable.
+    assert_ne!(
         net.owner(true, |o| o.output_ids()[2]),
         held,
-        "same owned output"
+        "the stale frame is gone"
     );
-    assert!(net.owner(true, |o| o.output_blocked(Class::Ordinary)));
+    let cancel = net
+        .owner(true, |o| o.last_cancel())
+        .expect("a cancellation record");
     assert_eq!(
-        net.attempts(Site::PmtuShared),
-        attempts,
-        "nothing sent, nothing owned twice"
+        (cancel.id, cancel.reason),
+        (held.unwrap().0, Cause::SessionChanged)
+    );
+    assert!(net.owner(true, |o| o.output_ids()[2]
+        .map_or(true, |(_, k)| k != Kind::Data)));
+    // Neither the next timer round nor a writable event ever sends it.
+    net.writable(true, t + 1_001);
+    net.service(true, t + 1_002);
+    assert!(
+        net.take(false).iter().all(|(d, _, _)| *d != held_bytes),
+        "retired-session ciphertext never reaches the wire"
     );
 }
 
@@ -2386,4 +2404,48 @@ fn coordinator_receive_max_update_reaches_wire_negotiation() {
         "new CAP_ACK advertised stale receive_max: {:?}",
         net.status(true)
     );
+}
+
+// ================================================================ F3 semantic identity
+
+/// The semantic allocator hands out each identity once and then nothing:
+/// unlike the diagnostic generations it never falls back to a shared value.
+#[test]
+fn pmtu_semantic_ids_fail_closed_when_spent() {
+    let ids = pmtu_socket::SemanticIds::starting_at(u64::MAX - 1);
+    assert_eq!(ids.allocate(), Some(u64::MAX - 1));
+    assert_eq!(ids.allocate(), Some(u64::MAX));
+    assert_eq!(ids.allocate(), None);
+    assert_eq!(ids.allocate(), None);
+}
+
+/// A connected socket committed without a semantic identity (a spent
+/// allocator) cannot be pinned: the owner sends nothing on it, and the
+/// previous socket's identity is gone with it.
+#[test]
+fn pmtu_connected_without_semantic_identity_sends_nothing() {
+    let net = Net::new(Some(Policy::Required), Some(Policy::Required));
+    connect(&net, true);
+    let t = net.establish(&ipv4(200, true));
+    let before_sem = net.a.peer.lock().assigned_connected_semantic();
+    assert!(before_sem.is_some());
+    {
+        let mut p = net.a.peer.lock();
+        p.shutdown_endpoint();
+        assert_eq!(p.assigned_connected_semantic(), None);
+        drop(
+            p.connect_endpoint_with(net.a.addr.port(), None, true)
+                .unwrap(),
+        );
+        udp_diagnostics::commit_connected_socket(&net.diag, &mut p);
+        p.set_connected_qualified(true);
+        p.commit_connection_lifetime_with(None);
+        assert_eq!(p.assigned_connected_semantic(), None);
+    }
+    net.take(false);
+    let before = net.attempts(Site::PmtuConnected);
+    net.write(true, &ipv4(300, true), t + 1);
+    net.run(t + 1, t + 2_001, 250);
+    assert_eq!(net.attempts(Site::PmtuConnected), before);
+    assert!(net.take(false).is_empty());
 }

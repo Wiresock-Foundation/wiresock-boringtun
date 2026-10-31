@@ -103,6 +103,11 @@ pub struct Peer {
     /// Whether the connected socket last committed was created with the
     /// DPLPMTUD qualified egress policy (read back before publication).
     conn_qualified: bool,
+    /// The never-reused semantic identity of the connected socket committed
+    /// by `commit_connection_lifetime`; 0 while none is (a socket stored but
+    /// not yet committed, or a spent allocator). Atomic only so the `&self`
+    /// endpoint mutators can clear it.
+    conn_sem: std::sync::atomic::AtomicU64,
     /// The opt-in DPLPMTUD owner; `None` keeps every legacy path.
     #[cfg(target_os = "linux")]
     pub(super) pmtu: Option<Box<super::pmtu::PeerPmtu>>,
@@ -169,6 +174,7 @@ impl Peer {
             conn_gen: DiagGen::Untracked,
             conn_lifetime: None,
             conn_qualified: false,
+            conn_sem: std::sync::atomic::AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             pmtu: None,
         }
@@ -199,6 +205,7 @@ impl Peer {
     }
 
     pub fn shutdown_endpoint(&self) {
+        self.conn_sem.store(0, Ordering::Relaxed);
         if let Some(conn) = self.endpoint.write().conn.take() {
             tracing::info!("Disconnecting from endpoint");
             // Best-effort: the socket is being dropped either way, so the
@@ -244,6 +251,7 @@ impl Peer {
         if endpoint.addr != Some(addr) {
             // We only need to update the endpoint if it differs from the current one
             if let Some(conn) = endpoint.conn.take() {
+                self.conn_sem.store(0, Ordering::Relaxed);
                 // Same as `shutdown_endpoint`, and more exposed: fires once
                 // per source-address change of an authenticated peer that has a
                 // connected socket open, so a peer alternating addresses drives
@@ -345,6 +353,9 @@ impl Peer {
         udp_conn.set_nonblocking(true)?;
 
         endpoint.conn = Some(conn_dup);
+        // Not committed yet: no semantic identity until
+        // `commit_connection_lifetime` gives it a fresh one.
+        self.conn_sem.store(0, Ordering::Relaxed);
 
         // Deliberately silent. An earlier revision of this function logged
         // "Connected endpoint" here, and an earlier revision of this comment
@@ -444,9 +455,27 @@ impl Peer {
     /// returned token. Called under the same peer lock as the commit, before
     /// the handler exists.
     pub(crate) fn commit_connection_lifetime(&mut self) -> ConnLifetime {
+        #[cfg(target_os = "linux")]
+        let sem = super::pmtu_socket::semantic_id();
+        #[cfg(not(target_os = "linux"))]
+        let sem = None;
+        self.commit_connection_lifetime_with(sem)
+    }
+
+    /// [`Self::commit_connection_lifetime`] with a given semantic identity;
+    /// `None` (a spent allocator) leaves the socket without one, so a
+    /// DPLPMTUD owner cannot pin it and sends nothing on it.
+    pub(crate) fn commit_connection_lifetime_with(&mut self, sem: Option<u64>) -> ConnLifetime {
         let lifetime = ConnLifetime(Arc::new(()));
         self.conn_lifetime = Some(lifetime.clone());
+        self.conn_sem.store(sem.unwrap_or(0), Ordering::Relaxed);
         lifetime
+    }
+
+    /// The semantic identity of the connected socket committed now, without
+    /// the endpoint lock: for a caller that has seen `conn` present.
+    pub(crate) fn assigned_connected_semantic(&self) -> Option<u64> {
+        Some(self.conn_sem.load(Ordering::Relaxed)).filter(|&s| s != 0)
     }
 
     /// Record whether the connected socket just committed is qualified.

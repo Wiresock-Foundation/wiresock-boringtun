@@ -553,11 +553,13 @@ fn authenticate_anonymous<'m>(
             .get(&(p.receiver_idx >> 8))
             .ok_or(WireGuardError::WrongIndex)?,
     };
-    let guard = peer.lock();
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut guard = peer.lock();
     // An enabled peer authenticates once, under its owner's finite limits,
-    // with mandatory response storage preflighted before any state moves.
+    // with Noise key age refreshed and mandatory response storage
+    // preflighted before any state moves.
     #[cfg(target_os = "linux")]
-    let packet = pmtu::authenticate(&guard, packet, dst)?;
+    let packet = pmtu::authenticate(&mut guard, packet, dst)?;
     #[cfg(not(target_os = "linux"))]
     let packet = guard.tunnel.authenticate(packet, dst)?;
     Ok((peer, guard, packet))

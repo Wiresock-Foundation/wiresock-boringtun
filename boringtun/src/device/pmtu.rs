@@ -519,6 +519,9 @@ impl TunFacts {
 /// A device's qualified shared socket of one family.
 pub(super) struct SharedSocket {
     pub(super) sock: Socket,
+    /// Never-reused semantic identity: what a pin compares.
+    pub(super) sem: u64,
+    /// Diagnostic identity, for observation only.
     pub(super) id: ListenerId,
     pub(super) readback: Readback,
 }
@@ -607,6 +610,15 @@ struct Output {
     internal: Option<SendHandle>,
     binding: Option<Binding>,
     path: u64,
+    /// The profile generation the bytes were framed under.
+    profile: u64,
+    /// The session serial whose keys sealed a transport frame (data,
+    /// fragment, drain, keepalive); `None` for handshake, junk, imitation
+    /// and codec-managed outputs, whose eligibility is not a session's.
+    session: Option<u64>,
+    /// Application data (data, fragment, drain): it also needs the current
+    /// directional permission and must fit the current ordinary cap.
+    data: bool,
     bytes: Vec<u8>,
     state: OutState,
     /// Local deadline: `now >= deadline` expires an unaccepted output.
@@ -627,6 +639,10 @@ pub(super) enum Cause {
     PartialDrop,
     /// A controller cancellation or terminal outcome.
     Controller(Reason),
+    /// Application data whose directional permission was revoked.
+    PermissionRevoked,
+    /// Application data larger than the current ordinary cap.
+    CapReduced,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -737,6 +753,9 @@ pub(super) struct PeerPmtu {
     /// An explicit activation asked for one bounded handshake cycle while no
     /// session exists.
     wants_handshake: bool,
+    /// A Noise refresh reported the connection expired; reported as a
+    /// follow-up by the entry that saw it.
+    connection_expired: bool,
     /// Every emitted output's kind and length, for the producer tests.
     #[cfg(test)]
     pub(super) emitted: Vec<(Kind, usize)>,
@@ -938,6 +957,7 @@ impl PeerPmtu {
             next_due: None,
             fragment_dispatched: false,
             wants_handshake: false,
+            connection_expired: false,
             #[cfg(test)]
             emitted: Vec::new(),
         })
@@ -1161,14 +1181,25 @@ impl PeerPmtu {
         let endpoint = peer.endpoint();
         let to = endpoint.addr?;
         let socket = if endpoint.conn.is_some() {
-            PmtuSocket::Connected(peer.assigned_connected_generation())
+            // No semantic identity (not committed, or a spent allocator):
+            // nothing can be pinned, so nothing is sent -- fail closed.
+            PmtuSocket::Connected {
+                sem: peer.assigned_connected_semantic()?,
+                gen: peer.assigned_connected_generation(),
+            }
         } else {
-            PmtuSocket::Shared(env.shared(to)?.id)
+            {
+                let shared = env.shared(to)?;
+                PmtuSocket::Shared {
+                    sem: shared.sem,
+                    id: shared.id,
+                }
+            }
         };
         let qualified = match socket {
             // Connected sockets of an enabled peer are created qualified.
-            PmtuSocket::Connected(_) => peer.connected_qualified(),
-            PmtuSocket::Shared(_) => env.shared(to).is_some_and(|s| s.readback.qualified()),
+            PmtuSocket::Connected { .. } => peer.connected_qualified(),
+            PmtuSocket::Shared { .. } => env.shared(to).is_some_and(|s| s.readback.qualified()),
         };
         Some(Pin {
             to,
@@ -1397,10 +1428,53 @@ impl PeerPmtu {
         self.cancellations.clear();
     }
 
-    /// Expire outputs whose local deadline passed (`now >= deadline`) and
-    /// release initiated metadata whose network deadline passed or whose
-    /// codec request ended.
-    fn expire_outputs(&mut self, now: u64) {
+    /// The ordinary transport cap now: what data must still fit.
+    fn ordinary_cap(&self) -> u32 {
+        let base = self
+            .controller
+            .status()
+            .operational
+            .map_or(self.bootstrap_u(), UdpPayloadBytes::get);
+        base.min(self.host_u())
+    }
+
+    /// Why an unaccepted output may no longer be sent, if it may not: the
+    /// facts it was bound to at serialization -- path, profile, the session
+    /// whose keys sealed it, and for application data the directional
+    /// permission and the cap -- rechecked against the current ones. A WG
+    /// handshake or junk datagram has no session or permission binding: it
+    /// bootstraps the session that data needs.
+    fn output_invalid(&self, peer: &Peer, class: Class) -> Option<Cause> {
+        let out = self.outputs[class.index()].as_ref()?;
+        if matches!(out.state, OutState::Accepted { .. }) {
+            return None;
+        }
+        if out.path != self.path_gen {
+            return Some(Cause::PathChanged);
+        }
+        if out.profile != self.profile_gen {
+            return Some(Cause::ProfileChanged);
+        }
+        if let Some(serial) = out.session {
+            if !peer.tunnel.pmtu_serial_usable(serial) {
+                return Some(Cause::SessionChanged);
+            }
+        }
+        if out.data {
+            if !self.data_permitted() {
+                return Some(Cause::PermissionRevoked);
+            }
+            if out.bytes.len() > self.ordinary_cap() as usize {
+                return Some(Cause::CapReduced);
+            }
+        }
+        None
+    }
+
+    /// Expire outputs whose local deadline passed (`now >= deadline`) or
+    /// whose bindings no longer hold, and release initiated metadata whose
+    /// network deadline passed or whose codec request ended.
+    fn expire_outputs(&mut self, peer: &Peer, now: u64) {
         for class in [Class::Initiated, Class::Response, Class::Ordinary] {
             let Some(out) = self.outputs[class.index()].as_ref() else {
                 continue;
@@ -1416,7 +1490,11 @@ impl PeerPmtu {
                     self.counters.expired += 1;
                     self.cancel_output(class, Cause::LocalExpiry, now);
                 }
-                _ => {}
+                _ => {
+                    if let Some(cause) = self.output_invalid(peer, class) {
+                        self.cancel_output(class, cause, now);
+                    }
+                }
             }
         }
     }
@@ -1431,8 +1509,8 @@ impl PeerPmtu {
         if out.state != OutState::Ready {
             return follow;
         }
-        if out.path != self.path_gen {
-            self.cancel_output(class, Cause::PathChanged, now);
+        if let Some(cause) = self.output_invalid(peer, class) {
+            self.cancel_output(class, cause, now);
             return follow;
         }
         if now >= out.deadline {
@@ -1638,12 +1716,24 @@ impl PeerPmtu {
         if kind == Kind::Fragment {
             self.fragment_dispatched = true;
         }
+        let data = matches!(kind, Kind::Data | Kind::Fragment | Kind::Drain);
+        // Transport frames are bound to the session that sealed them; a timer
+        // output produced without a session (initiation, junk) is not.
+        let session = match kind {
+            Kind::Data | Kind::Fragment | Kind::Drain | Kind::Timer => {
+                peer.tunnel.pmtu_current_session()
+            }
+            _ => None,
+        };
         self.outputs[class.index()] = Some(Output {
             id,
             kind,
             internal,
             binding,
             path: self.path_gen,
+            profile: self.profile_gen,
+            session,
+            data,
             bytes,
             state: OutState::Ready,
             deadline,
@@ -1664,21 +1754,48 @@ impl Followup {
 impl PeerPmtu {
     /// Deadlines, session and controller time at `now`, before anything
     /// uses a cap or evidence. Never moves time backwards.
-    fn advance(&mut self, peer: &Peer, now: u64) -> u64 {
+    /// Refresh Noise's cached clock -- key age, session retirement, cookie
+    /// and handshake expiry -- through the finite-budget timer path with no
+    /// output storage: a demand it selects is given back on that capacity
+    /// refusal, so nothing is produced that nobody owns and no handshake
+    /// demand is consumed. Every owner entry does this before it
+    /// authenticates, dispatches E, serializes or retries anything.
+    fn refresh_noise(&mut self, tunnel: &mut crate::noise::Tunn) {
+        let budget = self.limits(false).ordinary_budget();
+        if let TunnResult::Err(WireGuardError::ConnectionExpired) =
+            tunnel.update_timers_with_budget(&mut [], budget)
+        {
+            self.connection_expired = true;
+        }
+    }
+
+    /// Deadlines, Noise key age, session and controller time at `now`,
+    /// before anything uses a cap, evidence or an owned output. Never moves
+    /// time backwards.
+    fn advance(&mut self, peer: &mut Peer, now: u64) -> u64 {
         let now = now.max(self.last_now);
         self.last_now = now;
+        self.refresh_noise(&mut peer.tunnel);
         self.sync_session(peer, now);
         self.event(now, Event::Tick);
-        self.expire_outputs(now);
+        self.expire_outputs(peer, now);
         self.expire_retained(peer, now);
         now
     }
 
-    fn enter(&mut self, peer: &Peer, env: &Env, now: u64) -> u64 {
+    fn enter(&mut self, peer: &mut Peer, env: &Env, now: u64) -> u64 {
         let now = now.max(self.last_now);
         self.fragment_dispatched = false;
         self.refresh_path(peer, env, now);
         self.advance(peer, now)
+    }
+
+    /// The common end of an owner entry: a connection expiry the Noise
+    /// refresh saw becomes a follow-up, and drained cancellation records.
+    fn finish(&mut self, mut f: Followup) -> Followup {
+        f.shutdown_endpoint |= std::mem::take(&mut self.connection_expired);
+        self.drain_cancellations();
+        f
     }
 
     fn pin_now(&self, peer: &Peer, env: &Env) -> Option<Pin> {
@@ -2396,7 +2513,17 @@ impl super::Device {
                 };
                 let fd = self.register_udp_handler(clone, id, super::ListenerRole::Qualified)?;
                 prepared.fds.push(fd);
-                let shared = SharedSocket { sock, id, readback };
+                let sem = pmtu_socket::semantic_id().ok_or_else(|| {
+                    super::Error::Socket(io::Error::other(
+                        "qualified socket semantic identities exhausted",
+                    ))
+                })?;
+                let shared = SharedSocket {
+                    sock,
+                    sem,
+                    id,
+                    readback,
+                };
                 if v6 {
                     prepared.shared6 = Some(shared);
                 } else {
@@ -2454,15 +2581,17 @@ impl super::Device {
     /// once and closes itself; the duplicate closes with it.
     fn arm_pmtu_writable(&self, peer: &Arc<Mutex<Peer>>, p: &Peer, socket: PmtuSocket) {
         let dup = match socket {
-            PmtuSocket::Shared(id) => [self.pmtu.shared4.as_ref(), self.pmtu.shared6.as_ref()]
-                .iter()
-                .flatten()
-                .find(|s| s.id == id)
-                .and_then(|s| s.sock.try_clone().ok()),
-            PmtuSocket::Connected(gen) if p.assigned_connected_generation() == gen => {
+            PmtuSocket::Shared { sem, .. } => {
+                [self.pmtu.shared4.as_ref(), self.pmtu.shared6.as_ref()]
+                    .iter()
+                    .flatten()
+                    .find(|s| s.sem == sem)
+                    .and_then(|s| s.sock.try_clone().ok())
+            }
+            PmtuSocket::Connected { sem, .. } if p.assigned_connected_semantic() == Some(sem) => {
                 p.endpoint().conn.as_ref().and_then(|c| c.try_clone().ok())
             }
-            PmtuSocket::Connected(_) => None,
+            PmtuSocket::Connected { .. } => None,
         };
         let Some(dup) = dup else {
             return;
@@ -2688,8 +2817,7 @@ pub(super) fn service(peer: &mut Peer, env: &Env, now: MonotonicMillis) -> Follo
             }
         }
         f.merge(o.pump(p, env, now));
-        o.drain_cancellations();
-        f
+        o.finish(f)
     })
     .unwrap_or_default()
 }
@@ -2699,16 +2827,19 @@ pub(super) fn service(peer: &mut Peer, env: &Env, now: MonotonicMillis) -> Follo
 /// finite limits (a busy response class refuses response-producing kinds
 /// before any state moves).
 pub(super) fn authenticate(
-    peer: &Peer,
+    peer: &mut Peer,
     packet: Packet,
     dst: &mut [u8],
 ) -> Result<Authenticated, WireGuardError> {
-    let limits = match peer.pmtu.as_ref() {
-        Some(o) => o.limits(o.outputs[Class::Response.index()].is_some()),
-        None => return peer.tunnel.authenticate(packet, dst),
+    let Peer { pmtu, tunnel, .. } = peer;
+    let Some(o) = pmtu.as_mut() else {
+        return tunnel.authenticate(packet, dst);
     };
-    peer.tunnel
-        .authenticate_with_budget(packet, dst, limits.ordinary_budget())
+    // Key age first: reject-after-time holds for this reading even when no
+    // timer callback has run since the session aged out.
+    o.refresh_noise(tunnel);
+    let limits = o.limits(o.outputs[Class::Response.index()].is_some());
+    tunnel.authenticate_with_budget(packet, dst, limits.ordinary_budget())
 }
 
 /// Commit a reading [`authenticate`] accepted on a shared socket, through
@@ -2759,8 +2890,7 @@ pub(super) fn commit_shared(
             }
         }
         let f = o.finish_read(p, env, result, report, owns, Some((from, candidate)), now);
-        o.drain_cancellations();
-        f
+        o.finish(f)
     })
     .unwrap_or_default()
 }
@@ -2795,8 +2925,7 @@ pub(super) fn ingress_connected(
             p.tunnel
                 .pmtu_read(&mut o.ctx, &mut o.entropy, ingress, datagram, dst);
         let f = o.finish_read(p, env, result, report, owns, None, now);
-        o.drain_cancellations();
-        f
+        o.finish(f)
     })
     .unwrap_or_default()
 }
@@ -2812,8 +2941,7 @@ pub(super) fn tun_write(
         let now = o.enter(p, env, now.0);
         let mut f = o.send_application(p, env, packet, now);
         f.merge(o.pump(p, env, now));
-        o.drain_cancellations();
-        f
+        o.finish(f)
     })
     .unwrap_or_default()
 }
@@ -2862,8 +2990,7 @@ pub(super) fn writable(
             f.merge(o.transmit(p, env, class, now));
         }
         f.merge(o.pump(p, env, now));
-        o.drain_cancellations();
-        f
+        o.finish(f)
     })
     .unwrap_or_default()
 }
@@ -3118,7 +3245,10 @@ impl PeerPmtu {
         now: u64,
     ) -> Followup {
         let socket = self.pin.map_or(
-            PmtuSocket::Connected(udp_diagnostics::DiagGen::Untracked),
+            PmtuSocket::Connected {
+                sem: 0,
+                gen: udp_diagnostics::DiagGen::Untracked,
+            },
             |p| p.socket,
         );
         self.complete(class, socket, outcome, now, now)

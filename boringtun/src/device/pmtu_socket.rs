@@ -32,6 +32,52 @@ use std::os::unix::io::AsRawFd;
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+/// Never-reused semantic identities of the qualified egress sockets a
+/// DPLPMTUD owner pins its outputs to: shared sockets and connected
+/// sockets alike. Separate from the diagnostic generations on purpose:
+/// those fall back to `Untracked` once spent, which is fine for logging and
+/// unsound for correctness. These hand out `1..=u64::MAX` once each, then
+/// nothing: an exhausted allocator fails closed (no identity, no egress).
+pub(crate) struct SemanticIds {
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl SemanticIds {
+    const fn new() -> Self {
+        Self {
+            next: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn starting_at(next: u64) -> Self {
+        Self {
+            next: std::sync::atomic::AtomicU64::new(next),
+        }
+    }
+
+    pub(crate) fn allocate(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        self.next
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                if n == 0 {
+                    None
+                } else {
+                    Some(n.checked_add(1).unwrap_or(0))
+                }
+            })
+            .ok()
+            .filter(|&n| n != 0)
+    }
+}
+
+static SEMANTIC: SemanticIds = SemanticIds::new();
+
+/// A semantic identity for a socket that now exists, or `None` once spent.
+pub(crate) fn semantic_id() -> Option<u64> {
+    SEMANTIC.allocate()
+}
+
 /// The largest UDP payload a non-jumbogram datagram carries: IPv6 65535 - 8.
 pub(crate) const MAX_NON_JUMBO_UDP_PAYLOAD: usize = 65527;
 const _: () = assert!(super::MAX_UDP_SIZE >= MAX_NON_JUMBO_UDP_PAYLOAD);

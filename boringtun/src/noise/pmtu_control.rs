@@ -2212,6 +2212,13 @@ impl Tunn {
         self.pmtu_current().is_ok()
     }
 
+    /// Whether the session with this never-reused serial is still held and
+    /// usable for sending (present, nonces left, within reject-after-time):
+    /// what an owned transport frame sealed by it needs before a retry.
+    pub(crate) fn pmtu_serial_usable(&self, serial: u64) -> bool {
+        (0..N_SESSIONS).any(|slot| self.pmtu_session(slot) == Ok(serial))
+    }
+
     /// Commit a packet the owner already authenticated, through the same
     /// E-aware commit [`Self::pmtu_read`] uses: one authentication and replay
     /// operation per datagram, then adoption before dispatch, control before

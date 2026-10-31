@@ -940,13 +940,16 @@ pub(super) fn tun_send_step(
     true
 }
 
-/// The qualified socket a DPLPMTUD-enabled peer's output is pinned to.
+/// The qualified socket a DPLPMTUD-enabled peer's output is pinned to. `sem`
+/// is the socket's never-reused semantic identity, the only correctness
+/// input; the diagnostic generation and listener identity ride along for the
+/// observation alone (they may be `Untracked`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum PmtuSocket {
-    /// The peer's connected socket of this generation, and only that one.
-    Connected(DiagGen),
+    /// The peer's connected socket with this semantic identity, and only it.
+    Connected { sem: u64, gen: DiagGen },
     /// The device's qualified shared socket of the endpoint's family.
-    Shared(ListenerId),
+    Shared { sem: u64, id: ListenerId },
 }
 
 /// What one PMTU-owned send attempt returned, copied for the owner after
@@ -978,10 +981,10 @@ pub(super) fn pmtu_send_step(
     let (attempt, target, site) = {
         let endpoint = p.endpoint();
         match pinned {
-            PmtuSocket::Connected(gen) => {
+            PmtuSocket::Connected { sem, gen } => {
                 let conn = match endpoint.conn.as_ref() {
                     Some(conn)
-                        if p.assigned_connected_generation() == gen
+                        if p.assigned_connected_semantic() == Some(sem)
                             && endpoint.addr == Some(to) =>
                     {
                         conn
@@ -999,7 +1002,7 @@ pub(super) fn pmtu_send_step(
                     Site::PmtuConnected,
                 )
             }
-            PmtuSocket::Shared(id) => {
+            PmtuSocket::Shared { id, .. } => {
                 let meta = AttemptMeta {
                     site: Site::PmtuShared,
                     socket: SocketRef::Listener(id),
