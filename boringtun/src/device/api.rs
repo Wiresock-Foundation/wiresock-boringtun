@@ -3905,7 +3905,7 @@ mod tests {
         add(&keys[0]);
         add(&keys[1]);
         let baseline = device.read().queue.registered_count();
-        let block = |n: usize| {
+        let block_only = |n: usize, only: &[&x25519::PublicKey]| {
             mock_instant::thread_local::MockClock::advance(std::time::Duration::from_secs(6));
             let d = device.read();
             d.udp_diag.plan(vec![FaultRule {
@@ -3915,8 +3915,8 @@ mod tests {
                 dest: None,
                 script: vec![Step::Fail(libc::EAGAIN); n],
             }]);
-            for key in &keys {
-                if let Some(p) = d.peers.get(key) {
+            for key in only {
+                if let Some(p) = d.peers.get(*key) {
                     if let Some(o) = p.lock().pmtu.as_mut() {
                         o.activate(process.now());
                     }
@@ -3924,6 +3924,7 @@ mod tests {
             }
             d.pmtu_service_round(&mut thread_data(&d));
         };
+        let block = |n: usize| block_only(n, &[&keys[0], &keys[1]]);
         let service = |dt: u64| {
             process.advance_manual(dt);
             let d = device.read();
@@ -4052,6 +4053,41 @@ mod tests {
             0
         );
         assert!(!blocked(&keys[1]));
+        assert_eq!(waits(), (0, 0, false, 0));
+        // Two owners blocked at different times on the same socket: the
+        // first one's expiry takes only its waiter; the registration stays
+        // for the second until it too ends.
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!(
+                    "public_key={}
+pmtu_policy=endpoint_preferred
+
+",
+                    encode_hex(keys[0].as_bytes())
+                )
+            ),
+            0
+        );
+        block_only(1, &[&keys[0]]);
+        service(5_000);
+        block_only(1, &[&keys[1]]);
+        assert!(blocked(&keys[0]) && blocked(&keys[1]));
+        assert_eq!(waits(), (1, 2, false, 1));
+        service(11_000);
+        assert!(!blocked(&keys[0]) && blocked(&keys[1]));
+        assert_eq!(
+            waits(),
+            (1, 1, false, 1),
+            "the second owner keeps the registration"
+        );
+        reap_due();
+        assert_eq!(waits(), (1, 1, false, 1));
+        service(5_000);
+        assert!(!blocked(&keys[1]));
+        assert_eq!(waits(), (1, 0, true, 1));
+        reap_due();
         assert_eq!(waits(), (0, 0, false, 0));
         // Removal: nothing of the peer is retained by the poller.
         block(1);
