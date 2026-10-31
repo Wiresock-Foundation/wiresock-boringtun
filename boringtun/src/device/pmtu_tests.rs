@@ -2550,3 +2550,531 @@ fn pmtu_codec_follows_profile_changes() {
         assert!(a.operational.unwrap() <= cap, "same-path cap rose");
     }
 }
+
+// ================================================================ F5 scheduling
+
+#[test]
+fn pmtu_init_queue_is_fifo_windowed_and_rotates_stale() {
+    let mut q = InitQueue::default();
+    for o in 1..=15 {
+        assert_eq!(q.turn(o, false, 0), o as usize <= INIT_WINDOW, "{}", o);
+    }
+    assert_eq!(q.len(), 15);
+    // A refreshed entry keeps its place.
+    assert!(q.turn(3, false, 100));
+    // Serialized owners leave; the next waiting ones enter the window.
+    q.leave(1);
+    q.leave(2);
+    assert!(q.turn(11, false, 100) && q.turn(12, false, 100));
+    assert!(!q.turn(13, false, 100));
+    // A confirmation-due owner goes ahead of the normal lane.
+    assert!(q.turn(14, true, 100));
+    assert!(!q.turn(12, false, 100), "pushed out by the urgent entry");
+    // An older entry whose deferral came due goes first: younger window
+    // entries yield to it until it is serviced (or leaves).
+    q.deferred(4, Some(150));
+    assert!(q.turn(5, false, 149), "not yet due: no yield");
+    assert!(!q.turn(5, false, 150), "yields to the due older entry");
+    assert!(
+        q.turn(3, false, 150),
+        "older than the due entry: unaffected"
+    );
+    assert!(q.turn(4, false, 150));
+    q.leave(4);
+    assert!(q.turn(5, false, 150));
+    // Window entries not serviced for INIT_STALE_MS give their turn away.
+    assert!(q.turn(13, false, 150 + INIT_STALE_MS));
+    assert_eq!((q.len(), q.rotated), (12, 10));
+    // Entries whose owners stopped asking are dropped when they reach the
+    // window; an owner at the back sees every one of them go.
+    q.leave(13);
+    assert!(q.turn(99, false, 150 + INIT_STALE_MS + INIT_DROP_MS));
+    assert_eq!(q.len(), 1, "only 99 still asks");
+    assert_eq!(q.dropped, 11);
+    q.leave(99);
+    assert_eq!(q.len(), 0);
+}
+
+#[test]
+fn pmtu_due_queue_coalesces_and_stays_bounded() {
+    let mut d = DueQueue::default();
+    d.arm(1, 100);
+    d.arm(1, 200);
+    d.arm(2, 50);
+    d.arm(1, 80);
+    assert_eq!(d.armed(), 2);
+    assert!(d.take_due(49).is_empty());
+    assert_eq!(d.take_due(100), vec![2, 1]);
+    assert_eq!(d.armed(), 0);
+    for i in 0..10_000u64 {
+        d.arm(7, 1_000_000 - i);
+    }
+    assert_eq!(d.armed(), 1);
+    assert!(d.heap_len() <= 2 * d.armed() + 16, "{}", d.heap_len());
+    d.disarm(7);
+    assert!(d.take_due(u64::MAX).is_empty());
+}
+
+/// One Device context of bulk enabled peers for the scheduler test: real
+/// owners with real sessions (in-memory handshakes), one qualified shared
+/// socket, all endpoints at `sink`.
+struct BulkDevice {
+    dev: DevicePmtu,
+    diag: DeviceUdpDiagnostics,
+}
+
+fn bulk_device(
+    process: &Arc<ProcessPmtu>,
+    diag: DeviceUdpDiagnostics,
+    sink: SocketAddr,
+    n: u32,
+    first_index: u32,
+    now: u64,
+) -> BulkDevice {
+    let mut dev = DevicePmtu::new(Arc::clone(process));
+    dev.shared4 = Some(shared_socket(false));
+    let tunn = |secret: x25519::StaticSecret, remote: x25519::PublicKey, index: u32| {
+        Tunn::new_with_obfuscation(
+            secret,
+            remote,
+            None,
+            None,
+            index,
+            None,
+            ObfuscationRanges::default(),
+            AmneziaConfig::default(),
+        )
+        .unwrap()
+    };
+    for i in 0..n {
+        let sa = x25519::StaticSecret::random_from_rng(OsRng);
+        let sb = x25519::StaticSecret::random_from_rng(OsRng);
+        let (pa, pb) = (x25519::PublicKey::from(&sa), x25519::PublicKey::from(&sb));
+        let index = first_index + i;
+        let mut a = tunn(sa, pb, index);
+        let mut b = tunn(sb, pa, index + 0x8000);
+        let (mut x, mut y) = (vec![0u8; 2048], vec![0u8; 2048]);
+        let TunnResult::WriteToNetwork(init) = a.format_handshake_initiation(&mut x, false) else {
+            panic!("initiation");
+        };
+        let TunnResult::WriteToNetwork(resp) = b.decapsulate(None, init, &mut y) else {
+            panic!("response");
+        };
+        let resp = resp.to_vec();
+        assert!(!matches!(
+            a.decapsulate(None, &resp, &mut x),
+            TunnResult::Err(_)
+        ));
+        assert!(a.pmtu_has_usable_session());
+        let mut p = Peer::new(a, index, Some(sink), None);
+        let mut o = PeerPmtu::new(
+            process,
+            settings(Policy::Preferred),
+            &AmneziaConfig::default(),
+            Some(sink),
+        )
+        .unwrap();
+        o.activate(MonotonicMillis(now));
+        let id = o.id();
+        p.pmtu = Some(Box::new(o));
+        dev.owners.insert(id, Arc::new(Mutex::new(p)));
+    }
+    BulkDevice { dev, diag }
+}
+
+enum Step5 {
+    Service(u64),
+    Due(u64),
+    Stop,
+}
+
+/// One worker thread running a Device context's production rounds on
+/// command; grants (serialized CAP_REQ/PROBE outputs) are journaled as
+/// (owner, time). Reports the armed wakeups and the most live slots of any
+/// owner after each step.
+fn bulk_worker(
+    bulk: BulkDevice,
+    rx: std::sync::mpsc::Receiver<Step5>,
+    done: std::sync::mpsc::Sender<(usize, usize)>,
+    grants: &Mutex<Vec<(u64, u64)>>,
+) -> BulkDevice {
+    let sink = Sink::default();
+    let tun = truthful_tun();
+    let now = Cell::new(0u64);
+    let clock = || MonotonicMillis(now.get());
+    let seen: RefCell<HashMap<u64, usize>> = RefCell::default();
+    let follow = |_: &Arc<Mutex<Peer>>, p: &mut Peer, _: Followup| {
+        let o = p.pmtu.as_ref().unwrap();
+        let mut seen = seen.borrow_mut();
+        let from = seen.entry(o.id()).or_insert(0);
+        for (kind, _) in &o.emitted[*from..] {
+            if matches!(kind, Kind::CapReq | Kind::Probe) {
+                grants.lock().push((o.id(), now.get()));
+            }
+        }
+        *from = o.emitted.len();
+        bulk.dev.note(p, MonotonicMillis(now.get()));
+    };
+    for step in rx {
+        match step {
+            Step5::Service(t) => {
+                now.set(t);
+                let env = bulk.dev.env(&bulk.diag, None, &sink, &tun, &clock);
+                bulk.dev.service_round(&env, &follow);
+            }
+            Step5::Due(t) => {
+                now.set(t);
+                let env = bulk.dev.env(&bulk.diag, None, &sink, &tun, &clock);
+                bulk.dev.due_round(&env, &follow);
+            }
+            Step5::Stop => break,
+        }
+        let outstanding = bulk
+            .dev
+            .owners
+            .values()
+            .map(|p| p.lock().pmtu.as_ref().map_or(0, |o| o.outstanding()))
+            .max()
+            .unwrap_or(0);
+        let due = bulk.dev.due.lock();
+        assert!(due.armed() <= bulk.dev.owners.len());
+        assert!(due.heap_len() <= 2 * due.armed() + 16);
+        done.send((due.armed(), outstanding)).unwrap();
+    }
+    bulk
+}
+
+/// The production scheduler under shared admission: 1000 real owners in
+/// two Device contexts on two worker threads, the first Device always
+/// serviced first (adversarial), plus a confirmed pair of a third context
+/// serviced last. Initiation grants follow the process FIFO -- no owner's
+/// repeat grant overtakes more than one window of first grants still
+/// waiting -- every owner is granted within the 10/s ceiling's 100 s, the
+/// ceiling holds at every grant, resources stay O(owners + slots), and the
+/// pair's confirmation is never older than 82 s while it is reported.
+#[test]
+fn pmtu_fair_initiation_1000_owners_two_devices_two_workers() {
+    let process = Arc::new(ProcessPmtu::new());
+    let net = Net::with_process(
+        Some(Policy::Preferred),
+        Some(Policy::Preferred),
+        AmneziaConfig::default(),
+        false,
+        Arc::clone(&process),
+    );
+    let t0 = net.establish(&ipv4(200, true)) + 250;
+    assert!(net.status(true).confirmed.is_some());
+    let initiations = |net: &Net| {
+        [true, false]
+            .iter()
+            .map(|&a| {
+                net.owner(a, |o| {
+                    o.emitted
+                        .iter()
+                        .filter(|(k, _)| matches!(k, Kind::CapReq | Kind::Probe))
+                        .count() as u64
+                })
+            })
+            .sum::<u64>()
+    };
+    let pair_before = initiations(&net);
+    let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sink.set_nonblocking(true).unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+    let guard = net._guard.as_ref().unwrap();
+    let d1 = bulk_device(
+        &process,
+        DeviceUdpDiagnostics::for_tests(guard),
+        sink_addr,
+        500,
+        1_000,
+        t0,
+    );
+    let d2 = bulk_device(
+        &process,
+        DeviceUdpDiagnostics::for_tests(guard),
+        sink_addr,
+        500,
+        2_000,
+        t0,
+    );
+    let bulk_ids: std::collections::BTreeSet<u64> = d1
+        .dev
+        .owners
+        .keys()
+        .chain(d2.dev.owners.keys())
+        .copied()
+        .collect();
+    assert_eq!(bulk_ids.len(), 1000);
+    let grants = Mutex::new(Vec::new());
+    let end = t0 + 115_000;
+    let mut confirmed_rounds = 0u32;
+    let (d1, d2) = std::thread::scope(|s| {
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let (done1, back1) = std::sync::mpsc::channel();
+        let (done2, back2) = std::sync::mpsc::channel();
+        let g = &grants;
+        let w1 = s.spawn(move || bulk_worker(d1, rx1, done1, g));
+        let w2 = s.spawn(move || bulk_worker(d2, rx2, done2, g));
+        let both = |step: fn(u64) -> Step5, t: u64| {
+            for (tx, back) in [(&tx1, &back1), (&tx2, &back2)] {
+                tx.send(step(t)).unwrap();
+                let (_, outstanding) = back.recv().unwrap();
+                assert!(outstanding <= 3);
+            }
+        };
+        let mut t = t0;
+        let mut buf = [0u8; 2048];
+        while t <= end {
+            both(Step5::Service, t);
+            if (t - t0) % 5_000 == 0 {
+                net.write(true, &ipv4(100, true), t);
+            }
+            net.tick(t);
+            for k in 1..25 {
+                both(Step5::Due, t + k * 10);
+            }
+            while sink.recv_from(&mut buf).is_ok() {}
+            let a = net.status(true);
+            if a.confirmed.is_some() {
+                confirmed_rounds += 1;
+                assert!(a.evidence_age_ms.unwrap() <= 82_000, "{:?}", a);
+            }
+            assert!(process.init_waiting() <= 1002);
+            assert_eq!(process.pool_used(), 0);
+            t += 250;
+        }
+        for tx in [&tx1, &tx2] {
+            tx.send(Step5::Stop).unwrap();
+        }
+        (w1.join().unwrap(), w2.join().unwrap())
+    });
+    let grants = grants.into_inner();
+    // The process ceiling at every grant (the pair's grants only lower it).
+    for (i, &(_, at)) in grants.iter().enumerate() {
+        let allowed = 10 + (at - t0) * 10 / 1000;
+        assert!(i as u64 + 1 <= allowed, "grant {} at {}", i, at - t0);
+    }
+    // Every owner granted within the ceiling's 100 s (+ one round).
+    let mut first: HashMap<u64, u64> = HashMap::new();
+    let mut later = Vec::new();
+    for &(id, at) in &grants {
+        assert!(bulk_ids.contains(&id));
+        if first.contains_key(&id) {
+            later.push(at);
+        } else {
+            first.insert(id, at);
+        }
+    }
+    for d in [&d1, &d2] {
+        for (id, p) in &d.dev.owners {
+            let p = p.lock();
+            let o = p.pmtu.as_ref().unwrap();
+            assert!(first.contains_key(id), "{} {:?}", id, o.controller_status());
+            assert!(o.outstanding() <= 3);
+        }
+    }
+    let last_first = *first.values().max().unwrap();
+    let repeats_before = later.iter().filter(|&&at| at < last_first).count() as u64;
+    let pair_grants = initiations(&net) - pair_before;
+    // The ceiling's own pace: 1000 first grants, the pair's and the repeats
+    // ahead of the last first, after the burst, one round of slack.
+    let bound = (1000 + pair_grants + repeats_before - 10) * 100 + 250;
+    assert!(
+        last_first - t0 <= bound,
+        "{} > {} (pair {}, repeats {})",
+        last_first - t0,
+        bound,
+        pair_grants,
+        repeats_before
+    );
+    // FIFO across Devices: a repeat grant waits behind every first grant
+    // but at most one window of them.
+    let mut firsts: Vec<u64> = first.values().copied().collect();
+    firsts.sort_unstable();
+    assert!(
+        !later.is_empty(),
+        "no owner asked twice: the order is untested"
+    );
+    for at in later {
+        let before = firsts.partition_point(|&f| f <= at);
+        assert!(
+            before + INIT_WINDOW >= 1000,
+            "a repeat grant at {} overtook {} first grants",
+            at - t0,
+            1000 - before
+        );
+    }
+    eprintln!(
+        "grants {} (first {} by +{} ms, {} repeats before), pair {} grants,          confirmed {} of {} rounds, queue moves {:?}",
+        grants.len(),
+        first.len(),
+        last_first - t0,
+        repeats_before,
+        pair_grants,
+        confirmed_rounds,
+        (end - t0) / 250 + 1,
+        process.init_moves()
+    );
+}
+
+/// Under genuine admission deferral -- every initiation token spent by
+/// other peers at every instant, not an ENOBUFS stand-in -- a confirmed
+/// owner sends no PROBE, reports deferrals, asks to be woken at the grant
+/// time, and its confirmation clamps within 82 s of the last success.
+#[test]
+fn pmtu_admission_deferral_clamps_confirmation() {
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let t = net.establish(&ipv4(200, true));
+    assert!(net.status(true).confirmed.is_some());
+    let initiations = |net: &Net| {
+        net.owner(true, |o| {
+            o.emitted
+                .iter()
+                .filter(|(k, _)| matches!(k, Kind::CapReq | Kind::Probe))
+                .count()
+        })
+    };
+    let before = initiations(&net);
+    let mut now = t;
+    let mut woken = false;
+    while now <= t + 82_000 {
+        net.process.exhaust_initiation(MonotonicMillis(now));
+        if now % 5_000 == 0 {
+            net.write(true, &ipv4(100, true), now);
+        }
+        net.service(true, now);
+        if let Some(due) = net.owner(true, |o| o.next_due()) {
+            assert!(due > now, "an expired deadline is polled");
+            woken |= net.owner(true, |o| o.counters().deferred) > 0 && due <= now + 1_000;
+        }
+        now += 250;
+    }
+    let s = net.status(true);
+    assert_eq!(s.confirmed, None, "{:?}", s);
+    assert!(net.counters(true).deferred > 0);
+    assert!(woken, "a deferral did not arrange its own wakeup");
+    assert_eq!(
+        initiations(&net),
+        before,
+        "an initiation bypassed admission"
+    );
+}
+
+/// Explicit Activate during the outage backoff (silent peer), through the
+/// 16..256 s steps to the 600 s cap: the activation is serviced at the next
+/// due tick, every wakeup up to the retry is a future deadline, nothing is
+/// initiated before the retry, and the CAP_REQ goes out at the retry's
+/// wakeup -- never a later 250 ms round, never a poll of an expired time.
+#[test]
+fn pmtu_backoff_activate_initiates_at_retry() {
+    let net = Net::new(Some(Policy::Preferred), None);
+    let dev = DevicePmtu::new(Arc::clone(&net.process));
+    let id = net.owner(true, |o| o.id());
+    let cap_reqs = |net: &Net| {
+        net.owner(true, |o| {
+            o.emitted.iter().filter(|(k, _)| *k == Kind::CapReq).count()
+        })
+    };
+    net.write(true, &ipv4(200, true), 0);
+    let mut now = 0;
+    let mut delays = Vec::new();
+    let mut last_retry = None;
+    while now <= 2_500_000 && delays.last().map_or(true, |&d: &u64| d < 599_000) {
+        net.tick(now);
+        let s = net.status(true);
+        let retry = s.retry_deadline.map(|r| r.0).filter(|&r| r > now);
+        if s.state != crate::pmtu::State::LocalFallback || retry.is_none() || retry == last_retry {
+            now += 1_000;
+            continue;
+        }
+        let r = retry.unwrap();
+        last_retry = retry;
+        delays.push(r - now);
+        // Activate during the backoff: serviced at the next tick.
+        net.owner(true, |o| o.activate(MonotonicMillis(now)));
+        assert!(net.owner(true, |o| o.next_due()).unwrap() <= now);
+        let before = cap_reqs(&net);
+        let mut t = now + DUE_TICK_MS;
+        loop {
+            dev.note(&net.a.peer.lock(), MonotonicMillis(t - DUE_TICK_MS));
+            net.service(true, t);
+            if cap_reqs(&net) > before {
+                break;
+            }
+            let due = net
+                .owner(true, |o| o.next_due())
+                .expect("a wakeup up to the retry");
+            assert!(due > t, "polled an expired deadline: {} at {}", due, t);
+            assert!(due <= r, "slept past the retry: {} > {}", due, r);
+            dev.forget(id);
+            dev.note(&net.a.peer.lock(), MonotonicMillis(t));
+            assert!(dev.due.lock().take_due(due - 1).is_empty());
+            assert_eq!(dev.due.lock().take_due(due), vec![id]);
+            t = due;
+        }
+        assert!(t >= r, "initiated before the retry: {} < {}", t, r);
+        assert!(t <= r + DUE_TICK_MS, "late: {} for retry {}", t, r);
+        assert_eq!(cap_reqs(&net), before + 1);
+        now = t + 1_000 - t % 1_000;
+    }
+    assert!(
+        delays.iter().any(|&d| (255_000..=256_000).contains(&d)),
+        "{:?}",
+        delays
+    );
+    assert!(
+        delays.iter().any(|&d| (599_000..=600_000).contains(&d)),
+        "{:?}",
+        delays
+    );
+}
+
+/// After idle ended the lease, the next application packet resumes
+/// discovery promptly through the scheduler.
+#[test]
+fn pmtu_idle_resume_reconfirms() {
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let t = net.establish(&ipv4(200, true));
+    net.run(t, t + 40_000, 500);
+    let s = net.status(true);
+    assert_eq!(s.confirmed, None, "{:?}", s);
+    assert_eq!(s.reason, crate::pmtu::Reason::Idle, "{:?}", s);
+    let t = t + 40_500;
+    net.write(true, &ipv4(300, true), t);
+    net.run(t, t + 6_000, 250);
+    let s = net.status(true);
+    assert!(s.confirmed.is_some(), "{:?}", s);
+}
+
+/// A status read while outputs are being canceled reports the cancellation
+/// truthfully and sends, extends or consumes nothing.
+#[test]
+fn pmtu_status_during_cancellation() {
+    let net = Net::new(Some(Policy::Required), Some(Policy::Required));
+    let t = net.establish(&ipv4(200, true));
+    fail_sends(&net, Site::PmtuShared, vec![Step::Fail(libc::EAGAIN); 8]);
+    net.write(true, &ipv4(300, true), t);
+    assert!(net.owner(true, |o| o.output_blocked(Class::Ordinary)));
+    let attempts = net.attempts(Site::PmtuShared);
+    let before = net.status(true);
+    // The path changes: every blocked output is canceled; status between.
+    net.fwmark.set(Some(7));
+    net.service(true, t + 1);
+    let mut text = Vec::new();
+    write_status(&mut net.a.peer.lock(), MonotonicMillis(t + 1), &mut text);
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("pmtu_policy="), "{}", text);
+    assert!(!net.owner(true, |o| o.output_blocked(Class::Ordinary)));
+    assert_eq!(
+        net.owner(true, |o| o.last_cancel().map(|c| c.reason)),
+        Some(Cause::PathChanged)
+    );
+    let mut again = Vec::new();
+    write_status(&mut net.a.peer.lock(), MonotonicMillis(t + 1), &mut again);
+    assert_eq!(text.as_bytes(), &again[..], "status read changed state");
+    assert_eq!(net.attempts(Site::PmtuShared), attempts, "status sent");
+    let after = net.status(true);
+    assert!(after.evidence_expiry <= before.evidence_expiry);
+}

@@ -28,8 +28,19 @@
 //! infers an MTU from an errno, a send success, a kernel estimate or the TUN.
 //!
 //! Lock order: device read lock, then one peer mutex, then -- briefly, as
-//! leaves -- the process admission, feedback or pool locks. No code holds a
-//! leaf lock while taking a peer lock, so workers cannot deadlock on them.
+//! leaves -- the process initiation queue, then the process admission,
+//! feedback or pool locks, or a Device's due queue. No code holds a leaf
+//! lock while taking a peer lock, so workers cannot deadlock on them.
+//!
+//! Scheduling: initiations (CAP_REQ/PROBE) of every owner of every Device
+//! and worker are arbitrated by one process-wide FIFO ([`InitQueue`]), with
+//! confirmation-due owners in a priority lane; only the first
+//! [`INIT_WINDOW`] waiting owners may ask [`SharedAdmission`] -- still the
+//! one accounting authority -- for a grant, whichever entry point (timer,
+//! ingress, TUN, writable) they are serviced from. Each Device keeps one
+//! coalesced due time per owner ([`DueQueue`]) from the controller, codec
+//! and local deadlines and deferrals, serviced by a fine periodic tick;
+//! Noise timers keep WireGuard's 250 ms round.
 //!
 //! Time: one process-wide monotonic epoch ([`ProcessPmtu::now`]) shared by
 //! every Device, so the shared buckets see one clock. Owner entry points take
@@ -37,7 +48,7 @@
 //! time before it uses any cap or evidence, so a late scheduler tick can
 //! expire evidence but never prolong it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::convert::TryFrom;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -73,6 +84,21 @@ use crate::pmtu::{
     InnerIpBytes, IpPacketBytes, LocalFailure, MonotonicMillis, Policy, ProbeRequest,
     Qualification, Reason, RequestKind, SendHandle, State, Tier, UdpPayloadBytes,
 };
+
+/// How many of the oldest waiting initiators may ask for an admission grant
+/// at once: the initiation burst, so a refill is never left unused for want
+/// of an eligible owner, and no owner jumps more than this many others.
+pub(super) const INIT_WINDOW: usize = 10;
+/// A waiting initiator not serviced for this long gives its turn away (to
+/// the back of its lane): a stalled Device or a busy initiated slot cannot
+/// hold the window.
+pub(super) const INIT_STALE_MS: u64 = 2_000;
+/// A waiting entry whose owner has not asked for this long -- it fell back,
+/// went idle or stopped -- is dropped when it reaches the window; asking
+/// again queues it afresh.
+pub(super) const INIT_DROP_MS: u64 = 30_000;
+/// The period of a Device's due-time tick.
+pub(super) const DUE_TICK_MS: u64 = 10;
 
 /// The process-wide retained-inner pool (R3 section 9).
 pub(super) const RETAINED_POOL_BYTES: usize = 8 * 1024 * 1024;
@@ -251,6 +277,200 @@ pub(super) struct ProcessPmtu {
     next_output: AtomicU64,
     /// The owner id last granted an initiation; the next round starts after it.
     rr_cursor: AtomicU64,
+    /// Initiation arbitration across every Device and worker.
+    init: Mutex<InitQueue>,
+}
+
+/// One waiting initiator.
+#[derive(Clone, Copy, Debug)]
+struct Waiting {
+    urgent: bool,
+    seen: u64,
+    /// The grant time its last admission deferral named, if it was deferred.
+    ready: Option<u64>,
+}
+
+/// The process-wide initiation order: owners with a serializable request,
+/// first come first served, confirmation-due owners ahead of the rest. One
+/// entry per owner. It is removed when the owner's request is serialized or
+/// the owner goes, and kept while the controller replaces an unsent request
+/// that expired waiting (its place is not lost to the gap); an entry whose
+/// owner stopped asking is dropped at the window. Resources are O(owners).
+#[derive(Debug, Default)]
+pub(super) struct InitQueue {
+    urgent: VecDeque<u64>,
+    normal: VecDeque<u64>,
+    waiting: HashMap<u64, Waiting>,
+    /// Turns given away by stale entries, and entries dropped.
+    pub(super) rotated: u64,
+    pub(super) dropped: u64,
+}
+
+impl InitQueue {
+    fn lane(&mut self, urgent: bool) -> &mut VecDeque<u64> {
+        if urgent {
+            &mut self.urgent
+        } else {
+            &mut self.normal
+        }
+    }
+
+    fn unlink(&mut self, owner: u64, urgent: bool) {
+        let lane = self.lane(urgent);
+        if let Some(i) = lane.iter().position(|&o| o == owner) {
+            lane.remove(i);
+        }
+    }
+
+    /// Whether `owner` may ask for an initiation grant at `now`: it joins
+    /// (or refreshes its place in) the queue, waiting initiators ahead of it
+    /// in the window that were not serviced for [`INIT_STALE_MS`] give their
+    /// turn away, and it may ask when it is among the first [`INIT_WINDOW`].
+    pub(super) fn turn(&mut self, owner: u64, urgent: bool, now: u64) -> bool {
+        match self.waiting.get(&owner).copied() {
+            Some(w) if w.urgent == urgent || !urgent => {
+                self.waiting.insert(owner, Waiting { seen: now, ..w });
+            }
+            previous => {
+                if let Some(w) = previous {
+                    self.unlink(owner, w.urgent);
+                }
+                self.lane(urgent).push_back(owner);
+                let ready = previous.and_then(|w| w.ready);
+                self.waiting.insert(
+                    owner,
+                    Waiting {
+                        urgent,
+                        seen: now,
+                        ready,
+                    },
+                );
+            }
+        }
+        // An older entry whose deferral has come due goes first: younger ones
+        // yield to it until it is serviced, so the grant order within the
+        // window is the queue's, not the order Devices happen to run in.
+        let mut yield_to_older = false;
+        let mut live = 0;
+        for urgent in [true, false] {
+            let mut rotations = self.lane(urgent).len();
+            let mut i = 0;
+            while live < INIT_WINDOW && i < self.lane(urgent).len() {
+                let o = self.lane(urgent)[i];
+                let idle = match self.waiting.get(&o) {
+                    Some(w) if o != owner => now.saturating_sub(w.seen),
+                    _ => 0,
+                };
+                if idle >= INIT_DROP_MS {
+                    self.dropped += 1;
+                    self.waiting.remove(&o);
+                    self.lane(urgent).remove(i);
+                    continue;
+                }
+                if idle >= INIT_STALE_MS && rotations > 0 {
+                    rotations -= 1;
+                    self.rotated += 1;
+                    let lane = self.lane(urgent);
+                    lane.remove(i);
+                    lane.push_back(o);
+                    continue;
+                }
+                if o == owner {
+                    return !yield_to_older;
+                }
+                yield_to_older |= self
+                    .waiting
+                    .get(&o)
+                    .and_then(|w| w.ready)
+                    .is_some_and(|r| r <= now);
+                live += 1;
+                i += 1;
+            }
+        }
+        false
+    }
+
+    /// `owner` asked and was deferred until `ready`, or refused (`None`).
+    pub(super) fn deferred(&mut self, owner: u64, ready: Option<u64>) {
+        if let Some(w) = self.waiting.get_mut(&owner) {
+            w.ready = ready;
+        }
+    }
+
+    /// `owner` no longer waits: serialized, ended or gone.
+    pub(super) fn leave(&mut self, owner: u64) {
+        if let Some(w) = self.waiting.remove(&owner) {
+            self.unlink(owner, w.urgent);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.waiting.len()
+    }
+}
+
+/// One Device's coalesced wakeups: at most one due time per owner -- the
+/// earliest asked for -- in a min-heap whose superseded entries are skipped
+/// and compacted away, so resources stay O(owners).
+#[derive(Debug, Default)]
+pub(super) struct DueQueue {
+    heap: BinaryHeap<std::cmp::Reverse<(u64, u64)>>,
+    at: HashMap<u64, u64>,
+}
+
+impl DueQueue {
+    /// Wake `owner` at `due` unless an earlier wakeup is already armed.
+    pub(super) fn arm(&mut self, owner: u64, due: u64) {
+        if self.at.get(&owner).is_some_and(|&d| d <= due) {
+            return;
+        }
+        self.at.insert(owner, due);
+        self.heap.push(std::cmp::Reverse((due, owner)));
+        if self.heap.len() > 2 * self.at.len() + 16 {
+            self.heap = self
+                .at
+                .iter()
+                .map(|(&o, &d)| std::cmp::Reverse((d, o)))
+                .collect();
+        }
+    }
+
+    /// Disarm `owner` (removed, or nothing due).
+    pub(super) fn disarm(&mut self, owner: u64) {
+        self.at.remove(&owner);
+    }
+
+    /// The owners due at `now`, earliest first; each is disarmed.
+    pub(super) fn take_due(&mut self, now: u64) -> Vec<u64> {
+        let mut due = Vec::new();
+        while let Some(&std::cmp::Reverse((d, o))) = self.heap.peek() {
+            if d > now {
+                break;
+            }
+            self.heap.pop();
+            if self.at.get(&o) == Some(&d) {
+                self.at.remove(&o);
+                due.push(o);
+            }
+        }
+        due
+    }
+
+    #[cfg(test)]
+    pub(super) fn armed(&self) -> usize {
+        self.at.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn heap_len(&self) -> usize {
+        self.heap.len()
+    }
+
+    fn clear(&mut self) {
+        self.heap.clear();
+        self.at.clear();
+    }
 }
 
 impl ProcessPmtu {
@@ -264,7 +484,33 @@ impl ProcessPmtu {
             next_owner: AtomicU64::new(1),
             next_output: AtomicU64::new(1),
             rr_cursor: AtomicU64::new(0),
+            init: Mutex::new(InitQueue::default()),
         }
+    }
+
+    /// Initiation arbitration: whether `owner` may ask for a grant now.
+    fn init_turn(&self, owner: u64, urgent: bool, now: u64) -> bool {
+        self.init.lock().turn(owner, urgent, now)
+    }
+
+    fn init_deferred(&self, owner: u64, ready: Option<u64>) {
+        self.init.lock().deferred(owner, ready);
+    }
+
+    fn init_leave(&self, owner: u64) {
+        self.init.lock().leave(owner);
+    }
+
+    #[cfg(test)]
+    pub(super) fn init_moves(&self) -> (u64, u64) {
+        let q = self.init.lock();
+        (q.rotated, q.dropped)
+    }
+
+    /// How many owners wait to initiate, process-wide.
+    #[cfg(test)]
+    pub(super) fn init_waiting(&self) -> usize {
+        self.init.lock().len()
     }
 
     /// The process's one instance, shared by every Device.
@@ -747,6 +993,8 @@ pub(super) struct PeerPmtu {
     last_reason: Option<&'static str>,
     /// When the owner wants its next service (a deadline, a deferral).
     next_due: Option<u64>,
+    /// Whether this owner has an entry in the process initiation queue.
+    queued: bool,
     /// A fragment was already encrypted in this entry: at most one per
     /// scheduling dispatch.
     fragment_dispatched: bool,
@@ -984,6 +1232,7 @@ impl PeerPmtu {
             last_cancel: None,
             last_reason: None,
             next_due: None,
+            queued: false,
             fragment_dispatched: false,
             wants_handshake: false,
             connection_expired: false,
@@ -1056,9 +1305,14 @@ impl PeerPmtu {
     pub(super) fn has_inbound_negotiation(&self) -> bool {
         self.ctx.has_inbound_negotiation()
     }
-    #[cfg(test)]
+    /// When this owner next needs service on its own: the controller's
+    /// next deadline, the codec's, an owned output's local or network
+    /// deadline, or an asked-for service (a deferral's retry time, the next
+    /// fragment). Deadlines already applied at the last entry are not
+    /// returned again, so an expired one is never polled.
     pub(super) fn next_due(&self) -> Option<u64> {
         let controller = self.controller.next_deadline().map(|d| d.0);
+        let codec = self.ctx.next_deadline().map(|d| d.0);
         let outputs = self
             .outputs
             .iter()
@@ -1068,9 +1322,20 @@ impl PeerPmtu {
                 _ => o.deadline,
             })
             .min();
-        IntoIterator::into_iter([controller, outputs, self.next_due])
+        let last = self.last_now;
+        IntoIterator::into_iter([controller, codec, outputs])
             .flatten()
+            .filter(|&d| d > last)
+            .chain(self.next_due)
             .min()
+    }
+
+    /// Whether the controller's confirmation is due at `now`.
+    fn confirmation_due_at(&self, now: u64) -> bool {
+        self.controller
+            .status()
+            .confirmation_due
+            .is_some_and(|d| d.0 <= now)
     }
 
     // ------------------------------------------------------------ caps
@@ -1429,6 +1694,8 @@ impl PeerPmtu {
         // With no session the demand may request one ordinary, bounded WG
         // handshake cycle; WireGuard's own retry/expiry rules bound it.
         self.wants_handshake = true;
+        // Serviced at the next due tick, not the next 250 ms round.
+        self.next_due = Some(now);
     }
 
     // ------------------------------------------------------------ outputs
@@ -1931,6 +2198,15 @@ impl PeerPmtu {
         if self.outputs[Class::Initiated.index()].is_some() {
             return Followup::default();
         }
+        // Process-wide arbitration before any admission check: the owner
+        // waits its turn among every Device's initiators.
+        self.queued = true;
+        if !env
+            .process
+            .init_turn(self.id, self.confirmation_due_at(now), now)
+        {
+            return Followup::default();
+        }
         let Some(id) = self.allocate(env, Class::Initiated) else {
             return Followup::default();
         };
@@ -1958,6 +2234,8 @@ impl PeerPmtu {
             Ok((len, serialized, handle, binding, kind)) => {
                 dst.truncate(len);
                 self.pending_probe = None;
+                self.queued = false;
+                env.process.init_leave(self.id);
                 self.event(now, serialized);
                 env.process.rr_cursor.store(self.id, Ordering::Relaxed);
                 let kind = match kind {
@@ -1981,10 +2259,12 @@ impl PeerPmtu {
                 // Global or per-peer pacing: wait, spend nothing, never spin.
                 self.counters.deferred += 1;
                 self.next_due = Some(retry_at.0);
+                env.process.init_deferred(self.id, Some(retry_at.0));
                 Followup::default()
             }
             Err(Refusal::InitiationBusy) => Followup::default(),
             Err(_) => {
+                env.process.init_deferred(self.id, None);
                 // A local refusal before serialization: no nonce or token was
                 // spent. The controller records it as local pressure.
                 self.counters.encode_refused += 1;
@@ -2495,7 +2775,12 @@ pub(super) struct DevicePmtu {
     pub(super) fds: Vec<std::os::unix::io::RawFd>,
     pub(super) owners: BTreeMap<u64, Arc<Mutex<Peer>>>,
     pub(super) tun: Mutex<TunFacts>,
+    /// Coalesced per-owner wakeups.
+    pub(super) due: Mutex<DueQueue>,
 }
+
+/// What a Device does with an owner call's follow-up, under the peer lock.
+pub(super) type Follow<'a> = dyn Fn(&Arc<Mutex<Peer>>, &mut Peer, Followup) + 'a;
 
 impl DevicePmtu {
     pub(super) fn new(process: Arc<ProcessPmtu>) -> Self {
@@ -2506,6 +2791,68 @@ impl DevicePmtu {
             fds: Vec::new(),
             owners: BTreeMap::new(),
             tun: Mutex::new(TunFacts::default()),
+            due: Mutex::new(DueQueue::default()),
+        }
+    }
+
+    /// Arrange `p`'s next wakeup from its owner's next due time, no earlier
+    /// than the next millisecond; nothing due disarms it.
+    pub(super) fn note(&self, p: &Peer, now: MonotonicMillis) {
+        let Some(o) = p.pmtu.as_ref() else {
+            return;
+        };
+        let mut due = self.due.lock();
+        match o.next_due() {
+            Some(d) => due.arm(o.id(), d.max(now.0.saturating_add(1))),
+            None => due.disarm(o.id()),
+        }
+    }
+
+    /// Forget an owner leaving this Device.
+    pub(super) fn forget(&self, owner: u64) {
+        self.due.lock().disarm(owner);
+    }
+
+    pub(super) fn forget_all(&self) {
+        self.due.lock().clear();
+    }
+
+    /// One scheduling round over the enabled peers: owners whose
+    /// confirmation is due first, then the rest, each in round-robin order
+    /// from the process cursor, each at most once per round. Initiation
+    /// order across Devices is the process queue's, not this round's.
+    pub(super) fn service_round(&self, env: &Env, follow: &Follow) {
+        if self.owners.is_empty() {
+            return;
+        }
+        let order = round_robin(&self.owners, self.process.rr_cursor());
+        let now = (env.clock)();
+        let (first, rest): (Vec<_>, Vec<_>) = order
+            .into_iter()
+            .partition(|(_, peer)| confirmation_due(&peer.lock(), now));
+        for (_, peer) in first.into_iter().chain(rest) {
+            let mut p = peer.lock();
+            if p.pmtu.is_none() {
+                continue;
+            }
+            let f = service(&mut p, env, (env.clock)());
+            follow(&peer, &mut p, f);
+        }
+    }
+
+    /// Service the owners whose due time has come, earliest first, once.
+    pub(super) fn due_round(&self, env: &Env, follow: &Follow) {
+        let ids = self.due.lock().take_due((env.clock)().0);
+        for id in ids {
+            let Some(peer) = self.owners.get(&id) else {
+                continue;
+            };
+            let mut p = peer.lock();
+            if p.pmtu.as_ref().map(|o| o.id()) != Some(id) {
+                continue;
+            }
+            let f = service(&mut p, env, (env.clock)());
+            follow(peer, &mut p, f);
         }
     }
 
@@ -2624,7 +2971,8 @@ impl super::Device {
         Ok(())
     }
 
-    /// Act on an owner call's follow-up, still under the peer lock.
+    /// Act on an owner call's follow-up, still under the peer lock, and
+    /// arrange the owner's next wakeup.
     pub(super) fn pmtu_followup(&self, peer: &Arc<Mutex<Peer>>, p: &mut Peer, f: Followup) {
         if f.shutdown_endpoint {
             p.shutdown_endpoint();
@@ -2632,6 +2980,7 @@ impl super::Device {
         if let Some(socket) = f.arm_writable {
             self.arm_pmtu_writable(peer, p, socket);
         }
+        self.pmtu.note(p, self.pmtu.process.now());
     }
 
     /// One-shot writable wait for a blocked output, on a duplicate of the
@@ -2674,9 +3023,7 @@ impl super::Device {
         );
     }
 
-    /// One scheduling round over the enabled peers: owners whose
-    /// confirmation is due first, then the rest, each in round-robin order
-    /// from the process cursor, each at most once per round.
+    /// The 250 ms round over every enabled peer ([`DevicePmtu::service_round`]).
     pub(super) fn pmtu_service_round(&self, t: &mut super::ThreadData) {
         if self.pmtu.owners.is_empty() {
             return;
@@ -2684,23 +3031,28 @@ impl super::Device {
         let tun = self.pmtu.tun.lock().clone();
         let process = &self.pmtu.process;
         let clock = || process.now();
-        let order = round_robin(&self.pmtu.owners, process.rr_cursor());
-        let now = process.now();
-        let (first, rest): (Vec<_>, Vec<_>) = order
-            .into_iter()
-            .partition(|(_, peer)| confirmation_due(&peer.lock(), now));
-        for (_, peer) in first.into_iter().chain(rest) {
-            let mut p = peer.lock();
-            if p.pmtu.is_none() {
-                continue;
-            }
-            let sink: &super::tun::TunSocket = &t.iface;
-            let env = self
-                .pmtu
-                .env(&self.udp_diag, self.fwmark, sink, &tun, &clock);
-            let f = service(&mut p, &env, process.now());
-            self.pmtu_followup(&peer, &mut p, f);
+        let sink: &super::tun::TunSocket = &t.iface;
+        let env = self
+            .pmtu
+            .env(&self.udp_diag, self.fwmark, sink, &tun, &clock);
+        self.pmtu
+            .service_round(&env, &|peer, p, f| self.pmtu_followup(peer, p, f));
+    }
+
+    /// The due-time tick ([`DevicePmtu::due_round`]).
+    pub(super) fn pmtu_due_round(&self, t: &mut super::ThreadData) {
+        if self.pmtu.owners.is_empty() {
+            return;
         }
+        let tun = self.pmtu.tun.lock().clone();
+        let process = &self.pmtu.process;
+        let clock = || process.now();
+        let sink: &super::tun::TunSocket = &t.iface;
+        let env = self
+            .pmtu
+            .env(&self.udp_diag, self.fwmark, sink, &tun, &clock);
+        self.pmtu
+            .due_round(&env, &|peer, p, f| self.pmtu_followup(peer, p, f));
     }
 
     /// Resolve a staged section's PMTU keys before the section changes
@@ -2769,6 +3121,7 @@ impl super::Device {
             Plan::Disable => {
                 if let Some(id) = p.pmtu.as_ref().map(|o| o.id()) {
                     self.pmtu.owners.remove(&id);
+                    self.pmtu.forget(id);
                 }
                 disable(&mut p, now);
             }
@@ -2778,6 +3131,7 @@ impl super::Device {
                 }
             }
         }
+        self.pmtu.note(&p, now);
     }
 }
 
@@ -3077,6 +3431,9 @@ impl Drop for PeerPmtu {
         if let Some(r) = self.retained.take() {
             self.process.release(r.reserved());
         }
+        if self.queued {
+            self.process.init_leave(self.id);
+        }
     }
 }
 
@@ -3342,6 +3699,11 @@ impl PeerPmtu {
 
 #[cfg(test)]
 impl ProcessPmtu {
+    /// Spend every initiation token at `now`, as other peers would.
+    pub(super) fn exhaust_initiation(&self, now: MonotonicMillis) {
+        self.admission.lock().exhaust_initiation(now);
+    }
+
     pub(super) fn feedback_tokens(&self) -> u32 {
         self.feedback.lock().tokens()
     }

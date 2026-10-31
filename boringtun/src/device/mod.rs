@@ -904,6 +904,7 @@ impl Device {
                 #[cfg(target_os = "linux")]
                 if let Some(id) = p.pmtu.as_ref().map(|o| o.id()) {
                     self.pmtu.owners.remove(&id);
+                    self.pmtu.forget(id);
                     pmtu::disable(&mut p, self.pmtu.process.now());
                 }
                 // The whole cache, not just the current endpoint's hint: the
@@ -1665,6 +1666,7 @@ impl Device {
         }
         #[cfg(target_os = "linux")]
         self.pmtu.owners.clear();
+        self.pmtu.forget_all();
         self.peers.clear();
         self.peers_by_idx.clear();
         self.peers_by_ip.clear();
@@ -1756,6 +1758,15 @@ impl Device {
                 Action::Continue
             }),
             std::time::Duration::from_millis(250),
+        )?;
+        // Enabled peers' own deadlines, coalesced per owner.
+        #[cfg(target_os = "linux")]
+        self.queue.new_periodic_event(
+            Box::new(|d, t| {
+                d.pmtu_due_round(t);
+                Action::Continue
+            }),
+            std::time::Duration::from_millis(pmtu::DUE_TICK_MS),
         )?;
         Ok(())
     }

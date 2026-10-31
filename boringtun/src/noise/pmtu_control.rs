@@ -563,6 +563,14 @@ impl SharedAdmission {
             resp_bytes: Bucket::new(64 * 1024, 64 * 1024),
         }
     }
+
+    /// Spend every initiation packet token at `now`, as other peers'
+    /// initiations would: the next one is admitted only after the refill.
+    #[cfg(test)]
+    pub(crate) fn exhaust_initiation(&mut self, now: MonotonicMillis) {
+        self.init_packets.refill(now.0);
+        self.init_packets.scaled = 0;
+    }
 }
 
 /// Merge two bucket verdicts: the later readiness, or never.
@@ -1123,6 +1131,23 @@ impl PmtuControl {
     pub(crate) fn disable(&mut self) {
         self.clear_discovery();
         self.config.enabled = false;
+    }
+
+    /// The earliest instant this context's own lifecycle moves without
+    /// input: the initiated request's local or network deadline, or the
+    /// queued response's expiry. The owner arranges a wakeup for it; the
+    /// context applies it at its next call with that time.
+    pub(crate) fn next_deadline(&self) -> Option<MonotonicMillis> {
+        let initiated = self.initiated.map(|i| match i.accepted_at {
+            Some(at) => at.saturating_add(i.timeout),
+            None => i.request.local_deadline.0,
+        });
+        let response = self.response.map(|r| r.expires_at);
+        initiated
+            .into_iter()
+            .chain(response)
+            .min()
+            .map(MonotonicMillis)
     }
 
     /// The sizes the context negotiates and observes with now.
