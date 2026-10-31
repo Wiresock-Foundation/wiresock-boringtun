@@ -1044,6 +1044,9 @@ pub(super) struct PeerPmtu {
     /// A one-shot preparation failure the next profile preparation reports.
     #[cfg(test)]
     inject_failure: Mutex<Option<ConfigRefusal>>,
+    /// The next codec reconfiguration is refused, once.
+    #[cfg(test)]
+    refuse_codec_sizes: bool,
     /// Every emitted output's kind and length, for the producer tests.
     #[cfg(test)]
     pub(super) emitted: Vec<(Kind, usize)>,
@@ -1301,6 +1304,8 @@ impl PeerPmtu {
             stopped: None,
             #[cfg(test)]
             inject_failure: Mutex::new(None),
+            #[cfg(test)]
+            refuse_codec_sizes: false,
             #[cfg(test)]
             emitted: Vec::new(),
         })
@@ -1910,6 +1915,11 @@ impl PeerPmtu {
             self.headers(),
             self.host_u(),
         );
+        #[cfg(test)]
+        let sizes = sizes.and_then(|s| match std::mem::take(&mut self.refuse_codec_sizes) {
+            true => Err(ConfigRefusal::Invalid),
+            false => Ok(s),
+        });
         if !sizes.is_ok_and(|sizes| self.ctx.reconfigure(sizes)) {
             self.counters.controller_errors += 1;
             self.stop(now, "codec_config_refused");
@@ -4358,6 +4368,12 @@ impl PeerPmtu {
     /// once: a failed live preparation, injected at its real call site.
     pub(super) fn inject_prepare_failure(&self, refusal: ConfigRefusal) {
         *self.inject_failure.lock() = Some(refusal);
+    }
+
+    /// Make the next codec reconfiguration refuse its sizes, once: sizes
+    /// the E context cannot take, injected at their real call site.
+    pub(super) fn refuse_next_codec_sizes(&mut self) {
+        self.refuse_codec_sizes = true;
     }
 }
 

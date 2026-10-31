@@ -4190,7 +4190,8 @@ fn assert_restart_refused(net: &Net, a: bool) {
 /// ordinary, device-wide, activation, path and session events and 20 s of
 /// traffic in both directions neither revive E nor make any request (no
 /// disabled-codec refusal loop); required blocks both directions, preferred
-/// delivers inbound only. Exhaustion stops are separate and never undone.
+/// delivers inbound only. Exhaustion stops are separate and never undone,
+/// and refused codec sizes on a path change latch the same way.
 #[test]
 fn pmtu_fail_closed_status_is_coherent() {
     for policy in [Policy::Preferred, Policy::Required] {
@@ -4325,8 +4326,14 @@ fn pmtu_fail_closed_status_is_coherent() {
     live_profile(&mut net.a.peer.lock(), &net.amnezia, MonotonicMillis(1));
     assert_eq!(net.owner(true, |o| o.stopped()), Some("profile_refused"));
     assert_restart_refused(&net, true);
+    let errors = net.counters(true).controller_errors;
     live_profile(&mut net.a.peer.lock(), &net.amnezia, MonotonicMillis(2));
     assert_eq!(net.owner(true, |o| o.profile_generation()), u64::MAX);
+    assert_eq!(
+        net.counters(true).controller_errors,
+        errors,
+        "a stopped owner prepares nothing more"
+    );
     let mut enable = PmtuUpdate::default();
     assert_eq!(
         enable.parse("pmtu_policy", "endpoint_preferred"),
@@ -4375,5 +4382,42 @@ fn pmtu_fail_closed_status_is_coherent() {
     assert_eq!(
         status_value(&text, "pmtu_outbound_ready").as_deref(),
         Some("0")
+    );
+    drop(net);
+
+    // Codec sizes refused on a path change (a test-only refusal injected
+    // into the real reconfiguration): the stop is latched, and the path
+    // change event of the same entry does not resume the controller.
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let t = net.establish(&ipv4(200, true));
+    let path = net.owner(true, |o| o.path_generation());
+    net.owner(true, |o| o.refuse_next_codec_sizes());
+    net.fwmark.set(Some(9));
+    net.service(true, t + 1);
+    assert!(net.owner(true, |o| o.path_generation()) > path);
+    assert_eq!(
+        net.owner(true, |o| o.stopped()),
+        Some("codec_config_refused")
+    );
+    assert_eq!(net.status(true).state, crate::pmtu::State::Disabled);
+    assert_restart_refused(&net, true);
+    let before = net.counters(true);
+    net.fwmark.set(None);
+    let mut now = t + 2;
+    while now <= t + 10_000 {
+        net.write(true, &ipv4(300, true), now);
+        net.run(now, now + 750, 250);
+        now += 1_000;
+    }
+    assert_eq!(net.counters(true).encode_refused, before.encode_refused);
+    assert_eq!(net.status(true).state, crate::pmtu::State::Disabled);
+    let text = status_text(&net, true, now);
+    assert_eq!(
+        status_value(&text, "pmtu_stopped").as_deref(),
+        Some("codec_config_refused")
+    );
+    assert_eq!(
+        status_value(&text, "pmtu_capability").as_deref(),
+        Some("none")
     );
 }
