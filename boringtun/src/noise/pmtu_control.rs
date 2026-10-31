@@ -2116,6 +2116,7 @@ fn ack(hook: &mut ReadHook<'_>, h: Header, session: u64, facts: &Authentic) -> D
 /// to emit under its bootstrap and current caps, from this tunnel's actual
 /// profile. Optional padding, trailers and ordinary Jc junk shrink to a
 /// budget and are not here.
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MandatorySizes {
     pub(crate) initiation: u32,
@@ -2129,6 +2130,7 @@ pub(crate) struct MandatorySizes {
     pub(crate) imitation_sampled: bool,
 }
 
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
 impl MandatorySizes {
     /// The largest of them: what activation needs to fit.
     pub(crate) fn max(&self) -> u32 {
@@ -2142,6 +2144,7 @@ impl MandatorySizes {
 }
 
 /// Samples drawn to bound a randomized pre-handshake imitation sequence.
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
 const IMITATION_SAMPLES: usize = 16;
 
 /// The mandatory sizes of a profile, for an owner's bootstrap preflight
@@ -2150,6 +2153,7 @@ const IMITATION_SAMPLES: usize = 16;
 /// default. `None` when a size overflows the U domain or the profile cannot
 /// frame E with its mandatory bytes (header protection without a
 /// nonce-sized S4, or a refused header-protection layout).
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
 pub(crate) fn mandatory_sizes(amnezia: &super::amnezia::AmneziaConfig) -> Option<MandatorySizes> {
     use super::{HANDSHAKE_INIT_SZ, HANDSHAKE_RESP_SZ};
     let s4 = u32::try_from(amnezia.transport_junk_size()).ok()?;
@@ -2193,6 +2197,8 @@ pub(crate) fn mandatory_sizes(amnezia: &super::amnezia::AmneziaConfig) -> Option
     })
 }
 
+// The owner seams; their only callers are the Device owner and its tests.
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
 impl Tunn {
     /// The bytes a transport frame adds to its plaintext under this profile:
     /// the 32-byte header and tag plus the fixed S4 prefix.
