@@ -3,5 +3,5 @@
   "bump": "minor",
   "base_version": "0.8.0",
   "version": "0.9.0",
-  "reason": "Add the opt-in pure Rust DPLPMTUD controller, deterministic contract tests, and the crate-private authenticated E control codec with exact-size Noise integration and bounded per-peer negotiation and response state. Nothing is wired into Device, sockets, FFI or a public API; discovery remains unavailable through existing tunnel APIs. This source bookkeeping does not authorize publication."
+  "reason": "Add the opt-in pure Rust DPLPMTUD controller, deterministic contract tests, the crate-private authenticated E control codec with exact-size Noise integration and bounded per-peer negotiation and response state, and a crate-private portable inner-packet helper (size classification, ICMP and ICMPv6 source feedback with protocol suppression and per-peer/shared rate limits, bounded one-at-a-time IPv4 fragmentation) with a thin Device feedback-injection helper. Nothing is installed on Device, socket, FFI or public API paths; discovery and oversized-inner handling remain unavailable through existing tunnel APIs. This source bookkeeping does not authorize publication."
 }
