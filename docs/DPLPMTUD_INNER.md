@@ -28,10 +28,23 @@ Packets are validated before any read: exact declared length against the supplie
 
 `make_feedback` writes only the reported prefix of `dst`, never modifies the original and leaves the destination tail untouched.
 
-- IPv4 DF=1: ICMP type 3 code 4 (RFC 792, RFC 1191 section 4) from the owner's local IPv4 source to the original source. 20-byte header, TOS 0xc0 (precedence 6, normal TOS, RFC 1812 4.3.2.5), TTL 64, identification and flags zero; unused high half zero and the effective MPS in the low 16 bits; the original quoted unchanged up to 548 bytes so the packet is at most 576 bytes (RFC 1812 4.3.2.3). Both checksums are computed.
+- IPv4 DF=1: ICMP type 3 code 4 (RFC 792, RFC 1191 section 4) from the owner's local IPv4 source to the original source. 20-byte header, TOS 0xc0 (precedence 6, normal TOS, RFC 1812 4.3.2.5), TTL 64, atomic (DF=1, MF=0, fragment offset 0, identification 0; see below); unused high half zero and the effective MPS in the low 16 bits; the original quoted unchanged up to 548 bytes so the packet is at most 576 bytes (RFC 1812 4.3.2.3). Both checksums are computed.
 - IPv6 at MPS 1280 or more: ICMPv6 type 2 code 0 (RFC 4443 section 3.2) from the owner's local IPv6 source, hop limit 64, traffic class and flow label zero, 32-bit MTU, pseudo-header checksum (section 2.3), quote up to 1232 bytes so the packet is at most 1280 bytes. Forwarded IPv6 is never fragmented.
 - Below MPS 1280, IPv6 gets `Ipv6PathUnsupported`: no small-MTU PTB, no IPv6 fragments, no TUN MTU change.
 - DF=0 IPv4 and fitting packets get `NotApplicable`; in particular a canceled DF=0 drain never produces fabricated fragmentation-needed feedback.
+
+### IPv4 feedback identification and fragmentation
+
+Generated IPv4 feedback is an atomic datagram in the sense of RFC 6864 section 4: DF=1, MF=0 and fragment offset 0. Every generated message for the same source, destination and protocol, from one peer or from many, is therefore a complete datagram that no conforming hop fragments (section 4.3) and no receiver reassembles with another, so parts of two messages can never combine under one reassembly key. The identification of an atomic datagram may be any value (section 4.1); the helper writes 0 and keeps no identification state, so there is no counter, wrap, lifetime or reset to own, and refusals, suppression, rate limiting and short storage cannot advance anything.
+
+A stateful identification allocator for DF=0 feedback was not chosen. RFC 6864 section 4.3 requires uniqueness per source, destination and protocol within the maximum datagram lifetime, but the feedback source is a local host address that the host's own ICMP and any other process or tunnel instance may also use toward the same destination. An allocator inside this helper could only order its own messages and could not establish that uniqueness without an operating-system identification service.
+
+Limits and owner obligations:
+
+- A return hop toward the original source whose MTU is smaller than the message (at most 576 bytes; 28 bytes plus the quote) drops it rather than fragmenting it, and nothing reports that loss. RFC 1812 4.3.2.3 bounds the quote, not the return path; delivery is not claimed for any path.
+- The required quote is not shortened to fit an unknown return path. An owner that knows a smaller return path may decline to inject, but must not rewrite DF, the identification or the length of a generated message.
+- This policy covers generated feedback only. Original application packets keep their own DF, identification and fragmentation (`Ipv4Fragmenter` preserves them).
+- IPv6 feedback is unaffected: IPv6 is never fragmented in flight, and the PTB carries no identification.
 
 Suppression is protocol-specific and explicit (`Suppression`):
 
