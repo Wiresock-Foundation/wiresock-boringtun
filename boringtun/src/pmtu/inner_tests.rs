@@ -2436,3 +2436,352 @@ fn ipv6_nonfinal_fragment_data_is_aligned() {
     assert_eq!(peer.tokens(), PEER_FEEDBACK_BURST);
     assert_eq!(shared.tokens(), SHARED_FEEDBACK_BURST);
 }
+
+// Generated IPv4 feedback identity (coordinator assessment of 670f961,
+// finding F4). Generated feedback must be atomic (RFC 6864 section 4):
+// DF=1, MF=0 and offset 0, so no two generated datagrams can ever share a
+// reassembly, whatever their identification. Bytes 4..8 are decoded here
+// with the RFC 791 bit positions, never through a production constant.
+
+/// Independently decoded identification and flags of a generated packet.
+#[derive(Debug, PartialEq, Eq)]
+struct Ident {
+    id: u16,
+    reserved: bool,
+    df: bool,
+    mf: bool,
+    offset8: u16,
+}
+
+fn ident(b: &[u8]) -> Ident {
+    let flags = be16(b, 6);
+    Ident {
+        id: be16(b, 4),
+        reserved: flags & 0x8000 != 0,
+        df: flags & 0x4000 != 0,
+        mf: flags & 0x2000 != 0,
+        offset8: flags & 0x1fff,
+    }
+}
+
+/// Atomic per RFC 6864 section 4: (DF==1) && (MF==0) && (offset==0), with
+/// the reserved bit clear.
+fn assert_atomic(b: &[u8], label: &str) {
+    let i = ident(b);
+    assert!(!i.reserved, "{}: reserved flag clear", label);
+    assert!(i.df, "{}: DF set on generated feedback", label);
+    assert!(!i.mf, "{}: MF clear", label);
+    assert_eq!(i.offset8, 0, "{}: fragment offset zero", label);
+}
+
+/// The complete feedback expected for `original` under `cap`, serialized
+/// here from the RFC 791, 792, 1191 and 1812 field positions. The
+/// identification of an atomic datagram is arbitrary (RFC 6864 section
+/// 4.1), so it is taken from the generated packet; every other byte, both
+/// checksums included, is computed independently.
+fn expected_icmp4(original: &[u8], cap: u16, id: u16) -> Vec<u8> {
+    let quote = original.len().min(548);
+    let total = 28 + quote;
+    let mut e = vec![0u8; total];
+    e[0] = 0x45;
+    e[1] = 0xc0;
+    e[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    e[4..6].copy_from_slice(&id.to_be_bytes());
+    e[6..8].copy_from_slice(&[0x40, 0x00]);
+    e[8] = 64;
+    e[9] = 1;
+    e[12..16].copy_from_slice(&LOCAL4);
+    e[16..20].copy_from_slice(&original[12..16]);
+    e[20] = 3;
+    e[21] = 4;
+    e[26..28].copy_from_slice(&cap.to_be_bytes());
+    e[28..].copy_from_slice(&original[..quote]);
+    let c = sum16(&e[20..]);
+    e[22..24].copy_from_slice(&c.to_be_bytes());
+    let c = sum16(&e[..20]);
+    e[10..12].copy_from_slice(&c.to_be_bytes());
+    e
+}
+
+/// Generate IPv4 feedback through the real admission path with the given
+/// limiters, into guarded storage, and check it field by field.
+fn generate4(
+    original: &[u8],
+    cap: u16,
+    now: MonotonicMillis,
+    peer: &mut FeedbackLimiter,
+    shared: &mut SharedFeedbackLimiter,
+) -> Vec<u8> {
+    let mut dst = vec![GUARD; 2048];
+    let r = make_feedback(
+        original,
+        inner(u32::from(cap)),
+        &ctx(),
+        now,
+        peer,
+        shared,
+        &mut dst,
+    );
+    let len = match r {
+        Ok(FeedbackOutcome::Generated {
+            family: Family::Ipv4,
+            len,
+        }) => len,
+        other => panic!("expected IPv4 feedback, got {:?}", other),
+    };
+    assert!(dst[len..].iter().all(|b| *b == GUARD), "tail untouched");
+    dst.truncate(len);
+    let f = decode_icmp4(&dst);
+    assert_eq!(f.quote, &original[..original.len().min(548)]);
+    assert_eq!(f.mtu, cap);
+    println!(
+        "generated: len={} id={} flags={:#06x} ip-checksum-ok={} icmp-checksum-ok={}",
+        len,
+        be16(&dst, 4),
+        be16(&dst, 6),
+        sum16(&dst[..20]) == 0,
+        sum16(&dst[20..]) == 0
+    );
+    assert_atomic(&dst, "generated");
+    assert_eq!(
+        dst,
+        expected_icmp4(original, cap, ident(&dst).id),
+        "every byte but the arbitrary atomic identification"
+    );
+    dst
+}
+
+/// Two different oversized DF=1 originals with the same source,
+/// destination and protocol, so their feedback has the same IPv4 tuple.
+fn same_tuple_originals() -> (Vec<u8>, Vec<u8>) {
+    let a = V4::new(1400).bytes();
+    let mut b = V4::new(1400);
+    b.id = 0x1234;
+    b.payload[300] ^= 0x55;
+    (a, b.bytes())
+}
+
+fn assert_same_tuple(a: &[u8], b: &[u8]) {
+    assert_eq!(&a[12..16], &b[12..16], "same source");
+    assert_eq!(&a[16..20], &b[16..20], "same destination");
+    assert_eq!(a[9], b[9], "same protocol");
+    assert_ne!(a, b, "different datagrams");
+}
+
+#[test]
+fn ipv4_feedback_same_peer_same_tuple_is_atomic() {
+    let (original_a, original_b) = same_tuple_originals();
+    let (mut peer, mut shared) = limiters();
+    let a = generate4(&original_a, 1280, T0, &mut peer, &mut shared);
+    let b = generate4(&original_b, 1280, T0, &mut peer, &mut shared);
+    assert_same_tuple(&a, &b);
+    assert_eq!((a.len(), b.len()), (576, 576));
+    assert_atomic(&a, "first");
+    assert_atomic(&b, "second");
+    assert_eq!(peer.tokens(), PEER_FEEDBACK_BURST - 2);
+    assert_eq!(shared.tokens(), SHARED_FEEDBACK_BURST - 2);
+    println!(
+        "same peer: ids=({}, {}) flags=({:#06x}, {:#06x}) tuple equal",
+        be16(&a, 4),
+        be16(&b, 4),
+        be16(&a, 6),
+        be16(&b, 6)
+    );
+}
+
+#[test]
+fn ipv4_feedback_cross_peer_same_tuple_is_atomic() {
+    let (original_a, original_b) = same_tuple_originals();
+    let mut first = FeedbackLimiter::new();
+    let mut second = FeedbackLimiter::new();
+    let mut shared = SharedFeedbackLimiter::new();
+    let a = generate4(&original_a, 1280, T0, &mut first, &mut shared);
+    let b = generate4(&original_b, 1280, T0, &mut second, &mut shared);
+    assert_same_tuple(&a, &b);
+    assert_atomic(&a, "first peer");
+    assert_atomic(&b, "second peer");
+    assert_eq!(first.tokens(), PEER_FEEDBACK_BURST - 1);
+    assert_eq!(second.tokens(), PEER_FEEDBACK_BURST - 1);
+    assert_eq!(shared.tokens(), SHARED_FEEDBACK_BURST - 2);
+    println!(
+        "cross peer: ids=({}, {}) flags=({:#06x}, {:#06x}) tuple equal",
+        be16(&a, 4),
+        be16(&b, 4),
+        be16(&a, 6),
+        be16(&b, 6)
+    );
+}
+
+/// A conforming transit hop of the given MTU (RFC 6864 section 4.3:
+/// datagrams with DF=1 must not be fragmented). It forwards a datagram
+/// that fits unchanged and drops one that does not; it never fragments,
+/// because a generated feedback packet that it could fragment is a defect.
+fn conforming_hop(packet: &[u8], mtu: usize) -> Option<Vec<u8>> {
+    if packet.len() <= mtu {
+        return Some(packet.to_vec());
+    }
+    assert!(ident(packet).df, "only DF=1 feedback may reach this hop");
+    None
+}
+
+#[test]
+fn ipv4_atomic_feedback_has_no_shared_reassembly() {
+    // The coordinator's scenario: two same-tuple 576-byte messages.
+    let (original_a, original_b) = same_tuple_originals();
+    let (mut peer, mut shared) = limiters();
+    let a = generate4(&original_a, 1280, T0, &mut peer, &mut shared);
+    let b = generate4(&original_b, 1280, T0, &mut peer, &mut shared);
+    assert_same_tuple(&a, &b);
+    for (mtu, delivered) in [(296usize, false), (575, false), (576, true), (1500, true)] {
+        let hop_a = conforming_hop(&a, mtu);
+        let hop_b = conforming_hop(&b, mtu);
+        if delivered {
+            // Each arrives whole: MF=0 and offset 0 make it a complete
+            // datagram that never enters reassembly, so no part of one
+            // message can complete the other.
+            for (sent, got) in [(&a, hop_a), (&b, hop_b)] {
+                let got = got.expect("fits");
+                assert_eq!(&got, sent);
+                assert_atomic(&got, "delivered");
+                assert_eq!(sum16(&got[20..]), 0, "intact ICMP message");
+            }
+        } else {
+            // The documented limit: a return hop smaller than the message
+            // drops it rather than fragmenting it. Nothing is mixed.
+            assert!(hop_a.is_none() && hop_b.is_none(), "mtu {}", mtu);
+        }
+    }
+
+    // Every feedback size and MTU-field value is atomic, with every byte
+    // other than the identification independently reproduced.
+    let (mut peer, mut shared) = limiters();
+    for (len, cap) in [
+        (69usize, 68u16),
+        (100, 80),
+        (548, 500),
+        (549, 548),
+        (1400, 1280),
+        (65535, 65534),
+    ] {
+        let original = V4::new(len).bytes();
+        let f = generate4(&original, cap, T0, &mut peer, &mut shared);
+        assert_eq!(f.len(), 28 + len.min(548));
+        assert!(f.len() <= 576);
+        assert_atomic(&f, "size sweep");
+    }
+    // Informational ICMP originals and a DF=1 original that carries
+    // options are answered with atomic feedback too.
+    for original in [icmp4(8, 1400), icmp4(0, 1400), {
+        let mut v = V4::new(1400);
+        v.options = vec![0x01, 0x01, 0x01, 0x00];
+        v.payload.truncate(1376);
+        v.bytes()
+    }] {
+        let (mut peer, mut shared) = limiters();
+        let f = generate4(&original, 1280, T0, &mut peer, &mut shared);
+        assert_atomic(&f, "other originals");
+    }
+}
+
+#[test]
+fn ipv4_atomic_feedback_is_stateless_around_refusals() {
+    let original = V4::new(1400).bytes();
+    let six = v6(17, &[], 1460);
+    let six_fresh = generated(&six, 1280, &ctx());
+    let (mut peer, mut shared) = limiters();
+    let first = generate4(&original, 1280, T0, &mut peer, &mut shared);
+    assert_atomic(&first, "first");
+    let tokens = |p: &FeedbackLimiter, s: &SharedFeedbackLimiter| (p.tokens(), s.tokens());
+    assert_eq!(tokens(&peer, &shared), (9, 99));
+
+    // Each refusal leaves storage, input and both buckets untouched.
+    let refuse = |packet: &[u8],
+                  storage: usize,
+                  now: MonotonicMillis,
+                  peer: &mut FeedbackLimiter,
+                  shared: &mut SharedFeedbackLimiter|
+     -> Result<FeedbackOutcome, InnerError> {
+        let before = tokens(peer, shared);
+        let copy = packet.to_vec();
+        let mut dst = vec![GUARD; storage];
+        let r = make_feedback(packet, inner(1280), &ctx(), now, peer, shared, &mut dst);
+        assert!(dst.iter().all(|b| *b == GUARD), "nothing written");
+        assert_eq!(packet, &copy[..]);
+        assert_eq!(tokens(peer, shared), before, "nothing spent");
+        r
+    };
+
+    // Short storage, then the retry.
+    assert_eq!(
+        refuse(&original, 575, T0, &mut peer, &mut shared),
+        Err(InnerError::DestinationTooSmall { required: 576 })
+    );
+    // Suppressed: an ICMP error original and a noninitial fragment.
+    assert_eq!(
+        refuse(&icmp4(3, 1400), 2048, T0, &mut peer, &mut shared),
+        Ok(FeedbackOutcome::Suppressed(Suppression::ErrorMessage))
+    );
+    let mut fragment = V4::new(1400);
+    fragment.offset8 = 185;
+    assert_eq!(
+        refuse(&fragment.bytes(), 2048, T0, &mut peer, &mut shared),
+        Ok(FeedbackOutcome::Suppressed(Suppression::NonInitialFragment))
+    );
+    // Malformed: a corrupted header checksum.
+    let mut bad = original.clone();
+    bad[10] ^= 0x01;
+    assert_eq!(
+        refuse(&bad, 2048, T0, &mut peer, &mut shared),
+        Err(InnerError::Malformed(Malformed::Ipv4Checksum))
+    );
+    // IPv6 feedback interleaved with IPv4 is byte-identical to IPv6
+    // feedback generated with fresh limiters: no IPv4 history reaches it.
+    let mut dst = vec![GUARD; 2048];
+    assert_eq!(
+        make_feedback(
+            &six,
+            inner(1280),
+            &ctx(),
+            T0,
+            &mut peer,
+            &mut shared,
+            &mut dst
+        ),
+        Ok(FeedbackOutcome::Generated {
+            family: Family::Ipv6,
+            len: 1280
+        })
+    );
+    assert_eq!(&dst[..1280], &six_fresh[..]);
+    assert_eq!(tokens(&peer, &shared), (8, 98));
+
+    // The retry after all those refusals is byte-identical to the first
+    // message: no identification or flag state advanced on any path.
+    let retry = generate4(&original, 1280, T0, &mut peer, &mut shared);
+    assert_eq!(retry, first);
+    assert_eq!(tokens(&peer, &shared), (7, 97));
+
+    // Rate limiting: exhaust the peer, then refuse at the same time and at
+    // a regressing time; both refusals leave everything untouched.
+    for _ in 0..7 {
+        let again = generate4(&original, 1280, T0, &mut peer, &mut shared);
+        assert_eq!(again, first);
+    }
+    assert_eq!(tokens(&peer, &shared), (0, 90));
+    for now in [T0, MonotonicMillis(T0.0 - 500)] {
+        assert_eq!(
+            refuse(&original, 2048, now, &mut peer, &mut shared),
+            Ok(FeedbackOutcome::Suppressed(Suppression::RateLimited))
+        );
+    }
+    // One refill interval later the same message is generated again.
+    let later = generate4(
+        &original,
+        1280,
+        MonotonicMillis(T0.0 + 100),
+        &mut peer,
+        &mut shared,
+    );
+    assert_eq!(later, first);
+    assert_atomic(&later, "after refill");
+}

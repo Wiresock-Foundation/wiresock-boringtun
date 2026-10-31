@@ -793,13 +793,19 @@ fn ipv6_suppression(
 
 /// ICMP destination unreachable, fragmentation needed (RFC 792, RFC 1191
 /// section 4): unused high half zero, next-hop MTU in the low 16 bits.
+///
+/// The datagram is atomic (RFC 6864 section 4): DF=1, MF=0, offset 0, so
+/// it is never fragmented and never shares a reassembly with other
+/// feedback. Its identification is then arbitrary (section 4.1) and is
+/// zero; no identification state exists. A return hop smaller than the
+/// message drops it instead of fragmenting it.
 fn write_ipv4_feedback(out: &mut [u8], packet: &[u8], local: [u8; 4], to: [u8; 4], mtu: u32) {
     let total = out.len();
     let quote = total - IPV4_HEADER - ICMP_HEADER;
     out[0] = 0x45;
     out[1] = IPV4_FEEDBACK_TOS;
     out[2..4].copy_from_slice(&(total as u16).to_be_bytes());
-    out[4..8].copy_from_slice(&[0, 0, 0, 0]);
+    out[4..8].copy_from_slice(&[0, 0, 0x40, 0]);
     out[8] = FEEDBACK_HOP_LIMIT;
     out[9] = 1;
     out[10..12].copy_from_slice(&[0, 0]);
