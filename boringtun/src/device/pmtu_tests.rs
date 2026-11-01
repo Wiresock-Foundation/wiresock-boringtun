@@ -4122,6 +4122,337 @@ fn pmtu_wg_response_identity_exhaustion_before_commit() {
     assert!(net.take(false).iter().any(|(d, _, _)| d[0] == 2));
 }
 
+// ================================================================ F-A.1: reservation order
+
+/// Where one end's identity-draw log stands now.
+fn draw_mark(net: &Net, a: bool) -> usize {
+    net.owner(a, |o| o.identity_draws().len())
+}
+
+/// The identities one end's owner drew from the process since `mark`, each
+/// with the cancellation records pending at that draw.
+fn draws_since(net: &Net, a: bool, mark: usize) -> Vec<(Option<u64>, usize)> {
+    net.owner(a, |o| o.identity_draws()[mark..].to_vec())
+}
+
+/// Cancellation priority at the shared admission boundary. A answers one
+/// initiation with its reserved identity; its next handshake output blocks
+/// and a committed profile change -- the UAPI update's own preparation and
+/// commit, with no status, timer, service or finish after it -- cancels it,
+/// leaving one record pending and no identity reserved. The next valid
+/// initiation's admission consumes that record before it draws the
+/// replacement identity: the draw sees no pending record. The response is
+/// owned and sent once, the peer completes its handshake, the cancellation
+/// diagnostics stay, and the canceled bytes never leave -- not on a later
+/// writable event either. With an identity still reserved (the device-wide
+/// live change), the reserved identity answers once the entry has consumed
+/// the record; nothing is drawn while it is pending.
+#[test]
+fn coordinator_response_reservation_obeys_cancellation_priority() {
+    let net = Net::new(Some(Policy::Preferred), None);
+    let first = initiation_from(&net, false);
+    net.ingress(true, &first, net.b.addr, false, 0);
+    assert_eq!(wg_responses(&net, true), 1);
+    assert_eq!(
+        net.owner(true, |o| o.response_reservation()),
+        (None, 0),
+        "the initial reserved identity answered"
+    );
+    net.take(false);
+    fail_sends(&net, Site::PmtuShared, vec![Step::Fail(libc::EAGAIN)]);
+    net.write(true, &ipv4(200, true), 1);
+    assert!(net.owner(true, |o| o.output_blocked(Class::Ordinary)));
+    let (blocked, _) = net.owner(true, |o| o.output_ids()[2]).unwrap();
+    let blocked_bytes = net.owner(true, |o| o.output_bytes(Class::Ordinary).unwrap().to_vec());
+    let canceled = net.counters(true).canceled;
+    net.owner(true, |o| {
+        let mut next = o.settings();
+        next.max_outer = 1400;
+        let prepared = o.prepare_profile(next, &net.amnezia, true, None).unwrap();
+        o.commit_profile(prepared, MonotonicMillis(2));
+    });
+    let record = CancelRecord {
+        id: blocked,
+        class: Class::Ordinary,
+        reason: Cause::ProfileChanged,
+    };
+    assert_eq!(net.owner(true, |o| o.output_ids()[2]), None);
+    assert_eq!(net.counters(true).canceled, canceled + 1);
+    assert_eq!(net.owner(true, |o| o.last_cancel()), Some(record));
+    assert_eq!(
+        net.owner(true, |o| o.response_reservation()),
+        (None, 1),
+        "a real cancellation pending, no identity reserved"
+    );
+    let next = net.process.peek_output_id();
+    let mark = draw_mark(&net, true);
+    let second = initiation_from(&net, false);
+    net.ingress(true, &second, net.b.addr, false, 3);
+    let draws = draws_since(&net, true, mark);
+    assert_eq!(
+        draws.first(),
+        Some(&(Some(next), 0)),
+        "the replacement identity is drawn with no record pending: {:?}",
+        draws
+    );
+    assert!(
+        draws.iter().all(|&(_, pending)| pending == 0),
+        "{:?}",
+        draws
+    );
+    assert_eq!(net.owner(true, |o| o.response_reservation()).1, 0);
+    assert_eq!(wg_responses(&net, true), 2);
+    let c = net.counters(true);
+    assert_eq!((c.response_dropped, c.response_refused), (0, 0));
+    assert_eq!(c.canceled, canceled + 1, "consuming cancels nothing more");
+    assert_eq!(net.owner(true, |o| o.last_cancel()), Some(record));
+    net.writable(true, 4);
+    let to_b = net.take(false);
+    assert!(
+        to_b.iter().all(|(d, _, _)| *d != blocked_bytes),
+        "canceled bytes never sent"
+    );
+    let answers: Vec<_> = to_b.iter().filter(|(d, _, _)| d[0] == 2).collect();
+    assert_eq!(answers.len(), 1, "one response to the second initiation");
+    net.ingress(false, &answers[0].0, answers[0].1, false, 4);
+    assert!(net.b.peer.lock().tunnel.pmtu_has_usable_session());
+    net.ingress(true, &second, net.b.addr, false, 5);
+    assert_eq!(wg_responses(&net, true), 2, "the copy is a replay");
+
+    drop(net);
+    // An identity reserved before the cancellation (live device-wide change).
+    let net = Net::new(Some(Policy::Preferred), None);
+    let (spare, pending) = net.owner(true, |o| o.response_reservation());
+    let spare = spare.expect("the initial reserved identity");
+    assert_eq!(pending, 0);
+    fail_sends(&net, Site::PmtuShared, vec![Step::Fail(libc::EAGAIN); 2]);
+    net.write(true, &ipv4(200, true), 0);
+    assert!(net.owner(true, |o| o.output_blocked(Class::Ordinary)));
+    let (blocked, _) = net.owner(true, |o| o.output_ids()[2]).unwrap();
+    let blocked_bytes = net.owner(true, |o| o.output_bytes(Class::Ordinary).unwrap().to_vec());
+    live_profile(&mut net.a.peer.lock(), &net.amnezia, MonotonicMillis(1));
+    assert_eq!(
+        net.owner(true, |o| o.response_reservation()),
+        (Some(spare), 1)
+    );
+    assert_eq!(
+        net.owner(true, |o| o.last_cancel()),
+        Some(CancelRecord {
+            id: blocked,
+            class: Class::Ordinary,
+            reason: Cause::ProfileChanged,
+        })
+    );
+    let mark = draw_mark(&net, true);
+    let init = initiation_from(&net, false);
+    net.ingress(true, &init, net.b.addr, false, 2);
+    assert_eq!(
+        net.owner(true, |o| o.output_ids()[1]),
+        Some((spare, Kind::WgResponse)),
+        "the reserved identity owns the response"
+    );
+    assert!(net.owner(true, |o| o.output_blocked(Class::Response)));
+    let draws = draws_since(&net, true, mark);
+    assert!(
+        draws.iter().all(|&(_, pending)| pending == 0),
+        "{:?}",
+        draws
+    );
+    assert_eq!(net.owner(true, |o| o.response_reservation()), (None, 0));
+    let held = net.owner(true, |o| o.output_bytes(Class::Response).unwrap().to_vec());
+    net.writable(true, 3);
+    let to_b = net.take(false);
+    assert!(to_b.iter().all(|(d, _, _)| *d != blocked_bytes));
+    let answer = to_b
+        .iter()
+        .find(|(d, _, _)| *d == held)
+        .expect("the identical owned response");
+    net.ingress(false, &answer.0, answer.1, false, 3);
+    assert!(net.b.peer.lock().tunnel.pmtu_has_usable_session());
+    assert_eq!(wg_responses(&net, true), 1);
+    let c = net.counters(true);
+    assert_eq!((c.response_dropped, c.response_refused), (0, 0));
+}
+
+/// Cancellation priority after the connected receive's own entry, under a
+/// busy response class and with the process's identities spent.
+/// Connected: an expiry inside the receive entry leaves a record pending
+/// when the replacement identity is drawn after `enter`; it is consumed
+/// first and the response is sent once. Busy: the response class owns a
+/// blocked response, so nothing is drawn; the initiation is refused before
+/// its commit, the entry's record does not linger, and the identical
+/// datagram is answered once the class frees. Spent: the record left by
+/// canceling the response that holds the last identity is consumed, the
+/// draw finds nothing (no wrap), the initiation is refused before its
+/// commit, and it was not consumed.
+#[test]
+fn pmtu_wg_response_reservation_follows_cancellations() {
+    // Connected, a record created inside the receive entry.
+    let net = Net::new(Some(Policy::Preferred), None);
+    connect(&net, true);
+    let t = net.establish(&ipv4(200, true));
+    net.take(true);
+    let first = initiation_from(&net, false);
+    net.ingress(true, &first, net.b.addr, true, t);
+    let responses = wg_responses(&net, true);
+    assert_eq!(net.owner(true, |o| o.response_reservation()), (None, 0));
+    net.take(false);
+    fail_sends(&net, Site::PmtuConnected, vec![Step::Fail(libc::EAGAIN)]);
+    net.write(true, &ipv4(300, true), t + 1);
+    assert!(net.owner(true, |o| o.output_blocked(Class::Ordinary)));
+    let (blocked, _) = net.owner(true, |o| o.output_ids()[2]).unwrap();
+    let blocked_bytes = net.owner(true, |o| o.output_bytes(Class::Ordinary).unwrap().to_vec());
+    let before = net.counters(true);
+    let mark = draw_mark(&net, true);
+    let init = initiation_from(&net, false);
+    net.ingress(true, &init, net.b.addr, true, t + 16_001);
+    let after = net.counters(true);
+    assert_eq!(after.expired, before.expired + 1, "{:?}", after);
+    assert_eq!(
+        net.owner(true, |o| o.last_cancel()),
+        Some(CancelRecord {
+            id: blocked,
+            class: Class::Ordinary,
+            reason: Cause::LocalExpiry,
+        })
+    );
+    let draws = draws_since(&net, true, mark);
+    assert!(!draws.is_empty(), "the replacement identity was drawn");
+    assert!(
+        draws.iter().all(|&(_, pending)| pending == 0),
+        "{:?}",
+        draws
+    );
+    assert_eq!(wg_responses(&net, true), responses + 1);
+    assert_eq!((after.response_dropped, after.response_refused), (0, 0));
+    net.writable(true, t + 16_002);
+    let to_b = net.take(false);
+    assert!(to_b.iter().all(|(d, _, _)| *d != blocked_bytes));
+    assert_eq!(to_b.iter().filter(|(d, _, _)| d[0] == 2).count(), 1);
+
+    drop(net);
+    // Connected, a busy response class and a record from the same entry.
+    let net = Net::new(Some(Policy::Preferred), None);
+    connect(&net, true);
+    let t = net.establish(&ipv4(200, true));
+    net.take(true);
+    fail_sends(&net, Site::PmtuConnected, vec![Step::Fail(libc::EAGAIN); 2]);
+    net.write(true, &ipv4(300, true), t);
+    assert!(net.owner(true, |o| o.output_blocked(Class::Ordinary)));
+    let blocked_bytes = net.owner(true, |o| o.output_bytes(Class::Ordinary).unwrap().to_vec());
+    let first = initiation_from(&net, false);
+    net.ingress(true, &first, net.b.addr, true, t + 5_000);
+    assert!(net.owner(true, |o| o.output_blocked(Class::Response)));
+    let held_id = net.owner(true, |o| o.output_ids()[1]);
+    let held = net.owner(true, |o| o.output_bytes(Class::Response).unwrap().to_vec());
+    let responses = wg_responses(&net, true);
+    assert_eq!(net.owner(true, |o| o.response_reservation()), (None, 0));
+    let before = net.counters(true);
+    let mark = draw_mark(&net, true);
+    let second = initiation_from(&net, false);
+    net.ingress(true, &second, net.b.addr, true, t + 16_000);
+    let after = net.counters(true);
+    assert_eq!(after.expired, before.expired + 1, "{:?}", after);
+    assert_eq!(after.response_refused, before.response_refused + 1);
+    assert_eq!(after.response_dropped, 0);
+    let draws = draws_since(&net, true, mark);
+    assert!(
+        draws.iter().all(|&(_, pending)| pending == 0),
+        "{:?}",
+        draws
+    );
+    assert_eq!(
+        net.owner(true, |o| o.response_reservation()),
+        (None, 0),
+        "nothing reserved while the class is busy, no record left behind"
+    );
+    assert_eq!(net.owner(true, |o| o.output_ids()[1]), held_id);
+    assert_eq!(
+        net.owner(true, |o| o.output_bytes(Class::Response).unwrap().to_vec()),
+        held
+    );
+    assert_eq!(wg_responses(&net, true), responses);
+    net.writable(true, t + 16_001);
+    let to_b = net.take(false);
+    assert!(to_b.iter().any(|(d, _, _)| *d == held));
+    assert!(to_b.iter().all(|(d, _, _)| *d != blocked_bytes));
+    let mark = draw_mark(&net, true);
+    net.ingress(true, &second, net.b.addr, true, t + 16_002);
+    let draws = draws_since(&net, true, mark);
+    assert!(!draws.is_empty(), "the replacement identity was drawn");
+    assert!(
+        draws.iter().all(|&(_, pending)| pending == 0),
+        "{:?}",
+        draws
+    );
+    assert_eq!(
+        wg_responses(&net, true),
+        responses + 1,
+        "the identical initiation answered"
+    );
+    net.ingress(true, &second, net.b.addr, true, t + 16_003);
+    assert_eq!(wg_responses(&net, true), responses + 1, "and only once");
+    let c = net.counters(true);
+    assert_eq!((c.response_dropped, c.response_refused), (0, 1));
+
+    drop(net);
+    // Spent identities: the record of the canceled last-identity response.
+    let process = Arc::new(ProcessPmtu::with_counters(1, u64::MAX));
+    let net = Net::with_process(
+        Some(Policy::Preferred),
+        None,
+        AmneziaConfig::default(),
+        false,
+        process,
+    );
+    assert_eq!(net.process.peek_output_id(), 0);
+    let spare = net.owner(true, |o| o.response_reservation()).0.unwrap();
+    fail_sends(&net, Site::PmtuShared, vec![Step::Fail(libc::EAGAIN)]);
+    let first = initiation_from(&net, false);
+    net.ingress(true, &first, net.b.addr, false, 0);
+    assert_eq!(
+        net.owner(true, |o| o.output_ids()[1]),
+        Some((spare, Kind::WgResponse))
+    );
+    let held = net.owner(true, |o| o.output_bytes(Class::Response).unwrap().to_vec());
+    live_profile(&mut net.a.peer.lock(), &net.amnezia, MonotonicMillis(1));
+    assert_eq!(net.owner(true, |o| o.response_reservation()), (None, 1));
+    assert_eq!(
+        net.owner(true, |o| o.last_cancel()),
+        Some(CancelRecord {
+            id: spare,
+            class: Class::Response,
+            reason: Cause::ProfileChanged,
+        })
+    );
+    let before = net.counters(true);
+    let mark = draw_mark(&net, true);
+    let second = initiation_from(&net, false);
+    net.ingress(true, &second, net.b.addr, false, 2);
+    assert_eq!(
+        draws_since(&net, true, mark),
+        vec![(None, 0)],
+        "the record consumed before the draw, which finds nothing"
+    );
+    let after = net.counters(true);
+    assert_eq!(after.response_refused, before.response_refused + 1);
+    assert_eq!(after.identity_exhausted, before.identity_exhausted + 1);
+    assert_eq!(after.response_dropped, 0);
+    assert_eq!(net.owner(true, |o| o.response_reservation()), (None, 0));
+    assert_eq!(net.process.peek_output_id(), 0, "never wraps");
+    assert_eq!(net.owner(true, |o| o.output_ids()), [None, None, None]);
+    net.writable(true, 3);
+    assert!(
+        net.take(false).iter().all(|(d, _, _)| *d != held),
+        "the canceled response is never sent"
+    );
+    // The refused initiation was not consumed: the same tunnel, now
+    // legacy, answers the identical bytes (not a replay).
+    disable(&mut net.a.peer.lock(), MonotonicMillis(4));
+    net.ingress(true, &second, net.b.addr, false, 4);
+    assert!(net.take(false).iter().any(|(d, _, _)| d[0] == 2));
+}
+
 // ================================================================ independent review F-B: latched stop
 
 fn policy_value(policy: Policy) -> &'static str {

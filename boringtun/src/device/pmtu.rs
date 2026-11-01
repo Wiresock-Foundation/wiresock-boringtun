@@ -1050,6 +1050,11 @@ pub(super) struct PeerPmtu {
     /// Every emitted output's kind and length, for the producer tests.
     #[cfg(test)]
     pub(super) emitted: Vec<(Kind, usize)>,
+    /// Every output identity this owner drew from the process (`None`: the
+    /// allocator was spent) with the cancellation records pending at that
+    /// instant, for the cancellation-priority tests.
+    #[cfg(test)]
+    draws: Vec<(Option<u64>, usize)>,
 }
 
 impl std::fmt::Debug for PeerPmtu {
@@ -1308,6 +1313,8 @@ impl PeerPmtu {
             refuse_codec_sizes: false,
             #[cfg(test)]
             emitted: Vec::new(),
+            #[cfg(test)]
+            draws: Vec::new(),
         })
     }
 
@@ -1421,6 +1428,18 @@ impl PeerPmtu {
     #[cfg(test)]
     pub(super) fn last_cancel(&self) -> Option<CancelRecord> {
         self.last_cancel
+    }
+    /// The identity reserved for the next mandatory WG response and the
+    /// cancellation records pending, read without draining them (status
+    /// would).
+    #[cfg(test)]
+    pub(super) fn response_reservation(&self) -> (Option<u64>, usize) {
+        (self.response_spare, self.cancellations.len())
+    }
+    /// Every identity drawn so far, with the records pending at the draw.
+    #[cfg(test)]
+    pub(super) fn identity_draws(&self) -> &[(Option<u64>, usize)] {
+        &self.draws
     }
     #[cfg(test)]
     pub(super) fn inbound_ready(&self) -> bool {
@@ -1982,7 +2001,10 @@ impl PeerPmtu {
         if self.outputs[class.index()].is_some() || !self.cancellations.is_empty() {
             return None;
         }
-        match ProcessPmtu::next_id(&env.process.next_output) {
+        let drawn = ProcessPmtu::next_id(&env.process.next_output);
+        #[cfg(test)]
+        self.draws.push((drawn, self.cancellations.len()));
+        match drawn {
             Some(id) => Some(id),
             None => {
                 self.counters.identity_exhausted += 1;
@@ -2008,6 +2030,9 @@ impl PeerPmtu {
         }
         if self.response_spare.is_none() {
             self.response_spare = ProcessPmtu::next_id(&self.process.next_output);
+            #[cfg(test)]
+            self.draws
+                .push((self.response_spare, self.cancellations.len()));
             if self.response_spare.is_none() {
                 self.counters.identity_exhausted += 1;
                 self.last_reason = Some("output_identity_exhausted");
