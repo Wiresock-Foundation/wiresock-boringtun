@@ -822,8 +822,9 @@ pub(crate) enum Disposition {
     UnknownEnvelope,
 }
 
-/// What one [`Tunn::pmtu_read`] did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What one [`Tunn::pmtu_read`] did. Its `Debug` never prints the prepared
+/// nonces' bytes (see the impl below).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ReadReport {
     pub(crate) refused: Option<Refusal>,
     pub(crate) accepted: Option<AuthenticatedPacketKind>,
@@ -840,6 +841,35 @@ pub(crate) struct ReadReport {
     /// response's new session's. Never reused: what the owner does not use
     /// is discarded.
     pub(crate) nonces: [Option<[u8; 16]>; 2],
+}
+
+/// Every field, but the prepared epoch nonces only as present or absent
+/// (`Redacted`, as the header's nonces): their bytes are never formatted.
+/// Destructured, so a new field cannot reach a diagnostic without being
+/// looked at here.
+impl fmt::Debug for ReadReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ReadReport {
+            refused,
+            accepted,
+            peer_authenticated,
+            path_adopted,
+            control,
+            evidence,
+            answer_refused,
+            nonces,
+        } = self;
+        f.debug_struct("ReadReport")
+            .field("refused", refused)
+            .field("accepted", accepted)
+            .field("peer_authenticated", peer_authenticated)
+            .field("path_adopted", path_adopted)
+            .field("control", control)
+            .field("evidence", evidence)
+            .field("answer_refused", answer_refused)
+            .field("nonces", &nonces.map(|n| n.map(|_| Redacted)))
+            .finish()
+    }
 }
 
 /// Why [`Tunn::pmtu_read_holding`] refused to commit an authenticated

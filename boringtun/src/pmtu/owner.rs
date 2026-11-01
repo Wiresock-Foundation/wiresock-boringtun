@@ -1677,6 +1677,11 @@ impl Owner {
         self.sync_session(tunnel, now);
         self.event(now, Event::Tick);
         self.expire_outputs(tunnel, now);
+        // An Activate demand that ended -- lapsed, satisfied by a session or
+        // taken over by Noise -- is released here, at this call's time and
+        // before its action, whichever call comes first: a new Activate is
+        // then judged against live state, never against a stale request.
+        self.settle_activation(tunnel, now);
         Ok(now)
     }
 
@@ -2628,6 +2633,8 @@ impl Owner {
 
     /// Release an Activate demand that is no longer the owner's: satisfied
     /// by a session, transferred to a cycle Noise is running, or lapsed.
+    /// Every entry runs it (`enter`), and `produce` again after its own
+    /// work.
     fn settle_activation(&mut self, tunnel: &Tunn, now: u64) {
         if self.wants_handshake.is_some() && !self.activation_owed(tunnel, now) {
             self.wants_handshake = None;
