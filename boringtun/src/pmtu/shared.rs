@@ -137,7 +137,7 @@ impl Accounting {
         *used = used.saturating_sub(bytes);
     }
 
-    #[cfg(any(test, feature = "device"))]
+    #[cfg(test)]
     pub(crate) fn pool_used(&self) -> usize {
         *self.pool_used.lock()
     }

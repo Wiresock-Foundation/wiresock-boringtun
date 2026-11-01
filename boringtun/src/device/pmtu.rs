@@ -481,6 +481,7 @@ impl DueQueue {
 
 impl ProcessPmtu {
     /// An instance with its own accounting (tests isolate Devices this way).
+    #[cfg(test)]
     pub(super) fn new() -> Self {
         Self::with_accounting(Arc::new(Accounting::new()))
     }

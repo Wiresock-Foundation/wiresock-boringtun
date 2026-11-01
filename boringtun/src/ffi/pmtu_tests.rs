@@ -3750,7 +3750,7 @@ fn pmtu_ffi_status_presence_and_provenance() {
     let s = net.status(A);
     assert_eq!(s.queued_inner_bytes, 2500);
     assert_eq!(s.outstanding_outputs, 1);
-    assert_eq!(s.pending_count <= 1, true);
+    assert!(s.pending_count <= 1);
     // The lease: B answers nothing more while A stays application-active,
     // so A's confirmation expires and its presence bits clear.
     net.drop = |sender, _, _| !sender;
