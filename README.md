@@ -29,6 +29,10 @@ and the responder path:
   truthful for that protocol.
 - **A reply budget.** An aggregate ceiling on bytes sent in response to unauthenticated traffic,
   so the responder cannot be used as an amplifier.
+- **Opt-in path MTU discovery (DPLPMTUD).** Disabled by default. A Linux Device peer opts in with
+  per-peer UAPI keys ([docs/DPLPMTUD_DEVICE.md](docs/DPLPMTUD_DEVICE.md)); an embedder attaches an
+  owning context through the additive `wireguard_pmtu_*_v1` C API
+  ([docs/DPLPMTUD_FFI.md](docs/DPLPMTUD_FFI.md)). Only the measured Linux scope is qualified.
 
 Classification order is load-bearing and deliberate: a datagram is matched against the
 configured AmneziaWG shapes *before* it is considered as a probe. A DNS-shaped initiation from
