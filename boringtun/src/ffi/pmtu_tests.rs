@@ -5674,6 +5674,10 @@ mod independent_v6 {
         };
         assert_eq!((rc, w.kind, w.output_len, w.input_consumed), (0, 1, 148, 0));
         assert_eq!(event_at(&a, 1, &w, 1000, 0, 0), 0);
+        // Before any poll, the advertised deadline is already Noise's
+        // retransmission: an Activate whose cycle Noise runs is not owed.
+        let before = status_at(&a, 1000).next_deadline_ms.get();
+        assert!((6000..=6400).contains(&before), "not now: {}", before);
         let (rc, r, _) = poll(&a, 1000, 1472, 4096);
         assert_eq!(rc, 1, "no duplicate initiation");
         assert_eq!(owner(&a, |o| o.activation_pending()), None);
