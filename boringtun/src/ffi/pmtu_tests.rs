@@ -6088,7 +6088,18 @@ mod independent_v6 {
     // Activate or write.
     #[test]
     fn indfix_c1_fresh_activate_is_judged_against_settled_state() {
-        for (at_time, skip) in [(91000, false), (91001, false), (95000, true)] {
+        // Serviced: every deadline through the lapse (91001 is reached via a
+        // poll at 91000). Unserviced: nothing since 1000, so the ended
+        // request is still stored when the call at equality, just after or
+        // long after the lapse arrives.
+        let cases = [
+            (91000, false),
+            (91001, false),
+            (91000, true),
+            (91001, true),
+            (95000, true),
+        ];
+        for (at_time, skip) in cases {
             for mode in ["direct", "status_first", "poll_first"] {
                 setup();
                 let a = attached(41, 79, 1);
