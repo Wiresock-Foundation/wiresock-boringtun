@@ -528,18 +528,22 @@ def run(opts):
     if sel("deadline"):
         # R23: every attached host here wakes only at deadlines the library
         # advertised, on socket/TUN/control events and on its held outputs'
-        # own deadlines -- no periodic poll or status. A's first initiation
-        # is lost on the real path (a blackhole route in the lab's own router
-        # namespace, removed after 2 s); WireGuard's retransmission must come
-        # from an advertised deadline. Loss: real kernel drop. Clock: real.
-        lab.ns(lab.nsr, "ip", "route", "add", "blackhole", "10.241.2.2/32", check=True)
+        # own deadlines -- no periodic poll or status. Both directions of
+        # the real path drop everything for the first 2 s (blackhole routes
+        # in the lab's own router namespace), so the first initiation each
+        # host sends is lost. A host shows the contract when its WireGuard
+        # retransmission comes from a poll, the last sleep before it
+        # targeted the deadline the library advertised, and the only wake in
+        # between was that deadline (a peer's datagram arriving first can
+        # pre-empt one host, never both). Loss: real kernel drop. Clock: real.
+        holes = ("10.241.2.2/32", "10.241.1.1/32")
+        for hole in holes:
+            lab.ns(lab.nsr, "ip", "route", "add", "blackhole", hole, check=True)
         try:
             d, hosts = lab.start_pair("R23_deadline_only", duration=25000)
-            a, b = hosts["a"], hosts["b"]
-            # No kernel IPv6 traffic (router solicitations, MLD) on the TUNs:
-            # a TUN read would wake the host and its kept packet's retry
-            # could re-send the initiation, hiding a missing deadline.
-            for h in (a, b):
+            # No kernel IPv6 traffic (router solicitations, MLD) on the TUNs
+            # after setup: a TUN read is an event wake.
+            for h in hosts.values():
                 lab.ns(h["ns"], "sysctl", "-q", "-w", f"net.ipv6.conf.{h['tun']}.disable_ipv6=1",
                        check=True)
             rx = lab.bg(lab.nsb, "python3", os.path.join(lab.here, "task5_ffi_conformance.py"),
@@ -549,37 +553,42 @@ def run(opts):
                            "--size", "200", "--count", "1", "--gap", "0", "--src", "10.77.0.1")
             time.sleep(2)
         finally:
-            lab.ns(lab.nsr, "ip", "route", "del", "blackhole", "10.241.2.2/32")
+            for hole in holes:
+                lab.ns(lab.nsr, "ip", "route", "del", "blackhole", hole)
         rx.wait(timeout=30)
         lab.stop(hosts)
-        la = log_lines(a["log"])
-        sched = [l.get("schedule") for l in la if "create" in l]
-        idx = [i for i, l in enumerate(la) if l.get("send") is not None and l.get("len") == 148
-               and l.get("result") == "sent"]
-        times = [la[i]["t"] for i in idx]
-        gap = times[1] - times[0] if len(times) >= 2 else None
-        plan, producer, between = None, None, None
-        if len(idx) >= 2:
+
+        def retransmission(lines):
+            idx = [i for i, l in enumerate(lines) if l.get("send") is not None
+                   and l.get("len") == 148 and l.get("result") == "sent"]
+            out = {"initiation_times": [lines[i]["t"] for i in idx][:4]}
+            if len(idx) < 2:
+                return False, out
             first, retry = idx[0], idx[1]
-            # In log order: the call that produced the retransmission, the
-            # last sleep before it, and every wake between the two sends.
-            calls = [l for l in la[first:retry] if "call" in l and l.get("len") == 148]
-            producer = calls[-1].get("call") if calls else None
-            sleeps = [l for l in la[first:retry] if "sleep" in l]
+            calls = [l for l in lines[first:retry] if "call" in l and l.get("len") == 148]
+            sleeps = [l for l in lines[first:retry] if "sleep" in l]
             plan = sleeps[-1] if sleeps else None
-            between = [l["woke"] for l in la[first:retry] if "woke" in l]
+            t0, t1 = lines[first]["t"], lines[retry]["t"]
+            out.update(gap_ms=t1 - t0, produced_by=calls[-1].get("call") if calls else None,
+                       wakes_between=[l["woke"] for l in lines[first:retry] if "woke" in l],
+                       wake_plan=plan)
+            ok = (5000 <= t1 - t0 <= 5600 and out["produced_by"] == "poll"
+                  and out["wakes_between"] == ["deadline"] and plan is not None
+                  and plan["advertised"] != 0 and plan["until"] == plan["advertised"]
+                  and plan["advertised"] <= t1 <= plan["advertised"] + 200)
+            return ok, out
+
+        la, lb = log_lines(hosts["a"]["log"]), log_lines(hosts["b"]["log"])
+        sched = [l.get("schedule") for l in la + lb if "create" in l]
+        oka, ra = retransmission(la)
+        okb, rb = retransmission(lb)
         got = app_json(os.path.join(d, "b-app.json")).get("received", [])
-        ok = (sched == ["deadline"] and gap is not None and 5000 <= gap <= 5600
-              and producer == "poll" and between == ["deadline"]
-              and plan is not None and plan["advertised"] != 0 and plan["until"] == plan["advertised"]
-              and plan["advertised"] <= times[1] <= plan["advertised"] + 200
-              and len(got) == 1 and got[0]["sha256"] == send.get("sha256"))
-        lab.row("R23_deadline_only_host_retries_lost_initiation", ok, schedule=sched,
-                initiation_times=times[:4], gap_ms=gap, produced_by=producer,
-                wakes_between=between, wake_plan=plan, delivered=len(got),
-                loss="real: router blackhole route for 2 s", clock="real",
-                sleeps=sum(1 for l in la if "sleep" in l),
-                wakes_by_deadline=sum(1 for l in la if l.get("woke") == "deadline"))
+        delivered = len(got) == 1 and got[0]["sha256"] == send.get("sha256")
+        lab.row("R23_deadline_only_host_retries_lost_initiation",
+                sched == ["deadline", "deadline"] and (oka or okb) and delivered,
+                schedule=sched, a=dict(ra, shows_contract=oka), b=dict(rb, shows_contract=okb),
+                delivered=len(got), loss="real: router blackhole routes both ways for 2 s",
+                clock="real")
 
     if sel("feature"):
         # The feature run: stale cache, DF feedback, DF=0 fragments, inner IPv6,

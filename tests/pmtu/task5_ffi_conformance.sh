@@ -5,7 +5,11 @@
 # DPLPMTUD Task 5 C-host conformance on Linux.
 #
 #   sudo -E bash tests/pmtu/task5_ffi_conformance.sh --candidate FULL_SHA --evidence-dir /abs/dir
-#        [--repo PATH] [--base BASE_SHA]
+#        [--repo PATH] [--base BASE_SHA] [--only GROUP]
+#
+# --only runs one row group (development); the summary then lists every
+# other required row as MISSING and the run fails, so a partial run is
+# never a pass.
 #
 # 1. Clones the repository into the evidence directory with no line-ending
 #    conversion, checks out exactly FULL_SHA and audits every tracked file's
@@ -33,12 +37,14 @@ candidate=""
 evidence=""
 repo=""
 base=de27f03f8006a5825e40efdf8daa672f80252260
+only=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --candidate) candidate="${2:-}"; shift 2 ;;
     --evidence-dir) evidence="${2:-}"; shift 2 ;;
     --base) base="${2:-}"; shift 2 ;;
     --repo) repo="${2:-}"; shift 2 ;;
+    --only) only=(--only "${2:-}"); shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -194,7 +200,7 @@ ip netns exec "$nsa" ping -6 -c1 -W2 fd41:5:2::2 >/dev/null   || { echo "INCOMPL
 
 echo "== rows"
 python3 "$src/tests/pmtu/task5_ffi_conformance.py" run --evidence "$evidence" --host "$host" \
-  --nsa "$nsa" --nsr "$nsr" --nsb "$nsb"
+  --nsa "$nsa" --nsr "$nsr" --nsb "$nsb" "${only[@]}"
 echo "orchestrator exit=$?"
 
 echo "== summary"
