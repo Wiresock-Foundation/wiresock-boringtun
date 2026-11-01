@@ -5965,4 +5965,92 @@ mod independent_v6 {
         assert_eq!(owner(&a, |o| o.pending_cancellations()), 0);
         assert_eq!(sent(&a, &answer), 0, "fits the new bound");
     }
+
+    // ---------------------------------------------------------- coordinator C1/C2
+
+    // The coordinator's two follow-up diagnostics on 9be34f1 (final fixture),
+    // with their triggers and assertions unchanged.
+
+    #[test]
+    fn coordinator_indfix_fresh_activate_after_lapse_starts_a_new_demand() {
+        let mut observations = Vec::new();
+        for mode in ["direct", "status_first", "poll_first_control"] {
+            setup();
+            let a = peer(41, 79, true);
+            activate(&a);
+            let mut now = 1000;
+            let (_, mut r, _) = poll(&a, now, 147, 4096);
+            assert_eq!(r.next_deadline_ms.get(), 1250);
+            // Service every advertised deadline until the old demand's lapse.
+            // At equality the new explicit event can arrive before the timer poll.
+            while r.next_deadline_ms.get() < 91000 {
+                let next = r.next_deadline_ms.get();
+                assert!(next > now && next <= now + 250);
+                mock_instant::thread_local::MockClock::advance(Duration::from_millis(next - now));
+                now = next;
+                let (rc, next_result, bytes) = poll(&a, now, 147, 4096);
+                assert!(rc >= 0 && bytes.is_empty());
+                r = next_result;
+            }
+            assert_eq!(r.next_deadline_ms.get(), 91000);
+            mock_instant::thread_local::MockClock::advance(Duration::from_millis(91000 - now));
+            if mode == "status_first" {
+                let mut s = wgp_status_v1 {
+                    hdr: h::<wgp_status_v1>(),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    unsafe { wireguard_pmtu_status_v1(a.c, wgp_u64::new(91000), &mut s) },
+                    0
+                );
+            } else if mode == "poll_first_control" {
+                let _ = poll(&a, 91000, 147, 4096);
+            }
+            let e = wgp_event_v1 {
+                hdr: h::<wgp_event_v1>(),
+                kind: 6,
+                path_generation: wgp_u64::new(1),
+                profile_generation: wgp_u64::new(1),
+                ..Default::default()
+            };
+            assert_eq!(
+                unsafe { wireguard_pmtu_event_v1(a.c, &e, wgp_u64::new(91000)) },
+                0
+            );
+            let pending = unsafe { seams::owner(a.c, |o| o.activation_pending()) };
+            let mut produced = false;
+            for _ in 0..4 {
+                let (rc, result, bytes) = poll(&a, 91000, 1472, 4096);
+                println!(
+                    "{mode}: pending_after_activate={pending:?} rc={rc} kind={} U={} deadline={}",
+                    result.kind,
+                    bytes.len(),
+                    result.next_deadline_ms.get()
+                );
+                produced |= rc == 0 && result.kind == 1 && bytes.len() == 148;
+                if produced {
+                    break;
+                }
+            }
+            observations.push((mode, pending, produced));
+        }
+        println!("lapse ordering observations={observations:?}");
+        assert!(observations.iter().all(|(_,_,produced)|*produced),"new explicit Activate must survive old-demand expiry regardless of an unrelated preceding poll: {:?}", observations);
+    }
+
+    #[test]
+    fn coordinator_indfix_read_report_debug_redacts_prepared_nonces() {
+        use crate::noise::pmtu_control::ReadReport;
+        let nonce = [0x5a_u8; 16]; // Fixed synthetic test-only input.
+        let report = ReadReport {
+            nonces: [Some(nonce), None],
+            ..Default::default()
+        };
+        let rendered = format!("{:?}", report);
+        println!("synthetic report debug={rendered}");
+        assert!(
+            !rendered.contains(&format!("{:?}", nonce)),
+            "ReadReport Debug exposes the raw prepared epoch nonce"
+        );
+    }
 }
