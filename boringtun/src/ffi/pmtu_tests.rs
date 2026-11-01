@@ -4715,3 +4715,562 @@ fn pmtu_ffi_unproducible_noise_demand_backs_off() {
     let (ret, r, b) = n.poll(A);
     assert_eq!((ret, r.kind, b.len()), (0, 1, 148));
 }
+
+// ------------------------------------------------------------------ independent review F1-F4
+
+/// The independent review's eight diagnostics (v6, SHA-256 c6d3791c...),
+/// committed as regressions with their triggers and assertions unchanged:
+/// public C operations for the traffic, explicit test keys and the mock
+/// clock; only entropy and coherence use crate test seams. The unchanged
+/// external module is also run against each candidate in its own export.
+#[cfg(feature = "mock-instant")]
+mod independent_v6 {
+    use crate::ffi::pmtu::*;
+    use crate::ffi::*;
+    use std::mem::size_of;
+    use std::time::Duration;
+
+    fn h<T>() -> wgp_hdr {
+        wgp_hdr {
+            struct_size: size_of::<T>() as u32,
+            abi_version: 1,
+            flags: 0,
+            reserved: 0,
+        }
+    }
+    fn lim(c: u32) -> wgp_limits_v1 {
+        wgp_limits_v1 {
+            hdr: h::<wgp_limits_v1>(),
+            transport_u: 1472,
+            control_u: c,
+            candidate_u: 1472,
+            reserved: 0,
+        }
+    }
+    fn rec() -> wgp_result_v1 {
+        wgp_result_v1 {
+            hdr: h::<wgp_result_v1>(),
+            ..Default::default()
+        }
+    }
+    fn facts(token: u64) -> wgp_path_v1 {
+        wgp_path_v1 {
+            hdr: h::<wgp_path_v1>(),
+            path_generation: wgp_u64::new(token),
+            profile_generation: wgp_u64::new(1),
+            hard_u: 1472,
+            ip_header_bytes: 20,
+            qualification_bits: 31,
+            family: 4,
+            reserved: [0; 2],
+        }
+    }
+    struct Peer {
+        t: *mut Mutex<Tunn>,
+        c: *mut wireguard_pmtu_v1,
+    }
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            unsafe {
+                wireguard_pmtu_destroy_v1(self.c);
+                tunnel_free(self.t);
+            }
+        }
+    }
+    fn peer(me: u8, other: u8, attach: bool) -> Peer {
+        peer_padding(me, other, attach, 0)
+    }
+    fn peer_padding(me: u8, other: u8, attach: bool, padding: u32) -> Peer {
+        let secret = StaticSecret::from([me; 32]);
+        let public = PublicKey::from(&StaticSecret::from([other; 32]));
+        let sk = CString::new(BASE64.encode(secret.to_bytes())).unwrap();
+        let pk = CString::new(BASE64.encode(public.as_bytes())).unwrap();
+        let params = wireguard_awg_params {
+            size: AWG_PARAMS_SIZE_VER2 as u32,
+            content_padding_addition: wireguard_awg_range {
+                lo: padding,
+                hi: padding,
+            },
+            content_padding_mtu: if padding > 0 { 1420 } else { 0 },
+            ..Default::default()
+        };
+        let t = unsafe {
+            new_tunnel_with_awg_params(
+                sk.as_ptr(),
+                pk.as_ptr(),
+                ptr::null(),
+                0,
+                me as u32,
+                &params,
+                ptr::null(),
+            )
+        };
+        assert!(!t.is_null());
+        let mut c = ptr::null_mut();
+        if attach {
+            let cfg = wgp_config_v1 {
+                hdr: h::<wgp_config_v1>(),
+                policy: 1,
+                family: 4,
+                host_features: 7,
+                profile_id: 1,
+                ..Default::default()
+            };
+            assert_eq!(
+                unsafe { wireguard_pmtu_create_v1(t, &cfg, &facts(1), wgp_u64::new(1000), &mut c) },
+                0
+            );
+        }
+        Peer { t, c }
+    }
+    fn setup() {
+        mock_instant::thread_local::MockClock::set_time(Duration::from_secs(1));
+        TEST_ACCOUNTING.with(|a| {
+            *a.borrow_mut() = Some(std::sync::Arc::new(
+                crate::pmtu::shared::Accounting::with_manual_clock(1000),
+            ))
+        });
+    }
+    fn activate(p: &Peer) {
+        let e = wgp_event_v1 {
+            hdr: h::<wgp_event_v1>(),
+            kind: 6,
+            path_generation: wgp_u64::new(1),
+            profile_generation: wgp_u64::new(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { wireguard_pmtu_event_v1(p.c, &e, wgp_u64::new(1000)) },
+            0
+        );
+    }
+    fn poll(p: &Peer, now: u64, cap: u32, storage: usize) -> (i32, wgp_result_v1, Vec<u8>) {
+        let mut b = vec![0u8; storage];
+        let mut r = rec();
+        let rc = unsafe {
+            wireguard_pmtu_poll_v1(
+                p.c,
+                &lim(cap),
+                wgp_u64::new(now),
+                if storage == 0 {
+                    ptr::null_mut()
+                } else {
+                    b.as_mut_ptr()
+                },
+                storage as u32,
+                &mut r,
+            )
+        };
+        b.truncate(r.output_len as usize);
+        (rc, r, b)
+    }
+    fn read(p: &Peer, b: &[u8], token: u64) -> (i32, wgp_result_v1, Vec<u8>) {
+        let mut x = wgp_rx_v1 {
+            hdr: h::<wgp_rx_v1>(),
+            candidate_path: facts(token),
+            source_family: 4,
+            source_port: 51820,
+            original_u: b.len() as u32,
+            ..Default::default()
+        };
+        x.source_address[..4].copy_from_slice(&[192, 0, 2, 99]);
+        let mut d = vec![0; 4096];
+        let mut r = rec();
+        let rc = unsafe {
+            wireguard_pmtu_read_v1(
+                p.c,
+                b.as_ptr(),
+                b.len() as u32,
+                &x,
+                &lim(1472),
+                wgp_u64::new(1000),
+                d.as_mut_ptr(),
+                d.len() as u32,
+                &mut r,
+            )
+        };
+        d.truncate(r.output_len as usize);
+        (rc, r, d)
+    }
+    fn legacy_read(p: &Peer, b: &[u8]) -> Vec<u8> {
+        let mut d = vec![0; 4096];
+        let r = unsafe {
+            wireguard_read(
+                p.t,
+                b.as_ptr(),
+                b.len() as u32,
+                d.as_mut_ptr(),
+                d.len() as u32,
+            )
+        };
+        assert_eq!(r.op as u32, 1);
+        d.truncate(r.size);
+        d
+    }
+    fn init(p: &Peer) -> Vec<u8> {
+        let mut d = vec![0; 4096];
+        let r = unsafe { wireguard_force_handshake(p.t, d.as_mut_ptr(), d.len() as u32) };
+        assert_eq!(r.op as u32, 1);
+        d.truncate(r.size);
+        d
+    }
+    fn sent(p: &Peer, r: &wgp_result_v1) -> i32 {
+        let e = wgp_event_v1 {
+            hdr: h::<wgp_event_v1>(),
+            kind: 1,
+            handle: r.handle,
+            path_generation: r.path_generation,
+            profile_generation: r.profile_generation,
+            actual_u: r.output_len,
+            accepted_at_ms: wgp_u64::new(1000),
+            ..Default::default()
+        };
+        unsafe { wireguard_pmtu_event_v1(p.c, &e, wgp_u64::new(1000)) }
+    }
+    struct NoEntropy;
+    impl crate::noise::pmtu_control::ControlEntropy for NoEntropy {
+        fn fill(&mut self, _: &mut [u8]) -> Result<(), crate::noise::pmtu_control::EntropyFailure> {
+            Err(crate::noise::pmtu_control::EntropyFailure)
+        }
+    }
+    #[test]
+    fn independent_activate_without_storage_has_future_wakeup() {
+        setup();
+        let a = peer(41, 79, true);
+        activate(&a);
+        let mut wakes = Vec::new();
+        for _ in 0..4 {
+            let (rc, r, _) = poll(&a, 1000, 1472, 0);
+            println!(
+                "storage-free rc={rc} kind={} deadline={} required={}",
+                r.kind,
+                r.next_deadline_ms.get(),
+                r.required_len
+            );
+            wakes.push(r.next_deadline_ms.get());
+        }
+        assert!(
+            wakes[1..].iter().all(|&d| d > 1000),
+            "after draining status, unproducible activation repeatedly advertises now: {:?}",
+            wakes
+        );
+    }
+    #[test]
+    fn independent_activate_cap_refusal_preserves_demand() {
+        setup();
+        let a = peer(41, 79, true);
+        activate(&a);
+        let (rc, r, _) = poll(&a, 1000, 147, 4096);
+        println!(
+            "cap-refusal rc={rc} kind={} deadline={}",
+            r.kind,
+            r.next_deadline_ms.get()
+        );
+        mock_instant::thread_local::MockClock::advance(Duration::from_millis(250));
+        let (rc, r, b) = poll(&a, 1250, 1472, 4096);
+        println!(
+            "restored rc={rc} kind={} U={} deadline={}",
+            r.kind,
+            b.len(),
+            r.next_deadline_ms.get()
+        );
+        assert_eq!(
+            (rc, r.kind, b.len()),
+            (0, 1, 148),
+            "the refused Activate handshake must remain owed"
+        );
+    }
+    #[test]
+    fn independent_answer_entropy_failure_does_not_consume_response() {
+        setup();
+        let a = peer(41, 79, true);
+        let b = peer(79, 41, false);
+        activate(&a);
+        let (rc, held, initiation) = poll(&a, 1000, 1472, 4096);
+        assert_eq!((rc, held.kind, initiation.len()), (0, 1, 148));
+        let response = legacy_read(&b, &initiation);
+        unsafe {
+            seams::owner(a.c, |o| o.set_entropy(Box::new(NoEntropy)));
+        }
+        let (rc, r, bytes) = read(&a, &response, 1);
+        println!(
+            "entropy response rc={rc} kind={} consumed={} flags={} out={} cancellations={}",
+            r.kind,
+            r.input_consumed,
+            r.event_flags,
+            bytes.len(),
+            unsafe { seams::owner(a.c, |o| o.pending_cancellations()) }
+        );
+        assert!(
+            r.kind == 1 || r.input_consumed == 0,
+            "mandatory completing keepalive was consumed without an owned output"
+        );
+    }
+    #[test]
+    fn independent_adoption_entropy_failure_preserves_identical_init() {
+        setup();
+        let a = peer(41, 79, false);
+        let b = peer(79, 41, true);
+        let initiation = init(&a);
+        unsafe {
+            seams::owner(b.c, |o| o.set_entropy(Box::new(NoEntropy)));
+        }
+        let (rc, r, bytes) = read(&b, &initiation, 2);
+        println!(
+            "entropy adoption rc={rc} kind={} consumed={} flags={} out={}",
+            r.kind,
+            r.input_consumed,
+            r.event_flags,
+            bytes.len()
+        );
+        unsafe { wireguard_pmtu_destroy_v1(b.c) };
+        let mut b = b;
+        b.c = ptr::null_mut();
+        let mut d = vec![0; 4096];
+        let retry = unsafe {
+            wireguard_read(
+                b.t,
+                initiation.as_ptr(),
+                initiation.len() as u32,
+                d.as_mut_ptr(),
+                4096,
+            )
+        };
+        let op = retry.op as u32;
+        println!("identical after detach op={} size={}", op, retry.size);
+        assert_eq!(
+            (op, retry.size),
+            (1, 92),
+            "an unowned response must not consume the handshake timestamp"
+        );
+    }
+    #[test]
+    fn independent_answer_hold_control_retries_identical_datagram() {
+        setup();
+        let a = peer(41, 79, false);
+        let b = peer(79, 41, true);
+        activate(&b);
+        let (rc, held, _) = poll(&b, 1000, 1472, 4096);
+        assert_eq!((rc, held.kind), (0, 1));
+        let i = init(&a);
+        let (rc, r, _) = read(&b, &i, 2);
+        assert_eq!((rc, r.input_consumed, r.event_flags & 7), (2, 0, 6));
+        let (rc, c, _) = poll(&b, 1000, 1472, 4096);
+        assert_eq!((rc, c.kind, c.handle.get()), (0, 6, held.handle.get()));
+        let (rc, r, b) = read(&b, &i, 2);
+        assert_eq!((rc, r.kind, b.len()), (0, 1, 92));
+    }
+    #[test]
+    fn independent_lost_initiation_deadline_control() {
+        setup();
+        let a = peer(41, 79, true);
+        activate(&a);
+        let (rc, r, b) = poll(&a, 1000, 1472, 4096);
+        assert_eq!((rc, r.kind, b.len()), (0, 1, 148));
+        assert_eq!(sent(&a, &r), 0);
+        let mut s = wgp_status_v1 {
+            hdr: h::<wgp_status_v1>(),
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { wireguard_pmtu_status_v1(a.c, wgp_u64::new(1000), &mut s) },
+            0
+        );
+        let due = s.next_deadline_ms.get();
+        assert!((6000..=6500).contains(&due), "{}", due);
+        mock_instant::thread_local::MockClock::advance(Duration::from_millis(due - 1000));
+        let (rc, r, b) = poll(&a, due, 1472, 4096);
+        println!(
+            "deadline control due={due} rc={rc} kind={} U={}",
+            r.kind,
+            b.len()
+        );
+        assert_eq!((rc, r.kind, b.len()), (0, 1, 148));
+    }
+    #[test]
+    fn independent_numeric_lower_bound_cancels_completing_keepalive() {
+        setup();
+        let mut a = peer_padding(41, 79, false, 1000);
+        let b = peer(79, 41, false);
+        // Establish a session through the public legacy doors, then initiate a rekey
+        // before attachment. Keep the old usable session for an independent data send.
+        let i = init(&a);
+        let response = legacy_read(&b, &i);
+        let ka = legacy_read(&a, &response);
+        let mut scratch = vec![0; 4096];
+        let done = unsafe {
+            wireguard_read(
+                b.t,
+                ka.as_ptr(),
+                ka.len() as u32,
+                scratch.as_mut_ptr(),
+                4096,
+            )
+        };
+        assert_eq!(done.op as u32, 0);
+        mock_instant::thread_local::MockClock::advance(Duration::from_millis(50));
+        let rekey = init(&a);
+        let cfg = wgp_config_v1 {
+            hdr: h::<wgp_config_v1>(),
+            policy: 1,
+            family: 4,
+            host_features: 7,
+            profile_id: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { wireguard_pmtu_create_v1(a.t, &cfg, &facts(1), wgp_u64::new(1000), &mut a.c) },
+            0
+        );
+        let mut pkt = vec![0u8; 1000];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&1000u16.to_be_bytes());
+        pkt[6] = 0x40;
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        pkt[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        let sum: u32 = pkt[..20]
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]) as u32)
+            .sum();
+        let sum = (sum & 65535) + (sum >> 16);
+        pkt[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        let inner = wgp_inner_v1 {
+            hdr: h::<wgp_inner_v1>(),
+            ..Default::default()
+        };
+        let mut held = rec();
+        let rc = unsafe {
+            wireguard_pmtu_write_v1(
+                a.c,
+                pkt.as_ptr(),
+                1000,
+                &inner,
+                &lim(1472),
+                wgp_u64::new(1000),
+                scratch.as_mut_ptr(),
+                4096,
+                &mut held,
+            )
+        };
+        assert_eq!((rc, held.kind, held.input_consumed), (0, 1, 1));
+        assert!(held.output_len > 600);
+        let response = legacy_read(&b, &rekey);
+        let (rc, answer, bytes) = read(&a, &response, 1);
+        println!(
+            "independent data U={} padded answer rc={rc} kind={} U={}",
+            held.output_len,
+            answer.kind,
+            bytes.len()
+        );
+        assert_eq!((rc, answer.kind), (0, 1));
+        assert!(bytes.len() > 600);
+        // The held data has never been sent: a numeric local refusal is truthful.
+        let e = wgp_event_v1 {
+            hdr: h::<wgp_event_v1>(),
+            kind: 3,
+            handle: held.handle,
+            path_generation: held.path_generation,
+            profile_generation: held.profile_generation,
+            code: 2,
+            numeric_limit_u: 600,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { wireguard_pmtu_event_v1(a.c, &e, wgp_u64::new(1000)) },
+            0
+        );
+        let mut st = wgp_status_v1 {
+            hdr: h::<wgp_status_v1>(),
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { wireguard_pmtu_status_v1(a.c, wgp_u64::new(1000), &mut st) },
+            0
+        );
+        println!(
+            "lowered operational cap={} outstanding={}",
+            st.operational_u, st.outstanding_outputs
+        );
+        assert!(st.operational_u <= 600);
+        let (rc, r, _) = poll(&a, 1000, 1472, 4096);
+        println!(
+            "after hard lower rc={rc} kind={} canceled={} held={}",
+            r.kind,
+            r.handle.get(),
+            answer.handle.get()
+        );
+        let accepted = sent(&a, &answer);
+        println!("stale completing keepalive Sent rc={accepted}");
+        assert_ne!(
+            accepted, 0,
+            "retained completing keepalive exceeding latest path hard cap was accepted"
+        );
+    }
+
+    struct OneThenNoEntropy {
+        calls: usize,
+    }
+    impl crate::noise::pmtu_control::ControlEntropy for OneThenNoEntropy {
+        fn fill(&mut self, b: &mut [u8]) -> Result<(), crate::noise::pmtu_control::EntropyFailure> {
+            self.calls += 1;
+            if self.calls == 1 {
+                b.fill(0x55);
+                Ok(())
+            } else {
+                Err(crate::noise::pmtu_control::EntropyFailure)
+            }
+        }
+    }
+    #[test]
+    fn independent_valid_update_stops_if_its_entry_expires_session() {
+        setup();
+        let a = peer(41, 79, true);
+        let b = peer(79, 41, false);
+        activate(&a);
+        let (_, init_r, i) = poll(&a, 1000, 1472, 4096);
+        assert_eq!(sent(&a, &init_r), 0);
+        let response = legacy_read(&b, &i);
+        let (rc, ka_r, ka) = read(&a, &response, 1);
+        assert_eq!((rc, ka_r.kind), (0, 1));
+        assert_eq!(sent(&a, &ka_r), 0);
+        let mut d = vec![0; 4096];
+        let done =
+            unsafe { wireguard_read(b.t, ka.as_ptr(), ka.len() as u32, d.as_mut_ptr(), 4096) };
+        assert_eq!(done.op as u32, 0);
+        unsafe {
+            seams::owner(a.c, |o| {
+                o.set_entropy(Box::new(OneThenNoEntropy { calls: 0 }))
+            })
+        };
+        mock_instant::thread_local::MockClock::advance(Duration::from_secs(200));
+        let u = wgp_update_v1 {
+            hdr: h::<wgp_update_v1>(),
+            update_mask: 2,
+            keepalive_low: 5,
+            keepalive_high: 5,
+            new_profile_generation: wgp_u64::new(2),
+            ..Default::default()
+        };
+        let rc = unsafe { wireguard_pmtu_update_v1(a.c, &u, wgp_u64::new(201000)) };
+        let mut st = wgp_status_v1 {
+            hdr: h::<wgp_status_v1>(),
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { wireguard_pmtu_status_v1(a.c, wgp_u64::new(201000), &mut st) },
+            0
+        );
+        let (stopped, codec) = unsafe { seams::owner(a.c, |o| (o.stopped(), o.codec_enabled())) };
+        println!(
+            "valid update stop rc={rc} state={} profile={} stopped={stopped} codec={codec}",
+            st.state,
+            st.profile_generation.get()
+        );
+        assert_eq!(
+            (rc, st.state, st.profile_generation.get(), stopped, codec),
+            (-11, 0, 1, true, false)
+        );
+    }
+}
