@@ -32,7 +32,9 @@ and the responder path:
 - **Opt-in path MTU discovery (DPLPMTUD).** Disabled by default. A Linux Device peer opts in with
   per-peer UAPI keys ([docs/DPLPMTUD_DEVICE.md](docs/DPLPMTUD_DEVICE.md)); an embedder attaches an
   owning context through the additive `wireguard_pmtu_*_v1` C API
-  ([docs/DPLPMTUD_FFI.md](docs/DPLPMTUD_FFI.md)). Only the measured Linux scope is qualified.
+  ([docs/DPLPMTUD_FFI.md](docs/DPLPMTUD_FFI.md)). Only the measured Linux scope is qualified; the
+  support table, open findings and matrix commands are in
+  [docs/DPLPMTUD_QUALIFICATION.md](docs/DPLPMTUD_QUALIFICATION.md).
 
 Classification order is load-bearing and deliberate: a datagram is matched against the
 configured AmneziaWG shapes *before* it is considered as a probe. A DNS-shaped initiation from

@@ -1,6 +1,6 @@
 # DPLPMTUD inner-packet helper
 
-Status: crate-private implementation of DPLPMTUD plan Task 3 under the approved R3 contract. **Nothing here is installed on an existing path.** The Device TUN read loop, the C FFI and the JNI bindings behave exactly as before, and no live oversized-traffic handling, DPLPMTUD support or platform qualification is claimed. The per-peer owner (Task 4) and the FFI owner (Task 5) still have to call these helpers, honor the duties below and pass their own qualification.
+Status: crate-private implementation of DPLPMTUD plan Task 3 under the approved R3 contract. The helpers run only for opted-in peers and contexts: the Linux Device owner (Task 4, [DPLPMTUD_DEVICE.md](DPLPMTUD_DEVICE.md)) and the owning C API (Task 5, [DPLPMTUD_FFI.md](DPLPMTUD_FFI.md)) call them. Paths that are not opted in behave as before. The measured scope is in [DPLPMTUD_QUALIFICATION.md](DPLPMTUD_QUALIFICATION.md); no other platform qualification is claimed.
 
 ## Components
 
