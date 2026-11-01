@@ -59,6 +59,7 @@ pub(crate) struct Accounting {
     pool_used: Mutex<usize>,
     pool_limit: usize,
     /// Never-reused owner attachment tokens; 0 is never issued.
+    #[cfg_attr(not(feature = "ffi-bindings"), allow(dead_code))]
     next_attachment: AtomicU64,
     /// A test's manual accounting clock (`u64::MAX`: off).
     #[cfg(test)]
@@ -96,6 +97,7 @@ impl Accounting {
     }
 
     /// Milliseconds on the accounting clock; rate accounting only.
+    #[cfg_attr(not(feature = "ffi-bindings"), allow(dead_code))]
     pub(crate) fn now(&self) -> MonotonicMillis {
         #[cfg(test)]
         {
@@ -141,6 +143,7 @@ impl Accounting {
     }
 
     /// A never-reused attachment token; `None` once spent (fail closed).
+    #[cfg_attr(not(feature = "ffi-bindings"), allow(dead_code))]
     pub(crate) fn next_attachment(&self) -> Option<u64> {
         self.next_attachment
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -155,7 +158,7 @@ impl Accounting {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ffi-bindings"))]
 impl Accounting {
     /// An instance whose accounting clock is driven by the test.
     pub(crate) fn with_manual_clock(start: u64) -> Self {

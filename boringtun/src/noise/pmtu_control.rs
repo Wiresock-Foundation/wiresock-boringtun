@@ -471,6 +471,7 @@ impl Limits {
     }
 
     /// The three ceilings: transport, control, candidate.
+    #[cfg(feature = "ffi-bindings")]
     pub(crate) fn parts(self) -> (u32, u32, u32) {
         (self.transport_u, self.control_u, self.candidate_u)
     }
@@ -542,6 +543,7 @@ impl Bucket {
     /// The same bucket with its refill reference moved from the `from` clock
     /// domain to `to` (both read at the same instant). Saturation at either
     /// end only delays refill: never more tokens than the source domain earned.
+    #[cfg(feature = "ffi-bindings")]
     fn rebase(&mut self, from: u64, to: u64) {
         self.last = self.last.map(|last| {
             if to >= from {
@@ -588,6 +590,7 @@ impl SharedAdmission {
     /// refill reference moves by `to - from`, so a refill at `to` earns what
     /// the accounting clock elapsed, and a retry instant comes back in the
     /// owner's domain. `rebased(to, from)` moves them back.
+    #[cfg(feature = "ffi-bindings")]
     pub(crate) fn rebased(&self, from: MonotonicMillis, to: MonotonicMillis) -> Self {
         let mut s = self.clone();
         for b in [
@@ -2479,6 +2482,7 @@ impl Tunn {
 
     /// The mandatory sizes of this tunnel's own profile, for an owner's
     /// bootstrap preflight before it attaches.
+    #[cfg(feature = "ffi-bindings")]
     pub(crate) fn pmtu_mandatory_sizes(&self) -> Result<MandatorySizes, MandatoryRefusal> {
         mandatory_sizes(&self.amnezia)
     }
@@ -2509,6 +2513,7 @@ impl PmtuControl {
     }
 
     /// Test seam: whether E dispatch is enabled.
+    #[cfg(feature = "ffi-bindings")]
     pub(crate) fn is_enabled(&self) -> bool {
         self.config.enabled
     }

@@ -35,7 +35,7 @@
 //! Scheduling: initiations (CAP_REQ/PROBE) of every owner of every Device
 //! and worker are arbitrated by one process-wide FIFO ([`InitQueue`]), with
 //! confirmation-due owners in a priority lane; only the first
-//! [`INIT_WINDOW`] waiting owners may ask [`SharedAdmission`] -- still the
+//! [`INIT_WINDOW`] waiting owners may ask the shared admission -- still the
 //! one accounting authority -- for a grant, whichever entry point (timer,
 //! ingress, TUN, writable) they are serviced from. Each Device keeps one
 //! coalesced due time per owner ([`DueQueue`]) from the controller, codec
@@ -47,6 +47,12 @@
 //! the time explicitly; each processes deadlines and controller ticks at that
 //! time before it uses any cap or evidence, so a late scheduler tick can
 //! expire evidence but never prolong it.
+//!
+//! Accounting: the admission buckets, the shared feedback limiter and the
+//! retained-inner pool are the process's one authority
+//! ([`crate::pmtu::shared::Accounting`]), shared with every FFI context of
+//! the process; the global instance's epoch is the accounting clock, so a
+//! Device charges the shared buckets on that clock directly.
 
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::convert::TryFrom;
@@ -72,14 +78,14 @@ use crate::noise::budget::transport_plaintext_room;
 use crate::noise::errors::WireGuardError;
 use crate::noise::pmtu_control::{
     mandatory_sizes, Completion, ControlConfig, ControlSizes, Disposition, EncodeInput, Ingress,
-    Limits, MandatoryRefusal, MandatorySizes, OsEntropy, PmtuControl, ReadReport, Refusal,
-    SharedAdmission, MAX_U,
+    Limits, MandatoryRefusal, MandatorySizes, OsEntropy, PmtuControl, ReadReport, Refusal, MAX_U,
 };
 use crate::noise::{Authenticated, Packet, TunnResult};
 use crate::pmtu::inner::{
     classify_inner, make_feedback, FeedbackContext, FeedbackLimiter, FeedbackOutcome, FragmentStep,
-    InnerDisposition, Ipv4Fragmenter, LinkLayer, SharedFeedbackLimiter,
+    InnerDisposition, Ipv4Fragmenter, LinkLayer,
 };
+use crate::pmtu::shared::Accounting;
 use crate::pmtu::{
     Actions, Binding, CapabilityOutcome, Config, Controller, Event, Family, InnerHandling,
     InnerIpBytes, IpPacketBytes, LocalFailure, MonotonicMillis, Policy, ProbeRequest,
@@ -101,8 +107,6 @@ pub(super) const INIT_DROP_MS: u64 = 30_000;
 /// The period of a Device's due-time tick.
 pub(super) const DUE_TICK_MS: u64 = 10;
 
-/// The process-wide retained-inner pool (R3 section 9).
-pub(super) const RETAINED_POOL_BYTES: usize = 8 * 1024 * 1024;
 /// The largest original IPv4 packet one peer may retain.
 const MAX_ORIGINAL: usize = 65535;
 /// Pending output-cancellation records an owner may hold.
@@ -264,16 +268,13 @@ fn local_addresses() -> Vec<IpAddr> {
 
 // ---------------------------------------------------------------- process resources
 
-/// Resources shared by every Device and worker of the process: the codec's
-/// admission buckets (the one accounting authority for E rates), the shared
-/// feedback limiter, the retained-inner pool, identity counters and the
-/// fair-scheduling cursor.
+/// Resources shared by every Device and worker of the process: the one
+/// accounting authority (the codec's admission buckets, the shared feedback
+/// limiter, the retained-inner pool -- shared with every FFI context),
+/// identity counters and the fair-scheduling cursor.
 pub(super) struct ProcessPmtu {
     epoch: Instant,
-    admission: Mutex<SharedAdmission>,
-    feedback: Mutex<SharedFeedbackLimiter>,
-    pool_used: Mutex<usize>,
-    pool_limit: usize,
+    pub(super) accounting: Arc<Accounting>,
     next_owner: AtomicU64,
     next_output: AtomicU64,
     /// The owner id last granted an initiation; the next round starts after it.
@@ -479,13 +480,17 @@ impl DueQueue {
 }
 
 impl ProcessPmtu {
+    /// An instance with its own accounting (tests isolate Devices this way).
     pub(super) fn new() -> Self {
+        Self::with_accounting(Arc::new(Accounting::new()))
+    }
+
+    /// An instance spending from `accounting`, on its clock: the epoch is
+    /// the accounting instance's, so Device time and accounting time agree.
+    pub(super) fn with_accounting(accounting: Arc<Accounting>) -> Self {
         Self {
-            epoch: Instant::now(),
-            admission: Mutex::new(SharedAdmission::new()),
-            feedback: Mutex::new(SharedFeedbackLimiter::new()),
-            pool_used: Mutex::new(0),
-            pool_limit: RETAINED_POOL_BYTES,
+            epoch: accounting.epoch(),
+            accounting,
             next_owner: AtomicU64::new(1),
             next_output: AtomicU64::new(1),
             rr_cursor: AtomicU64::new(0),
@@ -520,10 +525,15 @@ impl ProcessPmtu {
         self.init.lock().len()
     }
 
-    /// The process's one instance, shared by every Device.
+    /// The process's one instance, shared by every Device, spending from
+    /// the process accounting authority every FFI context also uses.
     pub(super) fn global() -> &'static Arc<ProcessPmtu> {
         static GLOBAL: OnceLock<Arc<ProcessPmtu>> = OnceLock::new();
-        GLOBAL.get_or_init(|| Arc::new(ProcessPmtu::new()))
+        GLOBAL.get_or_init(|| {
+            Arc::new(ProcessPmtu::with_accounting(Arc::clone(
+                Accounting::global(),
+            )))
+        })
     }
 
     /// Milliseconds on the process's monotonic epoch.
@@ -540,25 +550,16 @@ impl ProcessPmtu {
     }
 
     fn reserve(&self, bytes: usize) -> bool {
-        let mut used = self.pool_used.lock();
-        match used.checked_add(bytes) {
-            Some(total) if total <= self.pool_limit => {
-                *used = total;
-                true
-            }
-            _ => false,
-        }
+        self.accounting.reserve(bytes)
     }
 
     fn release(&self, bytes: usize) {
-        let mut used = self.pool_used.lock();
-        debug_assert!(*used >= bytes, "pool released more than reserved");
-        *used = used.saturating_sub(bytes);
+        self.accounting.release(bytes)
     }
 
     #[cfg(test)]
     pub(super) fn pool_used(&self) -> usize {
-        *self.pool_used.lock()
+        self.accounting.pool_used()
     }
 
     /// A never-reused identity; `None` once the counter is spent (fail closed).
@@ -2536,7 +2537,7 @@ impl PeerPmtu {
         let mut dst = vec![0u8; request.target.get() as usize];
         let srtt_ms = self.controller.status().srtt_ms;
         let encoded = {
-            let mut admission = env.process.admission.lock();
+            let mut admission = env.process.accounting.admission();
             peer.tunnel
                 .pmtu_encode(
                     &mut self.ctx,
@@ -2614,7 +2615,7 @@ impl PeerPmtu {
         let limits = self.limits(false);
         let mut dst = vec![0u8; self.mandatory.ack as usize];
         let polled = {
-            let mut admission = env.process.admission.lock();
+            let mut admission = env.process.accounting.admission();
             peer.tunnel
                 .pmtu_poll(
                     &mut self.ctx,
@@ -2855,7 +2856,7 @@ impl PeerPmtu {
         let context = env.tun.context(&self.settings, original);
         let mut buf = [0u8; 1280];
         let outcome = {
-            let mut shared = env.process.feedback.lock();
+            let mut shared = env.process.accounting.feedback();
             make_feedback(
                 original,
                 inner,
@@ -4429,11 +4430,11 @@ impl ProcessPmtu {
 
     /// Spend every initiation token at `now`, as other peers would.
     pub(super) fn exhaust_initiation(&self, now: MonotonicMillis) {
-        self.admission.lock().exhaust_initiation(now);
+        self.accounting.admission().exhaust_initiation(now);
     }
 
     pub(super) fn feedback_tokens(&self) -> u32 {
-        self.feedback.lock().tokens()
+        self.accounting.feedback().tokens()
     }
 
     /// The next output identity, without spending it (0: spent).
@@ -4442,9 +4443,6 @@ impl ProcessPmtu {
     }
 
     pub(super) fn with_pool_limit(limit: usize) -> Self {
-        Self {
-            pool_limit: limit,
-            ..Self::new()
-        }
+        Self::with_accounting(Arc::new(Accounting::with_pool_limit(limit)))
     }
 }

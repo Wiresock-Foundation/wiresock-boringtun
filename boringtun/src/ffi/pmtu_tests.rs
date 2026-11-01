@@ -3409,7 +3409,7 @@ fn pmtu_ffi_shared_rates_and_fair_progress() {
     };
     let mut dst = vec![0u8; 2048];
     // Sessions: each owner's handshake through its peer's legacy API.
-    for (ta, tb, ctx, p) in &contexts {
+    for (_, tb, ctx, p) in &contexts {
         let pkt = ipv4(
             Ipv4Addr::new(10, 9, 0, 1),
             Ipv4Addr::new(10, 9, 0, 2),

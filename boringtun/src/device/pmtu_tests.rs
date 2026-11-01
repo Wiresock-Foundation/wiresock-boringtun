@@ -4752,3 +4752,146 @@ fn pmtu_fail_closed_status_is_coherent() {
         Some("none")
     );
 }
+
+/// Device owners and FFI contexts in one process spend from one accounting
+/// authority: the global Device instance shares the global FFI instance,
+/// a Device's charge is visible to an FFI owner (never a second
+/// allowance), and an FFI owner's retained original is the Device's pool
+/// use. The FFI owner's host clock is unrelated to the accounting clock;
+/// its shared charges are moved onto the accounting clock.
+#[cfg(feature = "ffi-bindings")]
+#[test]
+fn pmtu_coexistence_shares_one_accounting_authority() {
+    use crate::pmtu::owner::Owner;
+    use crate::pmtu::shared::Accounting;
+    use crate::pmtu::{CallLimits, Family, InnerFacts, OwnerConfig, PathFacts, RxFacts};
+    assert!(Arc::ptr_eq(
+        &ProcessPmtu::global().accounting,
+        Accounting::global()
+    ));
+    let acct = Arc::new(Accounting::with_manual_clock(5_000));
+    let process = ProcessPmtu::with_accounting(Arc::clone(&acct));
+    let ka = x25519::StaticSecret::random_from_rng(OsRng);
+    let kb = x25519::StaticSecret::random_from_rng(OsRng);
+    let pa = x25519::PublicKey::from(&ka);
+    let pb = x25519::PublicKey::from(&kb);
+    let mut a = Tunn::new(ka, pb, None, None, 1, None, 0, 0, 0, 0, 0, 0, 0, 0).unwrap();
+    let mut b = Tunn::new(kb, pa, None, None, 2, None, 0, 0, 0, 0, 0, 0, 0, 0).unwrap();
+    let cfg = OwnerConfig {
+        policy: Policy::Preferred,
+        family: Family::Ipv4,
+        base_u: None,
+        floor_u: None,
+        maximum_u: None,
+        fallback_u: None,
+        bootstrap_u: None,
+        receive_max_u: None,
+        host_features: 7,
+        profile_id: 1,
+    };
+    let path = PathFacts {
+        path_generation: 1,
+        profile_generation: 1,
+        hard_u: 1472,
+        ip_header_bytes: 20,
+        qualification_bits: 31,
+        family: Family::Ipv4,
+    };
+    // A host clock far from the accounting clock.
+    let host = |ms: u64| MonotonicMillis(9_000_000 + ms);
+    let mut owner = Owner::attach(
+        &mut a,
+        &acct,
+        &cfg,
+        &path,
+        host(0),
+        Box::new(crate::noise::pmtu_control::OsEntropy),
+    )
+    .unwrap();
+    let lim = CallLimits {
+        transport_u: 1472,
+        control_u: 1472,
+        candidate_u: 1472,
+    };
+    let inner = InnerFacts::default();
+    let mut pkt = vec![0u8; 64];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&64u16.to_be_bytes());
+    pkt[6] = 0x40;
+    pkt[8] = 64;
+    pkt[9] = 17;
+    pkt[12..16].copy_from_slice(&[10, 9, 0, 1]);
+    pkt[16..20].copy_from_slice(&[10, 9, 0, 2]);
+    let sum = ipv4_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&sum.to_be_bytes());
+    let mut dst = vec![0u8; 2048];
+    let sent = |owner: &mut Owner, a: &mut Tunn, o: &crate::pmtu::CallOutcome, at: u64| {
+        let e = crate::pmtu::HostEvent::Sent {
+            handle: o.handle.unwrap(),
+            path_generation: o.path_generation,
+            profile_generation: o.profile_generation,
+            actual_u: o.output_len,
+            accepted_at: host(at),
+        };
+        assert_eq!(owner.host_event(a, &e, host(at)), Ok(()));
+    };
+    // The handshake: initiation, B's legacy answer, keepalive.
+    let o = owner.write(&mut a, &pkt, &inner, &lim, host(0), &mut dst);
+    let init = dst[..o.output_len as usize].to_vec();
+    sent(&mut owner, &mut a, &o, 0);
+    let mut out = vec![0u8; 2048];
+    let resp = match b.decapsulate(None, &init, &mut out) {
+        TunnResult::WriteToNetwork(r) => r.to_vec(),
+        other => panic!("{:?}", other),
+    };
+    let rx = RxFacts {
+        candidate_path: path,
+        source: "192.0.2.2:51821".parse().unwrap(),
+        original_u: resp.len() as u32,
+        truncated: false,
+        retired_socket: false,
+    };
+    let o = owner.read(&mut a, &resp, &rx, &lim, host(0), &mut dst);
+    let keepalive = dst[..o.output_len as usize].to_vec();
+    sent(&mut owner, &mut a, &o, 0);
+    let _ = b.decapsulate(None, &keepalive, &mut out);
+    // The Device side spends the whole initiation budget at accounting
+    // time 5000: the FFI owner's CAP_REQ is deferred, not a fresh grant.
+    process.exhaust_initiation(MonotonicMillis(5_000));
+    let o = owner.poll(&mut a, &lim, host(1), &mut dst);
+    assert_ne!(
+        o.kind,
+        crate::pmtu::OutputKind::Network,
+        "the Device's charge is the FFI owner's too: {:?}",
+        o
+    );
+    // One refill on the accounting clock (100 ms) admits it.
+    acct.set_manual(5_100);
+    let mut granted = None;
+    for step in 2..6 {
+        let o = owner.poll(&mut a, &lim, host(step), &mut dst);
+        if o.kind == crate::pmtu::OutputKind::Network {
+            granted = Some(o.output_len);
+            break;
+        }
+    }
+    assert_eq!(granted, Some(160), "a CAP_REQ after the shared refill");
+    // An FFI retained original is the Device instance's pool use.
+    assert_eq!(process.pool_used(), 0);
+    assert!(acct.reserve(1234));
+    assert_eq!(process.pool_used(), 1234);
+    acct.release(1234);
+    owner.detach(&mut a);
+}
+
+#[cfg(feature = "ffi-bindings")]
+fn ipv4_checksum(b: &[u8]) -> u16 {
+    let mut s = 0u32;
+    for c in b.chunks(2) {
+        s += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    }
+    while s >> 16 != 0 {
+        s = (s & 0xffff) + (s >> 16);
+    }
+    !(s as u16)
+}

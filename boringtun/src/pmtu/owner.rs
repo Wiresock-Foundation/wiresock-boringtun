@@ -982,16 +982,6 @@ impl Owner {
     }
 
     #[cfg(test)]
-    pub(crate) fn counters(&self) -> Counters {
-        self.counters
-    }
-
-    #[cfg(test)]
-    pub(crate) fn controller_status(&self) -> Status {
-        self.controller.status()
-    }
-
-    #[cfg(test)]
     pub(crate) fn last_handle(&self) -> u64 {
         self.last_handle
     }
@@ -999,16 +989,6 @@ impl Owner {
     #[cfg(test)]
     pub(crate) fn pending_cancellations(&self) -> usize {
         self.cancellations.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.retained.as_ref().map_or(0, |r| r.reserved)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn inbound_ready(&self) -> bool {
-        self.ctx.inbound_ready()
     }
 
     #[cfg(test)]
