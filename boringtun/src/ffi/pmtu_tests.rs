@@ -1602,28 +1602,24 @@ fn pmtu_ffi_exclusive_attach_and_destroy() {
     }
     // Teardown with every slot occupied and a retained original.
     let mut net = Net::new(1, 1);
-    let pkt = net.app(A, 200);
-    net.send_app(A, &pkt);
-    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
-    // Ordinary: an unsent data output.
-    let (ret, r, _) = net.write(A, &net.app(A, 300));
-    assert_eq!((ret, r.kind), (0, 1));
-    // Retained: a DF=0 original that needs fragments (the ordinary class is
-    // busy, so it is refused; send the data, then retain).
+    net.handshake_by_hand();
+    // Initiated: A's own CAP_REQ, unsent.
+    let (_cap, _) = net.take_len(A, 160).expect("A's CAP_REQ, held");
+    // Response: B's CAP_REQ answered by A, unsent.
+    let (bcap, bcap_bytes) = net.take_len(B, 160).expect("B's CAP_REQ");
+    assert_eq!(net.sent(B, &bcap, bcap_bytes.len()), 0);
+    assert_eq!(net.read(A, &bcap_bytes).0, 1);
+    let (_ack, _) = net.take_len(A, 136).expect("A's CAP_ACK, held");
+    // Ordinary and retained: a DF=0 original's first fragment, unsent.
     let big = ipv4(net.a.local, net.b.local, 3000, false);
-    let (ret, _, _) = net.write(A, &big);
-    assert_eq!(ret, 2, "ordinary busy: backpressure");
-    assert_eq!(net.sent(A, &r, r.output_len as usize), 0);
-    let (ret, r2, _) = net.write(A, &big);
-    assert_eq!(
-        (ret, r2.kind, r2.input_consumed),
-        (0, 1, 1),
-        "first fragment"
-    );
+    let (ret, r, _) = net.write(A, &big);
+    assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1), "first fragment");
     assert_eq!(net.acct.pool_used(), 3000);
-    // Response: B's CAP_REQ answered by A, unsent; initiated: A's own.
-    let st = net.status(A);
-    assert!(st.outstanding_outputs >= 1);
+    assert_eq!(
+        net.status(A).outstanding_outputs,
+        3,
+        "all three classes occupied"
+    );
     let acct = Arc::clone(&net.acct);
     drop(net);
     assert_eq!(acct.pool_used(), 0, "teardown released the pool once");
@@ -2661,8 +2657,14 @@ fn pmtu_ffi_three_classes_do_not_block_ack_input() {
     // A new write is backpressure; nothing is accepted or retained.
     let (ret, r, _) = net.write(A, &net.app(A, 60));
     assert_eq!((ret, r.input_consumed), (2, 0));
-    // An optional E reply with the response class busy is dropped.
-    assert_eq!(net.read(A, &b_cap_req).0, 1);
+    // B's CAP_REQ, already answered once, is consumed again without any
+    // answer or handle (WireGuard's replay window rejects it before E
+    // dispatch). This call cannot tell a replay from an optional reply
+    // dropped for a busy class; the codec's own tests cover that drop.
+    let last = net.last_handle(A);
+    let (ret, r, _) = net.read(A, &b_cap_req);
+    assert_eq!((ret, r.kind, r.input_consumed), (1, 0, 1));
+    assert_eq!(net.last_handle(A), last);
 }
 
 #[test]
@@ -4716,6 +4718,86 @@ fn pmtu_ffi_unproducible_noise_demand_backs_off() {
     assert_eq!((ret, r.kind, b.len()), (0, 1, 148));
 }
 
+// Independent F4, more producers: a numeric local bound invalidates a held
+// PROBE (candidate class) and a held IPv4 fragment (transport class) larger
+// than the new ceiling, at the refusal itself. Outputs whose sizes are
+// mandatory (WG handshake messages, CAP_REQ, E responses, cookie replies)
+// cannot exceed any bound the path accepts.
+
+impl Net {
+    fn refuse_numeric(&mut self, which: bool, r: &wgp_result_v1, limit: u32) -> i32 {
+        let mut e = event(3, r.handle.get(), &self.side(which).path);
+        e.path_generation = r.path_generation;
+        e.profile_generation = r.profile_generation;
+        e.code = 2;
+        e.numeric_limit_u = limit;
+        self.event_on(which, &e)
+    }
+}
+
+#[test]
+fn pmtu_ffi_numeric_bound_cancels_held_probe_and_fragment() {
+    // A held base PROBE and held data; the data refused with a numeric
+    // bound of 600: the PROBE's handle is invalid at once.
+    let mut net = Net::new(1, 1);
+    net.handshake_by_hand();
+    let d = net.data_sent(B, 100);
+    assert_eq!(net.read(A, &d).0, 0);
+    let (r, cap) = net.take_len(A, 160).expect("A's CAP_REQ");
+    assert_eq!(net.sent(A, &r, cap.len()), 0);
+    assert_eq!(net.read(B, &cap).0, 1);
+    let (r, ack) = net.take_len(B, 136).expect("B's CAP_ACK");
+    assert_eq!(net.sent(B, &r, ack.len()), 0);
+    assert_eq!(net.read(A, &ack).0, 1);
+    let mut probe = None;
+    for _ in 0..40 {
+        net.advance(100);
+        if let Some(x) = net.take(A) {
+            probe = Some(x);
+            break;
+        }
+    }
+    let (p, pb) = probe.expect("A's base PROBE, held");
+    assert!(is_probe(&p) && pb.len() > 600, "{:?}", p);
+    let (held, _) = net.data(A, 100);
+    assert_eq!(net.refuse_numeric(A, &held, 600), 0);
+    assert_eq!(
+        net.sent_at(A, &p, p.output_len, net.now),
+        -7,
+        "stale at once"
+    );
+    let (ret, c, _) = net.poll(A);
+    assert_eq!((ret, c.kind, c.handle.get()), (0, 6, p.handle.get()));
+    assert!(!net.confirmed(A), "a local bound is not evidence");
+
+    // A held CAP_ACK and a held first fragment; the CAP_ACK refused with a
+    // numeric bound below the fragment: the drain ends as a partial drop.
+    let mut net = Net::new(1, 1);
+    net.handshake_by_hand();
+    let (bcap, bcap_bytes) = net.take_len(B, 160).expect("B's CAP_REQ");
+    assert_eq!(net.sent(B, &bcap, bcap_bytes.len()), 0);
+    assert_eq!(net.read(A, &bcap_bytes).0, 1);
+    let (ack, _) = net.take_len(A, 136).expect("A's CAP_ACK, held");
+    net.settle();
+    let (ret, f, fb) = net.write(A, &ipv4(net.a.local, net.b.local, 3000, false));
+    assert_eq!((ret, f.kind, f.input_consumed), (0, 1, 1), "first fragment");
+    assert!(fb.len() > 600 && net.acct.pool_used() > 0);
+    assert_eq!(net.refuse_numeric(A, &ack, 600), 0);
+    assert_eq!(
+        net.sent_at(A, &f, f.output_len, net.now),
+        -7,
+        "stale at once"
+    );
+    let (ret, c, _) = net.poll(A);
+    assert_eq!(
+        (ret, c.kind, c.handle.get(), c.reason),
+        (0, 6, f.handle.get(), 10)
+    );
+    let (ret, d, _) = net.poll(A);
+    assert_eq!((ret, d.reason), (0, 18), "partial drop, never replayed");
+    assert_eq!(net.acct.pool_used(), 0, "released once");
+}
+
 // ------------------------------------------------------------------ independent review F1-F4
 
 /// The independent review's eight diagnostics (v6, SHA-256 c6d3791c...),
@@ -5272,5 +5354,530 @@ mod independent_v6 {
             (rc, st.state, st.profile_generation.get(), stopped, codec),
             (-11, 0, 1, true, false)
         );
+    }
+
+    // ---------------------------------------------------------- strengthened F1-F4
+
+    // Helpers for the strengthened cases below, on the same public calls.
+
+    fn at(now: u64) {
+        let target = Duration::from_millis(now);
+        let cur = mock_instant::thread_local::MockClock::time();
+        assert!(target >= cur, "the mock clock only moves forward");
+        mock_instant::thread_local::MockClock::advance(target - cur);
+    }
+
+    fn attached(me: u8, other: u8, policy: u32) -> Peer {
+        let p = peer(me, other, false);
+        let cfg = wgp_config_v1 {
+            hdr: h::<wgp_config_v1>(),
+            policy,
+            family: 4,
+            host_features: 7,
+            profile_id: 1,
+            ..Default::default()
+        };
+        let mut c = ptr::null_mut();
+        assert_eq!(
+            unsafe { wireguard_pmtu_create_v1(p.t, &cfg, &facts(1), wgp_u64::new(1000), &mut c) },
+            0
+        );
+        let mut p = p;
+        p.c = c;
+        p
+    }
+
+    fn activate_at(p: &Peer, now: u64) -> i32 {
+        let e = wgp_event_v1 {
+            hdr: h::<wgp_event_v1>(),
+            kind: 6,
+            path_generation: wgp_u64::new(1),
+            profile_generation: wgp_u64::new(1),
+            ..Default::default()
+        };
+        unsafe { wireguard_pmtu_event_v1(p.c, &e, wgp_u64::new(now)) }
+    }
+
+    fn status_at(p: &Peer, now: u64) -> wgp_status_v1 {
+        let mut s = wgp_status_v1 {
+            hdr: h::<wgp_status_v1>(),
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { wireguard_pmtu_status_v1(p.c, wgp_u64::new(now), &mut s) },
+            0
+        );
+        s
+    }
+
+    fn event_at(p: &Peer, kind: u32, r: &wgp_result_v1, now: u64, code: u32, limit: u32) -> i32 {
+        let e = wgp_event_v1 {
+            hdr: h::<wgp_event_v1>(),
+            kind,
+            handle: r.handle,
+            path_generation: r.path_generation,
+            profile_generation: r.profile_generation,
+            actual_u: if kind == 1 { r.output_len } else { 0 },
+            accepted_at_ms: wgp_u64::new(if kind == 1 { now } else { 0 }),
+            code,
+            numeric_limit_u: limit,
+            ..Default::default()
+        };
+        unsafe { wireguard_pmtu_event_v1(p.c, &e, wgp_u64::new(now)) }
+    }
+
+    fn owner<R>(p: &Peer, f: impl FnOnce(&mut crate::pmtu::owner::Owner) -> R) -> R {
+        unsafe { seams::owner(p.c, f) }
+    }
+
+    fn entropy_back(p: &Peer) {
+        owner(p, |o| {
+            o.set_entropy(Box::new(crate::noise::pmtu_control::OsEntropy))
+        });
+    }
+
+    // F1: an answer's own fallible effects -- the adoption's and the new
+    // session's epoch nonces -- are settled before Noise commits; a failed
+    // draw refuses the commit (-9, consumed 0, nothing moved) and the
+    // identical datagram succeeds once entropy is back.
+    #[test]
+    fn indfix_f1_entropy_refusal_keeps_every_answer_retryable() {
+        // (a) A tentative-source initiation, the adoption's draw failing.
+        setup();
+        let a = peer(41, 79, false);
+        let b = peer(79, 41, true);
+        let initiation = init(&a);
+        let last = owner(&b, |o| o.last_handle());
+        owner(&b, |o| o.set_entropy(Box::new(NoEntropy)));
+        let (rc, r, bytes) = read(&b, &initiation, 2);
+        assert_eq!(
+            (
+                rc,
+                r.kind,
+                r.input_consumed,
+                r.event_flags & (1 | 4 | 8),
+                bytes.len()
+            ),
+            (-9, 0, 0, 0, 0),
+            "refused before commit: nothing accepted, adopted or changed"
+        );
+        assert_eq!(r.event_flags & 2, 2, "the peer did authenticate");
+        assert_eq!(
+            owner(&b, |o| (
+                o.last_handle(),
+                o.pending_cancellations(),
+                o.stopped(),
+                o.codec_enabled()
+            )),
+            (last, 0, false, true)
+        );
+        assert_eq!(status_at(&b, 1000).path_generation.get(), 1, "not adopted");
+        entropy_back(&b);
+        let (rc, r, response) = read(&b, &initiation, 2);
+        assert_eq!(
+            (rc, r.kind, r.input_consumed, response.len()),
+            (0, 1, 1, 92)
+        );
+        assert_eq!((r.event_flags & 4, r.path_generation.get()), (4, 2));
+        let keepalive = legacy_read(&a, &response);
+        assert_eq!(keepalive.len(), 32, "the initiator accepted that response");
+        assert_eq!(owner(&b, |o| o.answers_lost()), 0);
+
+        // (b) A response before the initiation's completion, the new
+        // session's draw failing; the held initiation stays valid.
+        setup();
+        let a = attached(41, 79, 1);
+        let b = peer(79, 41, false);
+        assert_eq!(activate_at(&a, 1000), 0);
+        let (rc, held, initiation) = poll(&a, 1000, 1472, 4096);
+        assert_eq!((rc, held.kind, initiation.len()), (0, 1, 148));
+        let response = legacy_read(&b, &initiation);
+        let session = status_at(&a, 1000).session_generation.get();
+        owner(&a, |o| o.set_entropy(Box::new(NoEntropy)));
+        let (rc, r, bytes) = read(&a, &response, 1);
+        assert_eq!(
+            (
+                rc,
+                r.kind,
+                r.input_consumed,
+                r.event_flags & (1 | 4 | 8),
+                bytes.len()
+            ),
+            (-9, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            owner(&a, |o| (o.pending_cancellations(), o.stopped())),
+            (0, false)
+        );
+        assert_eq!(status_at(&a, 1000).session_generation.get(), session);
+        entropy_back(&a);
+        let (rc, r, keepalive) = read(&a, &response, 1);
+        assert_eq!(
+            (rc, r.kind, r.input_consumed, keepalive.len()),
+            (0, 1, 1, 32)
+        );
+        assert_eq!(r.event_flags & 8, 8, "the session changed now");
+        assert_eq!(sent(&a, &held), 0, "the late completion of the initiation");
+        assert_eq!(sent(&a, &r), 0);
+        let mut d = vec![0; 4096];
+        let done = unsafe {
+            wireguard_read(
+                b.t,
+                keepalive.as_ptr(),
+                keepalive.len() as u32,
+                d.as_mut_ptr(),
+                4096,
+            )
+        };
+        assert_eq!(done.op as u32, 0, "the responder accepted the keepalive");
+        assert_eq!(owner(&a, |o| o.answers_lost()), 0);
+
+        // (c) The first draw succeeds and a later one fails: a response from
+        // a new source needs the adoption's and the session's nonces.
+        setup();
+        let a = attached(41, 79, 1);
+        let b = peer(79, 41, false);
+        assert_eq!(activate_at(&a, 1000), 0);
+        let (_, held, initiation) = poll(&a, 1000, 1472, 4096);
+        assert_eq!(sent(&a, &held), 0);
+        let response = legacy_read(&b, &initiation);
+        owner(&a, |o| {
+            o.set_entropy(Box::new(OneThenNoEntropy { calls: 0 }))
+        });
+        let (rc, r, _) = read(&a, &response, 2);
+        assert_eq!(
+            (rc, r.input_consumed, r.event_flags & (1 | 4 | 8)),
+            (-9, 0, 0)
+        );
+        assert_eq!(status_at(&a, 1000).path_generation.get(), 1, "not adopted");
+        entropy_back(&a);
+        let (rc, r, keepalive) = read(&a, &response, 2);
+        assert_eq!(
+            (rc, r.kind, r.input_consumed, keepalive.len()),
+            (0, 1, 1, 32)
+        );
+        assert_eq!(r.event_flags & (4 | 8), 4 | 8, "adopted, and a new session");
+        assert_eq!(owner(&a, |o| o.answers_lost()), 0);
+    }
+
+    // F2: an Activate's handshake survives a producer refusal and is
+    // produced, without another Activate or write, once the cap allows it;
+    // F3: an unproducible owed Activate is retried 250 ms after the poll
+    // that could not produce it, never "now" again.
+    #[test]
+    fn indfix_f2_f3_activate_demand_survives_refusals_on_a_bounded_retry() {
+        for policy in [1, 2] {
+            // Control cap below the initiation (F2).
+            setup();
+            let a = attached(41, 79, policy);
+            assert_eq!(activate_at(&a, 1000), 0);
+            let (rc, r, _) = poll(&a, 1000, 147, 4096);
+            assert_eq!(
+                (rc, r.kind, r.next_deadline_ms.get()),
+                (0, 5, 1250),
+                "policy {}",
+                policy
+            );
+            assert_eq!(owner(&a, |o| o.activation_pending()), Some(1000));
+            // An early poll or status does not postpone the owed retry.
+            at(1100);
+            let (rc, r, _) = poll(&a, 1100, 147, 4096);
+            assert_eq!((rc, r.kind, r.next_deadline_ms.get()), (1, 0, 1250));
+            assert_eq!(status_at(&a, 1100).next_deadline_ms.get(), 1250);
+            // Still refused at the retry: the next one is one interval on.
+            at(1250);
+            let (rc, r, _) = poll(&a, 1250, 147, 4096);
+            assert_eq!((rc, r.next_deadline_ms.get()), (1, 1500));
+            // A repeated Activate keeps the first one's lapse time.
+            assert_eq!(activate_at(&a, 1250), 0);
+            assert_eq!(owner(&a, |o| o.activation_pending()), Some(1000));
+            // The cap restored, the advertised retry produces the same
+            // Activate's handshake; Noise owns the cycle from then on.
+            at(1500);
+            let (rc, r, b) = poll(&a, 1500, 1472, 4096);
+            assert_eq!((rc, r.kind, b.len()), (0, 1, 148));
+            assert_eq!(owner(&a, |o| o.activation_pending()), None);
+            assert_eq!(event_at(&a, 1, &r, 1500, 0, 0), 0);
+            let (rc, _, _) = poll(&a, 1500, 1472, 4096);
+            assert_eq!(rc, 1, "no duplicate handshake");
+        }
+
+        // No storage, and too little (F3): the same 250 ms retry.
+        for storage in [0usize, 100] {
+            setup();
+            let a = attached(41, 79, 1);
+            assert_eq!(activate_at(&a, 1000), 0);
+            let mut deadlines = Vec::new();
+            for _ in 0..3 {
+                let (_, r, _) = poll(&a, 1000, 1472, storage);
+                deadlines.push(r.next_deadline_ms.get());
+            }
+            let (rc, r, _) = poll(&a, 1000, 1472, storage);
+            assert_eq!(
+                (rc, r.kind, r.required_len),
+                (1, 0, 148),
+                "storage {}",
+                storage
+            );
+            assert_eq!(r.event_flags & 16, 16, "more work remains");
+            deadlines.push(r.next_deadline_ms.get());
+            assert_eq!(deadlines, [1250, 1250, 1250, 1250], "storage {}", storage);
+            at(1250);
+            let (_, r, _) = poll(&a, 1250, 1472, storage);
+            assert_eq!(
+                r.next_deadline_ms.get(),
+                1500,
+                "from the due service instant"
+            );
+            at(1500);
+            let (rc, r, b) = poll(&a, 1500, 1472, 4096);
+            assert_eq!((rc, r.kind, b.len()), (0, 1, 148));
+        }
+    }
+
+    #[test]
+    fn indfix_f2_activate_demand_ends_with_its_bounded_cycle() {
+        // A permanent cap outage: retried every 250 ms, never produced, and
+        // released when one handshake cycle's time is up -- no endless
+        // wakes and no new cycle afterwards.
+        setup();
+        let a = attached(41, 79, 1);
+        assert_eq!(activate_at(&a, 1000), 0);
+        let mut now = 1000;
+        let mut wakes = 0;
+        loop {
+            let (rc, r, b) = poll(&a, now, 147, 4096);
+            assert!(!(rc == 0 && r.kind == 1), "nothing fits the cap");
+            assert!(b.is_empty());
+            let next = r.next_deadline_ms.get();
+            if next == 0 || next > now + 250 {
+                break;
+            }
+            assert!(next > now, "no spin");
+            wakes += 1;
+            assert!(wakes < 1000, "the demand never lapsed");
+            now = next;
+            at(now);
+        }
+        assert!(
+            now >= 1000 + 90_000 && now <= 1000 + 90_250,
+            "lapsed at {}",
+            now
+        );
+        assert_eq!(owner(&a, |o| o.activation_pending()), None);
+        // Caps restored after the lapse: no stale cycle starts.
+        let (rc, _, _) = poll(&a, now, 1472, 4096);
+        assert_eq!(rc, 1);
+
+        // A pending burst owns the demand: Jc=3 junk 100 ms apart. The
+        // initiation does not fit the cap, but the cycle is Noise's from its
+        // first junk datagram; the restored cap releases the initiation.
+        setup();
+        let secret = StaticSecret::from([41; 32]);
+        let public = PublicKey::from(&StaticSecret::from([79; 32]));
+        let sk = CString::new(BASE64.encode(secret.to_bytes())).unwrap();
+        let pk = CString::new(BASE64.encode(public.as_bytes())).unwrap();
+        let params = wireguard_awg_params {
+            size: AWG_PARAMS_SIZE_VER2 as u32,
+            junk_packet_count: 3,
+            junk_packet_size_min: 40,
+            junk_packet_size_max: 60,
+            junk_packet_delay_ms: 100,
+            ..Default::default()
+        };
+        let t = unsafe {
+            new_tunnel_with_awg_params(
+                sk.as_ptr(),
+                pk.as_ptr(),
+                ptr::null(),
+                0,
+                41,
+                &params,
+                ptr::null(),
+            )
+        };
+        assert!(!t.is_null());
+        let a = Peer {
+            t,
+            c: ptr::null_mut(),
+        };
+        let cfg = wgp_config_v1 {
+            hdr: h::<wgp_config_v1>(),
+            policy: 1,
+            family: 4,
+            host_features: 7,
+            profile_id: 1,
+            ..Default::default()
+        };
+        let mut a = a;
+        assert_eq!(
+            unsafe { wireguard_pmtu_create_v1(a.t, &cfg, &facts(1), wgp_u64::new(1000), &mut a.c) },
+            0
+        );
+        assert_eq!(activate_at(&a, 1000), 0);
+        let mut now = 1000;
+        let mut sizes = Vec::new();
+        for _ in 0..200 {
+            let (rc, r, b) = poll(&a, now, 100, 4096);
+            if rc == 0 && r.kind == 1 {
+                sizes.push(b.len());
+                assert_eq!(event_at(&a, 1, &r, now, 0, 0), 0);
+                assert_eq!(
+                    owner(&a, |o| o.activation_pending()),
+                    None,
+                    "Noise owns the cycle"
+                );
+                continue;
+            }
+            if rc == 0 {
+                continue;
+            }
+            let next = r.next_deadline_ms.get();
+            assert!(next > now, "no spin at {}", now);
+            if sizes.len() == 3 {
+                break;
+            }
+            now = next;
+            at(now);
+        }
+        assert_eq!(sizes.len(), 3, "three junk datagrams: {:?}", sizes);
+        assert!(sizes.iter().all(|&u| (40..=60).contains(&u)));
+        // The initiation is due but over the cap: a bounded retry, then the
+        // restored cap releases it -- exactly once.
+        let (rc, r, _) = poll(&a, now, 100, 4096);
+        assert_eq!(rc, 1);
+        let retry = r.next_deadline_ms.get();
+        assert!(retry > now && retry <= now + 250, "{} -> {}", now, retry);
+        at(retry);
+        let (rc, r, b) = poll(&a, retry, 1472, 4096);
+        assert_eq!((rc, r.kind, b.len()), (0, 1, 148));
+        assert_eq!(event_at(&a, 1, &r, retry, 0, 0), 0);
+        let (rc, _, _) = poll(&a, retry, 1472, 4096);
+        assert_eq!(rc, 1, "one initiation only");
+    }
+
+    // F4: a numeric local bound invalidates every unsent output above it,
+    // whatever produced it, at once -- before any poll or status.
+
+    /// The v6 sequence up to the refusal: A holds independent data (1200)
+    /// and a padded completing keepalive (1032) while the old session lives.
+    fn padded_pair() -> (Peer, Peer, wgp_result_v1, wgp_result_v1) {
+        setup();
+        let mut a = peer_padding(41, 79, false, 1000);
+        let b = peer(79, 41, false);
+        let i = init(&a);
+        let response = legacy_read(&b, &i);
+        let ka = legacy_read(&a, &response);
+        let mut scratch = vec![0; 4096];
+        let done = unsafe {
+            wireguard_read(
+                b.t,
+                ka.as_ptr(),
+                ka.len() as u32,
+                scratch.as_mut_ptr(),
+                4096,
+            )
+        };
+        assert_eq!(done.op as u32, 0);
+        mock_instant::thread_local::MockClock::advance(Duration::from_millis(50));
+        let rekey = init(&a);
+        let cfg = wgp_config_v1 {
+            hdr: h::<wgp_config_v1>(),
+            policy: 1,
+            family: 4,
+            host_features: 7,
+            profile_id: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { wireguard_pmtu_create_v1(a.t, &cfg, &facts(1), wgp_u64::new(1000), &mut a.c) },
+            0
+        );
+        let mut pkt = vec![0u8; 1000];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&1000u16.to_be_bytes());
+        pkt[6] = 0x40;
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        pkt[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        let sum: u32 = pkt[..20]
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]) as u32)
+            .sum();
+        let sum = (sum & 65535) + (sum >> 16);
+        pkt[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        let inner = wgp_inner_v1 {
+            hdr: h::<wgp_inner_v1>(),
+            ..Default::default()
+        };
+        let mut data = rec();
+        let rc = unsafe {
+            wireguard_pmtu_write_v1(
+                a.c,
+                pkt.as_ptr(),
+                1000,
+                &inner,
+                &lim(1472),
+                wgp_u64::new(1000),
+                scratch.as_mut_ptr(),
+                4096,
+                &mut data,
+            )
+        };
+        assert_eq!((rc, data.kind, data.output_len), (0, 1, 1200));
+        let response = legacy_read(&b, &rekey);
+        let (rc, answer, bytes) = read(&a, &response, 1);
+        assert_eq!((rc, answer.kind, bytes.len()), (0, 1, 1032));
+        (a, b, data, answer)
+    }
+
+    #[test]
+    fn indfix_f4_lowered_ceiling_invalidates_retained_output_at_once() {
+        // Direct Sent right after the bound event, no poll or status between.
+        let (a, _b, data, answer) = padded_pair();
+        assert_eq!(
+            event_at(&a, 3, &data, 1000, 2, 600),
+            0,
+            "numeric local bound"
+        );
+        assert_eq!(sent(&a, &answer), -7, "stale before any poll");
+        assert_eq!(
+            owner(&a, |o| o.pending_cancellations()),
+            1,
+            "queued at once"
+        );
+        let (rc, c, _) = poll(&a, 1000, 1472, 4096);
+        assert_eq!(
+            (rc, c.kind, c.handle.get(), c.reason),
+            (0, 6, answer.handle.get(), 10)
+        );
+        // A larger call limit later never revives it; nothing was confirmed.
+        let (rc, r, _) = poll(&a, 1000, 65507, 4096);
+        assert!(!(rc == 0 && r.kind == 6), "no further record");
+        assert_eq!(sent(&a, &answer), -7);
+        assert_eq!(
+            status_at(&a, 1000).value_flags & 4,
+            0,
+            "no confirmation from a bound"
+        );
+
+        // The WouldBlock/Writable route.
+        let (a, _b, data, answer) = padded_pair();
+        assert_eq!(event_at(&a, 2, &answer, 1000, 0, 0), 0, "WouldBlock");
+        assert_eq!(event_at(&a, 3, &data, 1000, 2, 600), 0);
+        assert_eq!(
+            event_at(&a, 5, &answer, 1000, 0, 0),
+            -7,
+            "Writable is stale"
+        );
+        assert_eq!(sent(&a, &answer), -7);
+
+        // A bound the retained output still fits keeps it valid.
+        let (a, _b, data, answer) = padded_pair();
+        assert_eq!(event_at(&a, 3, &data, 1000, 2, 1100), 0);
+        assert_eq!(status_at(&a, 1000).operational_u, 1100);
+        assert_eq!(owner(&a, |o| o.pending_cancellations()), 0);
+        assert_eq!(sent(&a, &answer), 0, "fits the new bound");
     }
 }
