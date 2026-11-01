@@ -19,7 +19,9 @@
 #    with a qualified UDP socket and its own TUN, through every required row
 #    (task5_ffi_conformance.py). Captures and decisions are independent of
 #    the library: host JSON logs, pcaps and the inner applications' own
-#    observations.
+#    observations. Attached hosts are deadline-only: they wake at the
+#    deadlines the library advertises and on events, never on a timer of
+#    their own (R23 loses a first initiation on the real path to show it).
 # 4. Deletes exactly the namespaces it created; logs and captures stay.
 #
 # Nothing outside those namespaces is changed: no host route, firewall rule,

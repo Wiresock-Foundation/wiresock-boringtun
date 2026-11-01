@@ -525,6 +525,50 @@ def run(opts):
                 a_to_b=len(gb), b_to_a=len(ga), blocked_writes_retained=blocked,
                 a_status=last_status(la), b_status=last_status(lb))
 
+    if sel("deadline"):
+        # R23: every attached host here wakes only at deadlines the library
+        # advertised, on socket/TUN/control events and on its held outputs'
+        # own deadlines -- no periodic poll or status. A's first initiation
+        # is lost on the real path (a blackhole route in the lab's own router
+        # namespace, removed after 2 s); WireGuard's retransmission must come
+        # from an advertised deadline. Loss: real kernel drop. Clock: real.
+        lab.ns(lab.nsr, "ip", "route", "add", "blackhole", "10.241.2.2/32", check=True)
+        try:
+            d, hosts = lab.start_pair("R23_deadline_only", duration=25000)
+            a, b = hosts["a"], hosts["b"]
+            rx = lab.bg(lab.nsb, "python3", os.path.join(lab.here, "task5_ffi_conformance.py"),
+                        "app-recv", "--bind", "10.77.0.2", "--port", "7000", "--seconds", "18",
+                        log=os.path.join(d, "b-app.json"))
+            send = lab.app(lab.nsa, "app-send", "--dst", "10.77.0.2", "--port", "7000",
+                           "--size", "200", "--count", "1", "--gap", "0", "--src", "10.77.0.1")
+            time.sleep(2)
+        finally:
+            lab.ns(lab.nsr, "ip", "route", "del", "blackhole", "10.241.2.2/32")
+        rx.wait(timeout=30)
+        lab.stop(hosts)
+        la = log_lines(a["log"])
+        sched = [l.get("schedule") for l in la if "create" in l]
+        inits = [l for l in la if l.get("send") is not None and l.get("len") == 148
+                 and l.get("result") == "sent"]
+        times = [l["t"] for l in inits]
+        gap = times[1] - times[0] if len(times) >= 2 else None
+        # The sleep that ended in the retransmission's wake: its target was
+        # the deadline the library advertised.
+        plan = None
+        if len(inits) >= 2:
+            before = [l for l in la if "sleep" in l and l["t"] <= inits[1]["t"]]
+            plan = before[-1] if before else None
+        got = app_json(os.path.join(d, "b-app.json")).get("received", [])
+        ok = (sched == ["deadline"] and gap is not None and 5000 <= gap <= 5600
+              and plan is not None and plan["advertised"] != 0
+              and plan["advertised"] <= inits[1]["t"] <= plan["advertised"] + 200
+              and len(got) == 1 and got[0]["sha256"] == send.get("sha256"))
+        lab.row("R23_deadline_only_host_retries_lost_initiation", ok, schedule=sched,
+                initiation_times=times[:4], gap_ms=gap, wake_plan=plan, delivered=len(got),
+                loss="real: router blackhole route for 2 s", clock="real",
+                sleeps=sum(1 for l in la if "sleep" in l),
+                wakes_by_deadline=sum(1 for l in la if l.get("woke") == "deadline"))
+
     if sel("feature"):
         # The feature run: stale cache, DF feedback, DF=0 fragments, inner IPv6,
         # socket replacement, roam and forgery -- one IPv4 unconnected pair.
@@ -680,6 +724,7 @@ REQUIRED = [
     "R17_v4_connected_confirm_exchange_whole", "R18_v6_unconnected_confirm_exchange_whole",
     "R19_v6_connected_confirm_exchange_whole", "R20_awg_s4_cap_arithmetic",
     "R21_ex_refused_while_attached", "R22_legacy_caller_binary_compat",
+    "R23_deadline_only_host_retries_lost_initiation",
 ]
 
 

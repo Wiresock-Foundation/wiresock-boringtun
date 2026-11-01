@@ -21,7 +21,13 @@
 //   * a TUN interface: received inner packets are delivered to it, local
 //     feedback (result kind 4) is injected into it toward the original
 //     source, and packets the local stack routes into it are written;
-//   * deadlines: the poll loop sleeps no longer than the next deadline.
+//   * deadlines: by default (--schedule deadline) the loop sleeps until the
+//     next deadline the library advertised, a held output's local deadline,
+//     or a socket/TUN/control event -- it has no timer of its own: no
+//     periodic poll, no periodic status call, and a kept application packet
+//     is retried only when the host is awake anyway. Every sleep and wake
+//     is logged. --schedule interval restores the old 20 ms safety net,
+//     for comparison only; the legacy-API mode keeps its own tick.
 //
 // Every call, result and send outcome is logged as one JSON line for the
 // independent decoder (task5_ffi_conformance.py). Control commands arrive
@@ -117,6 +123,7 @@ static struct {
     uint32_t pending_len;
     uint64_t pending_retry;
     int legacy;
+    int deadline_only;
     uint32_t qual_bits;
 } H;
 
@@ -662,7 +669,9 @@ static int write_inner(const uint8_t *p, uint32_t len)
 // busy loop, and the interface is not read while it waits.
 static void retry_pending(void)
 {
-    if (!H.pending_len || now_ms() < H.pending_retry)
+    // Deadline-only: retried once per wake, which only an advertised
+    // deadline or an event causes; never on a timer of the host's own.
+    if (!H.pending_len || (!H.deadline_only && now_ms() < H.pending_retry))
         return;
     if (write_inner(H.pending, H.pending_len))
         H.pending_len = 0;
@@ -819,6 +828,7 @@ int main(int argc, char **argv)
     H.qualify = atoi(arg(argc, argv, "--qualify", "1"));
     H.host_features = (uint32_t)atoi(arg(argc, argv, "--host-features", "7"));
     H.policy = (uint32_t)atoi(arg(argc, argv, "--policy", "1"));
+    H.deadline_only = strcmp(arg(argc, argv, "--schedule", "deadline"), "interval") != 0;
     if (parse_addr(arg(argc, argv, "--listen", ""), &H.bind, &H.bind_len) < 0)
         return 2;
     const char *peer = arg(argc, argv, "--peer", NULL);
@@ -881,9 +891,9 @@ int main(int argc, char **argv)
     c.fallback_u = (uint32_t)atoi(arg(argc, argv, "--fallback", "0"));
     int r = wireguard_pmtu_create_v1(H.tunnel, &c, &H.path, u64v(now_ms()), &H.ctx);
     logf_line("\"create\":%d,\"ctx\":%d,\"hard_u\":%u,\"qualification\":%u,\"policy\":%u,"
-              "\"host_features\":%u,\"s4\":%u",
+              "\"host_features\":%u,\"s4\":%u,\"schedule\":\"%s\"",
               r, H.ctx != NULL, H.path.hard_u, H.path.qualification_bits, H.policy,
-              H.host_features, s4);
+              H.host_features, s4, H.deadline_only ? "deadline" : "interval");
     if (r == WGP_NO_OUTPUT) {
         H.legacy = 1;
     } else if (r != WGP_OK) {
@@ -906,6 +916,13 @@ int main(int argc, char **argv)
     while (!stop_now && now_ms() < end) {
         if (!H.legacy) {
             expire_held();
+            if (H.deadline_only && now_ms() - last_status >= 1000) {
+                // Observation only, while awake for another reason: a status
+                // call never wakes this host (it would hide a missing
+                // deadline). Before the poll, which then sees its effects.
+                status();
+                last_status = now_ms();
+            }
             poll_all();
             retry_pending();
         } else {
@@ -936,8 +953,26 @@ int main(int argc, char **argv)
         int timeout = 20;
         if (H.next_deadline > now && H.next_deadline - now < 20)
             timeout = (int)(H.next_deadline - now);
-        if (poll(fds, (nfds_t)nf, timeout) < 0 && errno != EINTR)
+        uint64_t until = 0;
+        if (H.deadline_only && !H.legacy) {
+            // The earliest of: the library's advertised deadline, a held
+            // output's local deadline (its bytes are dropped then), the end
+            // of the run. Nothing else.
+            until = end;
+            if (H.next_deadline && H.next_deadline < until)
+                until = H.next_deadline;
+            for (int i = 0; i < HELD; i++)
+                if (H.held[i].used && H.held[i].deadline && H.held[i].deadline < until)
+                    until = H.held[i].deadline;
+            timeout = until > now ? (int)((until - now) > 3600000 ? 3600000 : until - now) : 0;
+            logf_line("\"sleep\":%d,\"until\":%" PRIu64 ",\"advertised\":%" PRIu64, timeout, until,
+                      H.next_deadline);
+        }
+        int woke = poll(fds, (nfds_t)nf, timeout);
+        if (woke < 0 && errno != EINTR)
             break;
+        if (H.deadline_only && !H.legacy)
+            logf_line("\"woke\":\"%s\"", woke > 0 ? "event" : "deadline");
         if (fds[0].revents & POLLOUT) {
             for (int i = 0; i < HELD; i++)
                 if (H.held[i].used && H.held[i].blocked) {
@@ -958,7 +993,7 @@ int main(int argc, char **argv)
             else
                 read_ctl();
         }
-        if (!H.legacy && now_ms() - last_status >= 1000) {
+        if (!H.legacy && !H.deadline_only && now_ms() - last_status >= 1000) {
             status();
             last_status = now_ms();
         }
