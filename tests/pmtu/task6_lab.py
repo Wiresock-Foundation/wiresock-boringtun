@@ -226,11 +226,11 @@ class Cell:
                 "net.ipv6.conf.all.forwarding=1")
         rules = (
             "table inet t6 {\n"
-            " chain fwd { type filter hook forward priority 0; policy accept;\n"
+            " chain t6forward { type filter hook forward priority 0; policy accept;\n"
             "  icmp type { destination-unreachable, time-exceeded, parameter-problem } drop\n"
             "  icmpv6 type { destination-unreachable, packet-too-big, time-exceeded,"
             " parameter-problem } drop\n%s }\n"
-            " chain out { type filter hook output priority 0; policy accept;\n"
+            " chain t6output { type filter hook output priority 0; policy accept;\n"
             "  icmp type { destination-unreachable, time-exceeded, parameter-problem } drop\n"
             "  icmpv6 type { destination-unreachable, packet-too-big, time-exceeded,"
             " parameter-problem } drop\n }\n}\n" % extra_nft)
