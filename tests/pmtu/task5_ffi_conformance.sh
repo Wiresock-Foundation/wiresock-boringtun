@@ -5,6 +5,7 @@
 # DPLPMTUD Task 5 C-host conformance on Linux.
 #
 #   sudo -E bash tests/pmtu/task5_ffi_conformance.sh --candidate FULL_SHA --evidence-dir /abs/dir
+#        [--repo PATH] [--base BASE_SHA]
 #
 # 1. Clones the repository into the evidence directory with no line-ending
 #    conversion, checks out exactly FULL_SHA and audits every tracked file's
@@ -28,12 +29,14 @@ set -uo pipefail
 
 candidate=""
 evidence=""
+repo=""
 base=de27f03f8006a5825e40efdf8daa672f80252260
 while [ $# -gt 0 ]; do
   case "$1" in
     --candidate) candidate="${2:-}"; shift 2 ;;
     --evidence-dir) evidence="${2:-}"; shift 2 ;;
     --base) base="${2:-}"; shift 2 ;;
+    --repo) repo="${2:-}"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -50,7 +53,10 @@ done
 [ -c /dev/net/tun ] || { echo "INCOMPLETE: no /dev/net/tun" >&2; exit 3; }
 mkdir -p "$evidence"
 here="$(cd "$(dirname "$0")" && pwd)"
-repo="$(cd "$here/../.." && pwd)"
+# The repository to clone the candidate from: this checkout, unless --repo
+# names another (a Git worktree checked out on another OS cannot be cloned).
+repo="${repo:-$(cd "$here/../.." && pwd)}"
+git -C "$repo" rev-parse --verify --quiet "$candidate^{commit}" >/dev/null   || { echo "INCOMPLETE: $candidate is not readable in $repo (use --repo)" >&2; exit 3; }
 log="$evidence/harness.log"
 exec > >(tee -a "$log") 2>&1
 tag="t5ffi-$$"

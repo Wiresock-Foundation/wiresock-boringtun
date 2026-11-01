@@ -3011,17 +3011,39 @@ impl Owner {
 /// cancels owned outputs, releases retained storage and restores legacy
 /// operation.
 ///
-/// ```compile_fail
+/// Attached, the owner is the only way to drive the tunnel:
+///
+/// ```no_run
 /// use boringtun::noise::Tunn;
 /// use boringtun::pmtu::{MonotonicMillis, OwnerConfig, PathFacts, PmtuTunnel};
-/// let mut tunn: Tunn = todo!();
-/// let (config, path): (OwnerConfig, PathFacts) = todo!();
-/// let mut pmtu = PmtuTunnel::attach(&mut tunn, &config, &path, MonotonicMillis(0))
-///     .unwrap()
-///     .unwrap();
-/// // The legacy API is unreachable while the owner is attached:
-/// let _ = tunn.encapsulate(&[], &mut [0u8; 148]);
-/// let _ = pmtu.status(MonotonicMillis(1));
+/// fn drive(tunn: &mut Tunn, config: &OwnerConfig, path: &PathFacts) {
+///     let mut pmtu = PmtuTunnel::attach(tunn, config, path, MonotonicMillis(0))
+///         .unwrap()
+///         .unwrap();
+///     let _ = pmtu.status(MonotonicMillis(1));
+/// }
+/// ```
+///
+/// and the same function with a legacy call while the owner is alive does
+/// not compile -- the tunnel is mutably borrowed by the owner (E0499):
+///
+/// ```compile_fail,E0499
+/// use boringtun::noise::Tunn;
+/// use boringtun::pmtu::{MonotonicMillis, OwnerConfig, PathFacts, PmtuTunnel};
+/// fn drive(tunn: &mut Tunn, config: &OwnerConfig, path: &PathFacts) {
+///     let mut pmtu = PmtuTunnel::attach(tunn, config, path, MonotonicMillis(0))
+///         .unwrap()
+///         .unwrap();
+///     let _ = tunn.encapsulate(&[], &mut [0u8; 148]);
+///     let _ = pmtu.status(MonotonicMillis(1));
+/// }
+/// ```
+///
+/// The owning capability the wrapper holds cannot be named, constructed or
+/// toggled outside the library:
+///
+/// ```compile_fail,E0603
+/// let _ = boringtun::pmtu::owner::Attachment { token: 1 };
 /// ```
 pub struct PmtuTunnel<'t> {
     tunnel: &'t mut Tunn,
