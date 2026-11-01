@@ -5558,6 +5558,44 @@ mod independent_v6 {
         );
         assert_eq!(r.event_flags & (4 | 8), 4 | 8, "adopted, and a new session");
         assert_eq!(owner(&a, |o| o.answers_lost()), 0);
+
+        // (d) Exactly the two nonces the hook draws exist: the adoption and
+        // the session change after the commit use those, drawing nothing.
+        setup();
+        let a = attached(41, 79, 1);
+        let b = peer(79, 41, false);
+        assert_eq!(activate_at(&a, 1000), 0);
+        let (_, held, initiation) = poll(&a, 1000, 1472, 4096);
+        assert_eq!(sent(&a, &held), 0);
+        let response = legacy_read(&b, &initiation);
+        owner(&a, |o| {
+            o.set_entropy(Box::new(TwoThenNoEntropy { calls: 0 }))
+        });
+        let (rc, r, keepalive) = read(&a, &response, 2);
+        assert_eq!(
+            (rc, r.kind, r.input_consumed, keepalive.len()),
+            (0, 1, 1, 32)
+        );
+        assert_eq!(r.event_flags & (4 | 8), 4 | 8);
+        assert_eq!(
+            owner(&a, |o| (o.stopped(), o.codec_enabled(), o.answers_lost())),
+            (false, true, 0)
+        );
+    }
+
+    struct TwoThenNoEntropy {
+        calls: usize,
+    }
+    impl crate::noise::pmtu_control::ControlEntropy for TwoThenNoEntropy {
+        fn fill(&mut self, b: &mut [u8]) -> Result<(), crate::noise::pmtu_control::EntropyFailure> {
+            self.calls += 1;
+            if self.calls <= 2 {
+                b.fill(0x5a + self.calls as u8);
+                Ok(())
+            } else {
+                Err(crate::noise::pmtu_control::EntropyFailure)
+            }
+        }
     }
 
     // F2: an Activate's handshake survives a producer refusal and is
@@ -5601,6 +5639,50 @@ mod independent_v6 {
             let (rc, _, _) = poll(&a, 1500, 1472, 4096);
             assert_eq!(rc, 1, "no duplicate handshake");
         }
+
+        // A write starts the cycle while the Activate is owed: Noise owns it
+        // from then on -- no duplicate, and the advertised deadline is its
+        // retransmission, not "now".
+        setup();
+        let a = attached(41, 79, 1);
+        assert_eq!(activate_at(&a, 1000), 0);
+        let (_, r, _) = poll(&a, 1000, 1472, 0);
+        assert_eq!(r.next_deadline_ms.get(), 1250);
+        let mut pkt = vec![0u8; 100];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&100u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        let inner = wgp_inner_v1 {
+            hdr: h::<wgp_inner_v1>(),
+            ..Default::default()
+        };
+        let mut w = rec();
+        let mut out = vec![0u8; 4096];
+        let rc = unsafe {
+            wireguard_pmtu_write_v1(
+                a.c,
+                pkt.as_ptr(),
+                100,
+                &inner,
+                &lim(1472),
+                wgp_u64::new(1000),
+                out.as_mut_ptr(),
+                4096,
+                &mut w,
+            )
+        };
+        assert_eq!((rc, w.kind, w.output_len, w.input_consumed), (0, 1, 148, 0));
+        assert_eq!(event_at(&a, 1, &w, 1000, 0, 0), 0);
+        let (rc, r, _) = poll(&a, 1000, 1472, 4096);
+        assert_eq!(rc, 1, "no duplicate initiation");
+        assert_eq!(owner(&a, |o| o.activation_pending()), None);
+        let due = r.next_deadline_ms.get();
+        assert!(
+            (6000..=6400).contains(&due),
+            "Noise's retransmission: {}",
+            due
+        );
 
         // No storage, and too little (F3): the same 250 ms retry.
         for storage in [0usize, 100] {
@@ -5841,12 +5923,12 @@ mod independent_v6 {
             0,
             "numeric local bound"
         );
-        assert_eq!(sent(&a, &answer), -7, "stale before any poll");
         assert_eq!(
             owner(&a, |o| o.pending_cancellations()),
             1,
-            "queued at once"
+            "queued by the refusal itself"
         );
+        assert_eq!(sent(&a, &answer), -7, "stale before any poll");
         let (rc, c, _) = poll(&a, 1000, 1472, 4096);
         assert_eq!(
             (rc, c.kind, c.handle.get(), c.reason),
