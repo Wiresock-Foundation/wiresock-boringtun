@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Vadim Smirnov (doing business as WireSock). All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# DPLPMTUD Task 6 integration matrix, Linux lab wrapper.
+#
+#   sudo -E bash tests/pmtu/task6_matrix.sh --candidate FULL_SHA --base BASE_SHA \
+#        --repo REPO --scenarios tests/pmtu/task6_scenarios.json \
+#        --evidence-dir ABS_DIR --platform linux --all [--only ROW[/SUBCASE]]... \
+#        [--awg-go PATH] [--awg31-go PATH]
+#
+# Bounded lab setup and cleanup only; every verdict comes from
+# task6_matrix.py, whose exit status this script returns unchanged:
+# 0 every mandatory initial-Linux cell passed, 1 a proven failure, 3 missing
+# prerequisites, coverage or invalid input. A changed host network state
+# turns any result into 3: such a run qualifies nothing.
+#
+# It runs only in the dedicated, approved disposable lab. Every namespace
+# and UAPI socket the run creates is recorded in the evidence directory as
+# it is created, and exactly those are removed on exit, error or signal.
+# Nothing else is enumerated or deleted, no host module is loaded, and no
+# host route, firewall rule, sysctl or interface is changed (compared before
+# and after).
+set -uo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+args=("$@")
+evidence=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --evidence-dir) evidence="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "$evidence" in /*) ;; *) echo "INVALID: --evidence-dir must be absolute" >&2; exit 3 ;; esac
+if [ -e "$evidence" ] && [ -n "$(ls -A "$evidence" 2>/dev/null)" ]; then
+  echo "INVALID: $evidence exists and is not empty" >&2; exit 3
+fi
+if [ "$(id -u)" != 0 ]; then
+  echo "INCOMPLETE: the lab needs root for its own namespaces (sudo -E)" >&2; exit 3
+fi
+export PATH="$PATH:/usr/sbin:/sbin"
+for tool in git cargo ip nft tcpdump python3 ping sha256sum tar; do
+  command -v "$tool" >/dev/null || { echo "INCOMPLETE: missing $tool" >&2; exit 3; }
+done
+[ -c /dev/net/tun ] || { echo "INCOMPLETE: no /dev/net/tun" >&2; exit 3; }
+mkdir -p "$evidence"
+log="$evidence/harness.log"
+exec > >(tee -a "$log") 2>&1
+
+host_state() {
+  {
+    ip -o link show
+    ip -o addr show
+    ip route show table all
+    ip -6 route show table all
+    sysctl net.ipv4.ip_forward net.ipv6.conf.all.forwarding
+    nft list ruleset 2>&1 | sha256sum
+    ip netns list
+    ls /var/run/wireguard /var/run/amneziawg 2>/dev/null
+  } 2>&1 | sed -E 's/ (qlen|link-netnsid) [0-9]+//g'
+}
+cleanup() {
+  if [ -f "$evidence/sockets.txt" ]; then
+    while read -r s; do [ -n "$s" ] && rm -f -- "$s"; done < "$evidence/sockets.txt"
+  fi
+  if [ -f "$evidence/namespaces.txt" ]; then
+    while read -r ns; do
+      [ -n "$ns" ] || continue
+      ip netns pids "$ns" 2>/dev/null | xargs -r kill -9 2>/dev/null
+      ip netns del "$ns" 2>/dev/null && echo "cleanup: deleted namespace $ns"
+    done < "$evidence/namespaces.txt"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+host_state > "$evidence/host-state-before.txt"
+{
+  echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "uname=$(uname -a)"
+  echo "rustc=$(rustc +stable --version 2>&1)"
+  echo "cargo=$(cargo +stable --version 2>&1)"
+  echo "ip=$(ip -V 2>&1)"
+  echo "nft=$(nft --version 2>&1)"
+  echo "tcpdump=$(tcpdump --version 2>&1 | head -1)"
+  echo "python=$(python3 --version 2>&1)"
+  echo "harness_sha256=$(sha256sum "$here/task6_matrix.py" "$here/task6_lab.py" "$here/task6_pcap.py" "$here/task6_matrix.sh" | tr '\n' ' ')"
+} | tee "$evidence/environment.txt"
+
+python3 -B "$here/task6_matrix.py" --run "${args[@]}"
+status=$?
+echo "matrix exit=$status"
+cleanup
+host_state > "$evidence/host-state-after.txt"
+if diff -u "$evidence/host-state-before.txt" "$evidence/host-state-after.txt" > "$evidence/host-state.diff"; then
+  echo "host state unchanged"
+else
+  echo "HOST STATE CHANGED: this run qualifies nothing"
+  status=3
+fi
+echo "harness exit=$status"
+exit $status

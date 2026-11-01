@@ -1,0 +1,423 @@
+# Copyright (c) 2026 Vadim Smirnov (doing business as WireSock). All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Unprivileged tests of the DPLPMTUD Task 6 matrix harness.
+
+Synthetic manifests, observations and captures only: no network, no root,
+no product build. They pin what the harness must refuse (bad manifests,
+outcome-bearing intent, empty or unknown selections), what it must never
+count as a pass (missing observations, missing metrics, zero selected
+tests, foreign evidence, unmeasured platforms), and that each oracle class
+detects a mutated trace and accepts the exact restoration.
+"""
+
+import contextlib
+import copy
+import io
+import json
+import os
+import struct
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "pmtu"))
+
+import task6_lab  # noqa: E402
+import task6_matrix as m  # noqa: E402
+import task6_pcap  # noqa: E402
+
+MANIFEST = os.path.join(HERE, "pmtu", "task6_scenarios.json")
+
+
+def manifest():
+    return m.load(MANIFEST)
+
+
+def cell(man, row, sub):
+    for r, s in m.cells(man):
+        if r["id"] == row and s["id"] == sub:
+            return r, s
+    raise KeyError((row, sub))
+
+
+def evaluate_one(man, row, sub, ctx):
+    r, s = cell(man, row, sub)
+    return m.evaluate_cell(r, s, ctx, {})
+
+
+def run_with(obs, test="task6_mtu_matrix", passed=1, failed=0, exit_code=0):
+    return {"cargo": {test: {"obs": obs, "passed": passed, "failed": failed, "exit": exit_code}}}
+
+
+GOOD_01 = {"row": "T6-01", "subcase": "ipv4-shared-1420", "ceiling_u": 1392,
+           "confirmed_u": 1392, "operational_u": 1392, "max_forwarded_u": 1392,
+           "full_mps_delivered": True, "accepted_requests": 19}
+
+
+class ManifestValidation(unittest.TestCase):
+    def test_committed_manifest_is_valid_and_complete(self):
+        man = manifest()
+        self.assertEqual(m.validate(man), [])
+        ids = [r["id"] for r in man["rows"]]
+        self.assertEqual(ids, m.REQUIRED_ROWS)
+        plan = {p["id"] for p in man["plan_rows"]}
+        self.assertEqual(len(plan), 21, "every plan matrix row is mapped")
+        for p in man["plan_rows"]:
+            self.assertTrue(p["mapped_to"])
+        deferred = [p["id"] for p in man["plan_rows"] if "DEFERRED_TASK7" in p["mapped_to"]]
+        self.assertEqual(sorted(deferred), ["P15", "P16", "P17", "P18"])
+
+    def test_every_lab_observation_key_is_one_the_driver_reports(self):
+        keys = set()
+        for fam in (4, 6):
+            for conn in (False, True):
+                for mtu in (1500, 1420, 1280):
+                    keys.update(task6_lab.cell_keys("converge", (fam, conn, mtu)))
+        keys.update(task6_lab.cell_keys("converge", (4, False, 1420, "endpoint_required", "required")))
+        keys.update(task6_lab.cell_keys("drop_raise", ()))
+        for pol in ("endpoint_preferred", "endpoint_required"):
+            for narrow in (False, True):
+                keys.update(task6_lab.cell_keys("asymmetry", (pol, narrow)))
+        keys.update(task6_lab.cell_keys("ack_outage", ("endpoint_preferred", "pmtu_fallback_u=1300")))
+        keys.update(task6_lab.cell_keys("ack_outage", ("endpoint_required", "")))
+        keys.update(task6_lab.cell_keys("inner_feedback", ()))
+        for oracle in ("boringtun-ea0f5f8", "amneziawg-go-v3.1.20260828"):
+            for pol in ("disabled", "preferred", "preferred-fallback1300", "required"):
+                for ci in (True, False):
+                    keys.update(task6_lab.cell_keys("legacy_oracle", (oracle, pol, ci)))
+        keys.update(task6_lab.cell_keys("transport_controls", ()))
+        for _, s in m.cells(manifest()):
+            src = s["source"]
+            if src["kind"] == "lab":
+                self.assertIn("%s/%s" % (src["scenario"], src["obs_subcase"]), keys, s["id"])
+
+    def broken(self, mutate):
+        man = manifest()
+        mutate(man)
+        return m.validate(man)
+
+    def test_rejects_wrong_schema(self):
+        self.assertTrue(self.broken(lambda x: x.update(schema_version=2)))
+
+    def test_rejects_duplicate_and_unknown_rows(self):
+        self.assertTrue(self.broken(lambda x: x["rows"].append(copy.deepcopy(x["rows"][0]))))
+        self.assertTrue(self.broken(lambda x: x["rows"][0].update(id="T6-19")))
+        self.assertTrue(self.broken(lambda x: x["rows"].pop()))
+
+    def test_rejects_duplicate_subcase(self):
+        self.assertTrue(self.broken(
+            lambda x: x["rows"][0]["subcases"].append(copy.deepcopy(x["rows"][0]["subcases"][0]))))
+
+    def test_rejects_outcome_bearing_intent(self):
+        def put(x):
+            x["rows"][0]["subcases"][0]["expected_status"] = "PASS"
+        errs = self.broken(put)
+        self.assertTrue(any("expected_status" in e for e in errs), errs)
+
+    def test_rejects_missing_expected_metrics(self):
+        def strip(x):
+            x["rows"][0]["subcases"][0]["metrics"] = {"required": [], "checks": []}
+        self.assertTrue(any("missing expected metrics" in e for e in self.broken(strip)))
+
+    def test_rejects_unbound_source_identity(self):
+        def unbind(x):
+            x["rows"][0]["subcases"][0]["source"].pop("obs_subcase")
+        self.assertTrue(any("unbound" in e for e in self.broken(unbind)))
+
+    def test_rejects_unsupported_combinations(self):
+        def mac(x):
+            x["rows"][0]["subcases"][0]["platform"] = "macos"
+        self.assertTrue(self.broken(mac))
+
+        def wrong_kind(x):
+            x["rows"][0]["subcases"][0]["method"] = "unit_reused"
+        self.assertTrue(self.broken(wrong_kind))
+
+        def mandatory_deferred(x):
+            for r in x["rows"]:
+                for s in r["subcases"]:
+                    if s["source"]["kind"] == "deferred_task7":
+                        s["mandatory"] = True
+        self.assertTrue(self.broken(mandatory_deferred))
+
+        def bad_seed(x):
+            r, s = cell(x, "T6-07", "seed-11")
+            s["params"]["seeds"] = []
+        self.assertTrue(self.broken(bad_seed))
+
+    def test_rejects_check_on_undeclared_metric(self):
+        def check(x):
+            x["rows"][0]["subcases"][0]["metrics"]["checks"].append(
+                {"metric": "nonexistent", "op": "==", "value": 1})
+        self.assertTrue(self.broken(check))
+
+    def test_selection(self):
+        man = manifest()
+        self.assertEqual(len(m.select(man, ["T6-01/ipv4-shared-1500"])), 1)
+        with self.assertRaises(m.ManifestError):
+            m.select(man, ["T6-99"])
+        with self.assertRaises(m.ManifestError):
+            m.select({"rows": []}, None)
+
+    def test_validate_cli_exits(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(m.main(["--validate", "--scenarios", MANIFEST]), 0)
+        with tempfile.TemporaryDirectory() as d:
+            bad = os.path.join(d, "bad.json")
+            man = manifest()
+            man["schema_version"] = 7
+            with open(bad, "w") as f:
+                json.dump(man, f)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(m.main(["--validate", "--scenarios", bad]), 3)
+
+
+class OracleSensitivity(unittest.TestCase):
+    """Each class: a mutated trace fails, the exact restoration passes."""
+
+    def check(self, row, sub, good, mutate, test):
+        man = manifest()
+        self.assertEqual(evaluate_one(man, row, sub, run_with([good], test))["status"], "PASS")
+        bad = dict(good)
+        mutate(bad)
+        res = evaluate_one(man, row, sub, run_with([bad], test))
+        self.assertEqual(res["status"], "FAIL", res)
+        restored = dict(bad)
+        restored.update(good)
+        self.assertEqual(evaluate_one(man, row, sub, run_with([restored], test))["status"], "PASS")
+
+    def test_size_and_delivery(self):
+        for mutate in (lambda o: o.update(confirmed_u=1400),
+                       lambda o: o.update(confirmed_u=1384),
+                       lambda o: o.update(max_forwarded_u=1393),
+                       lambda o: o.update(full_mps_delivered=False)):
+            self.check("T6-01", "ipv4-shared-1420", GOOD_01, mutate, "task6_mtu_matrix")
+
+    def test_time_and_attempt_bounds(self):
+        good = {"row": "T6-02", "subcase": "ipv4-shared-1420", "accepted_requests": 19,
+                "bound_requests": 37, "elapsed_ms": 201000, "bound_ms": 632700,
+                "successful_lower_u": 1392}
+        self.check("T6-02", "ipv4-shared-1420", good, lambda o: o.update(accepted_requests=38),
+                   "task6_mtu_matrix")
+        self.check("T6-02", "ipv4-shared-1420", good, lambda o: o.update(elapsed_ms=632701),
+                   "task6_mtu_matrix")
+        clamp = {"row": "T6-03", "subcase": "ipv4-shared", "clamp_ms": 78000,
+                 "clamp_bound_ms": 82000, "research_start_after_last_completion_ms": 630000,
+                 "research_start_bound_ms": 661000, "research_ms": 186000,
+                 "research_bound_ms": 632700, "contradictory_sizes_seen": False,
+                 "lost_data_replayed": False, "reconfirmed_u": 1248, "to_u": 1252}
+        self.check("T6-03", "ipv4-shared", clamp, lambda o: o.update(clamp_ms=82001),
+                   "task6_drop_and_raise")
+        self.check("T6-03", "ipv4-shared", clamp,
+                   lambda o: o.update(research_start_after_last_completion_ms=661001),
+                   "task6_drop_and_raise")
+        self.check("T6-03", "ipv4-shared", clamp, lambda o: o.update(lost_data_replayed=True),
+                   "task6_drop_and_raise")
+
+    def test_stale_identity(self):
+        good = {"row": "T6-08", "subcase": "delayed-reply-after-roam", "promoted": False,
+                "path_before": 2, "path_after_roam": 3}
+        self.check("T6-08", "delayed-reply-after-roam", good, lambda o: o.update(promoted=True),
+                   "task6_stale_identity")
+        self.check("T6-08", "delayed-reply-after-roam", good,
+                   lambda o: o.update(path_after_roam=2), "task6_stale_identity")
+        replay = {"row": "T6-08", "subcase": "replay-duplicate-truncated-forged",
+                  "evidence_changed": False, "tun_leak": 0}
+        self.check("T6-08", "replay-duplicate-truncated-forged", replay,
+                   lambda o: o.update(tun_leak=1), "task6_stale_identity")
+
+    def test_budget_and_fairness(self):
+        good = {"row": "T6-16", "subcase": "rotating", "contexts_granted": 1440,
+                "distinct_floor": 1448, "contexts": 2000, "worst_grants_1s": 19,
+                "worst_bytes_1s": 13000, "grants": 1448, "grant_cap_over_horizon": 3010,
+                "pending_max": 1, "answers": 1448, "worst_first_grant_wait_ms": 143900,
+                "horizon_ms": 300000, "opportunities": 6000000}
+        test = "task6_shared_budgets_fair_service"
+        for mutate in (lambda o: o.update(worst_grants_1s=21),
+                       lambda o: o.update(worst_bytes_1s=32769),
+                       lambda o: o.update(grants=3011, distinct_floor=2000),
+                       lambda o: o.update(pending_max=2),
+                       lambda o: o.update(answers=1449),
+                       lambda o: o.update(contexts_granted=1437)):
+            self.check("T6-16", "rotating", good, mutate, test)
+
+    def test_completeness_and_qualification(self):
+        man = manifest()
+        # No observation, a missing metric, zero tests selected: never PASS.
+        self.assertEqual(evaluate_one(man, "T6-01", "ipv4-shared-1420", run_with([]))["status"],
+                         "INCOMPLETE")
+        partial = dict(GOOD_01)
+        partial.pop("max_forwarded_u")
+        self.assertEqual(evaluate_one(man, "T6-01", "ipv4-shared-1420",
+                                      run_with([partial]))["status"], "INCOMPLETE")
+        self.assertEqual(evaluate_one(man, "T6-01", "ipv4-shared-1420",
+                                      run_with([GOOD_01], passed=0))["status"], "INCOMPLETE")
+        self.assertEqual(evaluate_one(man, "T6-01", "ipv4-shared-1420", {})["status"],
+                         "INCOMPLETE")
+        # A failed test without this cell's observation is a FAIL.
+        self.assertEqual(evaluate_one(man, "T6-01", "ipv4-shared-1420",
+                                      run_with([], passed=0, failed=1, exit_code=101))["status"],
+                         "FAIL")
+        # A proven failure wins over a missing metric.
+        bad = dict(partial, confirmed_u=1500)
+        self.assertEqual(evaluate_one(man, "T6-01", "ipv4-shared-1420",
+                                      run_with([bad]))["status"], "FAIL")
+        # Foreign evidence never passes.
+        ctx = run_with([GOOD_01])
+        ctx["cargo"]["task6_mtu_matrix"]["foreign"] = "candidate mismatch"
+        self.assertEqual(evaluate_one(man, "T6-01", "ipv4-shared-1420", ctx)["status"],
+                         "INCOMPLETE")
+        # Unavailable lab prerequisites and scripts stay unavailable.
+        res = evaluate_one(man, "T6-13", "real-amneziawg-go-v3.1.20260828-disabled-candidate-initiates",
+                           {"lab": {"legacy_oracle/legacy-amneziawg-go-v3.1.20260828-disabled-"
+                                    "candidate-initiates": {"unavailable": "no oracle"}}})
+        self.assertEqual(res["status"], "UNAVAILABLE")
+        res = evaluate_one(man, "T6-13", "awg31-interop",
+                           {"scripts": {"awg31_interop": {"exit": 3}}})
+        self.assertEqual(res["status"], "INCOMPLETE")
+
+    def test_verdict_and_platform_table(self):
+        man = manifest()
+        everything = m.evaluate(man, {}, m.select(man, None))
+        self.assertEqual(m.verdict(everything), ("INCOMPLETE", 3))
+        passing = [dict(x, status="PASS") if x["platform"] == "linux" and x["mandatory"] else x
+                   for x in everything]
+        self.assertEqual(m.verdict(passing), ("PASS", 0))
+        table = {t["row"]: t for t in m.platform_table(man, passing)}
+        self.assertEqual(table["T6-01"]["windows"], "UNQUALIFIED")
+        self.assertEqual(table["T6-17"]["macos"], "UNQUALIFIED")
+        one_fail = list(passing)
+        one_fail[0] = dict(one_fail[0], status="FAIL")
+        self.assertEqual(m.verdict(one_fail), ("FAIL", 1))
+        # An --only run leaves the rest INCOMPLETE: never a full PASS.
+        only = m.evaluate(man, run_with([GOOD_01]), m.select(man, ["T6-01/ipv4-shared-1420"]))
+        self.assertEqual(m.verdict(only)[0], "INCOMPLETE")
+
+    def test_derived_cells(self):
+        man = manifest()
+        r, s = cell(man, "T6-17", "linux-cli-direct-udp")
+        done = {ref: {"status": "PASS"} for ref in s["source"]["from"]}
+        self.assertEqual(m.evaluate_cell(r, s, {}, done)["status"], "PASS")
+        done[s["source"]["from"][0]] = {"status": "FAIL"}
+        self.assertEqual(m.evaluate_cell(r, s, {}, done)["status"], "FAIL")
+        done[s["source"]["from"][0]] = {"status": "UNAVAILABLE"}
+        self.assertEqual(m.evaluate_cell(r, s, {}, done)["status"], "INCOMPLETE")
+
+
+class TestOutputParsing(unittest.TestCase):
+    def test_libtest_output(self):
+        text = ("running 1 test\ntest x ... T6OBS {\"row\":\"T6-01\",\"subcase\":\"a\",\"v\":1}\n"
+                "T6OBS {\"row\":\"T6-01\",\"subcase\":\"b\",\"v\":2}\nok\n\n"
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out\n")
+        r = m.parse_test_output(text)
+        self.assertEqual((r["passed"], r["failed"], len(r["obs"])), (1, 0, 2))
+        self.assertEqual(r["obs"][1]["subcase"], "b")
+        r = m.parse_test_output("test result: ok. 0 passed; 0 failed; 0 ignored")
+        self.assertEqual(r["passed"], 0)
+
+
+def ipv4_udp(payload_len, sport, dport, df=True, mf=False, offset=0):
+    total = 20 + 8 + payload_len
+    flags = (0x4000 if df else 0) | (0x2000 if mf else 0) | (offset // 8)
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, total, 7, flags, 64, 17, 0,
+                     bytes([10, 0, 0, 1]), bytes([10, 0, 0, 2]))
+    udp = struct.pack("!HHHH", sport, dport, 8 + payload_len, 0)
+    return ip + udp + bytes(payload_len)
+
+
+def ipv4_icmp_frag_needed(mtu):
+    body = struct.pack("!BBHHH", 3, 4, 0, 0, mtu) + bytes(28)
+    total = 20 + len(body)
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0xC0, total, 0, 0x4000, 64, 1, 0,
+                     bytes([10, 0, 0, 1]), bytes([10, 0, 0, 1]))
+    return ip + body
+
+
+def write_pcap(path, packets, link=101):
+    with open(path, "wb") as f:
+        f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, link))
+        for i, p in enumerate(packets):
+            f.write(struct.pack("<IIII", i, 0, len(p), len(p)))
+            f.write(p)
+
+
+class Captures(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def verdict(self, packets, sent_u=1400, port=40000):
+        path = os.path.join(self.dir.name, "c.pcap")
+        write_pcap(path, packets)
+        return task6_pcap.qualification(task6_pcap.packets(path), sent_u, port)[0]
+
+    def test_whole_datagram_qualifies_and_mutations_do_not(self):
+        whole = ipv4_udp(1400, 40000, 9999)
+        self.assertEqual(self.verdict([whole]), "QUALIFIED")
+        self.assertEqual(self.verdict([ipv4_udp(1400, 40000, 9999, df=False)]), "UNQUALIFIED")
+        frag = [ipv4_udp(1000, 40000, 9999, df=False, mf=True), ipv4_udp(392, 40000, 9999, df=False,
+                                                                         offset=1008)]
+        self.assertEqual(self.verdict(frag), "UNQUALIFIED")
+        split = [ipv4_udp(400, 40000, 9999) for _ in range(4)]
+        self.assertEqual(self.verdict(split, sent_u=1600), "UNQUALIFIED")
+        self.assertEqual(self.verdict([]), "UNQUALIFIED")
+        self.assertEqual(self.verdict([whole, whole]), "UNQUALIFIED")
+
+    def test_partial_capture_is_not_a_pass(self):
+        path = os.path.join(self.dir.name, "t.pcap")
+        write_pcap(path, [ipv4_udp(1400, 40000, 9999)])
+        with open(path, "r+b") as f:
+            f.truncate(os.path.getsize(path) - 10)
+        self.assertEqual(task6_pcap.packets(path), [])
+
+    def test_udp_summary_and_icmp(self):
+        path = os.path.join(self.dir.name, "s.pcap")
+        write_pcap(path, [ipv4_udp(160, 51820, 51821), ipv4_udp(1200, 51820, 51821),
+                          ipv4_udp(1000, 51820, 51821, df=False, mf=True),
+                          ipv4_icmp_frag_needed(1216)])
+        pk = task6_pcap.packets(path)
+        s = task6_pcap.udp_summary(pk, 51820)
+        self.assertEqual((s["count"], s["fragments"], s["max_u"]), (2, 1, 1200))
+        icmp = [p for p in pk if p.get("icmp_type") == 3]
+        self.assertEqual(icmp[0]["icmp_mtu"], 1216)
+        self.assertEqual(task6_lab.a_requests(
+            [{"sport": 51820, "u": 160}, {"sport": 51820, "u": 1200},
+             {"sport": 51820, "u": 112}, {"sport": 51821, "u": 1200}], {112}), [160, 1200])
+
+
+class Cleanup(unittest.TestCase):
+    def test_cleanup_deletes_exactly_the_recorded_namespaces_and_sockets(self):
+        with tempfile.TemporaryDirectory() as d:
+            args = mock.Mock(tag="t6unit1", repo=d, old_ref="x", awg_go=None, awg31_go=None,
+                             candidate="0" * 40)
+            lab = task6_lab.Lab(d, d, args)
+            lab.created("t6unit11-a")
+            lab.created("t6unit11-r")
+            sock = os.path.join(d, "fake.sock")
+            open(sock, "w").close()
+            lab.created_socket(sock)
+            calls = []
+
+            def fake_run(cmd, **kw):
+                calls.append(cmd)
+                return mock.Mock(stdout="", returncode=0)
+
+            with mock.patch.object(task6_lab.subprocess, "run", fake_run):
+                lab.cleanup()
+            deleted = [c[3] for c in calls if c[:3] == ["ip", "netns", "del"]]
+            self.assertEqual(deleted, ["t6unit11-a", "t6unit11-r"])
+            self.assertFalse(os.path.exists(sock))
+            self.assertFalse(any("list" in c for c in calls), "never enumerates namespaces")
+
+    def test_x25519_matches_rfc7748(self):
+        k = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        pub = task6_lab.x25519(k, (9).to_bytes(32, "little")).hex()
+        self.assertEqual(pub, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+
+
+if __name__ == "__main__":
+    unittest.main()

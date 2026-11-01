@@ -1,0 +1,957 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Vadim Smirnov (doing business as WireSock). All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Real-kernel DPLPMTUD Task 6 lab driver (Linux, root, disposable namespaces).
+
+Driven by task6_matrix.py; never run on a developer machine's live network.
+Each cell gets its own namespaces A -- R -- B with veths, addresses, routes
+and namespace-local forwarding. R drops every outer ICMP/ICMPv6 error it would
+forward or originate (destination unreachable, packet too big, time exceeded,
+parameter problem): a path narrower than a datagram is a silent black hole,
+exactly the case the E tier exists for. Neighbor discovery and echo stay
+allowed so the lab's own reachability can be checked first.
+
+The endpoints are real processes: the candidate `boringtun-cli` on its own
+TUN, configured over its UAPI socket with the per-peer `pmtu_*` keys, and,
+for legacy rows, the pinned older BoringTun CLI or a pinned amneziawg-go.
+Inner traffic is ordinary sockets inside the namespaces. Observations come
+from three independent places: UAPI status (the product's own claim),
+captures on R decoded by task6_pcap.py (what crossed the wire), and the
+receiving application (what was delivered). Setup problems raise and leave
+a cell INCOMPLETE; they are never a product verdict.
+
+The same file provides the in-namespace helpers (`app-recv`, `app-send`,
+`udp-control`) the driver runs with `ip netns exec`.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import secrets
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import task6_pcap  # noqa: E402
+
+CAP_REQ_U = 160
+ACK_U = 136
+APP_PORT = 9000
+WG_A, WG_B = 51820, 51821
+APP_LEN = 64  # inner UDP payload of the background application packets
+
+# ---------------------------------------------------------------- X25519 (RFC 7748)
+
+_P = 2 ** 255 - 19
+
+
+def x25519(k, u):
+    k = bytearray(k)
+    k[0] &= 248
+    k[31] &= 127
+    k[31] |= 64
+    k = int.from_bytes(bytes(k), "little")
+    x1 = int.from_bytes(u, "little") & ((1 << 255) - 1)
+    x2, z2, x3, z3, swap = 1, 0, x1, 1, 0
+    for t in reversed(range(255)):
+        kt = (k >> t) & 1
+        swap ^= kt
+        if swap:
+            x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = kt
+        a = (x2 + z2) % _P
+        aa = a * a % _P
+        b = (x2 - z2) % _P
+        bb = b * b % _P
+        e = (aa - bb) % _P
+        c = (x3 + z3) % _P
+        d = (x3 - z3) % _P
+        da, cb = d * a % _P, c * b % _P
+        x3 = (da + cb) ** 2 % _P
+        z3 = x1 * (da - cb) ** 2 % _P
+        x2 = aa * bb % _P
+        z2 = e * (aa + 121665 * e) % _P
+    if swap:
+        x2, z2 = x3, z3
+    return (x2 * pow(z2, _P - 2, _P) % _P).to_bytes(32, "little")
+
+
+def keypair():
+    private = secrets.token_bytes(32)
+    return private.hex(), x25519(private, (9).to_bytes(32, "little")).hex()
+
+
+# ---------------------------------------------------------------- in-namespace helpers
+
+
+def payload(tag, seq, length):
+    head = struct.pack("!II", tag, seq)
+    body = bytes((i * 7 + tag + seq) & 0xFF for i in range(max(0, length - 8)))
+    return (head + body)[:length]
+
+
+def cmd_app_recv(o):
+    fam = socket.AF_INET6 if ":" in o.bind else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_DGRAM)
+    s.bind((o.bind, o.port))
+    s.settimeout(0.5)
+    end = time.time() + o.seconds
+    with open(o.out, "a") as f:
+        while time.time() < end:
+            try:
+                data, _ = s.recvfrom(70000)
+            except socket.timeout:
+                continue
+            tag, seq = struct.unpack("!II", data[:8]) if len(data) >= 8 else (0, 0)
+            f.write(json.dumps({"t": time.time(), "len": len(data), "tag": tag, "seq": seq,
+                                "sha": hashlib.sha256(data).hexdigest()}) + "\n")
+            f.flush()
+
+
+IP_MTU_DISCOVER, IP_PMTUDISC_DONT, IP_PMTUDISC_DO, IP_PMTUDISC_PROBE = 10, 0, 2, 3
+IPV6_MTU_DISCOVER, IPV6_DONTFRAG = 23, 62
+UDP_SEGMENT = 103
+
+
+def cmd_app_send(o):
+    fam = socket.AF_INET6 if ":" in o.dst else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_DGRAM)
+    if o.df != "default" and fam == socket.AF_INET:
+        s.setsockopt(socket.IPPROTO_IP, IP_MTU_DISCOVER,
+                     IP_PMTUDISC_DO if o.df == "do" else IP_PMTUDISC_DONT)
+    sent, errors = 0, []
+    for seq in range(o.count):
+        data = payload(o.tag, seq, o.len)
+        try:
+            s.sendto(data, (o.dst, o.port))
+            sent += 1
+        except OSError as e:
+            errors.append(e.errno)
+        if seq + 1 < o.count:
+            time.sleep(o.interval)
+    print(json.dumps({"sent": sent, "errors": errors[:10], "len": o.len, "tag": o.tag,
+                      "sha": hashlib.sha256(payload(o.tag, 0, o.len)).hexdigest()}))
+
+
+def cmd_udp_control(o):
+    """One send through a socket configured as a qualification control."""
+    fam = socket.AF_INET6 if ":" in o.dst else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_DGRAM)
+    s.bind(("::" if fam == socket.AF_INET6 else "0.0.0.0", o.sport))
+    if o.mode in ("ipv4-df-off",):
+        s.setsockopt(socket.IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_DONT)
+    elif o.mode == "ipv4-probe":
+        s.setsockopt(socket.IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE)
+    elif o.mode == "ipv6-source-fragments":
+        s.setsockopt(socket.IPPROTO_IPV6, IPV6_MTU_DISCOVER, 0)
+        s.setsockopt(socket.IPPROTO_IPV6, IPV6_DONTFRAG, 0)
+    elif o.mode == "ipv6-probe":
+        s.setsockopt(socket.IPPROTO_IPV6, IPV6_MTU_DISCOVER, 3)
+        s.setsockopt(socket.IPPROTO_IPV6, IPV6_DONTFRAG, 1)
+    elif o.mode == "udp-gso-split":
+        s.setsockopt(socket.IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE)
+        s.setsockopt(socket.SOL_UDP, UDP_SEGMENT, o.segment)
+    try:
+        n = s.sendto(payload(7, 1, o.len), (o.dst, o.port))
+        print(json.dumps({"sent": n}))
+    except OSError as e:
+        print(json.dumps({"error": e.errno}))
+
+
+# ---------------------------------------------------------------- lab
+
+
+class SetupError(Exception):
+    pass
+
+
+def sh(cmd, check=True, timeout=60):
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                       timeout=timeout)
+    if check and r.returncode != 0:
+        raise SetupError("%s -> %d: %s" % (" ".join(cmd), r.returncode, r.stdout.strip()[-300:]))
+    return r
+
+
+class Cell:
+    """One A -- R -- B topology with its processes, captures and files."""
+
+    def __init__(self, lab, name, k):
+        self.lab, self.name, self.k = lab, name, k
+        self.dir = os.path.join(lab.ev, "lab", name)
+        os.makedirs(self.dir, exist_ok=True)
+        t = "%s%d" % (lab.tag, k)
+        self.ns = {s: "%s-%s" % (t, s) for s in "arb"}
+        self.ifname = {"a": t + "a", "b": t + "b"}
+        h = "%x" % k
+        self.addr4 = {"a": "10.240.%d.1" % k, "ra": "10.240.%d.2" % k,
+                      "rb": "10.241.%d.1" % k, "b": "10.241.%d.2" % k}
+        self.addr6 = {"a": "fd61:6:%s::1" % h, "ra": "fd61:6:%s::2" % h,
+                      "rb": "fd62:6:%s::1" % h, "b": "fd62:6:%s::2" % h}
+        self.inner4 = {"a": "10.250.%d.1" % k, "b": "10.250.%d.2" % k}
+        self.inner6 = {"a": "fd70:6:%s::1" % h, "b": "fd70:6:%s::2" % h}
+        self.procs, self.caps = [], {}
+        self.keys = {"a": keypair(), "b": keypair()}
+        self.socks = {}
+
+    def ex(self, side, *cmd, check=True, timeout=60):
+        return sh(["ip", "netns", "exec", self.ns[side]] + list(cmd), check=check, timeout=timeout)
+
+    def topology(self, mtu_rb=1500, extra_nft=""):
+        for s in "arb":
+            sh(["ip", "netns", "add", self.ns[s]])
+            self.lab.created(self.ns[s])
+            self.ex(s, "ip", "link", "set", "lo", "up")
+        sh(["ip", "link", "add", "eth0", "netns", self.ns["a"], "type", "veth", "peer", "name",
+            "ra", "netns", self.ns["r"]])
+        sh(["ip", "link", "add", "rb", "netns", self.ns["r"], "type", "veth", "peer", "name",
+            "eth0", "netns", self.ns["b"]])
+        for side, dev, key, mtu in (("a", "eth0", "a", 1500), ("r", "ra", "ra", 1500),
+                                    ("r", "rb", "rb", mtu_rb), ("b", "eth0", "b", mtu_rb)):
+            self.ex(side, "ip", "link", "set", dev, "mtu", str(mtu), "up")
+            self.ex(side, "ip", "addr", "add", self.addr4[key] + "/24", "dev", dev)
+            self.ex(side, "ip", "-6", "addr", "add", self.addr6[key] + "/64", "dev", dev, "nodad")
+        self.ex("a", "ip", "route", "add", "default", "via", self.addr4["ra"])
+        self.ex("b", "ip", "route", "add", "default", "via", self.addr4["rb"])
+        self.ex("a", "ip", "-6", "route", "add", "default", "via", self.addr6["ra"])
+        self.ex("b", "ip", "-6", "route", "add", "default", "via", self.addr6["rb"])
+        self.ex("r", "sysctl", "-q", "-w", "net.ipv4.ip_forward=1",
+                "net.ipv6.conf.all.forwarding=1")
+        rules = (
+            "table inet t6 {\n"
+            " chain fwd { type filter hook forward priority 0; policy accept;\n"
+            "  icmp type { destination-unreachable, time-exceeded, parameter-problem } drop\n"
+            "  icmpv6 type { destination-unreachable, packet-too-big, time-exceeded,"
+            " parameter-problem } drop\n%s }\n"
+            " chain out { type filter hook output priority 0; policy accept;\n"
+            "  icmp type { destination-unreachable, time-exceeded, parameter-problem } drop\n"
+            "  icmpv6 type { destination-unreachable, packet-too-big, time-exceeded,"
+            " parameter-problem } drop\n }\n}\n" % extra_nft)
+        path = os.path.join(self.dir, "router.nft")
+        with open(path, "w") as f:
+            f.write(rules)
+        self.ex("r", "nft", "-f", path)
+        time.sleep(0.5)
+        for dst in (self.addr4["b"], self.addr6["b"]):
+            if self.ex("a", "ping", "-c", "1", "-W", "2", dst, check=False).returncode != 0:
+                raise SetupError("lab reachability %s failed" % dst)
+
+    def set_rb_mtu(self, mtu):
+        self.ex("r", "ip", "link", "set", "rb", "mtu", str(mtu))
+        self.ex("b", "ip", "link", "set", "eth0", "mtu", str(mtu))
+
+    def capture(self, side, dev, label):
+        path = os.path.join(self.dir, label + ".pcap")
+        p = subprocess.Popen(["ip", "netns", "exec", self.ns[side], "tcpdump", "-i", dev, "-n",
+                              "-s", "256", "-U", "-w", path, "not arp"],
+                             stdout=subprocess.DEVNULL, stderr=open(path + ".txt", "w"))
+        self.procs.append(p)
+        self.caps[label] = (p, path)
+        time.sleep(1.0)
+        return path
+
+    def bg(self, side, cmd, log):
+        p = subprocess.Popen(["ip", "netns", "exec", self.ns[side]] + cmd,
+                             stdout=open(log, "w"), stderr=subprocess.STDOUT)
+        self.procs.append(p)
+        return p
+
+    def start(self, side, binary, kind="candidate", connected=True):
+        ifname = self.ifname[side]
+        log = os.path.join(self.dir, "%s-%s.log" % (side, kind))
+        if kind == "amneziawg-go":
+            sock = "/var/run/amneziawg/%s.sock" % ifname
+            cmd = ["env", "LOG_LEVEL=error", binary, "-f", ifname]
+        else:
+            sock = "/var/run/wireguard/%s.sock" % ifname
+            cmd = [binary, ifname, "--foreground", "--disable-drop-privileges", "--threads", "2"]
+            if not connected:
+                cmd.append("--disable-connected-udp")
+        self.lab.created_socket(sock)
+        p = self.bg(side, cmd, log)
+        for _ in range(100):
+            if os.path.exists(sock) or p.poll() is not None:
+                break
+            time.sleep(0.1)
+        if not os.path.exists(sock):
+            raise SetupError("%s %s did not publish %s" % (kind, ifname, sock))
+        self.socks[side] = sock
+        self.ex(side, "sysctl", "-q", "-w", "net.ipv4.conf.all.rp_filter=0",
+                "net.ipv4.conf.%s.rp_filter=0" % ifname, "net.ipv4.conf.%s.accept_local=1" % ifname,
+                check=False)
+        self.ex(side, "ip", "link", "set", ifname, "up")
+        self.ex(side, "ip", "addr", "add", self.inner4[side] + "/24", "dev", ifname)
+        self.ex(side, "ip", "-6", "addr", "add", self.inner6[side] + "/64", "dev", ifname, "nodad")
+        return p
+
+    def uapi(self, side, text):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10)
+        s.connect(self.socks[side])
+        s.sendall(text.encode())
+        buf = b""
+        while not buf.endswith(b"\n\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        s.close()
+        return buf.decode()
+
+    def configure(self, side, family, keys_extra="", port=None):
+        other = "b" if side == "a" else "a"
+        priv, _ = self.keys[side]
+        _, peer_pub = self.keys[other]
+        addr = self.addr4[other] if family == 4 else "[%s]" % self.addr6[other]
+        port_self = WG_A if side == "a" else WG_B
+        port_peer = WG_B if side == "a" else WG_A
+        text = ("set=1\nprivate_key=%s\nlisten_port=%d\npublic_key=%s\nendpoint=%s:%d\n"
+                "allowed_ip=%s/32\nallowed_ip=%s/128\n%s\n" % (
+                    priv, port_self, peer_pub, addr, port_peer, self.inner4[other],
+                    self.inner6[other], keys_extra))
+        reply = self.uapi(side, text.replace("\n\n\n", "\n\n"))
+        if "errno=0" not in reply:
+            raise SetupError("UAPI set on %s refused: %r" % (side, reply.strip()))
+
+    def uapi_set(self, side, lines):
+        other = "b" if side == "a" else "a"
+        return self.uapi(side, "set=1\npublic_key=%s\n%s\n\n" % (self.keys[other][1], lines))
+
+    def status(self, side):
+        other = "b" if side == "a" else "a"
+        reply = self.uapi(side, "get=1\n\n")
+        out, inside = {}, False
+        for line in reply.splitlines():
+            if line.startswith("public_key="):
+                inside = line == "public_key=" + self.keys[other][1]
+                continue
+            if inside and "=" in line:
+                k, v = line.split("=", 1)
+                out[k] = v
+        return out
+
+    def app_recv(self, side, seconds):
+        out = os.path.join(self.dir, "recv-%s.jsonl" % side)
+        self.bg(side, ["python3", "-I", os.path.join(HERE, "task6_lab.py"), "app-recv",
+                       "--bind", "0.0.0.0", "--port", str(APP_PORT), "--out", out,
+                       "--seconds", str(seconds)], os.path.join(self.dir, "recv-%s.log" % side))
+        return out
+
+    def app_send(self, side, length, count=1, interval=0.0, df="default", tag=1, dst=None, wait=True):
+        other = "b" if side == "a" else "a"
+        cmd = ["python3", "-I", os.path.join(HERE, "task6_lab.py"), "app-send",
+               "--dst", dst or self.inner4[other], "--port", str(APP_PORT), "--len", str(length),
+               "--count", str(count), "--interval", str(interval), "--df", df, "--tag", str(tag)]
+        if not wait:
+            return self.bg(side, cmd, os.path.join(self.dir, "send-%s-%d.log" % (side, tag)))
+        r = self.ex(side, *cmd, check=False, timeout=count * interval + 60)
+        for line in reversed(r.stdout.splitlines()):
+            if line.startswith("{"):
+                return json.loads(line)
+        return {"error": r.stdout[-200:]}
+
+    def received(self, side):
+        path = os.path.join(self.dir, "recv-%s.jsonl" % side)
+        out = []
+        if os.path.exists(path):
+            with open(path) as f:
+                for line in f:
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        pass
+        return out
+
+    def stop(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.send_signal(signal.SIGINT if p.args[-1] == "not arp" else signal.SIGTERM)
+        for p in self.procs:
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        self.procs = []
+
+    def pcap(self, label):
+        return task6_pcap.packets(self.caps[label][1])
+
+    def poll(self, side, pred, seconds, every=1.0, trace=None):
+        end = time.time() + seconds
+        last = {}
+        while time.time() < end:
+            try:
+                last = self.status(side)
+            except OSError:
+                last = {}
+            if trace is not None:
+                trace.append((round(time.time(), 1), last.get("pmtu_state"),
+                              last.get("pmtu_confirmed_u"), last.get("pmtu_operational_u")))
+            if pred(last):
+                return True, last
+            time.sleep(every)
+        return False, last
+
+
+def ceiling(family, mtu):
+    return mtu - (28 if family == 4 else 48)
+
+
+def a_requests(pkts, data_us):
+    """A's E requests on the wire: CAP_REQs and probes (never data/keepalive)."""
+    out = []
+    for p in pkts:
+        if p.get("sport") == WG_A and p.get("u") is not None:
+            u = p["u"]
+            if u == CAP_REQ_U or (u >= 548 and u not in data_us):
+                out.append(u)
+    return out
+
+
+def cell_keys(family, args):
+    """The observation keys a scenario call reports, for its setup failures."""
+    if family == "converge":
+        fam, conn, mtu = args[:3]
+        extra = "-" + args[4] if len(args) > 4 and args[4] else ""
+        return ["converge/converge-ipv%d-%s-%d%s" % (fam, "connected" if conn else "shared",
+                                                      mtu, extra)]
+    if family == "drop_raise":
+        return ["drop_raise/drop-raise-ipv4-shared"]
+    if family == "asymmetry":
+        pol, narrow = args
+        return ["asymmetry/asymmetry-%s-%s" % (pol, "fwd1280-rev1500" if narrow else
+                                               "fwd1500-rev1280")]
+    if family == "ack_outage":
+        pol, extra = args
+        return ["ack_outage/ack-outage-%s%s" % (pol, "-" + extra.split("=")[1] if extra else "")]
+    if family == "inner_feedback":
+        return ["inner_feedback/inner-feedback-ipv4-1280"]
+    if family == "legacy_oracle":
+        oracle, pol, ci = args
+        return ["legacy_oracle/legacy-%s-%s-%s" % (oracle, pol, "candidate-initiates" if ci else
+                                                   "oracle-initiates")]
+    if family == "transport_controls":
+        return ["transport_controls/" + m for m in TRANSPORT_MODES]
+    return ["%s/unknown" % family]
+
+
+TRANSPORT_MODES = ("ipv4-df-off", "ipv6-source-fragments", "udp-gso-split", "ipv4-probe",
+                   "ipv6-probe")
+
+
+class Lab:
+    def __init__(self, ev, src, args):
+        self.ev, self.src, self.args = ev, src, args
+        self.tag = args.tag[:8]
+        self.meta = {"tag": self.tag}
+        self.ns_file = os.path.join(ev, "namespaces.txt")
+        self.sock_file = os.path.join(ev, "sockets.txt")
+        self.lock = threading.Lock()
+        self.k = 0
+        self.ipv6_inner = False
+        self.cli = self.old_cli = None
+
+    def created(self, ns):
+        with self.lock:
+            with open(self.ns_file, "a") as f:
+                f.write(ns + "\n")
+
+    def created_socket(self, path):
+        with self.lock:
+            with open(self.sock_file, "a") as f:
+                f.write(path + "\n")
+
+    def next_cell(self, name):
+        with self.lock:
+            self.k += 1
+            return Cell(self, name, self.k)
+
+    def build(self):
+        work = getattr(self.args, "work_dir", None) or self.ev
+        tgt = os.path.join(work, "target-cli")
+        r = subprocess.run(["cargo", "+stable", "build", "--locked", "-p", "boringtun-cli"],
+                           cwd=self.src, env=dict(os.environ, CARGO_TARGET_DIR=tgt),
+                           stdout=open(os.path.join(self.ev, "build-cli.log"), "w"),
+                           stderr=subprocess.STDOUT)
+        if r.returncode != 0:
+            raise SetupError("candidate CLI build failed")
+        self.cli = os.path.join(tgt, "debug", "boringtun-cli")
+        self.meta["cli_sha256"] = hashlib.sha256(open(self.cli, "rb").read()).hexdigest()
+        old_src = os.path.join(work, "old-src")
+        os.makedirs(old_src, exist_ok=True)
+        repo = self.args.repo
+        archive = subprocess.run(["git", "-c", "safe.directory=" + os.path.abspath(repo), "-C", repo,
+                                  "archive", "--format=tar", self.args.old_ref],
+                                 capture_output=True, check=True).stdout
+        subprocess.run(["tar", "-xm", "-C", old_src], input=archive, check=True)
+        otgt = os.path.join(work, "target-old")
+        r = subprocess.run(["cargo", "+stable", "build", "--locked", "-p", "boringtun-cli"],
+                           cwd=old_src, env=dict(os.environ, CARGO_TARGET_DIR=otgt),
+                           stdout=open(os.path.join(self.ev, "build-old.log"), "w"),
+                           stderr=subprocess.STDOUT)
+        if r.returncode == 0:
+            self.old_cli = os.path.join(otgt, "debug", "boringtun-cli")
+            self.meta["old_cli"] = {"ref": self.args.old_ref, "sha256": hashlib.sha256(
+                open(self.old_cli, "rb").read()).hexdigest()}
+        for key in ("awg_go", "awg31_go"):
+            path = getattr(self.args, key, None)
+            if path and os.path.exists(path):
+                gv = subprocess.run(["go", "version", "-m", path], capture_output=True, text=True)
+                self.meta[key] = {"path": path, "sha256": hashlib.sha256(
+                    open(path, "rb").read()).hexdigest(), "go_version_m": gv.stdout[-1200:]}
+
+    # ------------------------------------------------------------ scenarios
+
+    def converge(self, family, connected, mtu, policy="endpoint_preferred", s_extra=""):
+        name = "converge-ipv%d-%s-%d%s" % (family, "connected" if connected else "shared", mtu,
+                                           "-" + s_extra if s_extra else "")
+        c = self.next_cell(name)
+        obs = {"family": family, "mtu": mtu, "ceiling_u": ceiling(family, mtu)}
+        try:
+            c.topology(mtu_rb=mtu)
+            c.capture("r", "ra", "ra")
+            c.capture("r", "rb", "rb")
+            c.start("a", self.cli, connected=connected)
+            c.start("b", self.cli, connected=connected)
+            c.app_recv("b", 1200)
+            c.configure("b", family, "pmtu_policy=%s" % policy)
+            c.configure("a", family, "pmtu_policy=%s\npmtu_activate=true" % policy)
+            t0 = time.time()
+            c.app_send("a", APP_LEN, count=600, interval=2.0, tag=1, wait=False)
+            trace = []
+            ok, st = c.poll("a", lambda s: s.get("pmtu_state") == "complete", 900, trace=trace)
+            obs["elapsed_ms"] = int((time.time() - t0) * 1000)
+            obs["state"] = st.get("pmtu_state")
+            obs["confirmed_u"] = int(st["pmtu_confirmed_u"]) if st.get("pmtu_confirmed_u", "none") != "none" else -1
+            obs["operational_u"] = int(st["pmtu_operational_u"]) if st.get("pmtu_operational_u", "none") != "none" else -1
+            obs["transport_qualified"] = st.get("pmtu_transport_qualified")
+            mps = int(st.get("pmtu_inner_mps", "0") or 0) if st.get("pmtu_inner_mps", "none") != "none" else 0
+            obs["inner_mps"] = mps
+            full = c.app_send("a", mps - 28, df="do", tag=99) if ok and mps > 28 else {"sent": 0}
+            time.sleep(3)
+            got = [g for g in c.received("b") if g["tag"] == 99 and g["len"] == mps - 28]
+            obs["full_mps_delivered"] = bool(got) and full.get("sent") == 1
+            obs["completed"] = ok
+            with open(os.path.join(c.dir, "status-trace.json"), "w") as f:
+                json.dump({"trace": trace, "final": st}, f)
+        finally:
+            c.stop()
+        ra, rb = c.pcap("ra"), c.pcap("rb")
+        data_us = {APP_LEN + 8 + 20 + 32 + pad for pad in range(0, 16)}
+        reqs = a_requests(ra, data_us)
+        over = {}
+        for u in reqs:
+            if u > obs["ceiling_u"]:
+                over[u] = over.get(u, 0) + 1
+        rbs = task6_pcap.udp_summary(rb, WG_A)
+        ras = task6_pcap.udp_summary(ra, WG_A)
+        obs.update(
+            accepted_requests_seen=len(reqs),
+            max_forwarded_u=rbs["max_u"],
+            fragments=rbs["fragments"] + ras["fragments"],
+            df_off=rbs["df_off"] + ras["df_off"],
+            max_oversize_per_length=max(over.values()) if over else 0,
+            oversize_lengths=sorted(over),
+            datagrams_rb=rbs["count"],
+        )
+        return name, obs
+
+    def drop_raise(self):
+        name = "drop-raise-ipv4-shared"
+        c = self.next_cell(name)
+        obs = {}
+        hi, lo = ceiling(4, 1500), ceiling(4, 1280)
+        try:
+            c.topology(mtu_rb=1500)
+            c.capture("r", "ra", "ra")
+            c.start("a", self.cli, connected=False)
+            c.start("b", self.cli, connected=False)
+            c.app_recv("b", 2400)
+            c.configure("b", 4, "pmtu_policy=endpoint_preferred")
+            c.configure("a", 4, "pmtu_policy=endpoint_preferred\npmtu_activate=true")
+            c.app_send("a", APP_LEN, count=1200, interval=2.0, tag=1, wait=False)
+            ok, st = c.poll("a", lambda s: s.get("pmtu_state") == "complete", 300)
+            if not ok or st.get("pmtu_confirmed_u") != str(hi):
+                raise SetupError("no initial confirmation at %d: %s" % (hi, st.get("pmtu_confirmed_u")))
+            t_drop = time.time()
+            c.set_rb_mtu(1280)
+            lost = c.app_send("a", hi - 32 - 28, df="dont", tag=77)
+            ok, st = c.poll("a", lambda s: s.get("pmtu_operational_u", "none") != "none"
+                            and int(s["pmtu_operational_u"]) <= lo, 180, every=0.5)
+            obs["clamp_ms"] = int((time.time() - t_drop) * 1000) if ok else -1
+            t_clamp = time.time()
+            ok, st = c.poll("a", lambda s: s.get("pmtu_state") == "complete"
+                            and s.get("pmtu_confirmed_u", "none") != "none"
+                            and int(s["pmtu_confirmed_u"]) <= lo, 900)
+            t_done = time.time()
+            obs["research_ms"] = int((t_done - t_clamp) * 1000) if ok else -1
+            obs["reconfirmed_u"] = int(st.get("pmtu_confirmed_u", "-1").replace("none", "-1"))
+            obs["reason_after_research"] = st.get("pmtu_reason")
+            obs["lost_delivered"] = any(g["tag"] == 77 for g in c.received("b"))
+            obs["lost_sent"] = lost.get("sent", 0)
+            c.set_rb_mtu(1500)
+            up = None
+            deadline = t_done + 760
+            while time.time() < deadline and up is None:
+                time.sleep(5)
+                for p in task6_pcap.packets(c.caps["ra"][1]):
+                    if p["ts"] >= t_done and p.get("sport") == WG_A and (p.get("u") or 0) > lo:
+                        up = p["ts"]
+                        break
+            obs["raise_start_ms"] = int((up - t_done) * 1000) if up else -1
+            ok, st = c.poll("a", lambda s: s.get("pmtu_state") == "complete"
+                            and s.get("pmtu_confirmed_u", "none") not in ("none",)
+                            and int(s["pmtu_confirmed_u"]) > lo, 600)
+            obs["raised_u"] = int(st.get("pmtu_confirmed_u", "-1").replace("none", "-1"))
+        finally:
+            c.stop()
+        obs["from_u"], obs["to_u"] = hi, lo
+        return name, obs
+
+    def asymmetry(self, policy, fwd_narrow):
+        name = "asymmetry-%s-%s" % (policy, "fwd1280-rev1500" if fwd_narrow else "fwd1500-rev1280")
+        c = self.next_cell(name)
+        obs = {}
+        narrow_if = "ra" if fwd_narrow else "rb"
+        try:
+            c.topology(mtu_rb=1500, extra_nft='  iifname "%s" ip length > 1280 drop\n' % narrow_if)
+            c.capture("r", "ra", "ra")
+            c.capture("r", "rb", "rb")
+            c.start("a", self.cli, connected=False)
+            c.start("b", self.cli, connected=False)
+            c.app_recv("b", 1200)
+            c.configure("b", 4, "pmtu_policy=%s" % policy)
+            c.configure("a", 4, "pmtu_policy=%s\npmtu_activate=true" % policy)
+            c.app_send("a", APP_LEN, count=500, interval=2.0, tag=1, wait=False)
+            ok, st = c.poll("a", lambda s: s.get("pmtu_state") == "complete", 900)
+            obs["a_confirmed_u"] = int(st.get("pmtu_confirmed_u", "-1").replace("none", "-1"))
+            obs["forward_ceiling_u"] = 1252 if fwd_narrow else 1472
+            b = c.status("b")
+            obs["b_inbound_ready"] = int(b.get("pmtu_inbound_ready", "-1"))
+            obs["b_confirmed_u"] = b.get("pmtu_confirmed_u")
+            obs["a_delivered"] = len([g for g in c.received("b") if g["tag"] == 1])
+        finally:
+            c.stop()
+        rb = c.pcap("rb")
+        obs["b_app_datagrams"] = len([p for p in rb if p.get("sport") == WG_B
+                                      and (p.get("u") or 0) not in (ACK_U, 32, 92, 148, 64)])
+        return name, obs
+
+    def ack_outage(self, policy, extra):
+        name = "ack-outage-%s%s" % (policy, "-" + extra.split("=")[1] if extra else "")
+        c = self.next_cell(name)
+        obs = {}
+        try:
+            c.topology(mtu_rb=1500, extra_nft='  iifname "rb" udp length %d drop\n' % (ACK_U + 8))
+            c.capture("r", "ra", "ra")
+            c.start("a", self.cli, connected=False)
+            c.start("b", self.cli, connected=False)
+            c.app_recv("a", 400)
+            c.app_recv("b", 400)
+            c.configure("b", 4, "pmtu_policy=endpoint_preferred\npmtu_fallback_u=1200")
+            c.configure("a", 4, "pmtu_policy=%s\n%s\npmtu_activate=true" % (policy, extra))
+            c.app_send("a", APP_LEN, count=100, interval=2.0, tag=1, wait=False)
+            c.app_send("b", APP_LEN, count=100, interval=2.0, tag=2, wait=False)
+            ever = []
+            c.poll("a", lambda s: ever.append(s.get("pmtu_confirmed_u", "none") != "none"
+                                              or s.get("pmtu_capability") == "confirmed") and False,
+                   150)
+            st = c.status("a")
+            obs["ever_confirmed"] = any(ever)
+            obs["capability"] = st.get("pmtu_capability")
+            obs["state"] = st.get("pmtu_state")
+            obs["outbound_ready"] = int(st.get("pmtu_outbound_ready", "-1"))
+            obs["operational_u"] = int(st.get("pmtu_operational_u", "-1").replace("none", "-1"))
+            obs["b_to_a_delivered"] = len([g for g in c.received("a") if g["tag"] == 2])
+        finally:
+            c.stop()
+        ra = c.pcap("ra")
+        reqs = a_requests(ra, {APP_LEN + 8 + 20 + 32 + p for p in range(16)})
+        obs["cap_req_sends"] = reqs.count(CAP_REQ_U)
+        obs["probe_sends"] = len([u for u in reqs if u != CAP_REQ_U])
+        return name, obs
+
+    def inner_feedback(self):
+        name = "inner-feedback-ipv4-1280"
+        c = self.next_cell(name)
+        obs = {}
+        try:
+            c.topology(mtu_rb=1280)
+            c.start("a", self.cli, connected=False)
+            c.start("b", self.cli, connected=False)
+            c.app_recv("b", 1200)
+            c.configure("b", 4, "pmtu_policy=endpoint_preferred")
+            c.configure("a", 4, "pmtu_policy=endpoint_preferred\npmtu_activate=true")
+            c.app_send("a", APP_LEN, count=500, interval=2.0, tag=1, wait=False)
+            ok, st = c.poll("a", lambda s: s.get("pmtu_state") == "complete", 900)
+            if not ok:
+                raise SetupError("no completion at 1280: %s" % st.get("pmtu_state"))
+            mps = int(st["pmtu_inner_mps"])
+            obs["inner_mps"] = mps
+            c.capture("a", c.ifname["a"], "tun-a")
+            ping = c.ex("a", "ping", "-c", "3", "-i", "0.3", "-W", "1", "-M", "do", "-s",
+                        str(mps + 72), c.inner4["b"], check=False)
+            with open(os.path.join(c.dir, "ping.txt"), "w") as f:
+                f.write(ping.stdout)
+            df0 = c.app_send("a", 1400, df="dont", tag=55)
+            time.sleep(3)
+            got = [g for g in c.received("b") if g["tag"] == 55]
+            obs["df0_delivered"] = bool(got) and got[0]["len"] == 1400 and \
+                got[0]["sha"] == df0.get("sha")
+            fb = c.status("a").get("pmtu_feedback", "")
+            obs["feedback_counters"] = fb
+        finally:
+            c.stop()
+        icmp = [p for p in c.pcap("tun-a") if p.get("icmp_type") == 3 and p.get("icmp_code") == 4]
+        obs["icmp_frag_needed"] = len(icmp)
+        obs["icmp_mtu"] = icmp[0]["icmp_mtu"] if icmp else -1
+        obs["icmp_src_is_local_tun"] = bool(icmp) and icmp[0]["src"] == c.inner4["a"]
+        obs["icmp_df"] = bool(icmp) and icmp[0]["df"]
+        return name, obs
+
+    def legacy_oracle(self, oracle, policy_name, candidate_initiates):
+        name = "legacy-%s-%s-%s" % (oracle, policy_name,
+                                    "candidate-initiates" if candidate_initiates else "oracle-initiates")
+        c = self.next_cell(name)
+        keys = {
+            "disabled": "",
+            "preferred": "pmtu_policy=endpoint_preferred\npmtu_activate=true",
+            "preferred-fallback1300": "pmtu_policy=endpoint_preferred\npmtu_fallback_u=1300\npmtu_activate=true",
+            "required": "pmtu_policy=endpoint_required\npmtu_activate=true",
+        }[policy_name]
+        obs = {}
+        if oracle == "boringtun-ea0f5f8":
+            binary, kind = self.old_cli, "candidate"
+        else:
+            binary, kind = getattr(self.args, "awg31_go", None), "amneziawg-go"
+        if not binary or not os.path.exists(binary):
+            return name, {"unavailable": "oracle %s not available" % oracle}
+        try:
+            c.topology(mtu_rb=1500)
+            c.capture("r", "ra", "ra")
+            c.start("a", self.cli, connected=False)
+            c.start("b", binary, kind=kind)
+            c.app_recv("a", 300)
+            c.app_recv("b", 300)
+            c.configure("b", 4, "")
+            c.configure("a", 4, keys)
+            first = "a" if candidate_initiates else "b"
+            c.app_send(first, APP_LEN, tag=10 if first == "a" else 20)
+            time.sleep(1)
+            pa = c.app_send("a", APP_LEN, count=12, interval=3.0, tag=11, wait=False)
+            pb = c.app_send("b", APP_LEN, count=12, interval=3.0, tag=21, wait=False)
+            pa.wait(timeout=120)
+            pb.wait(timeout=120)
+            time.sleep(3)
+            st = c.status("a")
+            obs["a_to_b_delivered"] = len([g for g in c.received("b") if g["tag"] == 11])
+            obs["b_to_a_delivered"] = len([g for g in c.received("a") if g["tag"] == 21])
+            obs["sent_each"] = 12
+            obs["state"] = st.get("pmtu_state", "absent")
+            obs["tier"] = st.get("pmtu_tier", "absent")
+            obs["confirmed_u"] = st.get("pmtu_confirmed_u", "absent")
+            obs["operational_u"] = st.get("pmtu_operational_u", "absent")
+            obs["capability"] = st.get("pmtu_capability", "absent")
+        finally:
+            c.stop()
+        reqs = a_requests(c.pcap("ra"), {APP_LEN + 8 + 20 + 32 + p for p in range(16)})
+        obs["cap_req_sends"] = reqs.count(CAP_REQ_U)
+        obs["probe_sends"] = len([u for u in reqs if u != CAP_REQ_U])
+        obs["oracle"] = oracle
+        return name, obs
+
+    def transport_controls(self):
+        out = {}
+        c = self.next_cell("transport-controls")
+        try:
+            c.topology(mtu_rb=1500)
+            for i, (mode, dst, length) in enumerate((
+                    ("ipv4-df-off", c.addr4["b"], 1600),
+                    ("ipv6-source-fragments", c.addr6["b"], 1600),
+                    ("udp-gso-split", c.addr4["b"], 1200),
+                    ("ipv4-probe", c.addr4["b"], 1400),
+                    ("ipv6-probe", c.addr6["b"], 1400))):
+                cap = c.capture("r", "ra", mode)
+                sport = 40000 + i
+                r = c.ex("a", "python3", "-I", os.path.join(HERE, "task6_lab.py"), "udp-control",
+                         "--mode", mode, "--dst", dst, "--port", "9999", "--sport", str(sport),
+                         "--len", str(length), "--segment", "400", check=False)
+                time.sleep(1.5)
+                c.caps[mode][0].send_signal(signal.SIGINT)
+                c.caps[mode][0].wait(timeout=10)
+                pk = task6_pcap.packets(cap)
+                verdict, detail = task6_pcap.qualification(pk, length, sport)
+                out["transport_controls/" + mode] = {"verdict": verdict, "detail": detail,
+                                                     "send": r.stdout.strip()[-100:],
+                                                     "captured": len(pk)}
+        finally:
+            c.stop()
+        return out
+
+    # ------------------------------------------------------------ orchestration
+
+    def run_scenarios(self, families):
+        try:
+            self.build()
+        except (SetupError, subprocess.CalledProcessError) as e:
+            return {"%s/*" % f: {"incomplete": str(e)} for f in families}
+        jobs = []
+        if "converge" in families:
+            for fam in (4, 6):
+                for conn in (False, True):
+                    for mtu in (1500, 1420, 1280):
+                        jobs.append((self.converge, (fam, conn, mtu)))
+            jobs.append((self.converge, (4, False, 1420, "endpoint_required", "required")))
+        if "drop_raise" in families:
+            jobs.append((self.drop_raise, ()))
+        if "asymmetry" in families:
+            for pol in ("endpoint_preferred", "endpoint_required"):
+                for narrow in (False, True):
+                    jobs.append((self.asymmetry, (pol, narrow)))
+        if "ack_outage" in families:
+            jobs.append((self.ack_outage, ("endpoint_preferred", "pmtu_fallback_u=1300")))
+            jobs.append((self.ack_outage, ("endpoint_required", "")))
+        if "inner_feedback" in families:
+            jobs.append((self.inner_feedback, ()))
+        if "legacy_oracle" in families:
+            for oracle in ("boringtun-ea0f5f8", "amneziawg-go-v3.1.20260828"):
+                for pol in ("disabled", "preferred", "preferred-fallback1300", "required"):
+                    for ci in (True, False):
+                        jobs.append((self.legacy_oracle, (oracle, pol, ci)))
+        results = {}
+        sem = threading.Semaphore(12)
+
+        def work(fn, args):
+            with sem:
+                try:
+                    r = fn(*args)
+                except Exception as e:  # setup failure: incomplete, never a verdict
+                    with self.lock:
+                        for key in cell_keys(fn.__name__, args):
+                            results[key] = {"incomplete": "%s: %s" % (type(e).__name__, e)}
+                    return
+                with self.lock:
+                    if isinstance(r, dict):
+                        results.update(r)
+                    else:
+                        results["%s/%s" % (fn.__name__, r[0])] = r[1]
+
+        threads = [threading.Thread(target=work, args=j) for j in jobs]
+        if "transport_controls" in families:
+            threads.append(threading.Thread(target=work, args=(self.transport_controls, ())))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        with open(os.path.join(self.ev, "lab-observations.json"), "w") as f:
+            json.dump(results, f, indent=1, sort_keys=True)
+        return results
+
+    def run_scripts(self, scripts):
+        out = {}
+        base = os.path.join(self.ev, "scripts")
+        os.makedirs(base, exist_ok=True)
+        cli = self.cli
+        awg_go = getattr(self.args, "awg_go", None)
+        awg31 = getattr(self.args, "awg31_go", None)
+        for name in scripts:
+            log = os.path.join(base, name + ".log")
+            env = dict(os.environ)
+            if name == "task4_socket_smoke":
+                cmd = ["bash", os.path.join(self.src, "tests/pmtu/task4_socket_smoke.sh"),
+                       "--evidence-dir", os.path.join(base, "task4")]
+            elif name == "task5_ffi_conformance":
+                cmd = ["bash", os.path.join(self.src, "tests/pmtu/task5_ffi_conformance.sh"),
+                       "--candidate", self.args.candidate,
+                       "--base", "de27f03f8006a5825e40efdf8daa672f80252260",
+                       "--repo", self.args.repo, "--evidence-dir", os.path.join(base, "task5")]
+            elif name == "awg_go_interop":
+                if not (cli and awg_go):
+                    out[name] = {"unavailable": "no verified amneziawg-go"}
+                    continue
+                cmd = ["bash", os.path.join(self.src, "scripts/awg-go-interop.sh"), cli, awg_go]
+            elif name == "hp_interop":
+                if not (cli and awg_go):
+                    out[name] = {"unavailable": "no verified amneziawg-go"}
+                    continue
+                cmd = ["python3", os.path.join(self.src, "scripts/hp-interop.py"), cli, awg_go]
+            elif name == "awg31_interop":
+                if not (cli and awg31):
+                    out[name] = {"unavailable": "no pinned amneziawg-go v3.1.20260828"}
+                    continue
+                cmd = ["bash", os.path.join(self.src, "scripts/awg31-interop.sh"), cli, awg31]
+                env["AWG31_EVIDENCE_DIR"] = os.path.join(base, "awg31")
+            elif name == "awg_interop_poc":
+                if not os.path.isdir("/sys/module/amneziawg"):
+                    out[name] = {"unavailable": "amneziawg kernel module not loaded; loading host "
+                                                "modules is not permitted in this lab"}
+                    continue
+                cmd = ["bash", os.path.join(self.src, "scripts/awg-interop-poc.sh"), cli]
+            else:
+                continue
+            started = time.time()
+            with open(log, "w") as f:
+                r = subprocess.run(cmd, cwd=self.src, env=env, stdout=f, stderr=subprocess.STDOUT)
+            out[name] = {"exit": r.returncode, "log": log, "seconds": int(time.time() - started)}
+        return out
+
+    def cleanup(self):
+        if os.path.exists(self.sock_file):
+            with open(self.sock_file) as f:
+                sockets = f.read().split()
+            for path in sockets:
+                if os.path.exists(path):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+        if os.path.exists(self.ns_file):
+            with open(self.ns_file) as f:
+                namespaces = f.read().split()
+            for ns in namespaces:
+                pids = subprocess.run(["ip", "netns", "pids", ns], capture_output=True,
+                                      text=True).stdout.split()
+                for pid in pids:
+                    try:
+                        os.kill(int(pid), signal.SIGKILL)
+                    except (OSError, ValueError):
+                        pass
+                subprocess.run(["ip", "netns", "del", ns], capture_output=True)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("app-recv")
+    r.add_argument("--bind", required=True)
+    r.add_argument("--port", type=int, required=True)
+    r.add_argument("--out", required=True)
+    r.add_argument("--seconds", type=float, required=True)
+    s = sub.add_parser("app-send")
+    s.add_argument("--dst", required=True)
+    s.add_argument("--port", type=int, required=True)
+    s.add_argument("--len", type=int, required=True)
+    s.add_argument("--count", type=int, default=1)
+    s.add_argument("--interval", type=float, default=0.0)
+    s.add_argument("--df", default="default", choices=["default", "do", "dont"])
+    s.add_argument("--tag", type=int, default=1)
+    u = sub.add_parser("udp-control")
+    u.add_argument("--mode", required=True)
+    u.add_argument("--dst", required=True)
+    u.add_argument("--port", type=int, required=True)
+    u.add_argument("--sport", type=int, required=True)
+    u.add_argument("--len", type=int, required=True)
+    u.add_argument("--segment", type=int, default=400)
+    o = ap.parse_args(argv)
+    {"app-recv": cmd_app_recv, "app-send": cmd_app_send, "udp-control": cmd_udp_control}[o.cmd](o)
+
+
+if __name__ == "__main__":
+    main()
