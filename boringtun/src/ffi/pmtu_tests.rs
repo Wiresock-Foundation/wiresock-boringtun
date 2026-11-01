@@ -302,11 +302,21 @@ fn create(
 
 impl Net {
     fn with(policy_a: u32, policy_b: u32, hard: u32, s4: Option<u32>) -> Net {
-        Net::shared(
+        Net::with_awg(policy_a, policy_b, hard, s4.map(s4_params))
+    }
+
+    /// Two AWG hosts with `params` (`None`: plain WireGuard).
+    fn with_awg(
+        policy_a: u32,
+        policy_b: u32,
+        hard: u32,
+        params: Option<wireguard_awg_params>,
+    ) -> Net {
+        Net::shared_awg(
             policy_a,
             policy_b,
             hard,
-            s4,
+            params,
             Arc::new(Accounting::with_manual_clock(1_000)),
         )
     }
@@ -320,14 +330,21 @@ impl Net {
         s4: Option<u32>,
         acct: Arc<Accounting>,
     ) -> Net {
+        Net::shared_awg(policy_a, policy_b, hard, s4.map(s4_params), acct)
+    }
+
+    fn shared_awg(
+        policy_a: u32,
+        policy_b: u32,
+        hard: u32,
+        params: Option<wireguard_awg_params>,
+        acct: Arc<Accounting>,
+    ) -> Net {
         install(&acct);
         let (ka, kb) = (keys(), keys());
-        let (ta, tb) = match s4 {
+        let (ta, tb) = match params {
             None => (plain_tunnel(&ka, &kb, 1), plain_tunnel(&kb, &ka, 2)),
-            Some(s4) => (
-                awg_tunnel(&ka, &kb, 1, &s4_params(s4)),
-                awg_tunnel(&kb, &ka, 2, &s4_params(s4)),
-            ),
+            Some(p) => (awg_tunnel(&ka, &kb, 1, &p), awg_tunnel(&kb, &ka, 2, &p)),
         };
         let pa = path(10, 100, hard);
         let pb = path(20, 200, hard);
@@ -3767,4 +3784,934 @@ fn pmtu_ffi_status_presence_and_provenance() {
         "reason {}",
         s.reason
     );
+}
+
+// Coordinator-only diagnostics; appended to the exact candidate's tests in an external export.
+
+#[test]
+fn coordinator_t5_adoption_cannot_lose_mandatory_answer() {
+    let mut n = Net::new(1, 1);
+    let (r, held, _) = n.write(B, &n.app(B, 100));
+    assert_eq!(
+        (r, held.kind),
+        (0, 1),
+        "B has an ordinary unsent initiation"
+    );
+    let (r, sent, init) = n.write(A, &n.app(A, 100));
+    assert_eq!((r, sent.kind), (0, 1));
+    assert_eq!(n.sent(A, &sent, init.len()), 0);
+    let candidate = path(21, 200, 1472);
+    let x = rx(&candidate, n.a.addr, init.len());
+    let (ret, answer, _) = n.read_as(B, &init, &x);
+    let pending = unsafe { seams::owner(n.b.ctx, |o| o.pending_cancellations()) };
+    eprintln!(
+        "adoption: ret={ret}, kind={}, consumed={}, flags={}, pending={pending}",
+        answer.kind, answer.input_consumed, answer.event_flags
+    );
+    if answer.event_flags & 4 != 0 {
+        n.b.path = candidate;
+    }
+    let (again, replay, _) = n.read_as(B, &init, &x);
+    eprintln!(
+        "same initiation retry: ret={again}, kind={}, consumed={}, flags={}",
+        replay.kind, replay.input_consumed, replay.event_flags
+    );
+    let (pr, cancellation, _) = n.poll(B);
+    assert_eq!(
+        (pr, cancellation.kind, cancellation.handle.get()),
+        (0, 6, held.handle.get())
+    );
+    let (retry, after_drain, _) = n.read_as(B, &init, &x);
+    eprintln!(
+        "retry after cancellation delivered: ret={retry}, kind={}, consumed={}, flags={}",
+        after_drain.kind, after_drain.input_consumed, after_drain.event_flags
+    );
+    assert!(
+        answer.kind == 1 || (ret == 2 && answer.input_consumed == 0),
+        "mandatory answer was committed and lost at adoption"
+    );
+}
+
+#[test]
+fn coordinator_t5_invalid_update_does_not_advance_time() {
+    let n = Net::new(1, 1);
+    let bad = update(1, 0, 0, 0, 101);
+    let bad_result = unsafe { wireguard_pmtu_update_v1(n.a.ctx, &bad, wgp_u64::new(2000)) };
+    assert_eq!(bad_result, -3);
+    let mut st = status_rec();
+    let after = unsafe { wireguard_pmtu_status_v1(n.a.ctx, wgp_u64::new(1000), &mut st) };
+    eprintln!("invalid update ret={bad_result}; original-time status={after}");
+    assert_eq!(after, 0, "invalid update must not mutate the context clock");
+}
+
+#[test]
+fn coordinator_t5_smaller_per_call_cap_cancels_held_data() {
+    let mut n = Net::new(1, 1);
+    n.handshake_by_hand();
+    let (held, bytes) = n.data(A, 1000);
+    assert_eq!(n.simple(A, 2, &held), 0);
+    n.lim = limits(600, 600, 1472);
+    let (ret, notice, _) = n.poll(A);
+    let writable = n.simple(A, 5, &held);
+    let sent = n.sent(A, &held, bytes.len());
+    eprintln!(
+        "held U={}, new transport cap=600, poll={ret}/{}, writable={writable}, sent={sent}",
+        bytes.len(),
+        notice.kind
+    );
+    assert_eq!(
+        (notice.kind, notice.handle.get()),
+        (6, held.handle.get()),
+        "cap shrink must invalidate the oversized unsent output before retry"
+    );
+}
+
+#[cfg(feature = "mock-instant")]
+#[test]
+fn coordinator_t5_next_deadline_services_noise_retry() {
+    let mut n = Net::new(1, 1);
+    let (ret, init, bytes) = n.write(A, &n.app(A, 100));
+    assert_eq!((ret, init.kind), (0, 1));
+    assert_eq!(n.sent(A, &init, bytes.len()), 0);
+    // Drop the initiation. A deadline-only host must be woken for WG's retry.
+    n.poll(A);
+    let deadline = n.status(A).next_deadline_ms.get();
+    n.advance(6000);
+    let mut retry = None;
+    for _ in 0..8 {
+        let (r, out, b) = n.poll(A);
+        if r == 0 && out.kind == 1 {
+            retry = Some(b.len());
+            break;
+        }
+        if r != 0 {
+            break;
+        }
+    }
+    eprintln!(
+        "initial host time=1000, reported deadline={deadline}, forced poll at {} emits {:?}",
+        n.now, retry
+    );
+    assert!(
+        retry.is_some(),
+        "control: actual Noise handshake retry is due"
+    );
+    assert!(
+        deadline != 0 && deadline <= 7000,
+        "advertised deadline omits the already-due Noise retry"
+    );
+}
+
+// ------------------------------------------------------------------ repairs T5-R1..R4
+
+/// The next handshake initiation of `t`, fabricated through its tunnel's
+/// crate-internal door: a test stand-in for that peer's next datagram.
+fn initiation_of(t: Tunnel) -> Vec<u8> {
+    let mut t = unsafe { &*t }.lock();
+    let mut d = vec![0u8; 2048];
+    match t.format_handshake_initiation_with_budget(
+        &mut d,
+        true,
+        crate::noise::budget::OutputBudget::UNBOUNDED,
+    ) {
+        TunnResult::WriteToNetwork(w) => w.to_vec(),
+        other => panic!("{:?}", other),
+    }
+}
+
+/// A source address the peer roamed to.
+fn roamed() -> SocketAddr {
+    "192.0.2.9:40000".parse().unwrap()
+}
+
+impl Net {
+    fn pending(&mut self, which: bool) -> usize {
+        unsafe { seams::owner(self.side(which).ctx, |o| o.pending_cancellations()) }
+    }
+
+    fn fingerprint(&mut self, which: bool) -> String {
+        unsafe { seams::owner(self.side(which).ctx, |o| o.fingerprint()) }
+    }
+}
+
+// T5-R1: a mandatory WG answer is admitted against what the same receive
+// does -- adoption cancels the old path's unsent outputs, a new session the
+// unsent initiated request -- and refused before its commit when those
+// records would bar its handle; the identical datagram then succeeds once
+// the host has polled them.
+
+#[test]
+fn pmtu_ffi_adoption_never_loses_a_mandatory_answer() {
+    // (1) An initiation from a new source while B holds an unsent ordinary
+    // initiation of its own on the old path.
+    let mut n = Net::new(1, 1);
+    let (ret, held, held_bytes) = n.write(B, &n.app(B, 100));
+    assert_eq!((ret, held.kind), (0, 1), "B's ordinary initiation, unsent");
+    let (ret, sent, init) = n.write(A, &n.app(A, 100));
+    assert_eq!((ret, sent.kind), (0, 1));
+    assert_eq!(n.sent(A, &sent, init.len()), 0);
+    let tx = n.b.tunn(|t| t.stats().1);
+    let last = n.last_handle(B);
+    let cand = path(21, 200, 1472);
+    let x = rx(&cand, n.a.addr, init.len());
+    let (ret, r, _) = n.read_as(B, &init, &x);
+    assert_eq!(
+        (ret, r.kind, r.input_consumed, r.event_flags & 7),
+        (2, 0, 0, 2 | 4),
+        "authenticated and adopted, the handshake not committed"
+    );
+    assert_eq!(r.event_flags & 16, 16, "the record awaits a poll");
+    assert_eq!(n.pending(B), 1);
+    assert_eq!(n.last_handle(B), last, "no handle drawn");
+    assert_eq!(n.b.tunn(|t| t.stats().1), tx, "nothing sealed");
+    n.b.path = cand;
+    // Before the record is polled the identical datagram is still refused.
+    let (ret, r, _) = n.read_as(B, &init, &x);
+    assert_eq!((ret, r.input_consumed), (2, 0));
+    assert_eq!(n.last_handle(B), last);
+    // The record comes first; the canceled bytes can never be revived.
+    let (ret, c, _) = n.poll(B);
+    assert_eq!(
+        (ret, c.kind, c.handle.get(), c.reason),
+        (0, 6, held.handle.get(), 2)
+    );
+    assert_eq!(n.simple(B, 5, &held), -7, "Writable for a canceled output");
+    assert_eq!(n.sent(B, &held, held_bytes.len()), -7, "Sent for it");
+    // The identical datagram is answered on the adopted path.
+    let (ret, r, resp) = n.read_as(B, &init, &x);
+    assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1));
+    assert_eq!((resp.len(), r.path_generation.get()), (92, 21));
+    assert!(r.handle.get() > last && r.event_flags & 32 != 0);
+    assert_eq!(n.sent(B, &r, resp.len()), 0);
+    // Its exact bytes complete A's handshake.
+    let (ret, r, ka) = n.read(A, &resp);
+    assert_eq!((ret, r.kind, ka.len()), (0, 1, 32), "A's keepalive");
+    assert!(n.draws_clean(B), "a handle drawn with a record pending");
+
+    // (2) The keepalive completing a response, from a new source, while
+    // A's initiation is sent but its completion not yet reported.
+    let mut n = Net::new(1, 1);
+    let (ret, init_r, init) = n.write(A, &n.app(A, 100));
+    assert_eq!((ret, init_r.kind, init_r.input_consumed), (0, 1, 0));
+    let (ret, rr, resp) = n.read(B, &init);
+    assert_eq!((ret, rr.kind), (0, 1));
+    assert_eq!(n.sent(B, &rr, resp.len()), 0);
+    let session = n.status(A).session_generation.get();
+    let last = n.last_handle(A);
+    let cand = path(11, 100, 1472);
+    let x = rx(&cand, roamed(), resp.len());
+    let (ret, r, _) = n.read_as(A, &resp, &x);
+    assert_eq!(
+        (ret, r.kind, r.input_consumed, r.event_flags & 7),
+        (2, 0, 0, 2 | 4)
+    );
+    assert_eq!(
+        n.status(A).session_generation.get(),
+        session,
+        "not committed"
+    );
+    assert_eq!(n.last_handle(A), last);
+    n.a.path = cand;
+    let (ret, c, _) = n.poll(A);
+    assert_eq!((ret, c.kind, c.handle.get()), (0, 6, init_r.handle.get()));
+    assert_eq!(
+        n.sent(A, &init_r, init.len()),
+        -7,
+        "the late completion is stale"
+    );
+    let (ret, r, ka) = n.read_as(A, &resp, &x);
+    assert_eq!(
+        (ret, r.kind, r.input_consumed),
+        (0, 1, 1),
+        "keepalive owned"
+    );
+    assert_eq!((ka.len(), r.event_flags & 8), (32, 8), "session changed");
+    assert_eq!(r.path_generation.get(), 11);
+    assert_eq!(n.sent(A, &r, ka.len()), 0);
+    // B authenticates the keepalive from A's new address and adopts it.
+    let bc = path(21, 200, 1472);
+    let (ret, rb, _) = n.read_as(B, &ka, &rx(&bc, roamed(), ka.len()));
+    assert_eq!((ret, rb.event_flags & 5), (1, 5));
+    assert!(n.draws_clean(A));
+
+    // (3) A rekey initiation from a new source while B holds its unsent
+    // CAP_REQ; received data still flows while the record waits.
+    let mut n = Net::new(1, 1);
+    n.handshake_by_hand();
+    let (cap, cap_bytes) = n.take_len(B, 160).expect("B's CAP_REQ, held");
+    n.advance(50);
+    let init = initiation_of(n.a.tunnel);
+    let cand = path(21, 200, 1472);
+    let x = rx(&cand, roamed(), init.len());
+    let last = n.last_handle(B);
+    let (ret, r, _) = n.read_as(B, &init, &x);
+    assert_eq!((ret, r.input_consumed, r.event_flags & 7), (2, 0, 2 | 4));
+    n.b.path = cand;
+    let d = n.data_sent(A, 100);
+    let (ret, rd, _) = n.read_as(B, &d, &rx(&cand, roamed(), d.len()));
+    assert_eq!(
+        (ret, rd.kind),
+        (0, 2),
+        "data delivered while the record waits"
+    );
+    let (ret, c, _) = n.poll(B);
+    assert_eq!(
+        (ret, c.kind, c.handle.get(), c.reason),
+        (0, 6, cap.handle.get(), 2)
+    );
+    assert_eq!(n.sent(B, &cap, cap_bytes.len()), -7);
+    let (ret, r, resp) = n.read_as(B, &init, &x);
+    assert_eq!((ret, r.kind, r.input_consumed, resp.len()), (0, 1, 1, 92));
+    assert!(r.handle.get() > last);
+    assert_eq!(n.sent(B, &r, resp.len()), 0);
+    let (ret, ra, ka) = n.read(A, &resp);
+    assert_eq!((ret, ra.kind, ka.len()), (0, 1, 32), "A's rekey completes");
+    assert!(n.draws_clean(B));
+}
+
+#[test]
+fn pmtu_ffi_mandatory_answer_admission_covers_receive_effects() {
+    // (1) The response class is already occupied: refused before
+    // authentication -- no adoption, no record -- then answered.
+    let mut n = Net::new(1, 1);
+    let (_, r1, i1) = n.write(A, &n.app(A, 100));
+    assert_eq!(n.sent(A, &r1, i1.len()), 0);
+    let (ret, held, held_bytes) = n.read(B, &i1);
+    assert_eq!((ret, held.kind), (0, 1), "B's answer, unsent");
+    n.advance(50);
+    let i2 = initiation_of(n.a.tunnel);
+    let cand = path(21, 200, 1472);
+    let x = rx(&cand, roamed(), i2.len());
+    let (ret, r, _) = n.read_as(B, &i2, &x);
+    assert_eq!((ret, r.input_consumed, r.event_flags & 7), (2, 0, 0));
+    assert_eq!(n.pending(B), 0);
+    assert_eq!(n.sent(B, &held, held_bytes.len()), 0);
+    let (ret, r, resp) = n.read_as(B, &i2, &x);
+    assert_eq!(
+        (ret, r.kind, r.input_consumed, r.event_flags & 4, resp.len()),
+        (0, 1, 1, 4, 92)
+    );
+
+    // (2) A host control cap below the response: refused before
+    // authentication, answered under a cap that holds it.
+    let mut n = Net::new(1, 1);
+    let (_, r1, init) = n.write(A, &n.app(A, 100));
+    assert_eq!(n.sent(A, &r1, init.len()), 0);
+    n.lim = limits(1472, 91, 1472);
+    let (ret, r, _) = n.read(B, &init);
+    assert_eq!((ret, r.input_consumed, r.event_flags & 7), (2, 0, 0));
+    n.lim = limits(1472, 92, 1472);
+    let (ret, r, resp) = n.read(B, &init);
+    assert_eq!((ret, r.kind, resp.len()), (0, 1, 92));
+
+    // (3) Handle identities exhausted: refused, and the handshake was not
+    // consumed -- detached, the legacy tunnel answers the same datagram.
+    let mut n = Net::new(1, 1);
+    let (_, r1, init) = n.write(A, &n.app(A, 100));
+    assert_eq!(n.sent(A, &r1, init.len()), 0);
+    unsafe { seams::owner(n.b.ctx, |o| o.set_last_handle(u64::MAX)) };
+    let (ret, r, _) = n.read(B, &init);
+    assert_eq!((ret, r.input_consumed, r.event_flags & 1), (2, 0, 0));
+    unsafe { wireguard_pmtu_destroy_v1(n.b.ctx) };
+    n.b.ctx = ptr::null_mut();
+    let mut d = vec![0u8; 2048];
+    let rr = unsafe {
+        wireguard_read(
+            n.b.tunnel,
+            init.as_ptr(),
+            init.len() as u32,
+            d.as_mut_ptr(),
+            2048,
+        )
+    };
+    assert_eq!(
+        (rr.op as u32, rr.size),
+        (1, 92),
+        "the timestamp was never consumed"
+    );
+
+    // (4) A rekey response while A's CAP_REQ is unsent: its new session
+    // would cancel that request and bar the keepalive's handle, so the
+    // commit is refused; the CAP_REQ sent, the identical response commits.
+    let mut n = Net::new(1, 1);
+    n.handshake_by_hand();
+    let (cap, cap_bytes) = n.take_len(A, 160).expect("A's CAP_REQ, held");
+    n.advance(50);
+    let init = initiation_of(n.a.tunnel);
+    let (ret, rb, resp) = n.read(B, &init);
+    assert_eq!((ret, rb.kind), (0, 1));
+    assert_eq!(n.sent(B, &rb, resp.len()), 0);
+    let session = n.status(A).session_generation.get();
+    let last = n.last_handle(A);
+    let (ret, r, _) = n.read(A, &resp);
+    assert_eq!(
+        (ret, r.kind, r.input_consumed, r.event_flags & 7),
+        (2, 0, 0, 2),
+        "authenticated, not committed"
+    );
+    assert_eq!(n.status(A).session_generation.get(), session);
+    assert_eq!((n.last_handle(A), n.pending(A)), (last, 0));
+    assert_eq!(n.sent(A, &cap, cap_bytes.len()), 0);
+    let (ret, r, ka) = n.read(A, &resp);
+    assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1));
+    assert_eq!((ka.len(), r.event_flags & 8), (32, 8));
+    assert!(n.draws_clean(A));
+}
+
+// T5-R3: every call's validated host caps are applied to the unsent
+// outputs before anything in it allocates; an output over its class's cap
+// is canceled, host-visibly.
+
+#[test]
+fn pmtu_ffi_host_caps_revalidate_unsent_outputs() {
+    // Through write: held data WouldBlocks, a smaller transport cap cancels
+    // it; the write itself waits for the record.
+    let mut n = Net::new(1, 1);
+    n.handshake_by_hand();
+    let (held, bytes) = n.data(A, 1000);
+    assert_eq!(n.simple(A, 2, &held), 0, "WouldBlock");
+    n.lim = limits(600, 600, 1472);
+    let (ret, r, _) = n.write(A, &n.app(A, 100));
+    assert_eq!((ret, r.input_consumed, r.event_flags & 16), (2, 0, 16));
+    let (ret, c, _) = n.poll(A);
+    assert_eq!(
+        (ret, c.kind, c.handle.get(), c.reason),
+        (0, 6, held.handle.get(), 10)
+    );
+    assert_eq!(n.simple(A, 5, &held), -7, "Writable is stale");
+    assert_eq!(n.sent(A, &held, bytes.len()), -7, "Sent is stale");
+    let (ret, r, out) = n.write(A, &n.app(A, 100));
+    assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1));
+    assert!(out.len() <= 600);
+    // A larger cap later never revives the canceled output.
+    n.lim = open_limits();
+    assert_eq!(n.sent(A, &held, bytes.len()), -7);
+    assert_eq!(n.sent(A, &r, out.len()), 0);
+
+    // Through read: a Ready output, a smaller cap with B's data; the data is
+    // delivered and the record waits for the poll.
+    let (held, bytes) = n.data(A, 1000);
+    let bd = n.data_sent(B, 100);
+    n.lim = limits(600, 600, 1472);
+    let (ret, r, _) = n.read(A, &bd);
+    assert_eq!((ret, r.kind, r.event_flags & 16), (0, 2, 16));
+    let (ret, c, _) = n.poll(A);
+    assert_eq!((ret, c.kind, c.handle.get()), (0, 6, held.handle.get()));
+    assert_eq!(n.sent(A, &held, bytes.len()), -7);
+
+    // Unchanged caps keep an output that fits them.
+    n.lim = open_limits();
+    let (held, bytes) = n.data(A, 1000);
+    assert_eq!(n.simple(A, 2, &held), 0);
+    let (_, r, _) = n.poll(A);
+    assert_ne!(r.kind, 6, "nothing canceled");
+    assert_eq!(n.simple(A, 5, &held), 0);
+    assert_eq!(n.sent(A, &held, bytes.len()), 0);
+    // Caps are constraints, not evidence: nothing was confirmed.
+    assert!(n.status(A).value_flags & 4 == 0);
+    assert!(n.draws_clean(A));
+}
+
+#[test]
+fn pmtu_ffi_host_caps_cancel_every_output_class() {
+    // A WG handshake initiation (control), held: control cap 147.
+    let mut n = Net::new(1, 1);
+    let (ret, init, _) = n.write(A, &n.app(A, 100));
+    assert_eq!((ret, init.kind), (0, 1));
+    n.lim = limits(1472, 147, 1472);
+    let (ret, c, _) = n.poll(A);
+    assert_eq!(
+        (ret, c.kind, c.handle.get(), c.reason),
+        (0, 6, init.handle.get(), 10)
+    );
+
+    // CAP_REQ (control) through write; an E response (control) through
+    // poll.
+    let mut n = Net::new(1, 1);
+    n.handshake_by_hand();
+    let (cap, _) = n.take_len(A, 160).expect("A's CAP_REQ, held");
+    let (bcap, bcap_bytes) = n.take_len(B, 160).expect("B's CAP_REQ");
+    assert_eq!(n.sent(B, &bcap, bcap_bytes.len()), 0);
+    n.lim = limits(1472, 159, 1472);
+    let (ret, r, _) = n.write(A, &n.app(A, 100));
+    assert_eq!((ret, r.input_consumed), (2, 0));
+    let (ret, c, _) = n.poll(A);
+    assert_eq!(
+        (ret, c.kind, c.handle.get(), c.reason),
+        (0, 6, cap.handle.get(), 10)
+    );
+    n.lim = open_limits();
+    assert_eq!(n.read(A, &bcap_bytes).0, 1);
+    let (ack, _) = n.take_len(A, 136).expect("A's CAP_ACK, held");
+    n.lim = limits(1472, 135, 1472);
+    let (ret, c, _) = n.poll(A);
+    assert_eq!((ret, c.kind, c.handle.get()), (0, 6, ack.handle.get()));
+    // A local restriction is not a lost request: once the caps allow it, a
+    // CAP_REQ is produced again.
+    n.lim = open_limits();
+    let mut again = None;
+    for _ in 0..40 {
+        n.advance(100);
+        if let Some(x) = n.take_len(A, 160) {
+            again = Some(x);
+            break;
+        }
+    }
+    assert!(again.is_some(), "the request recovered");
+
+    // A PROBE (candidate cap), and a retained IPv4 drain's fragment
+    // (transport): the drain ends as a partial drop, its storage released.
+    let mut n = Net::new(1, 1);
+    n.handshake_by_hand();
+    let d = n.data_sent(B, 100);
+    assert_eq!(n.read(A, &d).0, 0);
+    let (r, cap) = n.take_len(A, 160).expect("A's CAP_REQ");
+    assert_eq!(n.sent(A, &r, cap.len()), 0);
+    assert_eq!(n.read(B, &cap).0, 1);
+    let (r, ack) = n.take_len(B, 136).expect("B's CAP_ACK");
+    assert_eq!(n.sent(B, &r, ack.len()), 0);
+    assert_eq!(n.read(A, &ack).0, 1);
+    let mut probe = None;
+    for _ in 0..40 {
+        n.advance(100);
+        if let Some((p, b)) = n.take(A) {
+            probe = Some((p, b));
+            break;
+        }
+    }
+    let (p, pb) = probe.expect("A's base PROBE, held");
+    assert!(is_probe(&p), "{:?}", p);
+    n.lim = limits(1472, 1472, pb.len() as u32 - 1);
+    let (ret, c, _) = n.poll(A);
+    assert_eq!((ret, c.kind, c.handle.get()), (0, 6, p.handle.get()));
+    n.lim = open_limits();
+    n.settle();
+    let (ret, f, fb) = n.write(A, &ipv4(n.a.local, n.b.local, 3000, false));
+    assert_eq!((ret, f.kind, f.input_consumed), (0, 1, 1), "first fragment");
+    assert!(n.acct.pool_used() > 0);
+    assert_eq!(n.simple(A, 2, &f), 0);
+    n.lim = limits(fb.len() as u32 - 1, 1472, 1472);
+    let (ret, c, _) = n.poll(A);
+    assert_eq!(
+        (ret, c.kind, c.handle.get(), c.reason),
+        (0, 6, f.handle.get(), 10)
+    );
+    let (ret, d, _) = n.poll(A);
+    assert_eq!((ret, d.reason), (0, 18), "partial drop, never replayed");
+    assert!(d.kind == 4 || d.kind == 5);
+    assert_eq!(n.acct.pool_used(), 0, "retained storage released once");
+    assert_eq!(n.sent(A, &f, fb.len()), -7);
+}
+
+// T5-R4: an invalid update is rejected before the owner moves.
+
+#[test]
+fn pmtu_ffi_invalid_update_changes_nothing() {
+    let mut n = Net::new(1, 1);
+    n.handshake_by_hand();
+    let (held, bytes) = n.data(A, 300);
+    // A legacy call refused while attached: its notice is owed to a poll.
+    unsafe {
+        let mut d = vec![0u8; 2048];
+        let r = wireguard_write(n.a.tunnel, bytes.as_ptr(), 20, d.as_mut_ptr(), 2048);
+        assert_eq!((r.op as u32, r.size), (2, 20));
+    }
+    let before = n.fingerprint(A);
+    let mtu = n.a.tunn(|t| t.content_padding_mtu());
+    let ka = n.a.tunn(|t| t.persistent_keepalive_range());
+    let tx = n.a.tunn(|t| t.stats().1);
+    let profile = n.a.path.profile_generation.get();
+    // Later than the held output's local deadline and past evidence leases.
+    for later in [n.now + 60_000, n.now + 3_600_000] {
+        for (u, want) in [
+            (update(0, 0, 0, 0, profile + 1), -3),      // empty mask
+            (update(1, 0, 0, 0, profile + 1), -3),      // padding MTU 0
+            (update(1, 70_000, 0, 0, profile + 1), -3), // padding MTU > u16
+            (update(2, 0, 30, 25, profile + 1), -3),    // inverted range
+            (update(1, 1200, 0, 0, profile), -3),       // stale profile
+            (update(3, 1200, 25, 20, profile + 1), -3), // one field invalid
+            (update(4, 0, 0, 0, profile + 1), -2),      // unknown mask bit
+            (update(1, 1200, 25, 0, profile + 1), -3),  // unset field nonzero
+        ] {
+            let ret = unsafe { wireguard_pmtu_update_v1(n.a.ctx, &u, wgp_u64::new(later)) };
+            assert_eq!(ret, want, "{:?}", (u.update_mask, later));
+            assert_eq!(
+                n.fingerprint(A),
+                before,
+                "a rejected update moved the owner"
+            );
+        }
+    }
+    // A failed nonce draw is rejected before anything moves, too.
+    unsafe { seams::owner(n.a.ctx, |o| o.set_entropy(Box::new(FailingEntropy))) };
+    let u = update(1, 1200, 0, 0, profile + 1);
+    let later = wgp_u64::new(n.now + 60_000);
+    assert_eq!(unsafe { wireguard_pmtu_update_v1(n.a.ctx, &u, later) }, -9);
+    assert_eq!(n.fingerprint(A), before);
+    unsafe {
+        seams::owner(n.a.ctx, |o| {
+            o.set_entropy(Box::new(crate::noise::pmtu_control::OsEntropy))
+        })
+    };
+    assert_eq!(n.a.tunn(|t| t.content_padding_mtu()), mtu);
+    assert_eq!(n.a.tunn(|t| t.persistent_keepalive_range()), ka);
+    assert_eq!(n.a.tunn(|t| t.stats().1), tx);
+    // The previously accepted time is still valid: the held output is live
+    // and sendable, and the legacy notice comes out of the next poll.
+    let mut st = status_rec();
+    assert_eq!(
+        unsafe { wireguard_pmtu_status_v1(n.a.ctx, n.t(), &mut st) },
+        0
+    );
+    assert_eq!(st.outstanding_outputs, 1);
+    let (ret, r, _) = n.poll(A);
+    assert_eq!((ret, r.kind, r.reason), (0, 5, 17));
+    assert_eq!(n.sent(A, &held, bytes.len()), 0);
+    // A valid mixed update at a later time commits exactly its settings,
+    // processing that time first.
+    let (held, _) = n.data(A, 300);
+    n.advance(10);
+    let u = update(3, 1200, 25, 30, profile + 1);
+    assert_eq!(unsafe { wireguard_pmtu_update_v1(n.a.ctx, &u, n.t()) }, 0);
+    assert_eq!(n.a.tunn(|t| t.content_padding_mtu()), 1200);
+    assert_eq!(n.a.tunn(|t| t.persistent_keepalive_range()), Some((25, 30)));
+    let (ret, c, _) = n.poll(A);
+    assert_eq!(
+        (ret, c.kind, c.handle.get(), c.reason),
+        (0, 6, held.handle.get(), 14)
+    );
+    let mut st = status_rec();
+    let earlier = wgp_u64::new(n.now - 10);
+    assert_eq!(
+        unsafe { wireguard_pmtu_status_v1(n.a.ctx, earlier, &mut st) },
+        -3,
+        "a valid update did process its time"
+    );
+}
+
+// T5-R2: the owner advertises every wakeup it needs, Noise's own timer
+// work included. These hosts never wake on a timer of their own: only at a
+// deadline a result advertised, on input, and on a completion -- no
+// periodic poll, no extra tick, no retry carried by later application
+// writes. Loss and time are simulated (mock clock, in-memory wire).
+
+#[cfg(feature = "mock-instant")]
+thread_local! {
+    /// Initiations from A the wire still drops.
+    static LOSE_A_INITIATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Every network output a deadline-driven run produced: (time, side, U).
+#[cfg(feature = "mock-instant")]
+type Trace = Vec<(u64, bool, usize)>;
+
+#[cfg(feature = "mock-instant")]
+impl Net {
+    /// The next deadline a result advertises (0 is none).
+    fn advertised(r: &wgp_result_v1) -> Option<u64> {
+        Some(r.next_deadline_ms.get()).filter(|&d| d != 0)
+    }
+
+    /// Hand a network output to the wire: report it sent, deliver it unless
+    /// lost, and let the receiver answer. A side that received input is
+    /// serviced now (input wakes a host).
+    fn host_send(
+        &mut self,
+        which: bool,
+        r: &wgp_result_v1,
+        bytes: Vec<u8>,
+        wake: &mut [Option<u64>; 2],
+        trace: &mut Trace,
+    ) {
+        trace.push((self.now, which, bytes.len()));
+        assert_eq!(self.sent(which, r, bytes.len()), 0, "Sent accepted");
+        if bytes.len() as u32 > self.bottleneck || (self.drop)(which, r, &bytes) {
+            self.lost += 1;
+            return;
+        }
+        let (ret, rr, out) = self.read(!which, &bytes);
+        let peer = usize::from(!which);
+        wake[peer] = Some(wake[peer].map_or(self.now, |w| w.min(self.now)));
+        match (ret, rr.kind) {
+            (0, 1) => self.host_send(!which, &rr, out, wake, trace),
+            (0, 2) | (0, 3) => self.side(!which).delivered.push(out),
+            (0, 4) => self.side(!which).feedback.push(out),
+            _ => {}
+        }
+    }
+
+    /// Poll `which` until it has nothing more now; return the deadline its
+    /// last result advertised.
+    fn service(
+        &mut self,
+        which: bool,
+        wake: &mut [Option<u64>; 2],
+        trace: &mut Trace,
+    ) -> Option<u64> {
+        for _ in 0..64 {
+            let (ret, r, bytes) = self.poll(which);
+            match (ret, r.kind) {
+                (0, 1) => self.host_send(which, &r, bytes, wake, trace),
+                (0, _) => self.act(which, ret, &r, bytes),
+                _ => {
+                    let d = Net::advertised(&r);
+                    assert!(
+                        d.map_or(true, |d| d > self.now || r.event_flags & 16 != 0),
+                        "a deadline at {:?} advertised by a poll at {} that had nothing to do",
+                        d,
+                        self.now
+                    );
+                    return d;
+                }
+            }
+        }
+        panic!("poll never ran out of work at {}", self.now);
+    }
+
+    /// Run a deadline-driven host on both sides until `end`, or until
+    /// neither side advertises a deadline. Time advances only to an
+    /// advertised deadline.
+    fn drive_deadlines(&mut self, end: u64, wake: &mut [Option<u64>; 2]) -> Trace {
+        let mut trace = Trace::new();
+        let mut wakes = 0;
+        while let Some(next) = wake.iter().flatten().min().copied() {
+            if next > end {
+                break;
+            }
+            wakes += 1;
+            assert!(wakes < 10_000, "the host was woken without end");
+            if next > self.now {
+                self.advance(next - self.now);
+            }
+            for which in [B, A] {
+                let i = usize::from(which);
+                if wake[i].is_some_and(|w| w <= self.now) {
+                    wake[i] = None;
+                    let d = self.service(which, wake, &mut trace);
+                    wake[i] = match (wake[i], d) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+            }
+        }
+        trace
+    }
+
+    /// A's first application write starts the handshake; the host keeps the
+    /// packet and sends the initiation that came with it.
+    fn start_handshake(&mut self, wake: &mut [Option<u64>; 2], trace: &mut Trace) {
+        let (ret, r, init) = self.write(A, &self.app(A, 100));
+        assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 0));
+        self.host_send(A, &r, init, wake, trace);
+        // The completion wakes the host: A is serviced now.
+        wake[usize::from(A)] = Some(self.now);
+    }
+}
+
+#[cfg(feature = "mock-instant")]
+fn lose_a_initiations(n: u32) -> fn(bool, &wgp_result_v1, &[u8]) -> bool {
+    LOSE_A_INITIATIONS.with(|l| l.set(n));
+    |which, _, bytes| {
+        which == A
+            && bytes.len() == 148
+            && LOSE_A_INITIATIONS.with(|l| {
+                let left = l.get();
+                l.set(left.saturating_sub(1));
+                left > 0
+            })
+    }
+}
+
+#[cfg(feature = "mock-instant")]
+#[test]
+fn pmtu_ffi_deadline_driven_host_completes_a_lost_handshake() {
+    let mut n = Net::new(1, 1);
+    n.drop = lose_a_initiations(1);
+    let mut wake = [None, None];
+    let mut trace = Trace::new();
+    n.start_handshake(&mut wake, &mut trace);
+    assert_eq!(n.lost, 1, "the first initiation is lost");
+    // The poll after the completion advertises WireGuard's retransmission.
+    let first = n
+        .service(A, &mut wake, &mut trace)
+        .expect("a retry deadline");
+    assert!(
+        (6_000..=6_400).contains(&first),
+        "REKEY_TIMEOUT plus jitter from 1000: {}",
+        first
+    );
+    wake[usize::from(A)] = Some(first);
+    trace.extend(n.drive_deadlines(first + 2_000, &mut wake));
+    let retry = trace
+        .iter()
+        .find(|&&(t, w, u)| w == A && u == 148 && t > 1_000)
+        .expect("the retransmission");
+    assert_eq!(retry.0, first, "sent at the advertised deadline, not later");
+    assert!(
+        trace.iter().any(|&(_, w, u)| w == B && u == 92),
+        "B answered"
+    );
+    assert!(n.status(A).session_generation.get() != 0, "A has a session");
+    // The kept application packet goes now.
+    let (ret, r, _) = n.write(A, &n.app(A, 100));
+    assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1));
+}
+
+#[cfg(feature = "mock-instant")]
+#[test]
+fn pmtu_ffi_deadline_driven_host_keepalive_and_rekey() {
+    let mut n = Net::new(1, 1);
+    let mut wake = [None, None];
+    let mut trace = Trace::new();
+    n.start_handshake(&mut wake, &mut trace);
+    trace.extend(n.drive_deadlines(n.now + 1_000, &mut wake));
+    // One application packet each way; then the hosts only follow deadlines.
+    let (ret, r, d) = n.write(A, &n.app(A, 100));
+    assert_eq!((ret, r.kind), (0, 1));
+    n.host_send(A, &r, d, &mut wake, &mut trace);
+    wake[usize::from(A)] = Some(n.now);
+    let start = n.now;
+    // Persistent keepalive of 25 s on B, through the owning update.
+    let u = update(2, 0, 25, 25, 201);
+    assert_eq!(unsafe { wireguard_pmtu_update_v1(n.b.ctx, &u, n.t()) }, 0);
+    n.b.path.profile_generation = wgp_u64::new(201);
+    wake[usize::from(B)] = Some(n.now);
+    let end = start + 200_000;
+    trace.extend(n.drive_deadlines(end, &mut wake));
+    let after = |w: bool, u: usize| -> Vec<u64> {
+        trace
+            .iter()
+            .filter(|&&(t, s, l)| t > start && s == w && l == u)
+            .map(|&(t, _, _)| t - start)
+            .collect()
+    };
+    // B's persistent keepalives: one interval after the last authenticated
+    // packet either way (A's rekey handshake restarts it).
+    let ka = after(B, 32);
+    assert!(ka.len() >= 6, "B's persistent keepalives: {:?}", ka);
+    for &t in &ka[1..] {
+        let last = trace
+            .iter()
+            .map(|&(at, _, _)| at - start.min(at))
+            .filter(|&at| at < t)
+            .max()
+            .unwrap_or(0);
+        assert!(t - last <= 25_001, "a keepalive late at {}: {:?}", t, ka);
+    }
+    // A, the initiator that sent data, rekeys after REKEY_AFTER_TIME.
+    let init = after(A, 148);
+    assert!(
+        init.iter().any(|&t| (119_000..=121_000).contains(&t)),
+        "A's rekey at 120 s: {:?}",
+        init
+    );
+    // Every wakeup was advertised; the trace is all the network output.
+    assert!(n.lost == 0);
+}
+
+#[cfg(feature = "mock-instant")]
+#[test]
+fn pmtu_ffi_deadline_driven_host_outage_is_bounded() {
+    // Every initiation from A is lost: WireGuard retransmits on its own
+    // schedule, gives up, and the host is then left idle -- no spin.
+    let mut n = Net::new(1, 1);
+    n.drop = lose_a_initiations(u32::MAX);
+    let mut wake = [None, None];
+    let mut trace = Trace::new();
+    n.start_handshake(&mut wake, &mut trace);
+    let end = n.now + 600_000;
+    trace.extend(n.drive_deadlines(end, &mut wake));
+    let inits: Vec<u64> = trace
+        .iter()
+        .filter(|&&(_, w, u)| w == A && u == 148)
+        .map(|&(t, _, _)| t)
+        .collect();
+    assert!(inits.len() >= 10, "retransmissions: {:?}", inits);
+    assert!(inits.len() <= 19, "a bounded cycle: {:?}", inits);
+    for pair in inits.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!((5_000..=5_400).contains(&gap), "{:?}", inits);
+    }
+    assert!(
+        *inits.last().unwrap() < 1_000 + 100_000,
+        "retries stop: {:?}",
+        inits
+    );
+    assert_eq!(n.lost, inits.len());
+}
+
+#[cfg(feature = "mock-instant")]
+#[test]
+fn pmtu_ffi_deadline_driven_host_paces_a_junk_burst() {
+    // AWG Jc=3 junk datagrams, 100 ms apart, before each initiation: the
+    // owner advertises each paced item.
+    let params = wireguard_awg_params {
+        size: AWG_PARAMS_SIZE_VER2 as u32,
+        junk_packet_count: 3,
+        junk_packet_size_min: 40,
+        junk_packet_size_max: 60,
+        junk_packet_delay_ms: 100,
+        ..Default::default()
+    };
+    let mut n = Net::with_awg(1, 1, 1472, Some(params));
+    // Indexed by side: [B, A]. The Activate below wakes A.
+    let mut wake = [None, Some(n.now)];
+    // Activate starts the bounded handshake cycle with no application write.
+    let mut e = event(6, 0, &n.a.path);
+    e.path_generation = n.a.path.path_generation;
+    e.profile_generation = n.a.path.profile_generation;
+    assert_eq!(n.event_on(A, &e), 0);
+    let start = n.now;
+    let trace = n.drive_deadlines(start + 5_000, &mut wake);
+    let a: Vec<(u64, usize)> = trace
+        .iter()
+        .filter(|&&(_, w, _)| w == A)
+        .map(|&(t, _, u)| (t - start, u))
+        .collect();
+    let junk: Vec<u64> = a
+        .iter()
+        .filter(|&&(_, u)| (40..=60).contains(&u))
+        .map(|&(t, _)| t)
+        .collect();
+    assert_eq!(junk.len(), 3, "{:?}", a);
+    for pair in junk.windows(2) {
+        assert!((100..=101).contains(&(pair[1] - pair[0])), "{:?}", a);
+    }
+    let init = a.iter().find(|&&(_, u)| u == 148).expect("the initiation");
+    assert!(init.0 >= junk[2], "{:?}", a);
+    assert!(trace.iter().any(|&(_, w, u)| !w && u == 92), "B answered");
+}
+
+#[cfg(feature = "mock-instant")]
+#[test]
+fn pmtu_ffi_unproducible_noise_demand_backs_off() {
+    // The retransmission is due, but the host's control cap is below the
+    // initiation: the poll cannot produce it, so the next deadline is one
+    // service interval away -- never the past, never "now" again.
+    let mut n = Net::new(1, 1);
+    n.drop = lose_a_initiations(1);
+    let mut wake = [None, None];
+    let mut trace = Trace::new();
+    n.start_handshake(&mut wake, &mut trace);
+    let due = n
+        .service(A, &mut wake, &mut trace)
+        .expect("the retry deadline");
+    n.advance(due - n.now);
+    n.lim = limits(1472, 147, 1472);
+    let (ret, r, _) = n.poll(A);
+    assert_eq!(ret, 1, "nothing can be produced under the cap");
+    let next = Net::advertised(&r).expect("a deadline");
+    assert_eq!(next, n.now + 250, "the demand waits one service interval");
+    assert_eq!(n.status(A).next_deadline_ms.get(), next, "status agrees");
+    // A status or poll before then does not move it.
+    n.advance(100);
+    let (ret, r, _) = n.poll(A);
+    assert_eq!((ret, Net::advertised(&r)), (1, Some(next)));
+    // With the cap restored the host follows that deadline and the
+    // retransmission goes.
+    n.lim = open_limits();
+    n.advance(next - n.now);
+    let (ret, r, b) = n.poll(A);
+    assert_eq!((ret, r.kind, b.len()), (0, 1, 148));
 }
