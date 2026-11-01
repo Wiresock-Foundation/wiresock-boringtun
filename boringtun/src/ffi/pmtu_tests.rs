@@ -6053,4 +6053,141 @@ mod independent_v6 {
             "ReadReport Debug exposes the raw prepared epoch nonce"
         );
     }
+
+    // ---------------------------------------------------------- strengthened C1/C2
+
+    /// Activate at 1000 under a control cap below the initiation, then the
+    /// host follows every advertised deadline (or, with `skip`, none) until
+    /// `until`; returns the time it reached.
+    fn refuse_until(a: &Peer, until: u64, skip: bool) -> u64 {
+        assert_eq!(activate_at(a, 1000), 0);
+        let mut now = 1000;
+        let (_, mut r, _) = poll(a, now, 147, 4096);
+        assert_eq!(r.next_deadline_ms.get(), 1250);
+        if skip {
+            // A host that services nothing after the first refusal.
+            at(until);
+            return until;
+        }
+        while r.next_deadline_ms.get() < until {
+            let next = r.next_deadline_ms.get();
+            assert!(next > now && next <= now + 250, "{} -> {}", now, next);
+            at(next);
+            now = next;
+            let (rc, nr, b) = poll(a, now, 147, 4096);
+            assert!(rc >= 0 && b.is_empty());
+            r = nr;
+        }
+        at(until);
+        until
+    }
+
+    // C1: a new explicit Activate at or after the old request's lapse gets
+    // a new bounded request -- the same whether the host polled, read status
+    // or did nothing at that time first -- and is produced without another
+    // Activate or write.
+    #[test]
+    fn indfix_c1_fresh_activate_is_judged_against_settled_state() {
+        for (at_time, skip) in [(91000, false), (91001, false), (95000, true)] {
+            for mode in ["direct", "status_first", "poll_first"] {
+                setup();
+                let a = attached(41, 79, 1);
+                let now = refuse_until(&a, at_time, skip);
+                match mode {
+                    "status_first" => {
+                        let _ = status_at(&a, now);
+                    }
+                    "poll_first" => {
+                        let (rc, _, b) = poll(&a, now, 147, 4096);
+                        assert!(rc >= 0 && b.is_empty());
+                    }
+                    _ => {}
+                }
+                assert_eq!(activate_at(&a, now), 0);
+                let case = format!("{} at {} (skip {})", mode, now, skip);
+                assert_eq!(owner(&a, |o| o.activation_pending()), Some(now), "{}", case);
+                // Observable at once: the new request is due now.
+                assert_eq!(status_at(&a, now).next_deadline_ms.get(), now, "{}", case);
+                let (rc, r, b) = poll(&a, now, 1472, 4096);
+                assert_eq!((rc, r.kind, b.len()), (0, 1, 148), "{}", case);
+                assert_eq!(owner(&a, |o| o.activation_pending()), None, "{}", case);
+            }
+        }
+
+        // A true repeat before the lapse keeps the first request's time: the
+        // demand still lapses at 91000, and nothing restarts on its own.
+        setup();
+        let a = attached(41, 79, 1);
+        let now = refuse_until(&a, 60000, false);
+        assert_eq!(activate_at(&a, now), 0);
+        assert_eq!(owner(&a, |o| o.activation_pending()), Some(1000));
+        let now = {
+            let mut now = now;
+            let (_, mut r, _) = poll(&a, now, 147, 4096);
+            while r.next_deadline_ms.get() != 0 && r.next_deadline_ms.get() <= now + 250 {
+                now = r.next_deadline_ms.get();
+                at(now);
+                r = poll(&a, now, 147, 4096).1;
+            }
+            now
+        };
+        assert_eq!(now, 91000, "the first request's lapse");
+        assert_eq!(owner(&a, |o| o.activation_pending()), None);
+        let (rc, _, _) = poll(&a, now, 1472, 4096);
+        assert_eq!(rc, 1, "no new cycle without a new Activate");
+        let after = status_at(&a, now).next_deadline_ms.get();
+        assert!(
+            after == 0 || after > now + 250,
+            "no 250 ms cadence: {}",
+            after
+        );
+    }
+
+    // C2: ReadReport's Debug, compact and pretty, keeps its metadata and
+    // shows each prepared nonce only as present -- never its bytes.
+    #[test]
+    fn indfix_c2_read_report_debug_never_prints_nonce_bytes() {
+        use crate::noise::pmtu_control::{AnswerRefusal, ReadReport};
+        let first = [0xa7_u8; 16]; // 167: test-only values, distinct
+        let second = [0xc3_u8; 16]; // 195: from every other field
+        for (nonces, shown) in [
+            ([None, None], "[None, None]"),
+            ([Some(first), None], "[Some(<redacted>), None]"),
+            (
+                [Some(first), Some(second)],
+                "[Some(<redacted>), Some(<redacted>)]",
+            ),
+        ] {
+            let report = ReadReport {
+                peer_authenticated: true,
+                path_adopted: true,
+                answer_refused: Some(AnswerRefusal::Entropy),
+                nonces,
+                ..Default::default()
+            };
+            let compact = format!("{:?}", report);
+            let pretty = format!("{:#?}", report);
+            for rendered in [&compact, &pretty] {
+                assert!(
+                    !rendered.contains("167") && !rendered.contains("195"),
+                    "{}",
+                    rendered
+                );
+                assert!(!rendered.contains(&format!("{:?}", first)), "{}", rendered);
+                assert!(rendered.contains("answer_refused") && rendered.contains("Entropy"));
+                assert_eq!(
+                    rendered.matches("<redacted>").count(),
+                    nonces.iter().flatten().count(),
+                    "{}",
+                    rendered
+                );
+            }
+            assert!(compact.contains("path_adopted: true"), "{}", compact);
+            assert!(
+                compact.contains(&format!("nonces: {}", shown)),
+                "{}",
+                compact
+            );
+        }
+    }
 }
