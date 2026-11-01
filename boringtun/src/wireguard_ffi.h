@@ -1025,6 +1025,331 @@ bool wireguard_get_persistent_keepalive_range(const struct wireguard_tunnel *tun
                                               uint32_t *low,
                                               uint32_t *high);
 
+// ---------------------------------------------------------------------------
+// DPLPMTUD owning API, ABI version 1 (docs/DPLPMTUD_FFI.md).
+//
+// Opt-in and additive. A wireguard_pmtu_v1 context is exclusively attached to
+// an existing tunnel by wireguard_pmtu_create_v1 and detached by
+// wireguard_pmtu_destroy_v1, which must precede tunnel_free. While attached,
+// every legacy call above that would run the tunnel (write/read/tick/
+// force_handshake and their _ex forms) returns WIREGUARD_ERROR with size
+// WIREGUARD_ERROR_PMTU_API_REQUIRED before it touches anything, and the two
+// setters return false; read-only getters keep working. Without a context,
+// or with policy 0 (disabled, which attaches nothing), every legacy behavior
+// is unchanged.
+//
+// Records: uint32_t, uint8_t arrays and wgp_u64 only, native endianness,
+// alignment 4, identical on 32- and 64-bit targets. Every record starts with
+// wgp_hdr: struct_size from the record's known size to 1024 (bytes past the
+// known size must be zero), abi_version 1, flags and reserved 0. The library
+// writes only the known part of an output record after its 16-byte header,
+// never the header or a declared tail. Pointers are borrowed for the call
+// only; the host supplies valid memory for every declared size, and no two
+// ranges of one call (src, dst, records) may overlap. All calls on one
+// context and its tunnel are serialized by the host. No host callback (the
+// logging function included) runs while the library holds a lock.
+// ---------------------------------------------------------------------------
+
+#define WIREGUARD_ERROR_PMTU_API_REQUIRED 20u // wireguard_result.size: a DPLPMTUD context is attached
+
+typedef struct wireguard_pmtu_v1 wireguard_pmtu_v1;
+
+// A 64-bit value as two native uint32_t, low word first (not a byte cast).
+struct wgp_u64
+{
+    uint32_t lo;
+    uint32_t hi;
+};
+
+struct wgp_hdr
+{
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t flags;
+    uint32_t reserved;
+};
+
+#define WGP_ABI_VERSION 1u
+#define WGP_MAX_RECORD_SIZE 1024u
+
+// Function results. Negative values are a new namespace, never legacy errors.
+#define WGP_OK 0
+#define WGP_NO_OUTPUT 1
+#define WGP_BACKPRESSURE 2
+#define WGP_E_INVALID (-1)             // invalid record/pointer/overlap: nothing written
+#define WGP_E_UNSUPPORTED (-2)         // unsupported ABI/version/flags/tail: nothing written
+#define WGP_E_BOUNDS (-3)              // invalid bounds or time
+#define WGP_E_BUSY (-4)                // busy or already attached
+#define WGP_E_UNQUALIFIED (-5)         // transport not qualified
+#define WGP_E_BOOTSTRAP_TOO_LARGE (-6) // a mandatory datagram cannot fit the bootstrap cap
+#define WGP_E_STALE_HANDLE (-7)        // stale, unknown or duplicate handle or token
+#define WGP_E_DST_TOO_SMALL (-8)       // destination too small (required_len/allowed_len)
+#define WGP_E_ENTROPY (-9)
+#define WGP_E_UNSUPPORTED_ADAPTER (-10)
+#define WGP_E_UNAVAILABLE (-11)        // unavailable / no return evidence
+#define WGP_E_OVERSIZED_INNER (-12)
+#define WGP_E_INNER_IPV6_UNSUPPORTED (-13)
+#define WGP_E_SEND_OUTCOME_UNKNOWN (-14)
+
+// wgp_config_v1.policy, family; profile_id 1.
+#define WGP_POLICY_DISABLED 0u
+#define WGP_POLICY_PREFERRED 1u
+#define WGP_POLICY_REQUIRED 2u
+#define WGP_FAMILY_IPV4 4u
+#define WGP_FAMILY_IPV6 6u
+#define WGP_PROFILE_1 1u
+// wgp_path_v1.qualification_bits; E requires all five.
+#define WGP_QUAL_DIRECT_UDP 1u
+#define WGP_QUAL_NO_FRAGMENTATION 2u
+#define WGP_QUAL_CACHE_BYPASS 4u
+#define WGP_QUAL_ONE_DATAGRAM 8u
+#define WGP_QUAL_EXACT_RECEIVE 16u
+// wgp_config_v1.host_features; the enabled scope requires all three.
+#define WGP_HOST_FEEDBACK_INJECTION 1u
+#define WGP_HOST_ENCRYPTED_FRAGMENTS 2u
+#define WGP_HOST_IPV6_UNSUPPORTED 4u
+// wgp_rx_v1.receive_flags (0: exact reception).
+#define WGP_RX_TRUNCATED 1u
+#define WGP_RX_RETIRED_SOCKET 2u
+// wgp_inner_v1.address_flags.
+#define WGP_INNER_IPV4_VALID 1u
+#define WGP_INNER_IPV6_VALID 2u
+// wgp_update_v1.update_mask.
+#define WGP_UPDATE_PADDING_MTU 1u
+#define WGP_UPDATE_KEEPALIVE_RANGE 2u
+// wgp_event_v1.kind, and Refused codes.
+#define WGP_EVENT_SENT 1u
+#define WGP_EVENT_WOULD_BLOCK 2u
+#define WGP_EVENT_REFUSED 3u
+#define WGP_EVENT_OUTCOME_UNKNOWN 4u
+#define WGP_EVENT_WRITABLE 5u
+#define WGP_EVENT_ACTIVATE 6u
+#define WGP_REFUSED_SIZE_NO_MTU 1u
+#define WGP_REFUSED_LOCAL_BOUND 2u
+#define WGP_REFUSED_QUEUE_PRESSURE 3u
+#define WGP_REFUSED_OTHER 4u
+// wgp_result_v1.kind.
+#define WGP_RESULT_NONE 0u
+#define WGP_RESULT_NETWORK 1u
+#define WGP_RESULT_INNER_IPV4 2u
+#define WGP_RESULT_INNER_IPV6 3u
+#define WGP_RESULT_FEEDBACK 4u
+#define WGP_RESULT_STATUS_CHANGED 5u
+#define WGP_RESULT_CANCELED 6u
+// wgp_result_v1.event_flags.
+#define WGP_EV_INPUT_ACCEPTED 1u
+#define WGP_EV_PEER_AUTHENTICATED 2u
+#define WGP_EV_PATH_ADOPTED 4u
+#define WGP_EV_SESSION_CHANGED 8u
+#define WGP_EV_MORE_WORK 16u
+#define WGP_EV_HANDLE_VALID 32u
+#define WGP_EV_PROBE_OUTPUT 64u
+#define WGP_EV_CONTROL_OUTPUT 128u
+#define WGP_EV_APPLICATION_OUTPUT 256u
+// wgp_status_v1.value_flags (absent values are 0, never unbounded).
+#define WGP_VAL_OPERATIONAL 1u
+#define WGP_VAL_HINTED 2u
+#define WGP_VAL_CONFIRMED 4u
+#define WGP_VAL_UPPER 8u
+#define WGP_VAL_INNER_IPV6_UNSUPPORTED 16u
+#define WGP_VAL_PROVISIONAL 32u
+#define WGP_VAL_CONFIRMATION_AGE 64u
+#define WGP_VAL_NEXT_DEADLINE 128u
+#define WGP_VAL_CONFIRMATION_DUE 256u
+#define WGP_VAL_EVIDENCE_EXPIRY 512u
+#define WGP_VAL_ACTIVATION_DEADLINE 1024u
+#define WGP_VAL_OBSERVED 2048u
+#define WGP_VAL_READINESS 4096u
+// States 0..7: disabled, capability, base, search, complete, recovery, error,
+// local fallback. Tiers: 0 none, 1 E, 2 R, 3 I, 4 L. Capability outcomes: 0
+// none, 1 pending, 2 confirmed, 3 unsupported version, 4 unconfirmed. Reasons
+// 0..21 as R3 section 9 numbers them (17 legacy_api_refused, 18 partial_drop,
+// 19 oversized_inner, 20 activation_expired, 21 readiness_handoff_expired).
+
+struct wgp_config_v1
+{
+    struct wgp_hdr hdr;
+    uint32_t policy;
+    uint32_t family;
+    uint32_t base_u;        // 0: profile default
+    uint32_t floor_u;       // 0: profile default
+    uint32_t maximum_u;     // 0: outer 1500; U plus the path's headers <= 1500
+    uint32_t fallback_u;    // 0: no fallback
+    uint32_t bootstrap_u;   // 0: the family floor
+    uint32_t receive_max_u; // 0: 65507
+    uint32_t host_features;
+    uint32_t profile_id;
+    uint32_t reserved[2];
+};
+
+struct wgp_path_v1
+{
+    struct wgp_hdr hdr;
+    struct wgp_u64 path_generation;    // nonzero, never reused
+    struct wgp_u64 profile_generation; // the current profile token
+    uint32_t hard_u;                   // the route/socket ceiling in U
+    uint32_t ip_header_bytes;          // actual outer IP header bytes
+    uint32_t qualification_bits;
+    uint32_t family;
+    uint32_t reserved[2];
+};
+
+struct wgp_rx_v1
+{
+    struct wgp_hdr hdr;
+    struct wgp_path_v1 candidate_path; // nested header: exactly 56 bytes
+    uint32_t source_family;
+    uint32_t source_port;              // 1..65535, native integer
+    uint8_t source_address[16];        // network order; IPv4 in the first 4, rest 0
+    uint32_t original_u;               // full UDP payload length received
+    uint32_t receive_flags;
+};
+
+struct wgp_limits_v1
+{
+    struct wgp_hdr hdr;
+    uint32_t transport_u; // all three nonzero, at most 65507
+    uint32_t control_u;
+    uint32_t candidate_u; // only a PROBE may use it
+    uint32_t reserved;
+};
+
+struct wgp_inner_v1
+{
+    struct wgp_hdr hdr;
+    uint8_t local_ipv4[4];
+    uint8_t local_ipv6[16];
+    uint32_t address_flags; // unset addresses are all zero
+    uint32_t reserved[6];
+};
+
+struct wgp_event_v1
+{
+    struct wgp_hdr hdr;
+    uint32_t kind;
+    uint32_t code; // Refused only
+    struct wgp_u64 handle; // 0 for Activate
+    struct wgp_u64 accepted_at_ms; // Sent only
+    struct wgp_u64 path_generation; // as returned with the output
+    struct wgp_u64 profile_generation;
+    uint32_t actual_u;        // Sent only: bytes the socket accepted
+    uint32_t numeric_limit_u; // Refused code 2 only: lowers, never confirms
+};
+
+struct wgp_result_v1
+{
+    struct wgp_hdr hdr;
+    uint32_t kind;
+    uint32_t code; // 0, or the positive magnitude of a negative return
+    struct wgp_u64 handle;
+    struct wgp_u64 path_generation; // route a network output by this token
+    struct wgp_u64 session_generation;
+    struct wgp_u64 profile_generation;
+    struct wgp_u64 evidence_generation;
+    uint32_t output_len;
+    uint32_t required_len;
+    uint32_t allowed_len;
+    uint32_t input_consumed;
+    struct wgp_u64 next_deadline_ms; // network output: its local deadline
+    uint32_t event_flags;
+    uint32_t reason;
+};
+
+struct wgp_status_v1
+{
+    struct wgp_hdr hdr;
+    uint32_t state;
+    uint32_t tier;
+    uint32_t capability_outcome;
+    uint32_t reason;
+    struct wgp_u64 path_generation;
+    struct wgp_u64 session_generation;
+    struct wgp_u64 profile_generation;
+    struct wgp_u64 evidence_generation;
+    uint32_t operational_u;
+    uint32_t configured_u;
+    uint32_t hinted_u;
+    uint32_t confirmed_u;
+    uint32_t inner_mps;
+    uint32_t upper_u;
+    struct wgp_u64 confirmation_age_ms;
+    struct wgp_u64 next_deadline_ms;
+    uint32_t value_flags;
+    uint32_t attempts;
+    uint32_t queued_inner_bytes;
+    uint32_t pending_count;
+    struct wgp_u64 confirmation_due_ms;
+    struct wgp_u64 evidence_expiry_ms;
+    struct wgp_u64 activation_deadline_ms;
+    struct wgp_u64 readiness_deadline_ms;
+    uint32_t evidence_scope; // 0 none, 1 endpoint_forward
+    uint32_t upper_provenance;
+    uint32_t operational_provenance;
+    uint32_t observed_u;
+    uint32_t outstanding_outputs;
+    uint32_t inbound_base_seen;
+    uint32_t reserved[4];
+};
+
+struct wgp_update_v1
+{
+    struct wgp_hdr hdr;
+    uint32_t update_mask;
+    uint32_t content_padding_mtu; // with WGP_UPDATE_PADDING_MTU, else 0
+    uint32_t keepalive_low;       // with WGP_UPDATE_KEEPALIVE_RANGE, else 0
+    uint32_t keepalive_high;
+    struct wgp_u64 new_profile_generation; // must be fresh
+    uint32_t reserved[2];
+};
+
+/// Attach a context. Policy 0 returns WGP_NO_OUTPUT and attaches nothing.
+/// *out is set to NULL as soon as out is validated, and to the context only
+/// on WGP_OK. A second attach to one tunnel is WGP_E_BUSY.
+int32_t wireguard_pmtu_create_v1(const struct wireguard_tunnel *tunnel,
+                                 const struct wgp_config_v1 *config,
+                                 const struct wgp_path_v1 *path,
+                                 struct wgp_u64 now_ms,
+                                 wireguard_pmtu_v1 **out);
+
+/// A trusted route/socket change (a fresh path_generation), even when the
+/// endpoint bytes are unchanged: evidence and unsent outputs are invalidated.
+int32_t wireguard_pmtu_path_v1(wireguard_pmtu_v1 *ctx, const struct wgp_path_v1 *path,
+                               struct wgp_u64 now_ms);
+
+/// Change the content-padding MTU and/or keepalive range atomically.
+int32_t wireguard_pmtu_update_v1(wireguard_pmtu_v1 *ctx, const struct wgp_update_v1 *update,
+                                 struct wgp_u64 now_ms);
+
+/// One outbound inner IP packet. At most one output; see input_consumed.
+int32_t wireguard_pmtu_write_v1(wireguard_pmtu_v1 *ctx, const uint8_t *src, uint32_t src_len,
+                                const struct wgp_inner_v1 *inner,
+                                const struct wgp_limits_v1 *limits, struct wgp_u64 now_ms,
+                                uint8_t *dst, uint32_t dst_len, struct wgp_result_v1 *result);
+
+/// One received datagram with tentative path metadata. dst must hold
+/// max(src_len, the transport cap, the largest mandatory datagram).
+int32_t wireguard_pmtu_read_v1(wireguard_pmtu_v1 *ctx, const uint8_t *src, uint32_t src_len,
+                               const struct wgp_rx_v1 *rx, const struct wgp_limits_v1 *limits,
+                               struct wgp_u64 now_ms, uint8_t *dst, uint32_t dst_len,
+                               struct wgp_result_v1 *result);
+
+/// Deadlines, then cancellations, notices and at most one new output. dst may
+/// be NULL with dst_len 0.
+int32_t wireguard_pmtu_poll_v1(wireguard_pmtu_v1 *ctx, const struct wgp_limits_v1 *limits,
+                               struct wgp_u64 now_ms, uint8_t *dst, uint32_t dst_len,
+                               struct wgp_result_v1 *result);
+
+/// A send completion for a handle, a Writable event, or Activate.
+int32_t wireguard_pmtu_event_v1(wireguard_pmtu_v1 *ctx, const struct wgp_event_v1 *event,
+                                struct wgp_u64 now_ms);
+
+/// Status at now_ms, with deadlines processed first.
+int32_t wireguard_pmtu_status_v1(wireguard_pmtu_v1 *ctx, struct wgp_u64 now_ms,
+                                 struct wgp_status_v1 *status);
+
+/// Destroy a context and restore legacy operation; NULL is a no-op.
+void wireguard_pmtu_destroy_v1(wireguard_pmtu_v1 *ctx);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
