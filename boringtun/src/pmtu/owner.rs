@@ -63,9 +63,9 @@ use crate::noise::budget::{transport_frame, transport_plaintext_room};
 use crate::noise::errors::WireGuardError;
 use crate::noise::op_report::PacketKind;
 use crate::noise::pmtu_control::{
-    AnswerHold, Completion, ControlConfig, ControlEntropy, ControlSizes, Disposition as Control,
-    EncodeInput, Ingress, Limits, MandatoryRefusal, MandatorySizes, OsEntropy, PmtuControl,
-    Refusal, MAX_U, SUPPORTED_V1,
+    AnswerHold, AnswerRefusal, Completion, ControlConfig, ControlEntropy, ControlSizes,
+    Disposition as Control, EncodeInput, Ingress, Limits, MandatoryRefusal, MandatorySizes,
+    OsEntropy, PmtuControl, Refusal, MAX_U, SUPPORTED_V1,
 };
 use crate::noise::{Tunn, TunnResult};
 
@@ -586,6 +586,8 @@ pub(crate) struct Counters {
     /// Authenticated handshakes not committed because their answer could
     /// not be owned after the receive's own effects (`AnswerHold`).
     pub(crate) answer_held: u64,
+    /// Committed mandatory WG answers that found no owner: must stay 0.
+    pub(crate) answer_lost: u64,
 }
 
 /// See the module documentation.
@@ -627,8 +629,19 @@ pub(crate) struct Owner {
     noise_retry_at: Option<u64>,
     /// The call in progress passed `enter`, so `now` is the host's time.
     entered: bool,
+    /// Epoch nonces drawn before a mandatory-answer commit (at most two).
+    prepared_nonces: VecDeque<[u8; 16]>,
+    /// The host caps of the latest valid write, read or poll: completion
+    /// events and status carry none, so these bound outputs the host holds.
+    host_limits: Limits,
     last_now: u64,
-    wants_handshake: bool,
+    /// An Activate's handshake cycle still owed by the owner: the host time
+    /// of that Activate. Held across temporary refusals (caps, `dst`, a busy
+    /// ordinary class, pending records) and released only when this owner
+    /// produces the handshake, when Noise takes the cycle over (a handshake
+    /// or a burst under way), when a session is usable, or after
+    /// `ACTIVATE_CYCLE_MS` -- never re-armed by a repeated Activate.
+    wants_handshake: Option<u64>,
     stopped: Option<OwnerReason>,
     /// The status fingerprint last reported to the host.
     reported: Option<[u64; 6]>,
@@ -1011,9 +1024,11 @@ impl Owner {
             retry_at: None,
             noise_wake: None,
             noise_retry_at: None,
+            prepared_nonces: VecDeque::new(),
+            host_limits: Limits::new(MAX_U, MAX_U, MAX_U).expect("finite limits"),
             entered: false,
             last_now: now.0,
-            wants_handshake: false,
+            wants_handshake: None,
             stopped: None,
             reported: None,
             legacy_pending: false,
@@ -1056,7 +1071,7 @@ impl Owner {
     #[cfg(test)]
     pub(crate) fn fingerprint(&self) -> String {
         format!(
-            "{} {} {} {:?} {:?} {} {} {} {:?} {:?} {} {:?} {:?} {:?}",
+            "{} {} {} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
             self.last_now,
             self.profile,
             self.host_profile,
@@ -1074,7 +1089,20 @@ impl Owner {
             self.pending_probe.map(|(_, at)| at),
             self.noise_wake,
             self.noise_retry_at,
+            self.host_limits,
         )
+    }
+
+    /// The host time of the Activate whose handshake cycle is still owed.
+    #[cfg(all(test, feature = "mock-instant"))]
+    pub(crate) fn activation_pending(&self) -> Option<u64> {
+        self.wants_handshake
+    }
+
+    /// The owner's committed-answer loss counter: must stay 0.
+    #[cfg(all(test, feature = "mock-instant"))]
+    pub(crate) fn answers_lost(&self) -> u64 {
+        self.counters.answer_lost
     }
 
     #[cfg(test)]
@@ -1236,8 +1264,23 @@ impl Owner {
         self.absorb(now, a);
     }
 
+    /// A fresh epoch nonce: one drawn before this receive's commit first
+    /// (`prepared_nonces`, in the order the effects use them), else a new
+    /// draw.
     fn nonce(&mut self) -> Option<[u8; 16]> {
+        if let Some(n) = self.prepared_nonces.pop_front() {
+            return Some(n);
+        }
         fresh_nonce(self.entropy.as_mut()).ok()
+    }
+
+    /// Whether `facts` could become this owner's path: what `adopt` and
+    /// `path_change` need, checked without changing anything.
+    fn adoption_plan(&self, facts: &PathFacts) -> Result<(), OwnerError> {
+        bootstrap_fits(&self.settings, &self.mandatory, facts)?;
+        controller_config(&self.settings, &self.mandatory, self.cap.token, facts)?;
+        codec_sizes(&self.settings, &self.mandatory, facts)?;
+        Ok(())
     }
 
     /// Relay a session change the codec observed to the controller, once.
@@ -1399,10 +1442,6 @@ impl Owner {
         out
     }
 
-    fn ordinary_cap(&self) -> u32 {
-        self.base_cap()
-    }
-
     /// Why an unsent output may no longer be sent, if it may not.
     fn output_invalid(&self, tunnel: &Tunn, out: &Output) -> Option<OwnerReason> {
         if matches!(out.state, OutState::Accepted { .. }) {
@@ -1420,15 +1459,29 @@ impl Owner {
                 return Some(OwnerReason::SessionChanged);
             }
         }
-        if out.data {
-            if !self.data_permitted() {
-                return Some(status_reason(&self.controller.status()));
-            }
-            if out.len > self.ordinary_cap() {
-                return Some(OwnerReason::LocalBound);
-            }
+        if out.data && !self.data_permitted() {
+            return Some(status_reason(&self.controller.status()));
+        }
+        // Every kind, not only data: a completing keepalive or a handshake
+        // padded under an older, larger bound is not sent under a newer one.
+        if out.len > self.effective_cap(out) {
+            return Some(OwnerReason::LocalBound);
         }
         None
+    }
+
+    /// The bound an unsent output must still fit: its class's cap from the
+    /// latest valid call, and -- for every output but a PROBE -- the
+    /// operational (or bootstrap) cap and the path's hard ceiling; a PROBE
+    /// is bounded by the hard ceiling and the local maximum instead.
+    fn effective_cap(&self, out: &Output) -> u32 {
+        let host = out.cap.limit(self.host_limits);
+        match out.cap {
+            CapClass::Candidate => host
+                .min(self.path.facts.hard_u)
+                .min(self.controller.status().hard_max.get()),
+            CapClass::Transport | CapClass::Control => host.min(self.base_cap()),
+        }
     }
 
     /// Expire outputs whose local deadline passed and cancel those whose
@@ -1485,6 +1538,23 @@ impl Owner {
                 _ => {
                     if let Some(reason) = self.output_invalid(tunnel, &out) {
                         self.cancel(class, reason, now);
+                        if reason == OwnerReason::LocalBound {
+                            self.counters.host_cap_canceled += 1;
+                            // A local restriction is local pressure for the
+                            // controller, never a network loss.
+                            if let (Class::Initiated, Some(h), Some(b)) =
+                                (class, out.internal, out.binding)
+                            {
+                                self.event(
+                                    now,
+                                    Event::LocalFailure {
+                                        binding: b,
+                                        handle: h,
+                                        failure: LocalFailure::Refused,
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1497,31 +1567,9 @@ impl Owner {
     /// or Sent for it is stale. Host caps only constrain output: nothing here
     /// is path evidence, and an accepted send cannot be recalled. A larger
     /// cap later never revives a canceled output.
-    fn apply_host_caps(&mut self, host: Limits, now: u64) {
-        for class in Class::ALL {
-            let Some(out) = self.outputs[class.index()] else {
-                continue;
-            };
-            if !matches!(out.state, OutState::Ready | OutState::Blocked)
-                || out.len <= out.cap.limit(host)
-            {
-                continue;
-            }
-            self.counters.host_cap_canceled += 1;
-            self.cancel(class, OwnerReason::LocalBound, now);
-            // An initiated request canceled by a local restriction is local
-            // pressure for the controller, never a network loss.
-            if let (Class::Initiated, Some(h), Some(b)) = (class, out.internal, out.binding) {
-                self.event(
-                    now,
-                    Event::LocalFailure {
-                        binding: b,
-                        handle: h,
-                        failure: LocalFailure::Refused,
-                    },
-                );
-            }
-        }
+    fn apply_host_caps(&mut self, tunnel: &Tunn, host: Limits, now: u64) {
+        self.host_limits = host;
+        self.expire_outputs(tunnel, now);
     }
 
     /// The output a host event names, if live and bound as the event says.
@@ -1689,7 +1737,7 @@ impl Owner {
             return None;
         }
         let mut wait = tunnel.pmtu_timer_wakeup();
-        if self.wants_handshake && !tunnel.pmtu_has_usable_session() {
+        if self.activation_owed(tunnel, now) {
             // An Activate demand's handshake cycle: produced by the next poll.
             wait = Some(Duration::ZERO);
         }
@@ -1760,7 +1808,7 @@ impl Owner {
             Ok(n) => n,
             Err(e) => return self.outcome(Err(e)),
         };
-        self.apply_host_caps(host, now);
+        self.apply_host_caps(tunnel, host, now);
         if self.stopped.is_some() {
             return self.outcome(Err(OwnerError::Unavailable));
         }
@@ -2105,7 +2153,7 @@ impl Owner {
             Ok(n) => n,
             Err(e) => return self.outcome(Err(e)),
         };
-        self.apply_host_caps(host, now);
+        self.apply_host_caps(tunnel, host, now);
         // Storage first: plaintext, a mandatory answer or a cookie reply all
         // fit this before anything authenticates or consumes replay state.
         let required = src
@@ -2152,9 +2200,17 @@ impl Owner {
         // record that bars the answer's handle until the host polls it.
         let busy = !self.can_allocate(Class::Response);
         let limits = self.limits(host, busy, tentative.then_some(cand.hard_u));
+        // Whether the candidate could be adopted at all, decided now: the
+        // adoption that follows a mandatory-answer commit must not fail.
+        let adoptable = match tentative {
+            true => self.adoption_plan(&cand),
+            false => Ok(()),
+        };
         let hold = AnswerHold {
             on_adoption: tentative && Class::ALL.iter().any(|&c| self.unsent(c)),
             on_session_change: self.unsent(Class::Initiated),
+            adoption_unusable: adoptable.is_err(),
+            prepare: true,
         };
         let session_before = self.ctx_session();
         let ingress = Ingress {
@@ -2176,6 +2232,9 @@ impl Owner {
             src,
             dst,
         );
+        // The epoch nonces drawn before a mandatory-answer commit, for the
+        // adoption and session change below; `read` discards any left over.
+        self.prepared_nonces = report.nonces.iter().flatten().copied().collect();
         let mut event_flags = 0;
         if report.accepted.is_some() {
             event_flags |= flags::INPUT_ACCEPTED;
@@ -2287,14 +2346,15 @@ impl Owner {
                         self.network(&out, true)
                     }
                     _ => {
-                        // Never sent. A WG answer was admitted against this
-                        // receive's own effects before its commit
+                        // Never sent. A WG answer was admitted before its
+                        // commit against this receive's own effects, and
+                        // those effects were made infallible first
                         // (`AnswerHold`), so only an optional cookie reply
-                        // reaches this.
-                        debug_assert!(cookie, "a committed WG answer had no owner");
+                        // reaches this; `answer_lost` stays zero. Counted,
+                        // never asserted: this runs under extern "C".
                         match cookie {
                             true => self.counters.cookie_dropped += 1,
-                            false => self.counters.response_dropped += 1,
+                            false => self.counters.answer_lost += 1,
                         }
                         self.outcome(Ok(CallDisposition::NoOutput))
                     }
@@ -2303,10 +2363,24 @@ impl Owner {
             Got::Refused => {
                 // A mandatory answer that could not be owned: refused before
                 // its commit, so the same datagram can be retried -- after
-                // the host polls the records an adoption here just queued.
+                // the host polls the records an adoption here just queued,
+                // or once entropy is available again. Nothing was consumed.
                 self.counters.response_refused += 1;
-                if report.answer_held {
-                    self.counters.answer_held += 1;
+                let refusal = match report.answer_refused {
+                    Some(AnswerRefusal::Entropy) => Some(OwnerError::Entropy),
+                    Some(AnswerRefusal::Unadoptable) => {
+                        Some(adoptable.err().unwrap_or(OwnerError::Busy))
+                    }
+                    Some(AnswerRefusal::Held) => {
+                        self.counters.answer_held += 1;
+                        None
+                    }
+                    None => None,
+                };
+                if let Some(e) = refusal {
+                    let mut o = self.outcome(Err(e));
+                    o.event_flags |= event_flags;
+                    return o;
                 }
                 let mut o = self.outcome(Ok(CallDisposition::Backpressure));
                 o.required_len = Some(self.mandatory.response.max(self.mandatory.keepalive));
@@ -2412,7 +2486,7 @@ impl Owner {
             Ok(n) => n,
             Err(e) => return self.outcome(Err(e)),
         };
-        self.apply_host_caps(host, now);
+        self.apply_host_caps(tunnel, host, now);
         let mut need = 0usize;
         for _ in 0..2 {
             if let Some(o) = self.take_notice(dst, &mut need) {
@@ -2430,13 +2504,14 @@ impl Owner {
         }
         if self.stopped.is_none()
             && self.can_allocate(Class::Ordinary)
-            && tunnel.pmtu_timer_wakeup() == Some(Duration::ZERO)
+            && (tunnel.pmtu_timer_wakeup() == Some(Duration::ZERO)
+                || self.activation_owed(tunnel, now))
             && self.noise_retry_at.map_or(true, |r| r <= now)
         {
-            // Noise service was due and this poll could not produce it (a
-            // cap or `dst` refusal gives the demand back): advertise it
-            // again one service interval from now. An earlier poll inside
-            // that interval does not postpone it.
+            // Noise service or an Activate's handshake was due and this poll
+            // could not produce it (a cap or `dst` refusal gives the demand
+            // back): advertise it again one service interval from now. An
+            // earlier poll inside that interval does not postpone it.
             self.noise_retry_at = Some(now.saturating_add(NOISE_RETRY_MS));
         }
         let print = self.status_fingerprint();
@@ -2522,15 +2597,41 @@ impl Owner {
         if let Some(o) = self.drain(tunnel, host, now, dst, need) {
             return Some(o);
         }
-        if self.wants_handshake && !tunnel.pmtu_has_usable_session() {
+        self.settle_activation(tunnel, now);
+        if self.activation_owed(tunnel, now) {
             if dst.len() < self.mandatory.initiation as usize {
                 *need = (*need).max(self.mandatory.initiation as usize);
                 return None;
             }
-            self.wants_handshake = false;
-            return self.handshake(tunnel, host, now, dst);
+            // Released only once the cycle exists: produced here, or taken
+            // over by Noise (a burst prepared before its first datagram was
+            // refused). A cap or class refusal keeps it owed.
+            let o = self.handshake(tunnel, host, now, dst);
+            if o.is_some() || tunnel.pmtu_handshake_underway() {
+                self.wants_handshake = None;
+            }
+            return o;
         }
         None
+    }
+
+    /// Whether an Activate's handshake cycle is still the owner's to start:
+    /// owed, no usable session, Noise not already running a cycle, and not
+    /// lapsed. Read-only.
+    fn activation_owed(&self, tunnel: &Tunn, now: u64) -> bool {
+        self.wants_handshake.is_some_and(|at| {
+            now < at.saturating_add(ACTIVATE_CYCLE_MS)
+                && !tunnel.pmtu_has_usable_session()
+                && !tunnel.pmtu_handshake_underway()
+        })
+    }
+
+    /// Release an Activate demand that is no longer the owner's: satisfied
+    /// by a session, transferred to a cycle Noise is running, or lapsed.
+    fn settle_activation(&mut self, tunnel: &Tunn, now: u64) {
+        if self.wants_handshake.is_some() && !self.activation_owed(tunnel, now) {
+            self.wants_handshake = None;
+        }
     }
 
     fn encode_pending(
@@ -2818,8 +2919,11 @@ impl Owner {
                 let n = self.nonce().ok_or(OwnerError::Entropy)?;
                 self.event(now, Event::Activate { epoch_nonce: n });
                 // With no session the demand may request one ordinary,
-                // bounded WG handshake cycle; WireGuard's rules bound it.
-                self.wants_handshake = true;
+                // bounded WG handshake cycle; WireGuard's rules bound it. A
+                // repeated Activate keeps the first one's lapse time.
+                if self.wants_handshake.is_none() {
+                    self.wants_handshake = Some(now);
+                }
                 return Ok(());
             }
             HostEvent::Sent {
@@ -2948,6 +3052,10 @@ impl Owner {
                 self.terminal(class, &out, LocalFailure::Refused, now);
                 if let RefusedCode::LocalInterfaceBound(Some(limit)) = code {
                     self.lower_hard(limit, now);
+                    // Every unsent output above the new bound is invalid
+                    // from now on: its record is queued before any further
+                    // allocation, and its next Writable or Sent is stale.
+                    self.expire_outputs(tunnel, now);
                 }
                 Ok(())
             }
@@ -3231,9 +3339,15 @@ impl Owner {
 
 // ------------------------------------------------------------------ public calls
 
-/// How long a due Noise demand that a poll could not produce waits before it
-/// is advertised again: the Device's own Noise service interval.
+/// How long a due Noise or Activate demand that a poll could not produce
+/// waits before it is advertised again: the Device's own Noise service
+/// interval.
 const NOISE_RETRY_MS: u64 = 250;
+
+/// How long an Activate's handshake cycle stays owed while the owner cannot
+/// start it: WireGuard's own bound on one handshake cycle
+/// (`REKEY_ATTEMPT_TIME`). A cycle that starts is bounded by Noise instead.
+const ACTIVATE_CYCLE_MS: u64 = crate::noise::timers::REKEY_ATTEMPT_TIME.as_millis() as u64;
 
 /// Every call ends in `finish`/`refresh_wake`, so its result and the next
 /// status carry the deadline of everything the owner -- Noise included --
@@ -3262,6 +3376,8 @@ impl Owner {
         dst: &mut [u8],
     ) -> CallOutcome {
         let o = self.read_call(tunnel, src, rx, host, now, dst);
+        // Unused prepared nonces are discarded, never reused.
+        self.prepared_nonces.clear();
         self.finish(tunnel, o)
     }
 

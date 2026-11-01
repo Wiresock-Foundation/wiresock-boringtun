@@ -831,10 +831,27 @@ pub(crate) struct ReadReport {
     pub(crate) path_adopted: bool,
     pub(crate) control: Option<Disposition>,
     pub(crate) evidence: Option<ControlEvidence>,
-    /// An authenticated handshake message was not committed because its
-    /// mandatory answer could not be owned after this receive's own effects
-    /// ([`AnswerHold`]); its adoption, if any, stands.
-    pub(crate) answer_held: bool,
+    /// Why an authenticated handshake message was not committed: its
+    /// mandatory answer could not be owned ([`AnswerHold`]). Its adoption, if
+    /// any, stands only for [`AnswerRefusal::Held`].
+    pub(crate) answer_refused: Option<AnswerRefusal>,
+    /// Fresh epoch nonces drawn for the owner before a mandatory-answer
+    /// commit, in the order it uses them: the adoption's, then a handshake
+    /// response's new session's. Never reused: what the owner does not use
+    /// is discarded.
+    pub(crate) nonces: [Option<[u8; 16]>; 2],
+}
+
+/// Why [`Tunn::pmtu_read_holding`] refused to commit an authenticated
+/// handshake message whose mandatory answer could not be owned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnswerRefusal {
+    /// This receive's own invalidations would bar the answer's handle.
+    Held,
+    /// A fresh epoch nonce the owner needs once this commits was unavailable.
+    Entropy,
+    /// The owner cannot adopt the candidate path this message would move to.
+    Unadoptable,
 }
 
 /// What would keep a mandatory WG answer -- the response to an initiation,
@@ -845,12 +862,21 @@ pub(crate) struct ReadReport {
 /// host, and adopting a candidate cancels the old path's unsent outputs; a
 /// new current session cancels an unsent initiated request. Either is known
 /// only after authentication, so it is decided there, before the commit.
+///
+/// The owner's own effects after such a commit must not be able to fail
+/// either: with `prepare` set, the epoch nonces they need are drawn here,
+/// and a candidate the owner cannot adopt is refused, all before anything
+/// moves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AnswerHold {
     /// Adopting the candidate path would leave the answer unownable.
     pub(crate) on_adoption: bool,
     /// A handshake response's new current session would.
     pub(crate) on_session_change: bool,
+    /// The owner cannot adopt the candidate (its configuration fails there).
+    pub(crate) adoption_unusable: bool,
+    /// Settle the owner's fallible effects before a mandatory-answer commit.
+    pub(crate) prepare: bool,
 }
 
 /// Bounded, saturating local diagnostics. Counts only; no bytes.
@@ -1893,21 +1919,46 @@ impl Tunn {
     ) -> TunnResult<'a> {
         let moves = packet.kind().moves_endpoint();
         hook.report.peer_authenticated = moves;
-        if moves && hook.candidate_path > hook.ctx.path {
+        let adopting = moves && hook.candidate_path > hook.ctx.path;
+        let (answers, response) = match packet {
+            Authenticated::HandshakeInit(_) => (true, false),
+            Authenticated::HandshakeResponse(_) => (true, true),
+            Authenticated::CookieReply(_) | Authenticated::Data { .. } => (false, false),
+        };
+        let held = answers
+            && ((adopting && hook.hold.on_adoption) || (response && hook.hold.on_session_change));
+        if answers && hook.hold.prepare {
+            // Everything the owner does once this commits must not fail: a
+            // candidate it cannot adopt, or a fresh epoch nonce it cannot
+            // get -- the adoption's, a response's new session's -- refuses
+            // the commit now, before any adoption, handshake or replay state
+            // moves, as a capacity refusal before authentication would.
+            if adopting && hook.hold.adoption_unusable {
+                hook.report.answer_refused = Some(AnswerRefusal::Unadoptable);
+                return TunnResult::Err(WireGuardError::OutputBudgetExceeded);
+            }
+            for (slot, needed) in [(0, adopting), (1, response && !held)] {
+                if !needed {
+                    continue;
+                }
+                match fresh_nonce(&mut *hook.entropy) {
+                    Ok(n) => hook.report.nonces[slot] = Some(n),
+                    Err(_) => {
+                        hook.report.nonces = [None, None];
+                        hook.report.answer_refused = Some(AnswerRefusal::Entropy);
+                        return TunnResult::Err(WireGuardError::OutputBudgetExceeded);
+                    }
+                }
+            }
+        }
+        if adopting {
             hook.ctx.path_changed(hook.candidate_path);
             hook.report.path_adopted = true;
         }
-        let held = match packet {
-            Authenticated::HandshakeInit(_) => hook.report.path_adopted && hook.hold.on_adoption,
-            Authenticated::HandshakeResponse(_) => {
-                (hook.report.path_adopted && hook.hold.on_adoption) || hook.hold.on_session_change
-            }
-            Authenticated::CookieReply(_) | Authenticated::Data { .. } => false,
-        };
         if held {
             // The answer could not be owned: refuse the response-producing
             // commit, as a capacity refusal before authentication would.
-            hook.report.answer_held = true;
+            hook.report.answer_refused = Some(AnswerRefusal::Held);
             return TunnResult::Err(WireGuardError::OutputBudgetExceeded);
         }
         if !hook.ctx.config.enabled {

@@ -816,6 +816,14 @@ impl Tunn {
         }
     }
 
+    /// Whether a handshake cycle is under way in Noise: an initiation sent
+    /// and awaiting its response, or a burst prepared before its initiation.
+    /// For the DPLPMTUD owner, which hands an Activate demand over to it.
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn pmtu_handshake_underway(&self) -> bool {
+        self.handshake.timer().is_some() || self.pending_amnezia_junk.is_some()
+    }
+
     /// How long until [`Self::update_timers_with_budget`] has something to do
     /// on its own, as it would decide it then: the next datagram of a pending
     /// burst, a handshake retransmission or the end of the cycle, a rekey, a
