@@ -725,7 +725,9 @@ def run(args):
     if not os.path.isabs(ev):
         print("INVALID: --evidence-dir must be absolute")
         return 3
-    if os.path.exists(ev) and os.listdir(ev):
+    # Only the lab wrapper's own preflight files may precede a run.
+    wrapper = {"harness.log", "environment.txt", "host-state-before.txt"}
+    if os.path.exists(ev) and set(os.listdir(ev)) - wrapper:
         print("INVALID: evidence directory exists and is not empty (no stale evidence reuse)")
         return 3
     os.makedirs(ev, exist_ok=True)
