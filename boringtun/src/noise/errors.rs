@@ -36,4 +36,11 @@ pub enum WireGuardError {
     /// operation ran: nothing was read beyond what the check needed, nothing
     /// was written, and the tunnel was not touched.
     InvalidPacketInfo = 19,
+    /// A DPLPMTUD owning context (`wireguard_pmtu_v1`) is attached to this
+    /// tunnel, so the legacy call was refused before it ran: no input was
+    /// consumed, and no nonce, replay state, operation sequence, queue, timer
+    /// or key moved; a `wireguard_packet_info` passed with it was not
+    /// written. Drive the tunnel through the owning API, or destroy the
+    /// context first.
+    PmtuApiRequired = 20,
 }

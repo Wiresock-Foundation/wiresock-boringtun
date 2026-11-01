@@ -493,6 +493,9 @@ impl Tunn {
     }
 
     pub fn update_timers<'a>(&mut self, dst: &'a mut [u8]) -> TunnResult<'a> {
+        if self.legacy_refused() {
+            return TunnResult::Err(WireGuardError::PmtuApiRequired);
+        }
         self.update_timers_with_budget(dst, OutputBudget::UNBOUNDED)
     }
 

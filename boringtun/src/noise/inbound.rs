@@ -1067,6 +1067,7 @@ mod tests {
             PacketQueueFull,
             OutputBudgetExceeded,
             InvalidPacketInfo,
+            PmtuApiRequired,
         ]
     }
 
@@ -1090,7 +1091,8 @@ mod tests {
             | UnderLoad
             | PacketQueueFull
             | OutputBudgetExceeded
-            | InvalidPacketInfo => false,
+            | InvalidPacketInfo
+            | PmtuApiRequired => false,
         }
     }
 
@@ -1121,7 +1123,7 @@ mod tests {
         use crate::noise::imitation::auto::allows_imitation_hint;
         assert_eq!(
             every_error().len(),
-            WireGuardError::InvalidPacketInfo as usize + 1
+            WireGuardError::PmtuApiRequired as usize + 1
         );
         let (public, wire, candidates) = trial_reaching();
         let amnezia = colliding(None);

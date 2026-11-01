@@ -470,6 +470,11 @@ impl Limits {
         }
     }
 
+    /// The three ceilings: transport, control, candidate.
+    pub(crate) fn parts(self) -> (u32, u32, u32) {
+        (self.transport_u, self.control_u, self.candidate_u)
+    }
+
     /// The budget for every non-PROBE output of an enabled operation. Finite in
     /// both classes, and never `ordinary_junk_only`: the legacy junk-only
     /// exception is not carried into enabled operation.
@@ -533,6 +538,19 @@ impl Bucket {
     fn take(&mut self, cost: u64) {
         self.scaled -= cost * Self::SCALE;
     }
+
+    /// The same bucket with its refill reference moved from the `from` clock
+    /// domain to `to` (both read at the same instant). Saturation at either
+    /// end only delays refill: never more tokens than the source domain earned.
+    fn rebase(&mut self, from: u64, to: u64) {
+        self.last = self.last.map(|last| {
+            if to >= from {
+                last.saturating_add(to - from)
+            } else {
+                last.saturating_sub(from - to)
+            }
+        });
+    }
 }
 
 /// The process-wide admission budgets, shared by every peer's context and
@@ -564,9 +582,28 @@ impl SharedAdmission {
         }
     }
 
+    /// These budgets as seen from another clock domain, for an owner whose
+    /// call clock is not the accounting clock (`pmtu::shared`): `from` is the
+    /// accounting clock's reading and `to` the owner's, taken together. Every
+    /// refill reference moves by `to - from`, so a refill at `to` earns what
+    /// the accounting clock elapsed, and a retry instant comes back in the
+    /// owner's domain. `rebased(to, from)` moves them back.
+    pub(crate) fn rebased(&self, from: MonotonicMillis, to: MonotonicMillis) -> Self {
+        let mut s = self.clone();
+        for b in [
+            &mut s.init_packets,
+            &mut s.init_bytes,
+            &mut s.resp_packets,
+            &mut s.resp_bytes,
+        ] {
+            b.rebase(from.0, to.0);
+        }
+        s
+    }
+
     /// Spend every initiation packet token at `now`, as other peers'
     /// initiations would: the next one is admitted only after the refill.
-    #[cfg(all(test, feature = "device"))]
+    #[cfg(all(test, any(feature = "device", feature = "ffi-bindings")))]
     pub(crate) fn exhaust_initiation(&mut self, now: MonotonicMillis) {
         self.init_packets.refill(now.0);
         self.init_packets.scaled = 0;
@@ -2439,6 +2476,12 @@ impl Tunn {
     pub(crate) fn pmtu_queued_packets(&self) -> usize {
         self.packet_queue.len()
     }
+
+    /// The mandatory sizes of this tunnel's own profile, for an owner's
+    /// bootstrap preflight before it attaches.
+    pub(crate) fn pmtu_mandatory_sizes(&self) -> Result<MandatorySizes, MandatoryRefusal> {
+        mandatory_sizes(&self.amnezia)
+    }
 }
 
 #[cfg(test)]
@@ -2463,5 +2506,10 @@ impl PmtuControl {
     /// Test seam: put the response handle allocator at `last`.
     pub(super) fn set_response_handle(&mut self, last: u64) {
         self.response_handle = last;
+    }
+
+    /// Test seam: whether E dispatch is enabled.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.config.enabled
     }
 }

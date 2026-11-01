@@ -33,6 +33,11 @@
 //! and no byte of `info` written -- its output fields may still hold an older
 //! call's values and must not be read. Every access is unaligned, and no
 //! reference is ever formed over caller memory.
+//!
+//! Error 20 (`PmtuApiRequired`) is the attachment guard of step 5: a
+//! DPLPMTUD owning context is attached, so the call is refused under the
+//! lock but before the sequence number is taken -- nothing ran, `src` was
+//! not read and `info` was not written, exactly as for error 19.
 
 use super::wireguard_result;
 use crate::noise::budget::OutputBudget;
@@ -174,6 +179,12 @@ pub(super) unsafe fn run<'a>(
         }
     };
     let mut tunnel = tunnel.as_ref().unwrap().lock();
+    // R3 section 9: an attached tunnel refuses every legacy operation before
+    // its sequence number, input, nonce, replay window, queue or timer.
+    if tunnel.legacy_refused() {
+        drop(tunnel);
+        return wireguard_result::from(TunnResult::Err(WireGuardError::PmtuApiRequired));
+    }
     let entry = tunnel.begin_op();
     let result = op(&mut tunnel, budget);
     let report = (!info.is_null()).then(|| tunnel.finish_op(entry, &result));

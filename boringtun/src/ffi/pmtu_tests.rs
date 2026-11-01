@@ -1,0 +1,3740 @@
+// Copyright (c) 2026 Vadim Smirnov (doing business as WireSock). All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! The DPLPMTUD C ABI (`wireguard_pmtu_*_v1`) observed through the exported
+//! functions themselves: two real tunnels, real records in caller memory,
+//! and the host's obligations played by the harness -- it retains every
+//! returned ciphertext, reports each send with an event and routes by the
+//! result's path token. Crate-internal reads are limited to what the C API
+//! cannot show (the tunnel's attachment, the owner's handle draws and the
+//! pool), and never construct evidence.
+//!
+//! Each test that creates contexts installs its own accounting instance
+//! (`pmtu::TEST_ACCOUNTING`) with a manual accounting clock that follows the
+//! host clock, so tests running in parallel never share a process budget;
+//! the global instance is checked separately.
+
+use super::pmtu::*;
+use super::*;
+use crate::noise::errors::WireGuardError;
+use crate::pmtu::shared::Accounting;
+use std::mem::size_of;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+// ------------------------------------------------------------------ records
+
+fn hdr_of(size: usize) -> wgp_hdr {
+    wgp_hdr {
+        struct_size: size as u32,
+        abi_version: 1,
+        flags: 0,
+        reserved: 0,
+    }
+}
+
+fn config(policy: u32) -> wgp_config_v1 {
+    wgp_config_v1 {
+        hdr: hdr_of(size_of::<wgp_config_v1>()),
+        policy,
+        family: 4,
+        host_features: 7,
+        profile_id: 1,
+        ..Default::default()
+    }
+}
+
+fn path(generation: u64, profile: u64, hard_u: u32) -> wgp_path_v1 {
+    wgp_path_v1 {
+        hdr: hdr_of(size_of::<wgp_path_v1>()),
+        path_generation: wgp_u64::new(generation),
+        profile_generation: wgp_u64::new(profile),
+        hard_u,
+        ip_header_bytes: 20,
+        qualification_bits: 31,
+        family: 4,
+        reserved: [0; 2],
+    }
+}
+
+fn limits(t: u32, c: u32, k: u32) -> wgp_limits_v1 {
+    wgp_limits_v1 {
+        hdr: hdr_of(size_of::<wgp_limits_v1>()),
+        transport_u: t,
+        control_u: c,
+        candidate_u: k,
+        reserved: 0,
+    }
+}
+
+fn open_limits() -> wgp_limits_v1 {
+    limits(65507, 65507, 65507)
+}
+
+/// The host's local feedback sources: its IPv4 tunnel address and an IPv6
+/// ULA derived from it.
+fn inner(local: Ipv4Addr) -> wgp_inner_v1 {
+    let mut v6 = [0u8; 16];
+    v6[0] = 0xfd;
+    v6[15] = local.octets()[3];
+    wgp_inner_v1 {
+        hdr: hdr_of(size_of::<wgp_inner_v1>()),
+        local_ipv4: local.octets(),
+        local_ipv6: v6,
+        address_flags: 3,
+        ..Default::default()
+    }
+}
+
+fn rx(candidate: &wgp_path_v1, from: SocketAddr, len: usize) -> wgp_rx_v1 {
+    let (family, address) = match from {
+        SocketAddr::V4(a) => {
+            let mut b = [0u8; 16];
+            b[..4].copy_from_slice(&a.ip().octets());
+            (4, b)
+        }
+        SocketAddr::V6(a) => (6, a.ip().octets()),
+    };
+    wgp_rx_v1 {
+        hdr: hdr_of(size_of::<wgp_rx_v1>()),
+        candidate_path: *candidate,
+        source_family: family,
+        source_port: u32::from(from.port()),
+        source_address: address,
+        original_u: len as u32,
+        receive_flags: 0,
+    }
+}
+
+fn result() -> wgp_result_v1 {
+    wgp_result_v1 {
+        hdr: hdr_of(size_of::<wgp_result_v1>()),
+        ..Default::default()
+    }
+}
+
+fn status_rec() -> wgp_status_v1 {
+    wgp_status_v1 {
+        hdr: hdr_of(size_of::<wgp_status_v1>()),
+        ..Default::default()
+    }
+}
+
+fn event(kind: u32, handle: u64, p: &wgp_path_v1) -> wgp_event_v1 {
+    wgp_event_v1 {
+        hdr: hdr_of(size_of::<wgp_event_v1>()),
+        kind,
+        handle: wgp_u64::new(handle),
+        path_generation: p.path_generation,
+        profile_generation: p.profile_generation,
+        ..Default::default()
+    }
+}
+
+/// A valid IPv4/UDP packet of `len` bytes.
+fn ipv4(src: Ipv4Addr, dst: Ipv4Addr, len: usize, df: bool) -> Vec<u8> {
+    let mut p = vec![0u8; len];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+    p[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+    if df {
+        p[6] = 0x40;
+    }
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&src.octets());
+    p[16..20].copy_from_slice(&dst.octets());
+    let sum = checksum(&p[..20]);
+    p[10..12].copy_from_slice(&sum.to_be_bytes());
+    if len >= 28 {
+        p[20..22].copy_from_slice(&5000u16.to_be_bytes());
+        p[22..24].copy_from_slice(&6000u16.to_be_bytes());
+        p[24..26].copy_from_slice(&((len - 20) as u16).to_be_bytes());
+    }
+    p
+}
+
+fn checksum(b: &[u8]) -> u16 {
+    let mut s = 0u32;
+    for c in b.chunks(2) {
+        let w = u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]);
+        s += u32::from(w);
+    }
+    while s >> 16 != 0 {
+        s = (s & 0xffff) + (s >> 16);
+    }
+    !(s as u16)
+}
+
+// ------------------------------------------------------------------ tunnels
+
+type Tunnel = *mut Mutex<Tunn>;
+
+struct Keys {
+    secret: StaticSecret,
+    public: PublicKey,
+}
+
+fn keys() -> Keys {
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let public = PublicKey::from(&secret);
+    Keys { secret, public }
+}
+
+fn b64(bytes: &[u8]) -> CString {
+    CString::new(BASE64.encode(bytes)).unwrap()
+}
+
+fn plain_tunnel(me: &Keys, peer: &Keys, index: u32) -> Tunnel {
+    let t = unsafe {
+        new_tunnel(
+            b64(&me.secret.to_bytes()).as_ptr(),
+            b64(peer.public.as_bytes()).as_ptr(),
+            ptr::null(),
+            0,
+            index,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    assert!(!t.is_null());
+    t
+}
+
+fn awg_tunnel(me: &Keys, peer: &Keys, index: u32, params: &wireguard_awg_params) -> Tunnel {
+    let t = unsafe {
+        new_tunnel_with_awg_params(
+            b64(&me.secret.to_bytes()).as_ptr(),
+            b64(peer.public.as_bytes()).as_ptr(),
+            ptr::null(),
+            0,
+            index,
+            params,
+            ptr::null(),
+        )
+    };
+    assert!(!t.is_null(), "AWG constructor refused");
+    t
+}
+
+fn s4_params(s4: u32) -> wireguard_awg_params {
+    wireguard_awg_params {
+        size: AWG_PARAMS_SIZE_VER2 as u32,
+        s4_transport_junk: s4,
+        ..Default::default()
+    }
+}
+
+// ------------------------------------------------------------------ host side
+
+/// One host: a tunnel, its context, its trusted path and what it observed.
+struct Side {
+    tunnel: Tunnel,
+    ctx: *mut wireguard_pmtu_v1,
+    path: wgp_path_v1,
+    addr: SocketAddr,
+    local: Ipv4Addr,
+    /// Inner packets delivered to the local stack.
+    delivered: Vec<Vec<u8>>,
+    /// Feedback packets handed to the host for injection.
+    feedback: Vec<Vec<u8>>,
+    canceled: Vec<(u64, u32)>,
+    statuses: Vec<u32>,
+}
+
+impl Side {
+    fn tunn<R>(&self, f: impl FnOnce(&Tunn) -> R) -> R {
+        f(&unsafe { &*self.tunnel }.lock())
+    }
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        unsafe {
+            wireguard_pmtu_destroy_v1(self.ctx);
+            tunnel_free(self.tunnel);
+        }
+    }
+}
+
+/// Two hosts over an in-order fake wire, sharing one test accounting
+/// instance whose clock follows the host clock.
+struct Net {
+    a: Side,
+    b: Side,
+    now: u64,
+    acct: Arc<Accounting>,
+    /// Drop every datagram whose U exceeds this (a path bottleneck).
+    bottleneck: u32,
+    /// Datagrams lost on the wire (counted, never delivered).
+    lost: usize,
+    /// The per-call limits every call passes.
+    lim: wgp_limits_v1,
+    /// Outputs the wire drops: `(sender, result, bytes) -> lost`.
+    drop: fn(bool, &wgp_result_v1, &[u8]) -> bool,
+    /// Every network output observed: (side, U, event_flags, limits).
+    outputs: Vec<(bool, u32, u32, wgp_limits_v1)>,
+}
+
+const A: bool = true;
+const B: bool = false;
+
+fn install(acct: &Arc<Accounting>) {
+    TEST_ACCOUNTING.with(|a| *a.borrow_mut() = Some(Arc::clone(acct)));
+}
+
+fn create(
+    t: Tunnel,
+    cfg: &wgp_config_v1,
+    p: &wgp_path_v1,
+    now: u64,
+) -> (i32, *mut wireguard_pmtu_v1) {
+    let mut out = 8usize as *mut wireguard_pmtu_v1;
+    let r = unsafe { wireguard_pmtu_create_v1(t, cfg, p, wgp_u64::new(now), &mut out) };
+    (r, out)
+}
+
+impl Net {
+    fn with(policy_a: u32, policy_b: u32, hard: u32, s4: Option<u32>) -> Net {
+        Net::shared(
+            policy_a,
+            policy_b,
+            hard,
+            s4,
+            Arc::new(Accounting::with_manual_clock(1_000)),
+        )
+    }
+
+    /// Two hosts whose contexts spend from `acct`, which other `Net`s of the
+    /// same test may share (one process accounting authority).
+    fn shared(
+        policy_a: u32,
+        policy_b: u32,
+        hard: u32,
+        s4: Option<u32>,
+        acct: Arc<Accounting>,
+    ) -> Net {
+        install(&acct);
+        let (ka, kb) = (keys(), keys());
+        let (ta, tb) = match s4 {
+            None => (plain_tunnel(&ka, &kb, 1), plain_tunnel(&kb, &ka, 2)),
+            Some(s4) => (
+                awg_tunnel(&ka, &kb, 1, &s4_params(s4)),
+                awg_tunnel(&kb, &ka, 2, &s4_params(s4)),
+            ),
+        };
+        let pa = path(10, 100, hard);
+        let pb = path(20, 200, hard);
+        let (ra, ca) = create(ta, &config(policy_a), &pa, 1_000);
+        let (rb, cb) = create(tb, &config(policy_b), &pb, 1_000);
+        assert_eq!((ra, rb), (0, 0), "both contexts attach");
+        let side = |tunnel, ctx, path, addr: &str, local| Side {
+            tunnel,
+            ctx,
+            path,
+            addr: addr.parse().unwrap(),
+            local,
+            delivered: Vec::new(),
+            feedback: Vec::new(),
+            canceled: Vec::new(),
+            statuses: Vec::new(),
+        };
+        Net {
+            a: side(ta, ca, pa, "192.0.2.1:51820", Ipv4Addr::new(10, 9, 0, 1)),
+            b: side(tb, cb, pb, "192.0.2.2:51821", Ipv4Addr::new(10, 9, 0, 2)),
+            now: 1_000,
+            acct,
+            bottleneck: u32::MAX,
+            lost: 0,
+            lim: open_limits(),
+            drop: |_, _, _| false,
+            outputs: Vec::new(),
+        }
+    }
+
+    fn new(policy_a: u32, policy_b: u32) -> Net {
+        Net::with(policy_a, policy_b, 1472, None)
+    }
+
+    fn side(&mut self, which: bool) -> &mut Side {
+        match which {
+            A => &mut self.a,
+            B => &mut self.b,
+        }
+    }
+
+    fn t(&self) -> wgp_u64 {
+        wgp_u64::new(self.now)
+    }
+
+    fn advance(&mut self, ms: u64) {
+        self.now += ms;
+        self.acct.set_manual(self.now);
+        #[cfg(feature = "mock-instant")]
+        mock_instant::thread_local::MockClock::advance(std::time::Duration::from_millis(ms));
+    }
+
+    fn poll(&mut self, which: bool) -> (i32, wgp_result_v1, Vec<u8>) {
+        let now = self.t();
+        let lim = self.lim;
+        let s = self.side(which);
+        let mut dst = vec![0u8; 65535];
+        let mut r = result();
+        let ret = unsafe {
+            wireguard_pmtu_poll_v1(s.ctx, &lim, now, dst.as_mut_ptr(), dst.len() as u32, &mut r)
+        };
+        dst.truncate(r.output_len as usize);
+        (ret, r, dst)
+    }
+
+    fn write(&mut self, which: bool, packet: &[u8]) -> (i32, wgp_result_v1, Vec<u8>) {
+        let now = self.t();
+        let lim = self.lim;
+        let s = self.side(which);
+        let i = inner(s.local);
+        let mut dst = vec![0u8; 65535];
+        let mut r = result();
+        let ret = unsafe {
+            wireguard_pmtu_write_v1(
+                s.ctx,
+                packet.as_ptr(),
+                packet.len() as u32,
+                &i,
+                &lim,
+                now,
+                dst.as_mut_ptr(),
+                dst.len() as u32,
+                &mut r,
+            )
+        };
+        dst.truncate(r.output_len as usize);
+        (ret, r, dst)
+    }
+
+    /// `to` receives `datagram` from its peer on its current path.
+    fn read(&mut self, to: bool, datagram: &[u8]) -> (i32, wgp_result_v1, Vec<u8>) {
+        let from = self.side(!to).addr;
+        let p = self.side(to).path;
+        self.read_as(to, datagram, &rx(&p, from, datagram.len()))
+    }
+
+    fn read_as(
+        &mut self,
+        to: bool,
+        datagram: &[u8],
+        x: &wgp_rx_v1,
+    ) -> (i32, wgp_result_v1, Vec<u8>) {
+        let now = self.t();
+        let lim = self.lim;
+        let s = self.side(to);
+        let mut dst = vec![0u8; 65535];
+        let mut r = result();
+        let ret = unsafe {
+            wireguard_pmtu_read_v1(
+                s.ctx,
+                datagram.as_ptr(),
+                datagram.len() as u32,
+                x,
+                &lim,
+                now,
+                dst.as_mut_ptr(),
+                dst.len() as u32,
+                &mut r,
+            )
+        };
+        dst.truncate(r.output_len as usize);
+        (ret, r, dst)
+    }
+
+    fn sent(&mut self, which: bool, r: &wgp_result_v1, len: usize) -> i32 {
+        let now = self.t();
+        let s = self.side(which);
+        let mut e = event(1, r.handle.get(), &s.path);
+        e.path_generation = r.path_generation;
+        e.profile_generation = r.profile_generation;
+        e.actual_u = len as u32;
+        e.accepted_at_ms = now;
+        unsafe { wireguard_pmtu_event_v1(s.ctx, &e, now) }
+    }
+
+    fn status(&mut self, which: bool) -> wgp_status_v1 {
+        let now = self.t();
+        let s = self.side(which);
+        let mut st = status_rec();
+        assert_eq!(unsafe { wireguard_pmtu_status_v1(s.ctx, now, &mut st) }, 0);
+        st
+    }
+
+    /// Take a result's host action: a network output is sent (event Sent)
+    /// and delivered to the peer, whose answer is processed in turn.
+    fn act(&mut self, which: bool, ret: i32, r: &wgp_result_v1, bytes: Vec<u8>) {
+        match (ret, r.kind) {
+            (0, 1) => {
+                self.outputs
+                    .push((which, bytes.len() as u32, r.event_flags, self.lim));
+                assert_eq!(self.sent(which, r, bytes.len()), 0, "Sent accepted");
+                if bytes.len() as u32 > self.bottleneck || (self.drop)(which, r, &bytes) {
+                    self.lost += 1;
+                    return;
+                }
+                let (ret, r, out) = self.read(!which, &bytes);
+                self.act(!which, ret, &r, out);
+            }
+            (0, 2) | (0, 3) => self.side(which).delivered.push(bytes),
+            (0, 4) => self.side(which).feedback.push(bytes),
+            (0, 5) => self.side(which).statuses.push(r.reason),
+            (0, 6) => self.side(which).canceled.push((r.handle.get(), r.reason)),
+            _ => {}
+        }
+    }
+
+    /// Poll both sides at the current time until neither has work.
+    fn settle(&mut self) {
+        for _ in 0..64 {
+            let mut quiet = true;
+            for which in [A, B] {
+                let (ret, r, bytes) = self.poll(which);
+                if ret == 0 {
+                    quiet = false;
+                    self.act(which, ret, &r, bytes);
+                }
+            }
+            if quiet {
+                return;
+            }
+        }
+        panic!("poll did not settle");
+    }
+
+    /// Advance in `step` increments until `pred` holds or `limit` ms pass.
+    fn run_until(&mut self, limit: u64, step: u64, mut pred: impl FnMut(&mut Net) -> bool) -> bool {
+        let end = self.now + limit;
+        loop {
+            self.settle();
+            if pred(self) {
+                return true;
+            }
+            if self.now >= end {
+                return false;
+            }
+            self.advance(step);
+        }
+    }
+
+    /// Write `packet` from `which`; a handshake it needs is driven first.
+    fn send_app(&mut self, which: bool, packet: &[u8]) -> (i32, wgp_result_v1) {
+        for _ in 0..64 {
+            let (ret, r, bytes) = self.write(which, packet);
+            let consumed = r.input_consumed == 1;
+            self.act(which, ret, &r, bytes);
+            if consumed {
+                return (ret, r);
+            }
+            self.settle();
+            self.advance(50);
+        }
+        panic!("write never accepted");
+    }
+
+    fn app(&self, from: bool, len: usize) -> Vec<u8> {
+        let (s, d) = match from {
+            A => (self.a.local, self.b.local),
+            B => (self.b.local, self.a.local),
+        };
+        ipv4(s, d, len, true)
+    }
+
+    fn confirmed(&mut self, which: bool) -> bool {
+        self.status(which).value_flags & 4 != 0
+    }
+}
+
+// ------------------------------------------------------------------ smoke
+
+#[test]
+fn pmtu_ffi_two_hosts_confirm_and_exchange() {
+    let mut net = Net::new(1, 1);
+    let pkt = net.app(A, 200);
+    let (ret, r) = net.send_app(A, &pkt);
+    assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1), "{:?}", r);
+    assert_eq!(net.b.delivered.len(), 1, "B received A's packet");
+    assert_eq!(net.b.delivered[0], pkt);
+    assert!(
+        net.run_until(60_000, 100, |n| n.confirmed(A)),
+        "A confirms: {:?}",
+        net.status(A)
+    );
+    let s = net.status(A);
+    assert!(s.confirmed_u >= 1200, "{:?}", s);
+}
+
+// ------------------------------------------------------------------ helpers
+
+/// A context on a fresh plain tunnel (and its peer keys), not yet exchanged.
+fn lone(policy: u32) -> Side {
+    let acct = Arc::new(Accounting::with_manual_clock(1_000));
+    install(&acct);
+    let (ka, kb) = (keys(), keys());
+    let t = plain_tunnel(&ka, &kb, 7);
+    let p = path(10, 100, 1472);
+    let (r, ctx) = create(t, &config(policy), &p, 1_000);
+    assert_eq!(r, 0);
+    Side {
+        tunnel: t,
+        ctx,
+        path: p,
+        addr: "192.0.2.1:51820".parse().unwrap(),
+        local: Ipv4Addr::new(10, 9, 0, 1),
+        delivered: Vec::new(),
+        feedback: Vec::new(),
+        canceled: Vec::new(),
+        statuses: Vec::new(),
+    }
+}
+
+/// `record` laid out in aligned memory at a declared `size`.
+fn laid<T: Copy>(record: &T, size: usize) -> Vec<u32> {
+    let mut v = vec![0u32; WGP_MAX_RECORD_SIZE as usize / 4 + 2];
+    let n = size_of::<T>().min(size);
+    unsafe {
+        ptr::copy_nonoverlapping(
+            record as *const T as *const u8,
+            v.as_mut_ptr() as *mut u8,
+            n,
+        );
+    }
+    v[0] = size as u32;
+    v
+}
+
+fn bytes_of(v: &mut [u32]) -> &mut [u8] {
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4) }
+}
+
+/// Every header/extension variant of a record, against `call`, which must
+/// return `valid` (a non-record outcome) for a well-formed record.
+fn check_record<T: Copy>(name: &str, record: &T, call: &mut dyn FnMut(*mut u8) -> i32) {
+    let known = size_of::<T>();
+    let mut run = |size: usize, edit: &dyn Fn(&mut [u8])| {
+        let mut v = laid(record, size);
+        edit(bytes_of(&mut v));
+        call(v.as_mut_ptr() as *mut u8)
+    };
+    let refused = |r: i32| r == -1 || r == -2;
+    let none = |_: &mut [u8]| {};
+    assert!(!refused(run(known, &none)), "{}: known size", name);
+    assert!(!refused(run(known + 8, &none)), "{}: zero tail", name);
+    assert!(!refused(run(1024, &none)), "{}: 1024", name);
+    assert_eq!(run(known - 1, &none), -1, "{}: known-1", name);
+    assert_eq!(run(4, &none), -1, "{}: tiny", name);
+    assert_eq!(run(1025, &none), -1, "{}: 1025", name);
+    for v in [0u32, 2, u32::MAX] {
+        let e = move |b: &mut [u8]| b[4..8].copy_from_slice(&v.to_ne_bytes());
+        assert_eq!(run(known, &e), -2, "{}: abi {}", name, v);
+    }
+    for bit in 0..32 {
+        let e = move |b: &mut [u8]| b[8..12].copy_from_slice(&(1u32 << bit).to_ne_bytes());
+        assert_eq!(run(known, &e), -2, "{}: flag bit {}", name, bit);
+        let e = move |b: &mut [u8]| b[12..16].copy_from_slice(&(1u32 << bit).to_ne_bytes());
+        assert_eq!(run(known, &e), -2, "{}: reserved bit {}", name, bit);
+    }
+    let at_known = move |b: &mut [u8]| b[known] = 1;
+    assert_eq!(run(known + 8, &at_known), -2, "{}: nonzero tail", name);
+    let at_end = |b: &mut [u8]| b[1023] = 0x80;
+    assert_eq!(run(1024, &at_end), -2, "{}: nonzero tail end", name);
+}
+
+fn ptr_u8<T>(r: &T) -> *const u8 {
+    r as *const T as *const u8
+}
+
+fn offsets_of<T>(r: &T, fields: &[*const u8]) -> Vec<usize> {
+    let base = ptr_u8(r) as usize;
+    fields.iter().map(|f| *f as usize - base).collect()
+}
+
+// ------------------------------------------------------------------ 1. ABI
+
+#[test]
+fn pmtu_ffi_layout_is_pinned() {
+    // Independent literal expectations from R3 section 9.
+    let sizes = [
+        (size_of::<wgp_u64>(), 8),
+        (size_of::<wgp_hdr>(), 16),
+        (size_of::<wgp_config_v1>(), 64),
+        (size_of::<wgp_path_v1>(), 56),
+        (size_of::<wgp_rx_v1>(), 104),
+        (size_of::<wgp_limits_v1>(), 32),
+        (size_of::<wgp_inner_v1>(), 64),
+        (size_of::<wgp_event_v1>(), 64),
+        (size_of::<wgp_result_v1>(), 96),
+        (size_of::<wgp_status_v1>(), 192),
+        (size_of::<wgp_update_v1>(), 48),
+    ];
+    for (got, want) in sizes {
+        assert_eq!(got, want);
+    }
+    for a in [
+        std::mem::align_of::<wgp_u64>(),
+        std::mem::align_of::<wgp_hdr>(),
+        std::mem::align_of::<wgp_config_v1>(),
+        std::mem::align_of::<wgp_path_v1>(),
+        std::mem::align_of::<wgp_rx_v1>(),
+        std::mem::align_of::<wgp_limits_v1>(),
+        std::mem::align_of::<wgp_inner_v1>(),
+        std::mem::align_of::<wgp_event_v1>(),
+        std::mem::align_of::<wgp_result_v1>(),
+        std::mem::align_of::<wgp_status_v1>(),
+        std::mem::align_of::<wgp_update_v1>(),
+    ] {
+        assert_eq!(a, 4);
+    }
+    // wgp_u64 is a numeric pair, low word first.
+    let v = wgp_u64::new(0x1122_3344_5566_7788);
+    assert_eq!((v.lo, v.hi), (0x5566_7788, 0x1122_3344));
+    assert_eq!(v.get(), 0x1122_3344_5566_7788);
+    let u = wgp_u64::default();
+    assert_eq!(offsets_of(&u, &[ptr_u8(&u.lo), ptr_u8(&u.hi)]), [0, 4]);
+    let h = wgp_hdr::default();
+    assert_eq!(
+        offsets_of(
+            &h,
+            &[
+                ptr_u8(&h.struct_size),
+                ptr_u8(&h.abi_version),
+                ptr_u8(&h.flags),
+                ptr_u8(&h.reserved)
+            ]
+        ),
+        [0, 4, 8, 12]
+    );
+    let c = wgp_config_v1::default();
+    assert_eq!(
+        offsets_of(
+            &c,
+            &[
+                ptr_u8(&c.policy),
+                ptr_u8(&c.family),
+                ptr_u8(&c.base_u),
+                ptr_u8(&c.floor_u),
+                ptr_u8(&c.maximum_u),
+                ptr_u8(&c.fallback_u),
+                ptr_u8(&c.bootstrap_u),
+                ptr_u8(&c.receive_max_u),
+                ptr_u8(&c.host_features),
+                ptr_u8(&c.profile_id),
+                ptr_u8(&c.reserved)
+            ]
+        ),
+        [16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56]
+    );
+    let p = wgp_path_v1::default();
+    assert_eq!(
+        offsets_of(
+            &p,
+            &[
+                ptr_u8(&p.path_generation),
+                ptr_u8(&p.profile_generation),
+                ptr_u8(&p.hard_u),
+                ptr_u8(&p.ip_header_bytes),
+                ptr_u8(&p.qualification_bits),
+                ptr_u8(&p.family),
+                ptr_u8(&p.reserved)
+            ]
+        ),
+        [16, 24, 32, 36, 40, 44, 48]
+    );
+    let x = wgp_rx_v1::default();
+    assert_eq!(
+        offsets_of(
+            &x,
+            &[
+                ptr_u8(&x.candidate_path),
+                ptr_u8(&x.source_family),
+                ptr_u8(&x.source_port),
+                ptr_u8(&x.source_address),
+                ptr_u8(&x.original_u),
+                ptr_u8(&x.receive_flags)
+            ]
+        ),
+        [16, 72, 76, 80, 96, 100]
+    );
+    let l = wgp_limits_v1::default();
+    assert_eq!(
+        offsets_of(
+            &l,
+            &[
+                ptr_u8(&l.transport_u),
+                ptr_u8(&l.control_u),
+                ptr_u8(&l.candidate_u),
+                ptr_u8(&l.reserved)
+            ]
+        ),
+        [16, 20, 24, 28]
+    );
+    let i = wgp_inner_v1::default();
+    assert_eq!(
+        offsets_of(
+            &i,
+            &[
+                ptr_u8(&i.local_ipv4),
+                ptr_u8(&i.local_ipv6),
+                ptr_u8(&i.address_flags),
+                ptr_u8(&i.reserved)
+            ]
+        ),
+        [16, 20, 36, 40]
+    );
+    let e = wgp_event_v1::default();
+    assert_eq!(
+        offsets_of(
+            &e,
+            &[
+                ptr_u8(&e.kind),
+                ptr_u8(&e.code),
+                ptr_u8(&e.handle),
+                ptr_u8(&e.accepted_at_ms),
+                ptr_u8(&e.path_generation),
+                ptr_u8(&e.profile_generation),
+                ptr_u8(&e.actual_u),
+                ptr_u8(&e.numeric_limit_u)
+            ]
+        ),
+        [16, 20, 24, 32, 40, 48, 56, 60]
+    );
+    let r = wgp_result_v1::default();
+    assert_eq!(
+        offsets_of(
+            &r,
+            &[
+                ptr_u8(&r.kind),
+                ptr_u8(&r.code),
+                ptr_u8(&r.handle),
+                ptr_u8(&r.path_generation),
+                ptr_u8(&r.session_generation),
+                ptr_u8(&r.profile_generation),
+                ptr_u8(&r.evidence_generation),
+                ptr_u8(&r.output_len),
+                ptr_u8(&r.required_len),
+                ptr_u8(&r.allowed_len),
+                ptr_u8(&r.input_consumed),
+                ptr_u8(&r.next_deadline_ms),
+                ptr_u8(&r.event_flags),
+                ptr_u8(&r.reason)
+            ]
+        ),
+        [16, 20, 24, 32, 40, 48, 56, 64, 68, 72, 76, 80, 88, 92]
+    );
+    let s = wgp_status_v1::default();
+    assert_eq!(
+        offsets_of(
+            &s,
+            &[
+                ptr_u8(&s.state),
+                ptr_u8(&s.tier),
+                ptr_u8(&s.capability_outcome),
+                ptr_u8(&s.reason),
+                ptr_u8(&s.path_generation),
+                ptr_u8(&s.session_generation),
+                ptr_u8(&s.profile_generation),
+                ptr_u8(&s.evidence_generation),
+                ptr_u8(&s.operational_u),
+                ptr_u8(&s.configured_u),
+                ptr_u8(&s.hinted_u),
+                ptr_u8(&s.confirmed_u),
+                ptr_u8(&s.inner_mps),
+                ptr_u8(&s.upper_u),
+                ptr_u8(&s.confirmation_age_ms),
+                ptr_u8(&s.next_deadline_ms),
+                ptr_u8(&s.value_flags),
+                ptr_u8(&s.attempts),
+                ptr_u8(&s.queued_inner_bytes),
+                ptr_u8(&s.pending_count),
+                ptr_u8(&s.confirmation_due_ms),
+                ptr_u8(&s.evidence_expiry_ms),
+                ptr_u8(&s.activation_deadline_ms),
+                ptr_u8(&s.readiness_deadline_ms),
+                ptr_u8(&s.evidence_scope),
+                ptr_u8(&s.upper_provenance),
+                ptr_u8(&s.operational_provenance),
+                ptr_u8(&s.observed_u),
+                ptr_u8(&s.outstanding_outputs),
+                ptr_u8(&s.inbound_base_seen),
+                ptr_u8(&s.reserved)
+            ]
+        ),
+        [
+            16, 20, 24, 28, 32, 40, 48, 56, 64, 68, 72, 76, 80, 84, 88, 96, 104, 108, 112, 116,
+            120, 128, 136, 144, 152, 156, 160, 164, 168, 172, 176
+        ]
+    );
+    let u = wgp_update_v1::default();
+    assert_eq!(
+        offsets_of(
+            &u,
+            &[
+                ptr_u8(&u.update_mask),
+                ptr_u8(&u.content_padding_mtu),
+                ptr_u8(&u.keepalive_low),
+                ptr_u8(&u.keepalive_high),
+                ptr_u8(&u.new_profile_generation),
+                ptr_u8(&u.reserved)
+            ]
+        ),
+        [16, 20, 24, 28, 32, 40]
+    );
+    // The nine signatures, exactly (R3 section 9).
+    type Tun = *const Mutex<Tunn>;
+    type Ctx = *mut wireguard_pmtu_v1;
+    let _: unsafe extern "C" fn(
+        Tun,
+        *const wgp_config_v1,
+        *const wgp_path_v1,
+        wgp_u64,
+        *mut Ctx,
+    ) -> i32 = wireguard_pmtu_create_v1;
+    let _: unsafe extern "C" fn(Ctx, *const wgp_path_v1, wgp_u64) -> i32 = wireguard_pmtu_path_v1;
+    let _: unsafe extern "C" fn(Ctx, *const wgp_update_v1, wgp_u64) -> i32 =
+        wireguard_pmtu_update_v1;
+    let _: unsafe extern "C" fn(
+        Ctx,
+        *const u8,
+        u32,
+        *const wgp_inner_v1,
+        *const wgp_limits_v1,
+        wgp_u64,
+        *mut u8,
+        u32,
+        *mut wgp_result_v1,
+    ) -> i32 = wireguard_pmtu_write_v1;
+    let _: unsafe extern "C" fn(
+        Ctx,
+        *const u8,
+        u32,
+        *const wgp_rx_v1,
+        *const wgp_limits_v1,
+        wgp_u64,
+        *mut u8,
+        u32,
+        *mut wgp_result_v1,
+    ) -> i32 = wireguard_pmtu_read_v1;
+    let _: unsafe extern "C" fn(
+        Ctx,
+        *const wgp_limits_v1,
+        wgp_u64,
+        *mut u8,
+        u32,
+        *mut wgp_result_v1,
+    ) -> i32 = wireguard_pmtu_poll_v1;
+    let _: unsafe extern "C" fn(Ctx, *const wgp_event_v1, wgp_u64) -> i32 = wireguard_pmtu_event_v1;
+    let _: unsafe extern "C" fn(Ctx, wgp_u64, *mut wgp_status_v1) -> i32 = wireguard_pmtu_status_v1;
+    let _: unsafe extern "C" fn(Ctx) = wireguard_pmtu_destroy_v1;
+    // The legacy record and error numbers are unchanged; 20 is appended.
+    assert_eq!(size_of::<wireguard_packet_info>(), 48);
+    use crate::noise::errors::WireGuardError as W;
+    let legacy = [
+        W::DestinationBufferTooSmall as u32,
+        W::IncorrectPacketLength as u32,
+        W::UnexpectedPacket as u32,
+        W::WrongPacketType as u32,
+        W::WrongIndex as u32,
+        W::WrongKey as u32,
+        W::InvalidTai64nTimestamp as u32,
+        W::WrongTai64nTimestamp as u32,
+        W::InvalidMac as u32,
+        W::InvalidAeadTag as u32,
+        W::InvalidCounter as u32,
+        W::DuplicateCounter as u32,
+        W::InvalidPacket as u32,
+        W::NoCurrentSession as u32,
+        W::LockFailed as u32,
+        W::ConnectionExpired as u32,
+        W::UnderLoad as u32,
+        W::PacketQueueFull as u32,
+        W::OutputBudgetExceeded as u32,
+        W::InvalidPacketInfo as u32,
+    ];
+    assert_eq!(legacy.to_vec(), (0..20).collect::<Vec<u32>>());
+    assert_eq!(W::PmtuApiRequired as u32, 20);
+}
+
+#[test]
+fn pmtu_ffi_record_extensions_are_checked() {
+    let s = lone(1);
+    let ctx = s.ctx;
+    let now = wgp_u64::new(2_000);
+    let lim = open_limits();
+    let mut dst = vec![0u8; 2048];
+    let mut res = result();
+    // config: a disabled create attaches nothing (1) when the record is valid.
+    let ka = keys();
+    let kb = keys();
+    let spare = plain_tunnel(&ka, &kb, 9);
+    let p = path(10, 100, 1472);
+    check_record("config", &config(0), &mut |c| {
+        let mut out = ptr::null_mut();
+        unsafe { wireguard_pmtu_create_v1(spare, c as *const _, &p, now, &mut out) }
+    });
+    check_record("path", &path(5, 100, 1472), &mut |c| unsafe {
+        wireguard_pmtu_path_v1(ctx, c as *const _, now)
+    });
+    check_record("limits", &lim, &mut |c| unsafe {
+        let mut r = result();
+        wireguard_pmtu_poll_v1(ctx, c as *const _, now, dst.as_mut_ptr(), 2048, &mut r)
+    });
+    check_record("result", &result(), &mut |c| unsafe {
+        wireguard_pmtu_poll_v1(ctx, &lim, now, dst.as_mut_ptr(), 2048, c as *mut _)
+    });
+    check_record("status", &status_rec(), &mut |c| unsafe {
+        wireguard_pmtu_status_v1(ctx, now, c as *mut _)
+    });
+    check_record("event", &event(1, 99, &s.path), &mut |c| unsafe {
+        wireguard_pmtu_event_v1(ctx, c as *const _, now)
+    });
+    let upd = wgp_update_v1 {
+        hdr: hdr_of(size_of::<wgp_update_v1>()),
+        update_mask: 1,
+        content_padding_mtu: 1280,
+        new_profile_generation: wgp_u64::new(1),
+        ..Default::default()
+    };
+    check_record("update", &upd, &mut |c| unsafe {
+        wireguard_pmtu_update_v1(ctx, c as *const _, now)
+    });
+    let pkt = ipv4(
+        Ipv4Addr::new(10, 9, 0, 1),
+        Ipv4Addr::new(10, 9, 0, 2),
+        100,
+        true,
+    );
+    check_record("inner", &inner(s.local), &mut |c| unsafe {
+        wireguard_pmtu_write_v1(
+            ctx,
+            pkt.as_ptr(),
+            100,
+            c as *const _,
+            &lim,
+            now,
+            dst.as_mut_ptr(),
+            2048,
+            &mut res,
+        )
+    });
+    let datagram = [0u8; 148];
+    let stale = path(1, 100, 1472);
+    let x = rx(&stale, "192.0.2.9:1".parse().unwrap(), 148);
+    check_record("rx", &x, &mut |c| unsafe {
+        wireguard_pmtu_read_v1(
+            ctx,
+            datagram.as_ptr(),
+            148,
+            c as *const _,
+            &lim,
+            now,
+            dst.as_mut_ptr(),
+            2048,
+            &mut res,
+        )
+    });
+    // The nested candidate path header: exactly 56, version 1, no flags.
+    let read = |x: &wgp_rx_v1| unsafe {
+        let mut dst = vec![0u8; 2048];
+        let mut r = result();
+        wireguard_pmtu_read_v1(
+            ctx,
+            datagram.as_ptr(),
+            148,
+            x,
+            &open_limits(),
+            now,
+            dst.as_mut_ptr(),
+            2048,
+            &mut r,
+        )
+    };
+    for (size, abi, flags, want) in [
+        (55, 1, 0, -1),
+        (57, 1, 0, -1),
+        (56, 2, 0, -2),
+        (56, 1, 4, -2),
+    ] {
+        let mut y = x;
+        y.candidate_path.hdr.struct_size = size;
+        y.candidate_path.hdr.abi_version = abi;
+        y.candidate_path.hdr.flags = flags;
+        assert_eq!(read(&y), want, "nested {} {} {}", size, abi, flags);
+    }
+    // Body reserved fields and unknown bits.
+    let mut y = x;
+    y.receive_flags = 4;
+    assert_eq!(read(&y), -2, "unknown receive flag");
+    let mut y = x;
+    y.candidate_path.reserved[1] = 1;
+    assert_eq!(read(&y), -2, "nested reserved");
+    let mut cfg = config(0);
+    cfg.reserved[0] = 1;
+    let mut out = ptr::null_mut();
+    assert_eq!(
+        unsafe { wireguard_pmtu_create_v1(spare, &cfg, &p, now, &mut out) },
+        -2
+    );
+    let mut l = open_limits();
+    l.reserved = 1;
+    assert_eq!(
+        unsafe { wireguard_pmtu_poll_v1(ctx, &l, now, dst.as_mut_ptr(), 2048, &mut res) },
+        -2
+    );
+    let mut i = inner(s.local);
+    i.address_flags = 4;
+    let w = |i: &wgp_inner_v1| unsafe {
+        let mut r = result();
+        let mut dst = vec![0u8; 2048];
+        wireguard_pmtu_write_v1(
+            ctx,
+            pkt.as_ptr(),
+            100,
+            i,
+            &lim,
+            now,
+            dst.as_mut_ptr(),
+            2048,
+            &mut r,
+        )
+    };
+    assert_eq!(w(&i), -2, "unknown address flag");
+    let mut i = inner(s.local);
+    i.reserved[5] = 1;
+    assert_eq!(w(&i), -2, "inner reserved");
+    let mut u = upd;
+    u.update_mask = 4;
+    assert_eq!(unsafe { wireguard_pmtu_update_v1(ctx, &u, now) }, -2);
+    let mut u = upd;
+    u.reserved[0] = 1;
+    assert_eq!(unsafe { wireguard_pmtu_update_v1(ctx, &u, now) }, -2);
+    unsafe { tunnel_free(spare) };
+}
+
+#[test]
+fn pmtu_ffi_pointer_ranges_validate_before_borrow() {
+    let s = lone(1);
+    let ctx = s.ctx;
+    let now = wgp_u64::new(2_000);
+    let lim = open_limits();
+    let pkt = ipv4(
+        Ipv4Addr::new(10, 9, 0, 1),
+        Ipv4Addr::new(10, 9, 0, 2),
+        100,
+        true,
+    );
+    let i = inner(s.local);
+    let draws = || unsafe { seams::owner(ctx, |o| o.draws.len()) };
+    let before = draws();
+    // A sentinel result: a refused call writes none of it.
+    let sentinel = || {
+        let mut r = result();
+        r.kind = 0xAAAA_AAAA;
+        r.reason = 0x5555_5555;
+        r
+    };
+    let untouched = |r: &wgp_result_v1| r.kind == 0xAAAA_AAAA && r.reason == 0x5555_5555;
+    let mut buf = vec![0u32; 1024];
+    let base = buf.as_mut_ptr() as *mut u8;
+    unsafe {
+        let mut r = sentinel();
+        // NULL context, NULL mandatory records.
+        assert_eq!(
+            wireguard_pmtu_poll_v1(ptr::null_mut(), &lim, now, base, 64, &mut r),
+            -1
+        );
+        assert_eq!(
+            wireguard_pmtu_poll_v1(ctx, ptr::null(), now, base, 64, &mut r),
+            -1
+        );
+        assert_eq!(
+            wireguard_pmtu_poll_v1(ctx, &lim, now, base, 64, ptr::null_mut()),
+            -1
+        );
+        assert_eq!(wireguard_pmtu_status_v1(ctx, now, ptr::null_mut()), -1);
+        assert_eq!(wireguard_pmtu_event_v1(ctx, ptr::null(), now), -1);
+        assert_eq!(wireguard_pmtu_path_v1(ctx, ptr::null(), now), -1);
+        assert_eq!(wireguard_pmtu_update_v1(ctx, ptr::null(), now), -1);
+        assert!(untouched(&r));
+        // A misaligned record.
+        let mis = base.add(1) as *mut wgp_result_v1;
+        ptr::copy_nonoverlapping(ptr_u8(&result()), mis as *mut u8, 96);
+        assert_eq!(
+            wireguard_pmtu_poll_v1(ctx, &lim, now, ptr::null_mut(), 0, mis),
+            -1
+        );
+        // NULL data with a nonzero length; NULL with zero is a valid empty one.
+        let mut r = sentinel();
+        assert_eq!(
+            wireguard_pmtu_write_v1(
+                ctx,
+                ptr::null(),
+                100,
+                &i,
+                &lim,
+                now,
+                base.add(1024),
+                2048,
+                &mut r
+            ),
+            -1
+        );
+        assert!(untouched(&r));
+        assert_eq!(
+            wireguard_pmtu_poll_v1(ctx, &lim, now, ptr::null_mut(), 64, &mut r),
+            -1
+        );
+        assert!(untouched(&r));
+        let r0 = wireguard_pmtu_poll_v1(ctx, &lim, now, ptr::null_mut(), 0, &mut r);
+        assert!(r0 >= 0, "storage-free poll {}", r0);
+        // A range whose end overflows is refused before any byte of it is read.
+        let mut r = sentinel();
+        let wild = (usize::MAX - 8) as *const u8;
+        assert_eq!(
+            wireguard_pmtu_write_v1(ctx, wild, 100, &i, &lim, now, base.add(1024), 2048, &mut r),
+            -1
+        );
+        assert!(untouched(&r));
+        // Overlaps: dst with the result, src with dst, a record with dst.
+        let mut big = vec![0u32; 2048];
+        let b = big.as_mut_ptr() as *mut u8;
+        let res_in_dst = b.add(256) as *mut wgp_result_v1;
+        ptr::copy_nonoverlapping(ptr_u8(&sentinel()), res_in_dst as *mut u8, 96);
+        assert_eq!(
+            wireguard_pmtu_poll_v1(ctx, &lim, now, b, 4096, res_in_dst),
+            -1
+        );
+        assert!(untouched(&*res_in_dst));
+        let mut r = sentinel();
+        ptr::copy_nonoverlapping(pkt.as_ptr(), b, 100);
+        assert_eq!(
+            wireguard_pmtu_write_v1(ctx, b, 100, &i, &lim, now, b.add(50), 2048, &mut r),
+            -1,
+            "src overlaps dst"
+        );
+        let lim_in_dst = b.add(4096) as *mut wgp_limits_v1;
+        ptr::copy_nonoverlapping(ptr_u8(&lim), lim_in_dst as *mut u8, 32);
+        assert_eq!(
+            wireguard_pmtu_poll_v1(ctx, lim_in_dst, now, b.add(4000), 2048, &mut r),
+            -1,
+            "record overlaps dst"
+        );
+        assert!(untouched(&r));
+        // A record whose declared extension overlaps another range.
+        let mut ext = result();
+        ext.hdr.struct_size = 512;
+        let res_ext = b.add(6000) as *mut wgp_result_v1;
+        ptr::write_bytes(res_ext as *mut u8, 0, 512);
+        ptr::copy_nonoverlapping(ptr_u8(&ext), res_ext as *mut u8, 96);
+        assert_eq!(
+            wireguard_pmtu_poll_v1(ctx, &lim, now, b.add(6400), 256, res_ext),
+            -1,
+            "declared tail overlaps dst"
+        );
+    }
+    // None of the refusals drew an output handle or touched the owner.
+    assert_eq!(draws(), before);
+    drop(buf);
+}
+
+#[test]
+fn pmtu_ffi_result_headers_tails_and_errors() {
+    let s = lone(1);
+    let ctx = s.ctx;
+    let now = wgp_u64::new(2_000);
+    let i = inner(s.local);
+    let pkt = ipv4(
+        Ipv4Addr::new(10, 9, 0, 1),
+        Ipv4Addr::new(10, 9, 0, 2),
+        100,
+        true,
+    );
+    // A result declared at 160 bytes: the library writes [16, 96) only.
+    let mut mem = vec![0u32; 40];
+    let rp = mem.as_mut_ptr() as *mut wgp_result_v1;
+    let mut h = result();
+    h.hdr.struct_size = 160;
+    unsafe { ptr::copy_nonoverlapping(ptr_u8(&h), rp as *mut u8, 96) };
+    let bytes =
+        |m: &[u32]| unsafe { std::slice::from_raw_parts(m.as_ptr() as *const u8, 160).to_vec() };
+    // An after-validation error: zero limits are -3, written in full.
+    let zero = limits(0, 1472, 1472);
+    let mut dst = vec![0u8; 2048];
+    let r = unsafe {
+        wireguard_pmtu_write_v1(
+            ctx,
+            pkt.as_ptr(),
+            100,
+            &i,
+            &zero,
+            now,
+            dst.as_mut_ptr(),
+            2048,
+            rp,
+        )
+    };
+    assert_eq!(r, -3);
+    let b = bytes(&mem);
+    assert_eq!(&b[0..16], &ptr_u8_slice(&h.hdr)[..], "header preserved");
+    assert!(b[96..160].iter().all(|&x| x == 0), "tail never written");
+    let out = unsafe { ptr::read(rp) };
+    assert_eq!((out.kind, out.code, out.input_consumed), (0, 3, 0));
+    // Without a session a write answers a handshake it owns, consumed 0.
+    let open = open_limits();
+    let r = unsafe {
+        wireguard_pmtu_write_v1(
+            ctx,
+            pkt.as_ptr(),
+            100,
+            &i,
+            &open,
+            now,
+            dst.as_mut_ptr(),
+            2048,
+            rp,
+        )
+    };
+    let out = unsafe { ptr::read(rp) };
+    assert_eq!(r, 0);
+    assert_eq!((out.kind, out.code, out.input_consumed), (1, 0, 0));
+    assert_eq!(
+        out.event_flags & (32 | 128),
+        32 | 128,
+        "handle valid, control output"
+    );
+    assert_ne!(out.handle.get(), 0);
+    assert_eq!(out.output_len, 148, "a plain initiation");
+    assert_eq!(out.path_generation.get(), 10);
+    assert_eq!(out.profile_generation.get(), 100);
+    assert!(bytes(&mem)[96..160].iter().all(|&x| x == 0));
+    // A short destination: -8 with the sizes, nothing consumed.
+    let mut tiny = vec![0u8; 8];
+    let r = unsafe { wireguard_pmtu_poll_v1(ctx, &open, now, tiny.as_mut_ptr(), 8, rp) };
+    let out = unsafe { ptr::read(rp) };
+    assert!(r >= 0, "poll {}", r);
+    assert_eq!(out.code, 0, "code is 0 for a nonnegative return");
+    // Status writes [16, 192) only, keeping a declared tail.
+    let mut sm = vec![0u32; 64];
+    let sp = sm.as_mut_ptr() as *mut wgp_status_v1;
+    let mut sh = status_rec();
+    sh.hdr.struct_size = 256;
+    unsafe { ptr::copy_nonoverlapping(ptr_u8(&sh), sp as *mut u8, 192) };
+    assert_eq!(unsafe { wireguard_pmtu_status_v1(ctx, now, sp) }, 0);
+    let sb = unsafe { std::slice::from_raw_parts(sm.as_ptr() as *const u8, 256) };
+    assert_eq!(&sb[0..16], &ptr_u8_slice(&sh.hdr)[..]);
+    assert!(sb[192..256].iter().all(|&x| x == 0));
+    let st = unsafe { ptr::read(sp) };
+    assert_eq!(st.state, 1, "capability");
+    assert_eq!(st.tier, 1, "E");
+    assert_eq!(st.outstanding_outputs, 1, "the handshake is owned");
+    assert_eq!(st.value_flags & 1, 1, "operational present");
+    // The R3 return namespace as Rust errors.
+    use crate::pmtu::OwnerError as E;
+    let codes = [
+        (E::InvalidRecord, 1),
+        (E::Unsupported, 2),
+        (E::InvalidBounds, 3),
+        (E::Busy, 4),
+        (E::TransportUnqualified, 5),
+        (E::BootstrapProfileTooLarge, 6),
+        (E::StaleHandle, 7),
+        (E::DestinationTooSmall, 8),
+        (E::Entropy, 9),
+        (E::UnsupportedAdapter, 10),
+        (E::Unavailable, 11),
+        (E::OversizedInner, 12),
+        (E::InnerIpv6Unsupported, 13),
+        (E::SendOutcomeUnknown, 14),
+    ];
+    for (e, n) in codes {
+        assert_eq!(e as i32, n);
+    }
+    use crate::pmtu::OutputKind as K;
+    assert_eq!(
+        [
+            K::None,
+            K::Network,
+            K::InnerIpv4,
+            K::InnerIpv6,
+            K::Feedback,
+            K::StatusChanged,
+            K::Canceled
+        ]
+        .map(|k| k as u32),
+        [0, 1, 2, 3, 4, 5, 6]
+    );
+    use crate::pmtu::OwnerReason as Re;
+    let reasons = [
+        Re::None,
+        Re::Config,
+        Re::PathChanged,
+        Re::SessionChanged,
+        Re::EvidenceExpired,
+        Re::ConfirmationDeferred,
+        Re::CapabilityUnconfirmed,
+        Re::UnsupportedVersion,
+        Re::TransportNotQualified,
+        Re::BootstrapProfileTooLarge,
+        Re::LocalBound,
+        Re::NoReturnEvidence,
+        Re::SendOutcomeUnknown,
+        Re::Idle,
+        Re::ProfileChanged,
+        Re::Disabled,
+        Re::ContradictorySizes,
+        Re::LegacyApiRefused,
+        Re::PartialDrop,
+        Re::OversizedInner,
+        Re::ActivationExpired,
+        Re::ReadinessHandoffExpired,
+    ];
+    for (n, r) in reasons.iter().enumerate() {
+        assert_eq!(*r as usize, n);
+    }
+    use crate::pmtu::event_flags as F;
+    assert_eq!(
+        [
+            F::INPUT_ACCEPTED,
+            F::PEER_AUTHENTICATED,
+            F::PATH_ADOPTED,
+            F::SESSION_CHANGED,
+            F::MORE_WORK,
+            F::HANDLE_VALID,
+            F::PROBE_OUTPUT,
+            F::CONTROL_OUTPUT,
+            F::APPLICATION_OUTPUT
+        ],
+        [1, 2, 4, 8, 16, 32, 64, 128, 256]
+    );
+}
+
+fn ptr_u8_slice(h: &wgp_hdr) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    unsafe { ptr::copy_nonoverlapping(ptr_u8(h), b.as_mut_ptr(), 16) };
+    b
+}
+
+/// A legacy write through the oldest entry point on `t`: its result op.
+fn legacy_write(t: Tunnel) -> (u32, usize) {
+    let pkt = ipv4(
+        Ipv4Addr::new(10, 9, 0, 1),
+        Ipv4Addr::new(10, 9, 0, 2),
+        100,
+        true,
+    );
+    let mut dst = vec![0u8; 2048];
+    let r = unsafe { wireguard_write(t, pkt.as_ptr(), 100, dst.as_mut_ptr(), 2048) };
+    (r.op as u32, r.size)
+}
+
+fn op_seq(t: Tunnel) -> u64 {
+    unsafe { &*t }.lock().op_state_mut().op_seq()
+}
+
+fn attached(t: Tunnel) -> bool {
+    unsafe { &*t }.lock().pmtu_attached()
+}
+
+#[test]
+fn pmtu_ffi_disabled_and_failed_attach_are_transactional() {
+    let acct = Arc::new(Accounting::with_manual_clock(1_000));
+    install(&acct);
+    let (ka, kb) = (keys(), keys());
+    let p = path(10, 100, 1472);
+    let fresh = || plain_tunnel(&ka, &kb, 3);
+    let check_untouched = |t: Tunnel, what: &str| {
+        assert!(!attached(t), "{}: not attached", what);
+        let seq = op_seq(t);
+        // The legacy API works exactly as before: a write starts a handshake.
+        assert_eq!(legacy_write(t).0, 1, "{}: legacy write", what);
+        assert_eq!(op_seq(t), seq + 1, "{}: the legacy sequence moves", what);
+        assert_eq!(acct.pool_used(), 0);
+    };
+    // Disabled: 1, *out NULL, no attachment, legacy unchanged.
+    let t = fresh();
+    let (r, out) = create(t, &config(0), &p, 1_000);
+    assert_eq!((r, out), (1, ptr::null_mut()));
+    check_untouched(t, "disabled");
+    unsafe { tunnel_free(t) };
+    // Every refusal: *out NULL after out is validated, nothing attached.
+    let mut bad_features = config(1);
+    bad_features.host_features = 3;
+    let mut unknown_feature = config(1);
+    unknown_feature.host_features = 7 | 8;
+    let mut profile = config(1);
+    profile.profile_id = 2;
+    let mut big_max = config(1);
+    big_max.maximum_u = 1500;
+    let mut policy = config(1);
+    policy.policy = 3;
+    let mut unqualified = p;
+    unqualified.qualification_bits = 31 & !4;
+    let mut no_direct = p;
+    no_direct.qualification_bits = 31 & !1;
+    let mut unknown_bit = p;
+    unknown_bit.qualification_bits = 31 | 32;
+    let mut zero_gen = p;
+    zero_gen.path_generation = wgp_u64::new(0);
+    let mut family = config(1);
+    family.family = 6;
+    let cases: Vec<(&str, wgp_config_v1, wgp_path_v1, i32)> = vec![
+        ("host features", bad_features, p, -10),
+        ("unknown feature", unknown_feature, p, -2),
+        ("profile", profile, p, -2),
+        ("outer cap above 1500", big_max, p, -3),
+        ("policy", policy, p, -3),
+        ("unqualified", config(1), unqualified, -5),
+        ("no direct UDP", config(1), no_direct, -10),
+        ("unknown qualification", config(1), unknown_bit, -2),
+        ("zero generation", config(1), zero_gen, -3),
+        ("family mismatch", family, p, -3),
+    ];
+    for (what, cfg, path_rec, want) in cases {
+        let t = fresh();
+        let (r, out) = create(t, &cfg, &path_rec, 1_000);
+        assert_eq!((r, out), (want, ptr::null_mut()), "{}", what);
+        check_untouched(t, what);
+        unsafe { tunnel_free(t) };
+    }
+    // An unrepresentable mandatory bootstrap: S1 pushes the initiation past
+    // the 548-byte IPv4 floor (deterministic `mandatory_sizes`).
+    let mut params = s4_params(0);
+    params.s1_init_junk = 450;
+    let t = awg_tunnel(&ka, &kb, 3, &params);
+    let (r, out) = create(t, &config(1), &p, 1_000);
+    assert_eq!((r, out), (-6, ptr::null_mut()), "bootstrap too large");
+    assert!(!attached(t));
+    unsafe { tunnel_free(t) };
+    // Entropy failure: -9, and no attachment token was spent.
+    let t = fresh();
+    acct.set_next_attachment(77);
+    FAIL_ENTROPY.with(|f| f.set(true));
+    let (r, out) = create(t, &config(1), &p, 1_000);
+    assert_eq!((r, out), (-9, ptr::null_mut()));
+    check_untouched(t, "entropy");
+    let t2 = fresh();
+    let (r, ctx) = create(t2, &config(1), &p, 1_000);
+    assert_eq!(r, 0);
+    assert_eq!(
+        unsafe { seams::owner(ctx, |o| o.token()) },
+        77,
+        "token unspent"
+    );
+    unsafe {
+        wireguard_pmtu_destroy_v1(ctx);
+        tunnel_free(t2);
+        tunnel_free(t);
+    }
+    // NULL out: -1, nothing touched; NULL tunnel with a valid out: -1, NULL.
+    let t = fresh();
+    let r =
+        unsafe { wireguard_pmtu_create_v1(t, &config(1), &p, wgp_u64::new(1), ptr::null_mut()) };
+    assert_eq!(r, -1);
+    assert!(!attached(t));
+    let mut out = 8usize as *mut wireguard_pmtu_v1;
+    let r =
+        unsafe { wireguard_pmtu_create_v1(ptr::null(), &config(1), &p, wgp_u64::new(1), &mut out) };
+    assert_eq!((r, out), (-1, ptr::null_mut()));
+    unsafe { tunnel_free(t) };
+}
+
+// ------------------------------------------------------------------ 2. ownership
+
+#[test]
+fn pmtu_ffi_exclusive_attach_and_destroy() {
+    let acct = Arc::new(Accounting::with_manual_clock(1_000));
+    install(&acct);
+    let (ka, kb) = (keys(), keys());
+    let t = plain_tunnel(&ka, &kb, 4);
+    let p = path(10, 100, 1472);
+    let (r, first) = create(t, &config(1), &p, 1_000);
+    assert_eq!(r, 0);
+    // A second attach is busy and replaces nothing.
+    let (r, second) = create(t, &config(2), &p, 1_000);
+    assert_eq!((r, second), (-4, ptr::null_mut()));
+    let mut st = status_rec();
+    assert_eq!(
+        unsafe { wireguard_pmtu_status_v1(first, wgp_u64::new(1_001), &mut st) },
+        0
+    );
+    let token = unsafe { seams::owner(first, |o| o.token()) };
+    assert!(attached(t));
+    // Destroy NULL is a no-op; destroy then re-create is a fresh owner.
+    unsafe { wireguard_pmtu_destroy_v1(ptr::null_mut()) };
+    unsafe { wireguard_pmtu_destroy_v1(first) };
+    assert!(!attached(t));
+    assert_eq!(legacy_write(t).0, 1, "legacy restored after destroy");
+    let (r, again) = create(t, &config(1), &p, 1_000);
+    assert_eq!(r, 0);
+    assert!(
+        unsafe { seams::owner(again, |o| o.token()) } > token,
+        "never reused"
+    );
+    unsafe {
+        wireguard_pmtu_destroy_v1(again);
+        tunnel_free(t);
+    }
+    // Teardown with every slot occupied and a retained original.
+    let mut net = Net::new(1, 1);
+    let pkt = net.app(A, 200);
+    net.send_app(A, &pkt);
+    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
+    // Ordinary: an unsent data output.
+    let (ret, r, _) = net.write(A, &net.app(A, 300));
+    assert_eq!((ret, r.kind), (0, 1));
+    // Retained: a DF=0 original that needs fragments (the ordinary class is
+    // busy, so it is refused; send the data, then retain).
+    let big = ipv4(net.a.local, net.b.local, 3000, false);
+    let (ret, _, _) = net.write(A, &big);
+    assert_eq!(ret, 2, "ordinary busy: backpressure");
+    assert_eq!(net.sent(A, &r, r.output_len as usize), 0);
+    let (ret, r2, _) = net.write(A, &big);
+    assert_eq!(
+        (ret, r2.kind, r2.input_consumed),
+        (0, 1, 1),
+        "first fragment"
+    );
+    assert_eq!(net.acct.pool_used(), 3000);
+    // Response: B's CAP_REQ answered by A, unsent; initiated: A's own.
+    let st = net.status(A);
+    assert!(st.outstanding_outputs >= 1);
+    let acct = Arc::clone(&net.acct);
+    drop(net);
+    assert_eq!(acct.pool_used(), 0, "teardown released the pool once");
+}
+
+/// A tunnel pair with an established session, `a` attached.
+fn attached_pair() -> (Net, Vec<u8>) {
+    let mut net = Net::new(1, 1);
+    let pkt = net.app(A, 120);
+    net.send_app(A, &pkt);
+    (net, pkt)
+}
+
+#[test]
+fn pmtu_ffi_legacy_aliases_refuse_before_mutation() {
+    let (mut net, pkt) = attached_pair();
+    let t = net.a.tunnel;
+    net.settle();
+    let seq = op_seq(t);
+    let tx = net.a.tunn(|t| t.stats().1);
+    let mut dst = vec![0u8; 2048];
+    let refused = |r: wireguard_result| (r.op as u32, r.size) == (2, 20);
+    // Every C alias, with and without metadata: 20, nothing ran.
+    let mut info = wireguard_packet_info {
+        size: 48,
+        ..Default::default()
+    };
+    info.op_seq_lo = 0xDEAD;
+    info.events = 0xBEEF;
+    let datagram = [1u8; 64];
+    unsafe {
+        assert!(refused(wireguard_write(
+            t,
+            pkt.as_ptr(),
+            pkt.len() as u32,
+            dst.as_mut_ptr(),
+            2048
+        )));
+        assert!(refused(wireguard_write_ex(
+            t,
+            pkt.as_ptr(),
+            pkt.len() as u32,
+            dst.as_mut_ptr(),
+            2048,
+            &mut info
+        )));
+        assert!(refused(wireguard_read(
+            t,
+            datagram.as_ptr(),
+            64,
+            dst.as_mut_ptr(),
+            2048
+        )));
+        assert!(refused(wireguard_read_ex(
+            t,
+            datagram.as_ptr(),
+            64,
+            dst.as_mut_ptr(),
+            2048,
+            &mut info
+        )));
+        assert!(refused(wireguard_tick(t, dst.as_mut_ptr(), 2048)));
+        assert!(refused(wireguard_tick_ex(
+            t,
+            dst.as_mut_ptr(),
+            2048,
+            &mut info
+        )));
+        assert!(refused(wireguard_force_handshake(
+            t,
+            dst.as_mut_ptr(),
+            2048
+        )));
+        assert!(refused(wireguard_force_handshake_ex(
+            t,
+            dst.as_mut_ptr(),
+            2048,
+            &mut info
+        )));
+        // The metadata record is not valid on this refusal: never written.
+        assert_eq!((info.op_seq_lo, info.events), (0xDEAD, 0xBEEF));
+        // Boolean setters: false, no mutation.
+        let mtu = net.a.tunn(|t| t.content_padding_mtu());
+        assert!(!wireguard_set_content_padding_mtu(t, 1000));
+        assert_eq!(net.a.tunn(|t| t.content_padding_mtu()), mtu);
+        let (mut lo, mut hi) = (9u32, 9u32);
+        assert!(
+            wireguard_get_persistent_keepalive_range(t, &mut lo, &mut hi),
+            "getter works"
+        );
+        assert!(!wireguard_set_persistent_keepalive_range(t, 5, 6));
+        let (mut lo2, mut hi2) = (9u32, 9u32);
+        assert!(wireguard_get_persistent_keepalive_range(
+            t, &mut lo2, &mut hi2
+        ));
+        assert_eq!((lo2, hi2), (lo, hi));
+        // Read-only stats keep working.
+        let _ = wireguard_stats(t);
+    }
+    // The public Rust aliases on the same attached tunnel.
+    {
+        let mut tun = unsafe { &*t }.lock();
+        let e20 = |r: &TunnResult| matches!(r, TunnResult::Err(WireGuardError::PmtuApiRequired));
+        assert!(e20(&tun.encapsulate(&pkt, &mut dst)));
+        assert!(e20(&tun.decapsulate(None, &datagram, &mut dst)));
+        assert!(e20(&tun.decapsulate_from(None, &datagram, &mut dst)));
+        let (r, kind) = tun.decapsulate_from_with_metadata(None, &datagram, &mut dst);
+        assert!(e20(&r) && kind.is_none());
+        assert!(e20(&tun.update_timers(&mut dst)));
+        assert!(e20(&tun.format_handshake_initiation(&mut dst, true)));
+        let psk = tun.preshared_key();
+        tun.set_preshared_key(Some([7; 32]));
+        assert_eq!(tun.preshared_key(), psk, "void setter is a no-op");
+        tun.set_persistent_keepalive(Some(3));
+        assert!(!tun.set_persistent_keepalive_range(1, 2));
+        tun.set_content_padding_mtu(999);
+        assert_ne!(tun.content_padding_mtu(), 999);
+        assert_eq!(
+            tun.try_set_obfuscation(Default::default(), Default::default()),
+            Err(crate::noise::PMTU_API_REQUIRED.to_string())
+        );
+        tun.set_obfuscation(Default::default(), Default::default());
+        let secret = StaticSecret::random_from_rng(OsRng);
+        let public = PublicKey::from(&secret);
+        tun.set_static_private(secret, public, None);
+        assert!(tun.pmtu_has_usable_session(), "keys and sessions untouched");
+    }
+    assert_eq!(op_seq(t), seq, "no operation sequence was taken");
+    assert_eq!(net.a.tunn(|t| t.stats().1), tx, "no byte was encapsulated");
+    // The refusals surface once as bounded legacy_api_refused status.
+    net.settle();
+    assert!(net.a.statuses.contains(&17), "{:?}", net.a.statuses);
+    // The owning API still works on the same session.
+    let (ret, r) = net.send_app(A, &net.app(A, 90));
+    assert_eq!((ret, r.kind), (0, 1));
+    assert_eq!(net.b.delivered.len(), 2);
+}
+
+#[test]
+fn pmtu_ffi_unattached_callers_are_unchanged() {
+    // A never-attached pair over the legacy API: handshake, data, _ex report.
+    let (ka, kb) = (keys(), keys());
+    let a = plain_tunnel(&ka, &kb, 1);
+    let b = plain_tunnel(&kb, &ka, 2);
+    let pkt = ipv4(
+        Ipv4Addr::new(10, 9, 0, 1),
+        Ipv4Addr::new(10, 9, 0, 2),
+        100,
+        true,
+    );
+    let mut d1 = vec![0u8; 2048];
+    let mut d2 = vec![0u8; 2048];
+    let exchange = |a: Tunnel, b: Tunnel, d1: &mut Vec<u8>, d2: &mut Vec<u8>| unsafe {
+        let r = wireguard_force_handshake(a, d1.as_mut_ptr(), 2048);
+        assert_eq!(r.op as u32, 1);
+        let r = wireguard_read(b, d1.as_ptr(), r.size as u32, d2.as_mut_ptr(), 2048);
+        assert_eq!(r.op as u32, 1, "response (error {})", r.size);
+        let r = wireguard_read(a, d2.as_ptr(), r.size as u32, d1.as_mut_ptr(), 2048);
+        assert_eq!(r.op as u32, 1, "keepalive");
+        let r = wireguard_read(b, d1.as_ptr(), r.size as u32, d2.as_mut_ptr(), 2048);
+        assert_eq!(r.op as u32, 0);
+        let mut info = wireguard_packet_info {
+            size: 48,
+            ..Default::default()
+        };
+        let r = wireguard_write_ex(a, pkt.as_ptr(), 100, d1.as_mut_ptr(), 2048, &mut info);
+        assert_eq!(r.op as u32, 1);
+        assert_eq!(info.written_size, 48, "metadata written");
+        let r = wireguard_read(b, d1.as_ptr(), r.size as u32, d2.as_mut_ptr(), 2048);
+        assert_eq!((r.op as u32, r.size), (4, 100), "delivered");
+        assert_eq!(&d2[..100], &pkt[..]);
+    };
+    exchange(a, b, &mut d1, &mut d2);
+    // A later initiation needs a later TAI64N timestamp.
+    let pause = || {
+        #[cfg(feature = "mock-instant")]
+        mock_instant::thread_local::MockClock::advance(std::time::Duration::from_secs(1));
+        #[cfg(not(feature = "mock-instant"))]
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    };
+    pause();
+    // Attach and destroy restores exactly that behavior.
+    let acct = Arc::new(Accounting::with_manual_clock(1_000));
+    install(&acct);
+    let (r, ctx) = create(a, &config(2), &path(10, 100, 1472), 1_000);
+    assert_eq!(r, 0);
+    assert_eq!(legacy_write(a), (2, 20), "refused while attached");
+    unsafe { wireguard_pmtu_destroy_v1(ctx) };
+    exchange(a, b, &mut d1, &mut d2);
+    pause();
+    // A disabled create changes nothing at all.
+    let seq = op_seq(a);
+    let (r, _) = create(a, &config(0), &path(10, 100, 1472), 1_000);
+    assert_eq!(r, 1);
+    assert_eq!(op_seq(a), seq);
+    exchange(a, b, &mut d1, &mut d2);
+    unsafe {
+        tunnel_free(a);
+        tunnel_free(b);
+    }
+}
+
+fn update(mask: u32, mtu: u32, lo: u32, hi: u32, profile: u64) -> wgp_update_v1 {
+    wgp_update_v1 {
+        hdr: hdr_of(size_of::<wgp_update_v1>()),
+        update_mask: mask,
+        content_padding_mtu: mtu,
+        keepalive_low: lo,
+        keepalive_high: hi,
+        new_profile_generation: wgp_u64::new(profile),
+        reserved: [0; 2],
+    }
+}
+
+#[test]
+fn pmtu_ffi_update_is_atomic_and_conservative() {
+    let (mut net, _) = attached_pair();
+    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
+    let before = net.status(A);
+    let mtu = net.a.tunn(|t| t.content_padding_mtu());
+    let range = net.a.tunn(|t| t.persistent_keepalive_range());
+    let ctx = net.a.ctx;
+    let now = net.t();
+    // Invalid updates change nothing.
+    let invalid = [
+        (update(1, 1280, 0, 0, 100), -3, "stale profile token"),
+        (update(1, 1280, 0, 0, 50), -3, "older profile token"),
+        (update(0, 0, 0, 0, 101), -3, "empty mask"),
+        (update(1, 0, 0, 0, 101), -3, "zero MTU"),
+        (update(1, 65536, 0, 0, 101), -3, "MTU above 65535"),
+        (update(2, 0, 9, 3, 101), -3, "inverted keepalive"),
+        (update(1, 1280, 5, 0, 101), -3, "unset keepalive nonzero"),
+        (update(2, 7, 1, 2, 101), -3, "unset MTU nonzero"),
+        (update(4, 0, 0, 0, 101), -2, "unknown mask bit"),
+    ];
+    for (u, want, what) in invalid {
+        assert_eq!(
+            unsafe { wireguard_pmtu_update_v1(ctx, &u, now) },
+            want,
+            "{}",
+            what
+        );
+        assert_eq!(net.a.tunn(|t| t.content_padding_mtu()), mtu, "{}", what);
+        assert_eq!(
+            net.a.tunn(|t| t.persistent_keepalive_range()),
+            range,
+            "{}",
+            what
+        );
+        let s = net.status(A);
+        assert_eq!(s.profile_generation.get(), 100, "{}", what);
+        assert_eq!(s.confirmed_u, before.confirmed_u, "{}", what);
+    }
+    // An unsent output is canceled by a valid update.
+    let (ret, r, _) = net.write(A, &net.app(A, 100));
+    assert_eq!((ret, r.kind), (0, 1));
+    let u = update(3, 1280, 25, 25, 101);
+    assert_eq!(unsafe { wireguard_pmtu_update_v1(ctx, &u, net.t()) }, 0);
+    assert_eq!(net.a.tunn(|t| t.content_padding_mtu()), 1280);
+    assert_eq!(
+        net.a.tunn(|t| t.persistent_keepalive_range()),
+        Some((25, 25))
+    );
+    let s = net.status(A);
+    assert_eq!(s.profile_generation.get(), 101);
+    assert_eq!(s.value_flags & 4, 0, "evidence invalidated");
+    assert!(
+        s.operational_u <= before.operational_u,
+        "the cap never rises"
+    );
+    assert!(s.evidence_generation.get() > before.evidence_generation.get());
+    // The canceled handle comes out of the next poll; its Sent is stale.
+    let (ret, c, _) = net.poll(A);
+    assert_eq!(
+        (ret, c.kind, c.handle.get(), c.reason),
+        (0, 6, r.handle.get(), 14)
+    );
+    let mut e = event(1, r.handle.get(), &net.a.path);
+    e.actual_u = r.output_len;
+    e.accepted_at_ms = net.t();
+    assert_eq!(unsafe { wireguard_pmtu_event_v1(ctx, &e, net.t()) }, -7);
+    // Outputs from now on carry the new profile token; fresh evidence
+    // needs new demand -- the update itself never confirms anything.
+    net.a.path.profile_generation = wgp_u64::new(101);
+    let pkt = net.app(A, 100);
+    net.send_app(A, &pkt);
+    let ok = net.run_until(60_000, 100, |n| n.confirmed(A));
+    assert!(ok, "reconfirms: {:?}", net.status(A));
+}
+
+#[test]
+fn pmtu_ffi_owning_capability_is_tunnel_bound() {
+    use crate::pmtu::owner::Owner;
+    let acct = Arc::new(Accounting::with_manual_clock(1_000));
+    let (ka, kb) = (keys(), keys());
+    let ta = plain_tunnel(&ka, &kb, 1);
+    let tb = plain_tunnel(&ka, &kb, 2);
+    let mut a = unsafe { &*ta }.lock();
+    let mut b = unsafe { &*tb }.lock();
+    let cfg = crate::pmtu::OwnerConfig {
+        policy: crate::pmtu::Policy::Preferred,
+        family: crate::pmtu::Family::Ipv4,
+        base_u: None,
+        floor_u: None,
+        maximum_u: None,
+        fallback_u: None,
+        bootstrap_u: None,
+        receive_max_u: None,
+        host_features: 7,
+        profile_id: 1,
+    };
+    let p = crate::pmtu::PathFacts {
+        path_generation: 1,
+        profile_generation: 1,
+        hard_u: 1472,
+        ip_header_bytes: 20,
+        qualification_bits: 31,
+        family: crate::pmtu::Family::Ipv4,
+    };
+    let now = crate::pmtu::MonotonicMillis(5);
+    let mut owner = Owner::attach(
+        &mut a,
+        &acct,
+        &cfg,
+        &p,
+        now,
+        Box::new(crate::noise::pmtu_control::OsEntropy),
+    )
+    .unwrap();
+    // The capability drives only its own tunnel.
+    assert!(owner.status(&mut a, now).is_ok());
+    assert_eq!(
+        owner.status(&mut b, now),
+        Err(crate::pmtu::OwnerError::InvalidRecord)
+    );
+    assert!(!b.pmtu_attached(), "the other tunnel was not touched");
+    let mut dst = vec![0u8; 2048];
+    let lim = crate::pmtu::CallLimits {
+        transport_u: 1472,
+        control_u: 1472,
+        candidate_u: 1472,
+    };
+    let o = owner.poll(&mut b, &lim, now, &mut dst);
+    assert_eq!(o.code, Err(crate::pmtu::OwnerError::InvalidRecord));
+    assert_eq!(b.op_state_mut().op_seq(), 0);
+    // Another tunnel's owner cannot use it, nor can a detached one.
+    let mut other = Owner::attach(
+        &mut b,
+        &acct,
+        &cfg,
+        &p,
+        now,
+        Box::new(crate::noise::pmtu_control::OsEntropy),
+    )
+    .unwrap();
+    assert_eq!(
+        other.status(&mut a, now),
+        Err(crate::pmtu::OwnerError::InvalidRecord)
+    );
+    owner.detach(&mut a);
+    assert!(!a.pmtu_attached());
+    assert_eq!(
+        owner.status(&mut a, now),
+        Err(crate::pmtu::OwnerError::InvalidRecord)
+    );
+    // A second owner may attach to the released tunnel; the first stays out.
+    let mut third = Owner::attach(
+        &mut a,
+        &acct,
+        &cfg,
+        &p,
+        now,
+        Box::new(crate::noise::pmtu_control::OsEntropy),
+    )
+    .unwrap();
+    assert!(third.status(&mut a, now).is_ok());
+    assert_eq!(
+        owner.status(&mut a, now),
+        Err(crate::pmtu::OwnerError::InvalidRecord)
+    );
+    third.detach(&mut a);
+    other.detach(&mut b);
+    drop((a, b));
+    unsafe {
+        tunnel_free(ta);
+        tunnel_free(tb);
+    }
+}
+
+/// What the logging callback saw: lines, and lines that arrived while any
+/// lock of the context under test was held.
+static LOG_LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LOG_UNDER_LOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LOG_REENTERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LOG_TARGET: std::sync::Mutex<(usize, usize, usize)> = std::sync::Mutex::new((0, 0, 0));
+
+unsafe extern "C" fn record_line(_line: *const std::os::raw::c_char) {
+    use std::sync::atomic::Ordering::SeqCst;
+    LOG_LINES.fetch_add(1, SeqCst);
+    let (ctx, tunnel, acct) = *LOG_TARGET.lock().unwrap();
+    if ctx == 0 {
+        return;
+    }
+    let ctx = ctx as *mut wireguard_pmtu_v1;
+    let tunnel = tunnel as *const Mutex<Tunn>;
+    let acct = &*(acct as *const Accounting);
+    let tunnel_free = (*tunnel).try_lock().is_some();
+    if !seams::context_unlocked(ctx) || !tunnel_free || acct.any_locked() {
+        LOG_UNDER_LOCK.fetch_add(1, SeqCst);
+        return;
+    }
+    // Reentrancy: the host may call back into the same context here. Time
+    // 0 is a regression, refused before anything changes -- but only after
+    // the context and tunnel locks were taken and released again.
+    let mut st = status_rec();
+    if wireguard_pmtu_status_v1(ctx, wgp_u64::new(0), &mut st) == -3 {
+        LOG_REENTERED.fetch_add(1, SeqCst);
+    }
+}
+
+#[test]
+fn pmtu_ffi_no_callback_under_lock() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _guard = crate::tracing_test_lock();
+    let writer = || super::FFIFunctionPointerWriter {
+        log_func: record_line,
+    };
+    // Retried: a parallel test hitting the same `debug!` callsites with no
+    // subscriber can transiently cache them as uninterested (lib.rs,
+    // `tracing_test_lock`), which drops lines -- it never adds any.
+    let mut logged = false;
+    for _ in 0..5 {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::sync::Mutex::new(writer()))
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        logged = tracing::subscriber::with_default(subscriber, || {
+            let mut net = Net::new(1, 1);
+            *LOG_TARGET.lock().unwrap() = (
+                net.a.ctx as usize,
+                net.a.tunnel as usize,
+                Arc::as_ptr(&net.acct) as usize,
+            );
+            let before = LOG_LINES.load(SeqCst);
+            // Handshake initiation, response and keepalive all log at debug.
+            let pkt = net.app(A, 100);
+            net.send_app(A, &pkt);
+            net.run_until(5_000, 100, |n| n.confirmed(A));
+            *LOG_TARGET.lock().unwrap() = (0, 0, 0);
+            LOG_LINES.load(SeqCst) > before
+        });
+        if logged {
+            break;
+        }
+    }
+    assert!(logged, "the calls did log");
+    assert_eq!(
+        LOG_UNDER_LOCK.load(SeqCst),
+        0,
+        "no line arrived under a lock"
+    );
+    assert!(
+        LOG_REENTERED.load(SeqCst) > 0,
+        "the callback re-entered the context"
+    );
+    // Outside a DPLPMTUD call the writer delivers at once, as before.
+    let before = LOG_LINES.load(SeqCst);
+    let mut w = writer();
+    std::io::Write::write_all(&mut w, b"direct").unwrap();
+    assert_eq!(LOG_LINES.load(SeqCst), before + 1);
+    // Inside one, lines are held and delivered after it returns, bounded.
+    let inside = super::deferred_logs(|| {
+        let mut w = writer();
+        for _ in 0..100 {
+            std::io::Write::write_all(&mut w, b"held").unwrap();
+        }
+        LOG_LINES.load(SeqCst)
+    });
+    assert_eq!(inside, before + 1, "nothing delivered under the call");
+    assert_eq!(
+        LOG_LINES.load(SeqCst),
+        before + 1 + 64 + 1,
+        "64 lines and one summary"
+    );
+}
+
+struct FailingEntropy;
+impl crate::noise::pmtu_control::ControlEntropy for FailingEntropy {
+    fn fill(&mut self, _: &mut [u8]) -> Result<(), crate::noise::pmtu_control::EntropyFailure> {
+        Err(crate::noise::pmtu_control::EntropyFailure)
+    }
+}
+
+#[test]
+fn pmtu_ffi_failure_keeps_controller_codec_coherent() {
+    // A recoverable refusal: an initiated output the host reports Refused.
+    let mut net = Net::new(1, 1);
+    net.handshake_by_hand();
+    let (r, _) = net.take_len(A, 160).expect("A's CAP_REQ");
+    let mut e = event(3, r.handle.get(), &net.a.path);
+    e.code = 3;
+    assert_eq!(
+        unsafe { wireguard_pmtu_event_v1(net.a.ctx, &e, net.t()) },
+        0,
+        "a CAP_REQ refused locally"
+    );
+    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)), "recovers");
+    let s = net.status(A);
+    assert_ne!(s.state, 0);
+    // A terminal failure: no entropy for the next session's nonce. The
+    // controller and the codec are disabled together, never one alone.
+    unsafe { seams::owner(net.a.ctx, |o| o.set_entropy(Box::new(FailingEntropy))) };
+    let ctx = net.a.ctx;
+    let p = path(11, 100, 1472);
+    assert_eq!(
+        unsafe { wireguard_pmtu_path_v1(ctx, &p, net.t()) },
+        -9,
+        "a path change needing a nonce refuses before it changes anything"
+    );
+    assert_eq!(net.status(A).path_generation.get(), 10);
+    // A session change needs a fresh nonce the owner cannot get.
+    unsafe { seams::owner(ctx, |o| o.relay_session_change(Some(99), net.now)) };
+    let s = net.status(A);
+    let (stopped, codec) = unsafe { seams::owner(ctx, |o| (o.stopped(), o.codec_enabled())) };
+    assert!(stopped, "terminal");
+    assert!(!codec, "codec disabled with the controller");
+    assert_eq!(s.state, 0, "controller disabled");
+    assert_eq!(s.reason, 15, "R3 reason disabled");
+    let (ret, r, _) = net.write(A, &net.app(A, 100));
+    assert_eq!(
+        (ret, r.code),
+        (-11, 11),
+        "outbound unavailable, never silently legacy"
+    );
+    // No CAP_REQ or PROBE is ever produced again.
+    for _ in 0..20 {
+        let (ret, r, _) = net.poll(A);
+        assert!(!(ret == 0 && r.kind == 1 && r.event_flags & 64 != 0));
+        net.advance(1_000);
+    }
+}
+
+// ------------------------------------------------------------------ 3. manual stepping
+
+impl Net {
+    /// Poll once and return a network output without taking any action.
+    fn take(&mut self, which: bool) -> Option<(wgp_result_v1, Vec<u8>)> {
+        for _ in 0..8 {
+            let (ret, r, bytes) = self.poll(which);
+            match (ret, r.kind) {
+                (0, 1) => return Some((r, bytes)),
+                (0, _) => self.act(which, ret, &r, bytes),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Only the WG handshake, by hand: A initiates, B answers, A's
+    /// keepalive completes it. Every datagram is reported Sent.
+    fn handshake_by_hand(&mut self) {
+        let pkt = self.app(A, 100);
+        let (ret, r, init) = self.write(A, &pkt);
+        assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 0), "initiation");
+        assert_eq!(self.sent(A, &r, init.len()), 0);
+        let (ret, r, resp) = self.read(B, &init);
+        assert_eq!((ret, r.kind), (0, 1), "response");
+        assert_eq!(self.sent(B, &r, resp.len()), 0);
+        let (ret, r, ka) = self.read(A, &resp);
+        assert_eq!((ret, r.kind), (0, 1), "keepalive");
+        assert_eq!(self.sent(A, &r, ka.len()), 0);
+        let (ret, _, _) = self.read(B, &ka);
+        assert_eq!(ret, 1);
+    }
+
+    /// `which` sends one data packet by hand; the bytes are returned unsent
+    /// and unreported.
+    fn data(&mut self, which: bool, len: usize) -> (wgp_result_v1, Vec<u8>) {
+        let pkt = self.app(which, len);
+        let (ret, r, bytes) = self.write(which, &pkt);
+        assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1), "data {:?}", r);
+        (r, bytes)
+    }
+
+    /// `which` sends one data packet the host reports fully sent; the bytes
+    /// are returned undelivered.
+    fn data_sent(&mut self, which: bool, len: usize) -> Vec<u8> {
+        let (r, bytes) = self.data(which, len);
+        assert_eq!(self.sent(which, &r, bytes.len()), 0);
+        bytes
+    }
+
+    fn event_on(&mut self, which: bool, e: &wgp_event_v1) -> i32 {
+        let now = self.t();
+        unsafe { wireguard_pmtu_event_v1(self.side(which).ctx, e, now) }
+    }
+
+    fn sent_at(&mut self, which: bool, r: &wgp_result_v1, actual: u32, at: u64) -> i32 {
+        let mut e = event(1, r.handle.get(), &self.side(which).path);
+        e.path_generation = r.path_generation;
+        e.profile_generation = r.profile_generation;
+        e.actual_u = actual;
+        e.accepted_at_ms = wgp_u64::new(at);
+        self.event_on(which, &e)
+    }
+
+    fn simple(&mut self, which: bool, kind: u32, r: &wgp_result_v1) -> i32 {
+        let mut e = event(kind, r.handle.get(), &self.side(which).path);
+        e.path_generation = r.path_generation;
+        e.profile_generation = r.profile_generation;
+        self.event_on(which, &e)
+    }
+
+    /// The next network output of exactly `len` bytes; any other output is
+    /// reported sent and lost on the wire (never delivered).
+    fn take_len(&mut self, which: bool, len: usize) -> Option<(wgp_result_v1, Vec<u8>)> {
+        for _ in 0..8 {
+            let (r, bytes) = self.take(which)?;
+            if bytes.len() == len {
+                return Some((r, bytes));
+            }
+            assert_eq!(self.sent(which, &r, bytes.len()), 0);
+        }
+        None
+    }
+
+    fn draws_clean(&mut self, which: bool) -> bool {
+        unsafe {
+            seams::owner(self.side(which).ctx, |o| {
+                o.draws.iter().all(|&(_, p)| p == 0)
+            })
+        }
+    }
+
+    fn last_handle(&mut self, which: bool) -> u64 {
+        unsafe { seams::owner(self.side(which).ctx, |o| o.last_handle()) }
+    }
+}
+
+fn is_cap_req(r: &wgp_result_v1, bytes: &[u8], s4: usize) -> bool {
+    r.event_flags & 128 != 0 && bytes.len() == 160 + s4
+}
+
+fn is_probe(r: &wgp_result_v1) -> bool {
+    r.event_flags & 64 != 0
+}
+
+#[test]
+fn pmtu_ffi_path_change_same_endpoint_invalidates() {
+    let (mut net, _) = attached_pair();
+    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
+    let before = net.status(A);
+    let (held, _) = net.data(A, 100);
+    let ctx = net.a.ctx;
+    // The same endpoint bytes and caps, a new socket: a trusted change.
+    let p = path(11, 100, 1472);
+    assert_eq!(unsafe { wireguard_pmtu_path_v1(ctx, &p, net.t()) }, 0);
+    let s = net.status(A);
+    assert_eq!(s.path_generation.get(), 11);
+    assert_eq!(s.value_flags & 4, 0, "confirmation cleared");
+    assert!(s.evidence_generation.get() > before.evidence_generation.get());
+    let (ret, c, _) = net.poll(A);
+    assert_eq!(
+        (ret, c.kind, c.handle.get(), c.reason),
+        (0, 6, held.handle.get(), 2)
+    );
+    assert_eq!(
+        net.sent_at(A, &held, held.output_len, net.now),
+        -7,
+        "canceled stays canceled"
+    );
+    // B's next datagram on the retired token is discarded before
+    // authentication; the same bytes on the current token authenticate,
+    // so the discard consumed no replay state.
+    let dgram = net.data_sent(B, 100);
+    let from = net.b.addr;
+    let old = net.a.path;
+    let (ret, r, _) = net.read_as(A, &dgram, &rx(&old, from, dgram.len()));
+    assert_eq!((ret, r.input_consumed, r.event_flags & 3), (1, 1, 0));
+    net.a.path = p;
+    let (ret, r, out) = net.read(A, &dgram);
+    assert_eq!((ret, r.kind, r.event_flags & 3), (0, 2, 3), "{:?}", r);
+    assert_eq!(out.len(), 100);
+    // Stale, reused and foreign-profile tokens are refused, nothing changed.
+    for (g, prof, want) in [
+        (11u64, 100u64, -7),
+        (5, 100, -7),
+        (12, 101, -3),
+        (0, 100, -3),
+    ] {
+        assert_eq!(
+            unsafe { wireguard_pmtu_path_v1(ctx, &path(g, prof, 1472), net.t()) },
+            want,
+            "token {} profile {}",
+            g,
+            prof
+        );
+    }
+    assert_eq!(net.status(A).path_generation.get(), 11);
+    let pkt = net.app(A, 100);
+    net.send_app(A, &pkt);
+    assert!(
+        net.run_until(60_000, 100, |n| n.confirmed(A)),
+        "new evidence on the new path"
+    );
+}
+
+#[test]
+fn pmtu_ffi_tentative_ingress_adopts_once() {
+    let (mut net, _) = attached_pair();
+    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
+    // B roams: its authenticated datagram arrives from a new source, which
+    // the host tags with a fresh tentative token. It adopts once.
+    let roamed: SocketAddr = "198.51.100.7:40001".parse().unwrap();
+    let cand = path(30, 100, 1400);
+    let d1 = net.data_sent(B, 100);
+    let (ret, r, _) = net.read_as(A, &d1, &rx(&cand, roamed, d1.len()));
+    assert_eq!(
+        (ret, r.kind, r.event_flags & 7),
+        (0, 2, 7),
+        "accepted, authenticated, adopted"
+    );
+    assert_eq!(r.path_generation.get(), 30);
+    let s = net.status(A);
+    assert_eq!(s.path_generation.get(), 30);
+    assert_eq!(s.value_flags & 4, 0, "old evidence invalidated");
+    // The adopted token is now current: no second adoption.
+    let d2 = net.data_sent(B, 100);
+    let (ret, r, _) = net.read_as(A, &d2, &rx(&cand, roamed, d2.len()));
+    assert_eq!((ret, r.kind, r.event_flags & 7), (0, 2, 3));
+    // The same token for a different observed source is invalid host input.
+    let other: SocketAddr = "198.51.100.8:40001".parse().unwrap();
+    let d3 = net.data_sent(B, 100);
+    let (ret, r, _) = net.read_as(A, &d3, &rx(&cand, other, d3.len()));
+    assert_eq!((ret, r.code, r.input_consumed), (-7, 7, 0));
+    // The new path's conservative cap governs A's outputs from now on.
+    net.a.path = cand;
+    net.b.addr = roamed;
+    let pkt = net.app(A, 100);
+    net.send_app(A, &pkt);
+    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
+    let s = net.status(A);
+    assert!(s.operational_u <= 1400, "{}", s.operational_u);
+    assert!(net
+        .outputs
+        .iter()
+        .rev()
+        .take(3)
+        .all(|&(side, u, _, _)| side != A || u <= 1400));
+    // An authenticated frame whose plaintext is malformed still adopts and
+    // is reported authenticated, with nothing delivered.
+    let mut garbage = vec![0u8; 64];
+    garbage[0] = 0x45;
+    let mut frame = vec![0u8; 2048];
+    let len = {
+        let mut t = unsafe { &*net.b.tunnel }.lock();
+        match t.encapsulate_with_budget(
+            &garbage,
+            &mut frame,
+            crate::noise::budget::OutputBudget::UNBOUNDED,
+        ) {
+            TunnResult::WriteToNetwork(w) => w.len(),
+            other => panic!("{:?}", other),
+        }
+    };
+    let again: SocketAddr = "198.51.100.9:40002".parse().unwrap();
+    let cand2 = path(31, 100, 1400);
+    let (ret, r, _) = net.read_as(A, &frame[..len], &rx(&cand2, again, len));
+    assert_eq!((ret, r.kind, r.input_consumed), (1, 0, 1));
+    assert_eq!(
+        r.event_flags & 7,
+        7,
+        "flags survive a failed inner validation"
+    );
+}
+
+#[test]
+fn pmtu_ffi_retired_truncated_and_forged_input() {
+    let mut net = Net::new(1, 1);
+    net.handshake_by_hand();
+    let dgram = net.data_sent(B, 100);
+    let from = net.b.addr;
+    let p = net.a.path;
+    // Retired socket: discarded before authentication; replay untouched.
+    let mut x = rx(&p, from, dgram.len());
+    x.receive_flags = 2;
+    let (ret, r, _) = net.read_as(A, &dgram, &x);
+    assert_eq!((ret, r.input_consumed, r.event_flags & 3), (1, 1, 0));
+    let (ret, r, _) = net.read(A, &dgram);
+    assert_eq!(
+        (ret, r.kind),
+        (0, 2),
+        "the same datagram authenticates afterwards"
+    );
+    // Inconsistent metadata is refused before anything: consumed 0.
+    let d2 = net.data_sent(B, 100);
+    let mut x = rx(&p, from, d2.len());
+    x.original_u += 1;
+    let (ret, r, _) = net.read_as(A, &d2, &x);
+    assert_eq!(
+        (ret, r.input_consumed),
+        (-3, 0),
+        "original U without truncation"
+    );
+    let v6: SocketAddr = "[2001:db8::1]:4000".parse().unwrap();
+    let (ret, _, _) = net.read_as(A, &d2, &rx(&p, v6, d2.len()));
+    assert_eq!(ret, -3, "source family must match the candidate");
+    let mut x = rx(&p, from, d2.len());
+    x.source_port = 0;
+    let (ret, _, _) = net.read_as(A, &d2, &x);
+    assert_eq!(ret, -3, "port 0");
+    let mut x = rx(&p, from, d2.len());
+    x.source_address[5] = 1;
+    let (ret, _, _) = net.read_as(A, &d2, &x);
+    assert_eq!(ret, -3, "IPv4 tail bytes must be zero");
+    // A forged datagram from a new source adopts nothing.
+    let forged = [0x01u8, 0, 0, 0]
+        .iter()
+        .copied()
+        .chain(vec![7u8; 144])
+        .collect::<Vec<_>>();
+    let new_src: SocketAddr = "203.0.113.5:999".parse().unwrap();
+    let (ret, r, _) = net.read_as(A, &forged, &rx(&path(40, 100, 1472), new_src, forged.len()));
+    assert_eq!((ret, r.input_consumed, r.event_flags & 7), (1, 1, 0));
+    assert_eq!(net.status(A).path_generation.get(), 10);
+    // A truncated CAP_REQ authenticates but supplies no evidence: B answers
+    // nothing, so it neither opens an inbound record nor confirms.
+    let (r, cap) = net.take(A).expect("A's CAP_REQ");
+    assert!(is_cap_req(&r, &cap, 0), "{:?}", r);
+    assert_eq!(net.sent(A, &r, cap.len()), 0);
+    let mut x = rx(&net.b.path, net.a.addr, cap.len());
+    x.receive_flags = 1;
+    x.original_u = cap.len() as u32 + 1;
+    let (ret, r, _) = net.read_as(B, &cap, &x);
+    assert_eq!((ret, r.event_flags & 3), (1, 3), "authenticated, consumed");
+    // B may emit its own CAP_REQ; never a CAP_ACK for the truncated one.
+    while let Some((r, bytes)) = net.take(B) {
+        assert_ne!(bytes.len(), 136, "no CAP_ACK for truncated input");
+        assert_eq!(net.sent(B, &r, bytes.len()), 0);
+    }
+    assert_eq!(net.status(B).inbound_base_seen, 0);
+}
+
+#[test]
+fn pmtu_ffi_cookie_output_uses_candidate_path() {
+    let acct = Arc::new(Accounting::with_manual_clock(1_000));
+    install(&acct);
+    let (ka, kb) = (keys(), keys());
+    // A legacy initiator with A's identity, and an attached responder B.
+    let x = plain_tunnel(&ka, &kb, 1);
+    let tb = plain_tunnel(&kb, &ka, 2);
+    let pb = path(20, 200, 1472);
+    let (r, ctx) = create(tb, &config(1), &pb, 1_000);
+    assert_eq!(r, 0);
+    let mut cookie = None;
+    let mut adopted = 0u64;
+    for k in 0..40u64 {
+        #[cfg(feature = "mock-instant")]
+        mock_instant::thread_local::MockClock::advance(std::time::Duration::from_millis(20));
+        let mut init = vec![0u8; 2048];
+        let r = unsafe { wireguard_force_handshake(x, init.as_mut_ptr(), 2048) };
+        assert_eq!(r.op as u32, 1);
+        init.truncate(r.size);
+        let token = 100 + k;
+        let src: SocketAddr = format!("203.0.113.{}:{}", k + 1, 40000 + k)
+            .parse()
+            .unwrap();
+        let cand = path(token, 200, 1472);
+        let mut dst = vec![0u8; 2048];
+        let mut res = result();
+        let xr = rx(&cand, src, init.len());
+        let ret = unsafe {
+            wireguard_pmtu_read_v1(
+                ctx,
+                init.as_ptr(),
+                init.len() as u32,
+                &xr,
+                &open_limits(),
+                wgp_u64::new(1_000 + k),
+                dst.as_mut_ptr(),
+                2048,
+                &mut res,
+            )
+        };
+        if ret == 0 && res.kind == 1 {
+            // Report it sent so the response class is free again.
+            let mut e = event(1, res.handle.get(), &cand);
+            e.path_generation = res.path_generation;
+            e.profile_generation = res.profile_generation;
+            e.actual_u = res.output_len;
+            e.accepted_at_ms = wgp_u64::new(1_000 + k);
+            assert_eq!(
+                unsafe { wireguard_pmtu_event_v1(ctx, &e, wgp_u64::new(1_000 + k)) },
+                0
+            );
+            if res.event_flags & 2 != 0 {
+                adopted = token;
+            } else {
+                cookie = Some((res, token, init.len()));
+                break;
+            }
+        }
+    }
+    let (res, token, request_len) = cookie.expect("the responder came under load");
+    assert_eq!(
+        res.path_generation.get(),
+        token,
+        "routed to the observed candidate"
+    );
+    assert_eq!(res.event_flags & 4, 0, "no adoption");
+    assert_eq!(res.event_flags & 2, 0, "not peer-authenticating");
+    assert!(res.output_len as usize <= request_len, "never amplifies");
+    let mut st = status_rec();
+    assert_eq!(
+        unsafe { wireguard_pmtu_status_v1(ctx, wgp_u64::new(5_000), &mut st) },
+        0
+    );
+    assert_eq!(
+        st.path_generation.get(),
+        adopted,
+        "the cookie moved nothing"
+    );
+    unsafe {
+        wireguard_pmtu_destroy_v1(ctx);
+        tunnel_free(tb);
+        tunnel_free(x);
+    }
+}
+
+#[test]
+fn pmtu_ffi_every_output_respects_its_cap() {
+    // An AWG S4 profile, so the cap arithmetic includes the fixed prefix.
+    let mut net = Net::with(1, 1, 1472, Some(64));
+    // A control cap below the 148-byte initiation: refused before any
+    // handshake state commits, then produced once the cap allows it.
+    net.lim = limits(1472, 147, 1472);
+    let pkt = net.app(A, 100);
+    let (ret, r, _) = net.write(A, &pkt);
+    assert_eq!((ret, r.kind, r.input_consumed), (2, 0, 0));
+    net.lim = limits(600, 600, 1472);
+    net.send_app(A, &pkt);
+    net.run_until(30_000, 100, |n| n.confirmed(A));
+    // Every output so far fits the call's caps; only a PROBE used the
+    // candidate cap.
+    for &(_, u, flags, l) in &net.outputs {
+        let cap = match flags & 64 != 0 {
+            true => l.candidate_u,
+            false => l.transport_u.min(l.control_u),
+        };
+        assert!(u <= cap, "U {} flags {} over {:?}", u, flags, l);
+    }
+    assert!(
+        net.outputs
+            .iter()
+            .any(|&(_, u, f, _)| f & 64 != 0 && u > 600),
+        "a PROBE above the transport cap"
+    );
+    // Data under a transport cap of 600: inner MPS 600-32-64 = 504.
+    let (ret, r, out) = net.write(A, &ipv4(net.a.local, net.b.local, 504, true));
+    assert_eq!((ret, r.kind), (0, 1));
+    assert!(out.len() <= 600);
+    net.act(A, ret, &r, out);
+    let (ret, r, fb) = net.write(A, &ipv4(net.a.local, net.b.local, 505, true));
+    assert_eq!(
+        (ret, r.kind, r.reason),
+        (0, 4, 19),
+        "DF=1 over the MPS: feedback"
+    );
+    assert_eq!(
+        u16::from_be_bytes([fb[26], fb[27]]),
+        504,
+        "next-hop MTU is the MPS"
+    );
+    // The unused candidate cap authorizes nothing else.
+    net.lim = limits(400, 400, 65507);
+    let (ret, r, out) = net.write(A, &ipv4(net.a.local, net.b.local, 300, true));
+    assert_eq!((ret, r.kind), (0, 1));
+    assert!(out.len() <= 400);
+}
+
+#[test]
+fn pmtu_ffi_three_classes_do_not_block_ack_input() {
+    let mut net = Net::new(1, 1);
+    net.handshake_by_hand();
+    // B delivers data to A first (both have a session now).
+    let d = net.data_sent(B, 100);
+    assert_eq!(net.read(A, &d).0, 0);
+    // B's own CAP_REQ, held for later; A's CAP_REQ out and answered.
+    let (r, b_cap_req) = net.take_len(B, 160).expect("B's CAP_REQ");
+    assert_eq!(net.sent(B, &r, b_cap_req.len()), 0);
+    let (r, cap) = net.take_len(A, 160).expect("A's CAP_REQ");
+    assert_eq!(net.sent(A, &r, cap.len()), 0);
+    assert_eq!(net.read(B, &cap).0, 1);
+    let (r, ack) = net.take_len(B, 136).expect("B's CAP_ACK");
+    assert_eq!(net.sent(B, &r, ack.len()), 0);
+    assert_eq!(net.read(A, &ack).0, 1);
+    assert_eq!(
+        net.status(A).capability_outcome,
+        2,
+        "A's capability confirmed"
+    );
+    // A's PROBE (after per-peer pacing): sent; B's PROBE_ACK held.
+    let mut found = None;
+    for _ in 0..40 {
+        net.advance(100);
+        if let Some((p, probe)) = net.take(A) {
+            found = Some((p, probe));
+            break;
+        }
+    }
+    let (p, probe) = found.expect("A's base PROBE");
+    assert!(is_probe(&p), "{:?}", p);
+    assert_eq!(net.sent(A, &p, probe.len()), 0);
+    assert_eq!(net.read(B, &probe).0, 1);
+    let (pa, probe_ack) = net.take_len(B, 136).expect("B's PROBE_ACK");
+    assert_eq!(net.sent(B, &pa, probe_ack.len()), 0);
+    // Occupy A's response class: B's CAP_REQ answered, unsent.
+    assert_eq!(net.read(A, &b_cap_req).0, 1);
+    let (_held_ack, _) = net.take_len(A, 136).expect("A's CAP_ACK, held");
+    // Occupy A's ordinary class: data, unsent.
+    let (_held_data, _) = net.data(A, 100);
+    let st = net.status(A);
+    assert_eq!(st.outstanding_outputs, 3, "all three classes busy");
+    // Receive still works: B's data is delivered, the ACK confirms.
+    let bd = net.data_sent(B, 80);
+    let (ret, r, _) = net.read(A, &bd);
+    assert_eq!((ret, r.kind), (0, 2));
+    let (ret, _, _) = net.read(A, &probe_ack);
+    assert_eq!(ret, 1);
+    assert!(
+        net.confirmed(A),
+        "the matching ACK confirmed under full classes"
+    );
+    // A new write is backpressure; nothing is accepted or retained.
+    let (ret, r, _) = net.write(A, &net.app(A, 60));
+    assert_eq!((ret, r.input_consumed), (2, 0));
+    // An optional E reply with the response class busy is dropped.
+    assert_eq!(net.read(A, &b_cap_req).0, 1);
+}
+
+#[test]
+fn pmtu_ffi_mandatory_answer_refuses_before_commit() {
+    // Simultaneous initiations: each side's response class holds its
+    // answer to the other, so A's keepalive for B's response cannot be
+    // owned -- refused before the handshake commits, then accepted.
+    let mut net = Net::new(1, 1);
+    let pa = net.app(A, 100);
+    let pb = net.app(B, 100);
+    let (ret, ra, init_a) = net.write(A, &pa);
+    assert_eq!((ret, ra.kind), (0, 1));
+    assert_eq!(net.sent(A, &ra, init_a.len()), 0);
+    let (ret, rb, init_b) = net.write(B, &pb);
+    assert_eq!((ret, rb.kind), (0, 1));
+    assert_eq!(net.sent(B, &rb, init_b.len()), 0);
+    let (ret, resp_ab_r, resp_ab) = net.read(A, &init_b);
+    assert_eq!((ret, resp_ab_r.kind), (0, 1), "A answers B, held");
+    let (ret, resp_ba_r, resp_ba) = net.read(B, &init_a);
+    assert_eq!((ret, resp_ba_r.kind), (0, 1));
+    assert_eq!(net.sent(B, &resp_ba_r, resp_ba.len()), 0);
+    let session_before = net.status(A).session_generation.get();
+    let (ret, r, _) = net.read(A, &resp_ba);
+    assert_eq!(
+        (ret, r.input_consumed, r.event_flags & 1),
+        (2, 0, 0),
+        "refused before commit"
+    );
+    assert_eq!(net.status(A).session_generation.get(), session_before);
+    // Capacity returns: the identical datagram is accepted and answered.
+    assert_eq!(net.sent(A, &resp_ab_r, resp_ab.len()), 0);
+    let (ret, r, ka) = net.read(A, &resp_ba);
+    assert_eq!(
+        (ret, r.kind, r.input_consumed),
+        (0, 1, 1),
+        "keepalive owned"
+    );
+    assert_eq!(ka.len(), 32);
+    // The same holds for an initiation needing a WG response: a legacy
+    // initiator with A's identity sends two initiations to an attached B.
+    let acct = Arc::new(Accounting::with_manual_clock(1_000));
+    install(&acct);
+    let (ka, kb) = (keys(), keys());
+    let x = plain_tunnel(&ka, &kb, 5);
+    let tb = plain_tunnel(&kb, &ka, 6);
+    let pb = path(20, 200, 1472);
+    let (r, ctx) = create(tb, &config(1), &pb, 1_000);
+    assert_eq!(r, 0);
+    let initiation = || unsafe {
+        #[cfg(feature = "mock-instant")]
+        mock_instant::thread_local::MockClock::advance(std::time::Duration::from_millis(50));
+        #[cfg(not(feature = "mock-instant"))]
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let mut d = vec![0u8; 2048];
+        let r = wireguard_force_handshake(x, d.as_mut_ptr(), 2048);
+        assert_eq!(r.op as u32, 1);
+        d.truncate(r.size);
+        d
+    };
+    let from: SocketAddr = "192.0.2.1:51820".parse().unwrap();
+    let read_b = |d: &[u8]| unsafe {
+        let x = rx(&pb, from, d.len());
+        let mut dst = vec![0u8; 2048];
+        let mut r = result();
+        let ret = wireguard_pmtu_read_v1(
+            ctx,
+            d.as_ptr(),
+            d.len() as u32,
+            &x,
+            &open_limits(),
+            wgp_u64::new(1_000),
+            dst.as_mut_ptr(),
+            2048,
+            &mut r,
+        );
+        (ret, r)
+    };
+    let i1 = initiation();
+    let (ret, held) = read_b(&i1);
+    assert_eq!((ret, held.kind), (0, 1), "B's response held");
+    let i2 = initiation();
+    let (ret, r) = read_b(&i2);
+    assert_eq!((ret, r.input_consumed), (2, 0), "answer cannot be owned");
+    let mut e = event(1, held.handle.get(), &pb);
+    e.actual_u = held.output_len;
+    e.accepted_at_ms = wgp_u64::new(1_000);
+    assert_eq!(
+        unsafe { wireguard_pmtu_event_v1(ctx, &e, wgp_u64::new(1_000)) },
+        0,
+        "B sends its first answer"
+    );
+    let (ret, r) = read_b(&i2);
+    assert_eq!(
+        (ret, r.kind, r.input_consumed, r.output_len),
+        (0, 1, 1, 92),
+        "the identical datagram, answered"
+    );
+    unsafe {
+        wireguard_pmtu_destroy_v1(ctx);
+        tunnel_free(tb);
+        tunnel_free(x);
+    }
+}
+
+#[test]
+fn pmtu_ffi_cancellations_precede_handle_allocation() {
+    let mut net = Net::new(1, 1);
+    net.handshake_by_hand();
+    // Two unsent outputs: ordinary data, and the initiated CAP_REQ.
+    let (data, _) = net.data(A, 100);
+    let (cap, _) = net.take(A).expect("CAP_REQ");
+    assert!(cap.handle.get() > data.handle.get());
+    let last = net.last_handle(A);
+    // A trusted path change cancels both: two records, host-visible.
+    let p = path(11, 100, 1472);
+    assert_eq!(unsafe { wireguard_pmtu_path_v1(net.a.ctx, &p, net.t()) }, 0);
+    net.a.path = p;
+    assert_eq!(
+        unsafe { seams::owner(net.a.ctx, |o| o.pending_cancellations()) },
+        2
+    );
+    // While they are unpolled no handle is drawn by any call.
+    let (ret, r, _) = net.write(A, &net.app(A, 100));
+    assert_eq!((ret, r.input_consumed, r.event_flags & 16), (2, 0, 16));
+    let bd = net.data_sent(B, 100);
+    let (ret, r, _) = net.read(A, &bd);
+    assert_eq!((ret, r.kind), (0, 2), "receive still delivers");
+    assert_eq!(net.last_handle(A), last, "no allocation while records wait");
+    // Poll: both cancellations first, before any output.
+    let (ret, c1, _) = net.poll(A);
+    assert_eq!((ret, c1.kind, c1.reason), (0, 6, 2));
+    assert_eq!(net.last_handle(A), last);
+    let (ret, c2, _) = net.poll(A);
+    assert_eq!((ret, c2.kind, c2.reason), (0, 6, 2));
+    let mut got = [c1.handle.get(), c2.handle.get()];
+    got.sort_unstable();
+    assert_eq!(got, [data.handle.get(), cap.handle.get()]);
+    assert_eq!(
+        net.last_handle(A),
+        last,
+        "the second record still blocked allocation"
+    );
+    // A stale Sent cannot revive a canceled attempt.
+    assert_eq!(net.sent_at(A, &data, data.output_len, net.now), -7);
+    assert_eq!(net.sent_at(A, &cap, cap.output_len, net.now), -7);
+    // Now outputs flow, with fresh handles; every draw saw no record.
+    let (r, _) = net.data(A, 100);
+    assert!(r.handle.get() > last);
+    assert!(
+        net.draws_clean(A),
+        "a handle was drawn with a record pending"
+    );
+}
+
+#[test]
+fn pmtu_ffi_would_block_preserves_ciphertext() {
+    let mut net = Net::new(1, 1);
+    net.handshake_by_hand();
+    let pkt = net.app(A, 150);
+    let (ret, r, bytes) = net.write(A, &pkt);
+    assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1));
+    let tx = net.a.tunn(|t| t.stats().1);
+    let last = net.last_handle(A);
+    assert_eq!(net.simple(A, 2, &r), 0, "WouldBlock");
+    // Nothing is re-encrypted or re-emitted while blocked.
+    for _ in 0..5 {
+        let (ret, o, _) = net.poll(A);
+        assert!(!(ret == 0 && o.kind == 1 && o.event_flags & 256 != 0));
+        net.advance(100);
+    }
+    assert_eq!(net.a.tunn(|t| t.stats().1), tx);
+    assert_eq!(net.write(A, &pkt).0, 2, "ordinary class still owned");
+    assert_eq!(
+        net.sent_at(A, &r, r.output_len, net.now),
+        -7,
+        "Sent before Writable"
+    );
+    assert_eq!(net.simple(A, 5, &r), 0, "Writable");
+    assert_eq!(
+        net.sent_at(A, &r, r.output_len, net.now),
+        0,
+        "the identical bytes, sent"
+    );
+    assert!(net.last_handle(A) >= last);
+    let (ret, d, out) = net.read(B, &bytes);
+    assert_eq!((ret, d.kind), (0, 2));
+    assert_eq!(out, pkt, "the retained ciphertext delivers the packet");
+    // A WouldBlock output past its local deadline is gone.
+    let (r, _) = net.data(A, 150);
+    assert_eq!(net.simple(A, 2, &r), 0);
+    net.advance(16_000);
+    assert_eq!(net.simple(A, 5, &r), -7, "expired at T");
+}
+
+#[test]
+fn pmtu_ffi_completion_identity_and_deadline_rules() {
+    let mut net = Net::new(1, 1);
+    net.handshake_by_hand();
+    let t0 = net.now;
+    let (r, _) = net.data(A, 100);
+    // Wrong handle, path or profile: stale, nothing changes.
+    let mut wrong = r;
+    wrong.handle = wgp_u64::new(r.handle.get() + 100);
+    assert_eq!(net.sent_at(A, &wrong, r.output_len, t0), -7);
+    let mut wrong = r;
+    wrong.path_generation = wgp_u64::new(9);
+    assert_eq!(net.sent_at(A, &wrong, r.output_len, t0), -7);
+    let mut wrong = r;
+    wrong.profile_generation = wgp_u64::new(99);
+    assert_eq!(net.sent_at(A, &wrong, r.output_len, t0), -7);
+    // request_time <= accepted_at <= event_now.
+    net.advance(5);
+    assert_eq!(
+        net.sent_at(A, &r, r.output_len, t0 - 1),
+        -3,
+        "before the request"
+    );
+    assert_eq!(
+        net.sent_at(A, &r, r.output_len, net.now + 1),
+        -3,
+        "after the event"
+    );
+    // A short send is a terminal unknown; nothing more for that handle.
+    assert_eq!(net.sent_at(A, &r, r.output_len - 1, net.now), -14);
+    assert_eq!(net.sent_at(A, &r, r.output_len, net.now), -7);
+    // A full send is accepted once; a duplicate is stale.
+    let (r, _) = net.data(A, 100);
+    assert_eq!(net.sent_at(A, &r, r.output_len, net.now), 0);
+    assert_eq!(net.sent_at(A, &r, r.output_len, net.now), -7);
+    // Same-timestamp expiry: at exactly the deadline the output is gone.
+    let (r, _) = net.data(A, 100);
+    let deadline = r.next_deadline_ms.get();
+    assert_eq!(deadline, net.now + 16_000);
+    net.advance(deadline - net.now);
+    assert_eq!(
+        net.sent_at(A, &r, r.output_len, net.now),
+        -7,
+        "now == deadline"
+    );
+    // Every class: the initiated CAP_REQ and a receive-generated response.
+    let (cap, bytes) = net.take(A).expect("CAP_REQ");
+    assert_eq!(net.simple(A, 4, &cap), 0, "OutcomeUnknown: terminal");
+    assert_eq!(net.sent_at(A, &cap, bytes.len() as u32, net.now), -7);
+    let bd = net.data_sent(B, 100);
+    assert_eq!(net.read(A, &bd).0, 0);
+    // Handle exhaustion: refusal, never a rewound counter.
+    unsafe { seams::owner(net.a.ctx, |o| o.set_last_handle(u64::MAX)) };
+    let (ret, r, _) = net.write(A, &net.app(A, 100));
+    assert_eq!((ret, r.input_consumed), (2, 0));
+    assert_eq!(net.last_handle(A), u64::MAX);
+    for _ in 0..4 {
+        let (ret, r, _) = net.poll(A);
+        assert!(ret != 0 || r.kind != 1, "no network output can be owned");
+    }
+    assert_eq!(net.last_handle(A), u64::MAX);
+}
+
+#[cfg(feature = "mock-instant")]
+#[test]
+fn pmtu_ffi_session_age_before_retry() {
+    // Noise's own clock ages the session past reject-after-time while the
+    // host's clock stays inside the output's local deadline: the retry
+    // refreshes key age first and cancels the frame instead of sending it.
+    let mut net = Net::new(1, 1);
+    net.handshake_by_hand();
+    let (r, _) = net.data(A, 100);
+    assert_eq!(net.simple(A, 2, &r), 0);
+    mock_instant::thread_local::MockClock::advance(std::time::Duration::from_secs(200));
+    net.advance(1);
+    assert_eq!(net.simple(A, 5, &r), -7, "Writable on a retired session");
+    let (ret, c, _) = net.poll(A);
+    assert_eq!(
+        (ret, c.kind, c.handle.get(), c.reason),
+        (0, 6, r.handle.get(), 3)
+    );
+}
+
+#[test]
+fn pmtu_ffi_early_ack_needs_timely_full_sent() {
+    let mut net = Net::new(1, 1);
+    net.handshake_by_hand();
+    // CAP_ACK before the CAP_REQ's Sent: held, confirmed only by the Sent.
+    let (cap, req) = net.take(A).expect("CAP_REQ");
+    assert_eq!(net.read(B, &req).0, 1);
+    let (ar, ack) = net.take_len(B, 136).expect("CAP_ACK");
+    assert_eq!(net.sent(B, &ar, ack.len()), 0);
+    assert_eq!(net.read(A, &ack).0, 1);
+    assert_eq!(net.status(A).capability_outcome, 1, "pending until Sent");
+    assert_eq!(net.sent_at(A, &cap, cap.output_len, net.now), 0);
+    assert_eq!(net.status(A).capability_outcome, 2);
+    // PROBE_ACK before the PROBE's Sent, then a short Sent: no evidence.
+    let mut first = None;
+    for _ in 0..40 {
+        net.advance(100);
+        if let Some(found) = net.take(A) {
+            first = Some(found);
+            break;
+        }
+    }
+    let (p, probe) = first.expect("PROBE");
+    assert!(is_probe(&p));
+    assert_eq!(net.read(B, &probe).0, 1);
+    let (pr, pack) = net.take_len(B, 136).expect("PROBE_ACK");
+    assert_eq!(net.sent(B, &pr, pack.len()), 0);
+    assert_eq!(net.read(A, &pack).0, 1);
+    assert!(!net.confirmed(A));
+    assert_eq!(net.sent_at(A, &p, p.output_len - 1, net.now), -14);
+    assert!(!net.confirmed(A), "a short send cannot confirm");
+    // The next attempt: early ACK, then a timely full Sent confirms.
+    let mut done = false;
+    for _ in 0..100 {
+        net.advance(500);
+        if let Some((p, probe)) = net.take(A) {
+            if !is_probe(&p) {
+                net.act(A, 0, &p, probe);
+                continue;
+            }
+            assert_eq!(net.read(B, &probe).0, 1);
+            let (pr, pack) = net.take_len(B, 136).expect("PROBE_ACK");
+            assert_eq!(net.sent(B, &pr, pack.len()), 0);
+            assert_eq!(net.read(A, &pack).0, 1);
+            assert!(!net.confirmed(A), "early evidence waits for the Sent");
+            assert_eq!(net.sent_at(A, &p, p.output_len, net.now), 0);
+            done = true;
+            break;
+        }
+    }
+    assert!(done);
+    assert!(net.confirmed(A));
+}
+
+#[test]
+fn pmtu_ffi_short_storage_and_input_consumption() {
+    let mut net = Net::new(2, 1);
+    net.handshake_by_hand();
+    let ctx = net.a.ctx;
+    // Required mode, not yet ready: a write is backpressure, consumed 0.
+    let pkt = net.app(A, 100);
+    let (ret, r, _) = net.write(A, &pkt);
+    assert_eq!((ret, r.input_consumed), (2, 0));
+    // A short destination is refused before acceptance or authentication.
+    let bd = net.data_sent(B, 100);
+    let x = rx(&net.a.path, net.b.addr, bd.len());
+    let mut small = vec![0u8; 16];
+    let mut res = result();
+    let ret = unsafe {
+        wireguard_pmtu_read_v1(
+            ctx,
+            bd.as_ptr(),
+            bd.len() as u32,
+            &x,
+            &open_limits(),
+            net.t(),
+            small.as_mut_ptr(),
+            16,
+            &mut res,
+        )
+    };
+    assert_eq!(
+        (ret, res.code, res.input_consumed, res.output_len),
+        (-8, 8, 0, 0)
+    );
+    assert!(res.required_len > res.allowed_len && res.allowed_len == 16);
+    // The same datagram with storage is processed: nothing was consumed.
+    let (ret, r, _) = net.read(A, &bd);
+    assert_eq!(
+        (ret, r.input_consumed, r.event_flags & 3),
+        (1, 1, 3),
+        "required inbound gate"
+    );
+    // Unauthenticated input is consumed (attempted) with no flags.
+    let (ret, r, _) = net.read(A, &[0x04, 0, 0, 0, 9, 9, 9, 9, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(
+        (ret, r.input_consumed, r.event_flags & 3, r.output_len),
+        (1, 1, 0, 0)
+    );
+    // A short write destination: -8, consumed 0.
+    let mut net = Net::new(1, 1);
+    net.handshake_by_hand();
+    let pkt = net.app(A, 600);
+    let lim = open_limits();
+    let i = inner(net.a.local);
+    let mut small = vec![0u8; 100];
+    let mut res = result();
+    let ret = unsafe {
+        wireguard_pmtu_write_v1(
+            net.a.ctx,
+            pkt.as_ptr(),
+            600,
+            &i,
+            &lim,
+            net.t(),
+            small.as_mut_ptr(),
+            100,
+            &mut res,
+        )
+    };
+    assert_eq!(
+        (ret, res.input_consumed, res.required_len, res.allowed_len),
+        (-8, 0, 632, 100)
+    );
+}
+
+#[test]
+fn pmtu_ffi_status_and_storage_free_poll_preserve_actions() {
+    let mut net = Net::new(1, 1);
+    net.handshake_by_hand();
+    let ctx = net.a.ctx;
+    let storage_free = |net: &Net| unsafe {
+        let mut r = result();
+        let ret = wireguard_pmtu_poll_v1(ctx, &open_limits(), net.t(), ptr::null_mut(), 0, &mut r);
+        (ret, r)
+    };
+    // A CAP_REQ is due, but there is no storage: reported, never dropped.
+    let (ret, r) = storage_free(&net);
+    let (ret, r) = match (ret, r.kind) {
+        (0, 5) => storage_free(&net),
+        _ => (ret, r),
+    };
+    assert_eq!((ret, r.kind, r.event_flags & 16), (1, 0, 16));
+    assert_eq!(r.required_len, 160);
+    let (cap, _) = net.take(A).expect("the preserved CAP_REQ");
+    assert_eq!(cap.output_len, 160);
+    // A cancellation is returned by a storage-free poll; status keeps it.
+    let p = path(11, 100, 1472);
+    assert_eq!(unsafe { wireguard_pmtu_path_v1(ctx, &p, net.t()) }, 0);
+    net.a.path = p;
+    let st = net.status(A);
+    assert_eq!(st.outstanding_outputs, 0);
+    let (ret, r) = storage_free(&net);
+    assert_eq!((ret, r.kind, r.handle.get()), (0, 6, cap.handle.get()));
+    // Status advances expiry: an owned output past its deadline is gone.
+    let (_r, _) = net.data(A, 100);
+    assert_eq!(net.status(A).outstanding_outputs, 1);
+    net.advance(16_000);
+    assert_eq!(net.status(A).outstanding_outputs, 0);
+    // With nothing due a storage-free poll reports a future deadline and
+    // never spins.
+    for _ in 0..3 {
+        let (ret, r) = storage_free(&net);
+        if ret == 1 {
+            assert!(r.next_deadline_ms.get() > net.now || r.next_deadline_ms.get() == 0);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ 4. inner packets
+
+/// A valid IPv6/UDP packet of `len` bytes.
+fn ipv6(src: [u8; 16], dst: [u8; 16], len: usize) -> Vec<u8> {
+    let mut p = vec![0u8; len];
+    p[0] = 0x60;
+    p[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
+    p[6] = 17;
+    p[7] = 64;
+    p[8..24].copy_from_slice(&src);
+    p[24..40].copy_from_slice(&dst);
+    p
+}
+
+impl Net {
+    /// One real application packet from `which`, if the host can send now:
+    /// what keeps an owner application-active (idle >= 30 s suppresses
+    /// discovery and expires confirmation, R3 section 6).
+    fn traffic(&mut self, which: bool) {
+        let pkt = self.app(which, 64);
+        let saved = self.lim;
+        self.lim = open_limits();
+        let (ret, r, bytes) = self.write(which, &pkt);
+        self.lim = saved;
+        self.act(which, ret, &r, bytes);
+    }
+}
+
+/// Run, with application traffic, until A's operational cap reaches `u`.
+fn raise_to(net: &mut Net, u: u32) -> bool {
+    net.run_until(900_000, 1_000, |n| {
+        n.traffic(A);
+        n.status(A).operational_u >= u
+    })
+}
+
+#[test]
+fn pmtu_ffi_inner_feedback_and_fragment_outputs() {
+    let (mut net, _) = attached_pair();
+    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
+    // The host's per-call transport cap fixes the inner MPS: 1200-32 = 1168.
+    net.lim = limits(1200, 1200, 1472);
+    let behind = Ipv4Addr::new(10, 9, 1, 5);
+    // DF=1 over the MPS: one ICMP fragmentation-needed, from the host's
+    // local source to the original source, decoded independently.
+    let big = ipv4(behind, net.b.local, 1300, true);
+    let (ret, r, fb) = net.write(A, &big);
+    assert_eq!((ret, r.kind, r.input_consumed, r.reason), (0, 4, 1, 19));
+    assert_eq!(fb[9], 1, "ICMP");
+    assert_eq!(&fb[12..16], &net.a.local.octets(), "from the local source");
+    assert_eq!(&fb[16..20], &behind.octets(), "to the original source");
+    assert_eq!(checksum(&fb[..20]), 0, "IPv4 header checksum");
+    assert_eq!((fb[20], fb[21]), (3, 4), "fragmentation needed");
+    assert_eq!(u16::from_be_bytes([fb[26], fb[27]]), 1168, "next-hop MTU");
+    assert_eq!(checksum(&fb[20..]), 0, "ICMP checksum");
+    assert_eq!(&fb[28..48], &big[..20], "the original header is quoted");
+    // DF=0 over the MPS: encrypted fragments, one per call, kind 1.
+    let orig = ipv4(behind, net.b.local, 3000, false);
+    let (ret, r, f1) = net.write(A, &orig);
+    assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1));
+    assert_eq!(r.event_flags & 256, 256, "application output");
+    assert!(f1.len() <= 1200);
+    let mut frags = Vec::new();
+    let (_, d, inner1) = net.read(B, &f1);
+    assert_eq!(d.kind, 2);
+    frags.push(inner1);
+    assert_eq!(net.sent(A, &r, f1.len()), 0);
+    for _ in 0..8 {
+        let (ret, r, f) = net.poll(A);
+        if ret != 0 || r.kind != 1 || r.event_flags & 256 == 0 {
+            net.act(A, ret, &r, f);
+            if ret == 1 {
+                break;
+            }
+            continue;
+        }
+        assert!(f.len() <= 1200);
+        assert_eq!(net.sent(A, &r, f.len()), 0);
+        let (_, d, inner) = net.read(B, &f);
+        assert_eq!(d.kind, 2);
+        frags.push(inner);
+    }
+    assert_eq!(frags.len(), 3, "3000 bytes at an MPS of 1168");
+    // Reassemble independently: same id, 8-byte offsets, MF on all but last.
+    let mut payload = vec![0u8; 3000 - 20];
+    let mut seen = 0;
+    for (i, f) in frags.iter().enumerate() {
+        assert_eq!(checksum(&f[..20]), 0);
+        assert_eq!(&f[4..6], &orig[4..6], "identification preserved");
+        let flags = u16::from_be_bytes([f[6], f[7]]);
+        let mf = flags & 0x2000 != 0;
+        let off = usize::from(flags & 0x1fff) * 8;
+        assert_eq!(mf, i + 1 < frags.len());
+        let data = &f[20..];
+        payload[off..off + data.len()].copy_from_slice(data);
+        seen += data.len();
+    }
+    assert_eq!(seen, 3000 - 20);
+    assert_eq!(&payload[..], &orig[20..], "the original, byte for byte");
+    assert_eq!(
+        net.acct.pool_used(),
+        0,
+        "the drain released its reservation"
+    );
+}
+
+#[test]
+fn pmtu_ffi_fragment_partial_drop_never_replays() {
+    let (mut net, _) = attached_pair();
+    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
+    net.lim = limits(1200, 1200, 1472);
+    let orig = ipv4(Ipv4Addr::new(10, 9, 1, 5), net.b.local, 3000, false);
+    let (ret, r, f1) = net.write(A, &orig);
+    assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1));
+    assert_eq!(net.sent(A, &r, f1.len()), 0);
+    assert_eq!(net.acct.pool_used(), 3000);
+    // The second fragment WouldBlocks; the path shrinks before it is sent.
+    let (r2, _) = net.take(A).expect("second fragment");
+    assert_eq!(r2.event_flags & 256, 256);
+    assert_eq!(net.simple(A, 2, &r2), 0);
+    let p = path(11, 100, 1000);
+    assert_eq!(unsafe { wireguard_pmtu_path_v1(net.a.ctx, &p, net.t()) }, 0);
+    net.a.path = p;
+    // Cancellation first, then the terminal loss: DF=0 has no eligible
+    // feedback, so it is status reason 18, consumed 0 on poll.
+    let (ret, c, _) = net.poll(A);
+    assert_eq!((ret, c.kind, c.handle.get()), (0, 6, r2.handle.get()));
+    let (ret, s, _) = net.poll(A);
+    assert_eq!((ret, s.kind, s.reason, s.input_consumed), (0, 5, 18, 0));
+    assert_eq!(net.acct.pool_used(), 0, "released once");
+    // Nothing of the original is ever replayed, even with capacity back.
+    assert_eq!(net.simple(A, 5, &r2), -7);
+    net.lim = open_limits();
+    for _ in 0..5 {
+        let (ret, r, _) = net.poll(A);
+        assert!(
+            !(ret == 0 && r.kind == 1 && r.event_flags & 256 != 0),
+            "no fragment replay"
+        );
+        net.advance(100);
+    }
+}
+
+#[test]
+fn pmtu_ffi_retained_pool_is_process_wide_and_released() {
+    // Two independent tunnel pairs, one accounting authority, a 3000-byte
+    // pool: one retained original, then backpressure for the other.
+    let acct = Arc::new(Accounting::with_pool_limit(3000));
+    acct.set_manual(1_000);
+    let mut one = Net::shared(1, 1, 1472, None, Arc::clone(&acct));
+    let mut two = Net::shared(1, 1, 1472, None, Arc::clone(&acct));
+    for net in [&mut one, &mut two] {
+        let pkt = net.app(A, 100);
+        net.send_app(A, &pkt);
+        net.lim = limits(1200, 1200, 1472);
+    }
+    let orig = ipv4(
+        Ipv4Addr::new(10, 9, 1, 5),
+        Ipv4Addr::new(10, 9, 0, 2),
+        2000,
+        false,
+    );
+    let (ret, r, _) = one.write(A, &orig);
+    assert_eq!((ret, r.input_consumed), (0, 1));
+    assert_eq!(acct.pool_used(), 2000);
+    let (ret, r, _) = two.write(A, &orig);
+    assert_eq!(
+        (ret, r.input_consumed),
+        (2, 0),
+        "the shared pool is exhausted"
+    );
+    // A third context, created now, does not replenish anything.
+    let mut three = Net::shared(1, 1, 1472, None, Arc::clone(&acct));
+    let pkt = three.app(A, 100);
+    three.send_app(A, &pkt);
+    three.lim = limits(1200, 1200, 1472);
+    let (ret, r, _) = three.write(A, &orig);
+    assert_eq!((ret, r.input_consumed), (2, 0));
+    // Teardown of the retaining context releases exactly once.
+    drop(one);
+    assert_eq!(acct.pool_used(), 0);
+    let (ret, r, _) = two.write(A, &orig);
+    assert_eq!((ret, r.input_consumed), (0, 1));
+    assert_eq!(acct.pool_used(), 2000);
+    drop(two);
+    drop(three);
+    assert_eq!(acct.pool_used(), 0);
+    // The C API without a test override spends from the process instance.
+    TEST_ACCOUNTING.with(|a| *a.borrow_mut() = None);
+    let (ka, kb) = (keys(), keys());
+    let t = plain_tunnel(&ka, &kb, 1);
+    let (r, ctx) = create(t, &config(1), &path(1, 1, 1472), 1);
+    assert_eq!(r, 0);
+    let global =
+        unsafe { seams::owner(ctx, |o| Arc::ptr_eq(o.accounting(), Accounting::global())) };
+    assert!(global, "one process-wide authority");
+    unsafe {
+        wireguard_pmtu_destroy_v1(ctx);
+        tunnel_free(t);
+    }
+}
+
+#[test]
+fn pmtu_ffi_inner_ipv6_unsupported_is_explicit() {
+    let (mut net, _) = attached_pair();
+    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
+    let src = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let dst = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    // An operational cap of 1200 is an inner MPS of 1168: below 1280.
+    net.lim = limits(1200, 1200, 1472);
+    let (ret, r, _) = net.write(A, &ipv6(src, dst, 100));
+    assert_eq!(
+        (ret, r.code, r.input_consumed),
+        (-13, 13, 1),
+        "explicit, never fragmented"
+    );
+    // A larger confirmed size makes it available: MPS 1280 exactly fits.
+    net.lim = open_limits();
+    assert!(
+        raise_to(&mut net, 1312),
+        "search reached {:?}",
+        net.status(A).operational_u
+    );
+    let s = net.status(A);
+    assert_eq!(
+        s.value_flags & 16,
+        0,
+        "inner IPv6 available at {}",
+        s.inner_mps
+    );
+    net.lim = limits(1312, 1312, 1472);
+    let (ret, r, out) = net.write(A, &ipv6(src, dst, 1280));
+    assert_eq!((ret, r.kind), (0, 1), "MPS 1280: a 1280-byte packet fits");
+    assert_eq!(out.len(), 1312);
+    net.act(A, ret, &r, out);
+    net.lim = limits(1311, 1311, 1472);
+    let (ret, r, _) = net.write(A, &ipv6(src, dst, 100));
+    assert_eq!((ret, r.input_consumed), (-13, 1), "MPS 1279 is unsupported");
+    // IPv6 above an MPS of 1280: a PTB, never IPv6 fragments.
+    net.lim = limits(1312, 1312, 1472);
+    let behind = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99, 1];
+    let (ret, r, fb) = net.write(A, &ipv6(behind, dst, 1300));
+    assert_eq!((ret, r.kind, r.reason), (0, 4, 19), "{:?}", r);
+    assert_eq!(fb[0] >> 4, 6);
+    assert_eq!(fb[6], 58, "ICMPv6");
+    assert_eq!(&fb[24..40], &behind, "to the original source");
+    assert_eq!((fb[40], fb[41]), (2, 0), "Packet Too Big");
+    assert_eq!(
+        u32::from_be_bytes([fb[44], fb[45], fb[46], fb[47]]),
+        1280,
+        "MTU"
+    );
+    assert!(fb.len() <= 1280);
+}
+
+#[test]
+fn pmtu_ffi_shared_rates_and_fair_progress() {
+    // Two owners, one accounting authority: an exhausted initiation budget
+    // defers both, and a third context created now cannot reset it.
+    let acct = Arc::new(Accounting::with_manual_clock(1_000));
+    let mut x = Net::shared(1, 1, 1472, None, Arc::clone(&acct));
+    let mut y = Net::shared(1, 1, 1472, None, Arc::clone(&acct));
+    x.handshake_by_hand();
+    y.handshake_by_hand();
+    acct.admission().exhaust_initiation(acct.now());
+    for net in [&mut x, &mut y] {
+        let (ret, r, _) = net.poll(A);
+        assert!(ret == 1 || r.kind != 1, "deferred, not emitted");
+        if ret == 1 {
+            assert!(
+                r.next_deadline_ms.get() > net.now,
+                "a future retry, no spin"
+            );
+        }
+    }
+    let mut z = Net::shared(1, 1, 1472, None, Arc::clone(&acct));
+    z.handshake_by_hand();
+    assert!(
+        z.take_len(A, 160).is_none(),
+        "a new context inherits the empty budget"
+    );
+    // One token per 100 ms: at most one of the three gets it.
+    for net in [&mut x, &mut y, &mut z] {
+        net.now += 100;
+    }
+    acct.set_manual(1_100);
+    let mut granted = 0;
+    for net in [&mut x, &mut y, &mut z] {
+        granted += usize::from(net.take_len(A, 160).is_some());
+    }
+    assert!(granted <= 1, "{} grants from one refill", granted);
+    drop((x, y, z));
+
+    // A deterministic 1000-context model: every context has one pending
+    // CAP_REQ; the host services all of them each second.
+    let acct = Arc::new(Accounting::with_manual_clock(0));
+    install(&acct);
+    let n = 1000;
+    let mut contexts = Vec::with_capacity(n);
+    for i in 0..n {
+        let (ka, kb) = (keys(), keys());
+        let ta = plain_tunnel(&ka, &kb, 1);
+        let tb = plain_tunnel(&kb, &ka, 2);
+        let p = path(1, 1, 1472);
+        let (r, ctx) = create(ta, &config(1), &p, 0);
+        assert_eq!(r, 0, "context {}", i);
+        contexts.push((ta, tb, ctx, p));
+    }
+    let lim = open_limits();
+    let call = |ctx, now: u64, dst: &mut Vec<u8>| unsafe {
+        let mut r = result();
+        let ret =
+            wireguard_pmtu_poll_v1(ctx, &lim, wgp_u64::new(now), dst.as_mut_ptr(), 2048, &mut r);
+        (ret, r)
+    };
+    let mut dst = vec![0u8; 2048];
+    // Sessions: each owner's handshake through its peer's legacy API.
+    for (ta, tb, ctx, p) in &contexts {
+        let pkt = ipv4(
+            Ipv4Addr::new(10, 9, 0, 1),
+            Ipv4Addr::new(10, 9, 0, 2),
+            64,
+            true,
+        );
+        let i = inner(Ipv4Addr::new(10, 9, 0, 1));
+        let mut r = result();
+        let ret = unsafe {
+            wireguard_pmtu_write_v1(
+                *ctx,
+                pkt.as_ptr(),
+                64,
+                &i,
+                &lim,
+                wgp_u64::new(0),
+                dst.as_mut_ptr(),
+                2048,
+                &mut r,
+            )
+        };
+        assert_eq!((ret, r.kind), (0, 1));
+        let init = dst[..r.output_len as usize].to_vec();
+        let mut e = event(1, r.handle.get(), p);
+        e.actual_u = r.output_len;
+        assert_eq!(
+            unsafe { wireguard_pmtu_event_v1(*ctx, &e, wgp_u64::new(0)) },
+            0
+        );
+        let mut resp = vec![0u8; 2048];
+        let lr = unsafe {
+            wireguard_read(
+                *tb,
+                init.as_ptr(),
+                init.len() as u32,
+                resp.as_mut_ptr(),
+                2048,
+            )
+        };
+        assert_eq!(lr.op as u32, 1);
+        let x = rx(p, "192.0.2.2:1".parse().unwrap(), lr.size);
+        let mut r = result();
+        let ret = unsafe {
+            wireguard_pmtu_read_v1(
+                *ctx,
+                resp.as_ptr(),
+                lr.size as u32,
+                &x,
+                &lim,
+                wgp_u64::new(0),
+                dst.as_mut_ptr(),
+                2048,
+                &mut r,
+            )
+        };
+        assert_eq!((ret, r.kind), (0, 1), "keepalive");
+        let mut e = event(1, r.handle.get(), p);
+        e.actual_u = r.output_len;
+        assert_eq!(
+            unsafe { wireguard_pmtu_event_v1(*ctx, &e, wgp_u64::new(0)) },
+            0
+        );
+    }
+    let mut first_grant = vec![None; n];
+    let mut per_second = Vec::new();
+    let mut deferred_polls = 0usize;
+    for second in 1..=130u64 {
+        let now = second * 1_000;
+        acct.set_manual(now);
+        let mut grants = 0;
+        // Round-robin from a rotating start: the host's fairness.
+        for k in 0..n {
+            let i = (k + second as usize * 37) % n;
+            let (ctx, p) = (contexts[i].2, contexts[i].3);
+            let (ret, r) = call(ctx, now, &mut dst);
+            match (ret, r.kind) {
+                (0, 1) if r.output_len == 160 => {
+                    grants += 1;
+                    first_grant[i].get_or_insert(second);
+                    let mut e = event(1, r.handle.get(), &p);
+                    e.actual_u = 160;
+                    e.accepted_at_ms = wgp_u64::new(now);
+                    assert_eq!(
+                        unsafe { wireguard_pmtu_event_v1(ctx, &e, wgp_u64::new(now)) },
+                        0
+                    );
+                }
+                (1, _) => {
+                    deferred_polls += 1;
+                    let d = r.next_deadline_ms.get();
+                    assert!(d == 0 || d > now, "an expired deadline is never reported");
+                }
+                _ => {}
+            }
+        }
+        per_second.push(grants);
+    }
+    // The global budget is never exceeded: burst 10, then 10 per second.
+    assert!(per_second[0] <= 20, "{:?}", &per_second[..3]);
+    assert!(
+        per_second.iter().skip(1).all(|&g| g <= 10),
+        "{:?}",
+        per_second
+    );
+    let total: usize = per_second.iter().sum();
+    assert!(total <= 10 + 10 * per_second.len());
+    // Fair progress under fair host service: unanswered contexts retry
+    // (three attempts per cycle) and so oversubscribe 10/s -- 1000 peers
+    // cannot all be served at once -- but no context takes more than its
+    // own attempts and the grants spread across many contexts.
+    let served = first_grant.iter().filter(|g| g.is_some()).count();
+    assert!(
+        served * 4 >= total,
+        "{} contexts served {} grants",
+        served,
+        total
+    );
+    assert!(served >= 300, "{} of {} served", served, n);
+    assert!(deferred_polls > 0);
+    // Polling one owner in a tight loop never yields extra initiations.
+    let (ctx, p) = (contexts[0].2, contexts[0].3);
+    let now = 140_000;
+    acct.set_manual(now);
+    let mut extra = 0;
+    for _ in 0..200 {
+        let (ret, r) = call(ctx, now, &mut dst);
+        if ret == 0 && r.kind == 1 && r.output_len == 160 {
+            extra += 1;
+            let mut e = event(1, r.handle.get(), &p);
+            e.actual_u = 160;
+            e.accepted_at_ms = wgp_u64::new(now);
+            unsafe { wireguard_pmtu_event_v1(ctx, &e, wgp_u64::new(now)) };
+        }
+    }
+    assert!(
+        extra <= 1,
+        "per-peer pacing: {} initiations at one instant",
+        extra
+    );
+    for (ta, tb, ctx, _) in contexts {
+        unsafe {
+            wireguard_pmtu_destroy_v1(ctx);
+            tunnel_free(ta);
+            tunnel_free(tb);
+        }
+    }
+}
+
+#[test]
+fn pmtu_ffi_receive_only_and_required_gates() {
+    let mut net = Net::new(2, 1);
+    // Required outbound: blocked writes stay the caller's, nothing retained.
+    let pkt = net.app(A, 100);
+    let (ret, r, init) = net.write(A, &pkt);
+    assert_eq!(
+        (ret, r.kind, r.input_consumed),
+        (0, 1, 0),
+        "a handshake, packet kept"
+    );
+    net.act(A, ret, &r, init);
+    net.settle();
+    let (ret, r, _) = net.write(A, &pkt);
+    if !net.confirmed(A) {
+        assert_eq!((ret, r.input_consumed), (2, 0));
+        assert_eq!(net.acct.pool_used(), 0);
+    }
+    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
+    let (ret, r) = net.send_app(A, &pkt);
+    assert_eq!(
+        (ret, r.kind),
+        (0, 1),
+        "required outbound open after its own base"
+    );
+    assert!(net.b.delivered.contains(&pkt));
+    // Receive-only: once B's own demand is over and B is idle, A's probes
+    // are answered without B starting any outbound discovery.
+    assert!(net.run_until(60_000, 1_000, |n| n.status(B).pending_count == 0));
+    net.advance(40_000);
+    net.settle();
+    let before = net.outputs.len();
+    let ev = event(6, 0, &net.a.path);
+    assert_eq!(net.event_on(A, &ev), 0, "Activate");
+    net.run_until(60_000, 100, |n| n.confirmed(A));
+    let b_initiated = net.outputs[before..]
+        .iter()
+        .filter(|&&(side, u, f, _)| side == B && (f & 64 != 0 || u == 160))
+        .count();
+    assert_eq!(b_initiated, 0, "B only answered");
+    assert!(net.outputs[before..]
+        .iter()
+        .any(|&(side, u, _, _)| side == B && u == 136));
+    // Required inbound: a path change clears A's inbound gate, so B's data
+    // is not delivered until B probes A again.
+    let p = path(11, 100, 1472);
+    assert_eq!(unsafe { wireguard_pmtu_path_v1(net.a.ctx, &p, net.t()) }, 0);
+    net.a.path = p;
+    net.settle();
+    let delivered = net.a.delivered.len();
+    let bd = net.data_sent(B, 100);
+    let (ret, r, _) = net.read(A, &bd);
+    assert_eq!((ret, r.event_flags & 3), (1, 3), "authenticated, gated");
+    assert_eq!(net.a.delivered.len(), delivered);
+}
+
+#[test]
+fn pmtu_ffi_activation_backoff_and_readiness() {
+    // Activation with no application packet: a bounded handshake, then the
+    // finite readiness handoff that no poll or status extends.
+    let mut net = Net::new(2, 1);
+    let ev = event(6, 0, &net.a.path);
+    assert_eq!(net.event_on(A, &ev), 0);
+    // The demand's absolute deadline starts once a usable session exists.
+    assert_eq!(net.status(A).value_flags & 1024, 0);
+    net.settle();
+    let s = net.status(A);
+    assert_ne!(
+        s.value_flags & 1024,
+        0,
+        "activation deadline present with a session"
+    );
+    assert!(s.activation_deadline_ms.get() > net.now);
+    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
+    let s = net.status(A);
+    assert_ne!(s.value_flags & 4096, 0, "readiness handoff present");
+    let handoff = s.readiness_deadline_ms.get();
+    assert!(handoff > net.now);
+    for _ in 0..5 {
+        net.settle();
+        let _ = net.status(A);
+        assert_eq!(
+            net.status(A).readiness_deadline_ms.get(),
+            handoff,
+            "never extended"
+        );
+        net.advance(1_000);
+    }
+    net.run_until(30_000, 1_000, |n| n.now > handoff);
+    let s = net.status(A);
+    assert_eq!(s.value_flags & 4096, 0, "handoff expired");
+    // A silent peer: capability cycles fail into outage backoff; Activate
+    // during backoff is queued, never an immediate CAP_REQ.
+    let mut net = Net::new(1, 1);
+    net.handshake_by_hand();
+    net.drop = |sender, _, _| !sender;
+    assert!(net.run_until(200_000, 1_000, |n| n.status(A).capability_outcome == 4));
+    let cap_reqs = |n: &Net| {
+        n.outputs
+            .iter()
+            .filter(|&&(s, u, _, _)| s == A && u == 160)
+            .count()
+    };
+    let sent_before = cap_reqs(&net);
+    let ev = event(6, 0, &net.a.path);
+    assert_eq!(net.event_on(A, &ev), 0, "Activate during backoff");
+    net.settle();
+    net.advance(1_000);
+    net.settle();
+    assert_eq!(
+        cap_reqs(&net),
+        sent_before,
+        "no immediate retry inside backoff"
+    );
+    assert!(
+        net.run_until(120_000, 1_000, |n| cap_reqs(n) > sent_before),
+        "retried after backoff"
+    );
+}
+
+#[test]
+fn pmtu_ffi_status_presence_and_provenance() {
+    let mut net = Net::new(1, 1);
+    let s = net.status(A);
+    assert_eq!(
+        s.value_flags & (4 | 2048 | 2 | 8),
+        0,
+        "nothing confirmed, hinted or upper"
+    );
+    assert_ne!(s.value_flags & 1, 0, "operational present");
+    assert_ne!(s.value_flags & 32, 0, "provisional");
+    assert_eq!(s.confirmed_u, 0);
+    assert_eq!(s.configured_u, 1472);
+    // B's own initiations are lost: B observes A's base PROBE (inbound
+    // base only) and never confirms an outbound size of its own.
+    net.drop = |sender, r, bytes| !sender && (r.event_flags & 64 != 0 || bytes.len() == 160);
+    let pkt = net.app(A, 100);
+    net.send_app(A, &pkt);
+    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
+    let a = net.status(A);
+    for bit in [4, 2048, 256, 512, 64, 128] {
+        assert_ne!(a.value_flags & bit, 0, "flag {} after confirmation", bit);
+    }
+    assert_eq!(a.evidence_scope, 1, "endpoint_forward");
+    assert_ne!(a.operational_provenance & 16, 0, "matched probe provenance");
+    assert_eq!(a.observed_u, a.confirmed_u);
+    assert_eq!(a.hinted_u, 0);
+    let b = net.status(B);
+    assert_eq!(b.inbound_base_seen, 1);
+    assert_eq!(
+        b.value_flags & 4,
+        0,
+        "inbound observation never confirms outbound"
+    );
+    // Queued inner bytes and outstanding outputs are distinct.
+    net.lim = limits(1200, 1200, 1472);
+    let orig = ipv4(Ipv4Addr::new(10, 9, 1, 5), net.b.local, 2500, false);
+    let (ret, _, _) = net.write(A, &orig);
+    assert_eq!(ret, 0);
+    let s = net.status(A);
+    assert_eq!(s.queued_inner_bytes, 2500);
+    assert_eq!(s.outstanding_outputs, 1);
+    assert_eq!(s.pending_count <= 1, true);
+    // The lease: B answers nothing more while A stays application-active,
+    // so A's confirmation expires and its presence bits clear.
+    net.drop = |sender, _, _| !sender;
+    net.lim = open_limits();
+    assert!(net.run_until(200_000, 1_000, |n| {
+        n.traffic(A);
+        !n.confirmed(A)
+    }));
+    let s = net.status(A);
+    assert_eq!(s.value_flags & (4 | 2048), 0, "expired values are absent");
+    assert_eq!(s.confirmed_u, 0);
+    assert!(
+        s.reason == 4 || s.reason == 5 || s.reason == 11,
+        "reason {}",
+        s.reason
+    );
+}

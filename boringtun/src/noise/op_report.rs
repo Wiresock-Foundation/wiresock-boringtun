@@ -114,6 +114,13 @@ pub(crate) struct OpState {
     /// rather than `begin_op`, so a Rust receive never advances the C
     /// operation sequence.
     receive_input: Option<AuthenticatedPacketKind>,
+    /// The token of the DPLPMTUD owning context attached to this tunnel, 0
+    /// when none is (R3 section 9). Set and cleared only by that owner;
+    /// while it is nonzero every legacy mutator refuses before it mutates.
+    attachment: u64,
+    /// Legacy calls refused while attached, saturating; the owner takes it
+    /// as the bounded `legacy_api_refused` status.
+    legacy_refused: u32,
 }
 
 impl Default for OpState {
@@ -126,6 +133,8 @@ impl Default for OpState {
             input_kind: PacketKind::None,
             output_kind: PacketKind::None,
             receive_input: None,
+            attachment: 0,
+            legacy_refused: 0,
         }
     }
 }
@@ -191,6 +200,22 @@ impl OpState {
     #[cfg(test)]
     pub(super) fn set_next_session_serial(&mut self, next: u64) {
         self.next_session_serial = next;
+    }
+
+    pub(super) fn attachment(&self) -> u64 {
+        self.attachment
+    }
+
+    pub(super) fn set_attachment(&mut self, token: u64) {
+        self.attachment = token;
+    }
+
+    pub(super) fn note_legacy_refused(&mut self) {
+        self.legacy_refused = self.legacy_refused.saturating_add(1);
+    }
+
+    pub(super) fn take_legacy_refused(&mut self) -> u32 {
+        std::mem::take(&mut self.legacy_refused)
     }
 
     pub(super) fn session_removed(&mut self, slot: usize) {

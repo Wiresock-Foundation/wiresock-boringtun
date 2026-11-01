@@ -34,6 +34,9 @@ use std::slice;
 use std::sync::Once;
 
 mod packet_info;
+pub mod pmtu;
+#[cfg(test)]
+mod pmtu_tests;
 pub use packet_info::{
     wireguard_packet_info, WIREGUARD_INFO_F_CONTROL_ORDINARY_JUNK_ONLY,
     WIREGUARD_PACKET_INFO_OUTPUT_START, WIREGUARD_PACKET_INFO_SIZE_MAX,
@@ -237,12 +240,69 @@ struct FFIFunctionPointerWriter {
     log_func: unsafe extern "C" fn(*const c_char),
 }
 
+/// The most lines one deferred call holds; later ones are counted only.
+const DEFERRED_LINES_MAX: usize = 64;
+
+type DeferredLine = (unsafe extern "C" fn(*const c_char), CString);
+
+std::thread_local! {
+    /// Lines held while a DPLPMTUD entry point holds its context, tunnel or
+    /// accounting lock (`pmtu`), with how many were dropped past the bound.
+    static DEFERRED: std::cell::RefCell<Option<(Vec<DeferredLine>, usize)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` -- a DPLPMTUD entry point -- with every line the logging callback
+/// would receive held back, then deliver them once `f` has returned and
+/// released every lock it took: no host code runs under a lock. Bounded:
+/// past [`DEFERRED_LINES_MAX`] lines are dropped and one summary is sent.
+pub(crate) fn deferred_logs<R>(f: impl FnOnce() -> R) -> R {
+    let outer = DEFERRED.with(|d| {
+        let mut d = d.borrow_mut();
+        let outer = d.is_some();
+        if !outer {
+            *d = Some((Vec::new(), 0));
+        }
+        outer
+    });
+    let r = f();
+    if !outer {
+        let (lines, dropped) = DEFERRED.with(|d| d.borrow_mut().take()).unwrap_or_default();
+        let func = lines.first().map(|(f, _)| *f);
+        for (func, line) in lines {
+            // Safety: the function the host registered, called with a
+            // NUL-terminated string the library frees afterwards.
+            unsafe { func(line.as_ptr()) }
+        }
+        if let (Some(func), true) = (func, dropped > 0) {
+            if let Ok(line) = CString::new(format!("{dropped} log lines dropped")) {
+                unsafe { func(line.as_ptr()) }
+            }
+        }
+    }
+    r
+}
+
 /// Implements Write trait for use with tracing_subscriber
 impl Write for FFIFunctionPointerWriter {
     fn write(&mut self, buf: &[u8]) -> Result<usize, std::io::Error> {
         let out_str = String::from_utf8_lossy(buf).to_string();
         if let Ok(c_string) = CString::new(out_str) {
-            unsafe { (self.log_func)(c_string.as_ptr()) }
+            let func = self.log_func;
+            let held = DEFERRED.with(|d| match d.borrow_mut().as_mut() {
+                Some((lines, dropped)) => {
+                    if lines.len() < DEFERRED_LINES_MAX {
+                        lines.push((func, c_string.clone()));
+                    } else {
+                        *dropped += 1;
+                    }
+                    true
+                }
+                None => false,
+            });
+            if !held {
+                unsafe { (self.log_func)(c_string.as_ptr()) }
+            }
             Ok(buf.len())
         } else {
             Err(Error::new(
@@ -2168,7 +2228,8 @@ pub unsafe extern "C" fn wireguard_stats(tunnel: *const Mutex<Tunn>) -> stats {
 /// struct for what passing the link MTU costs.
 ///
 /// Returns `true` if the clamp was updated. Returns `false`, changing nothing,
-/// when `tunnel` is NULL, `mtu` is 0, or `mtu` exceeds `UINT16_MAX`.
+/// when `tunnel` is NULL, `mtu` is 0, or `mtu` exceeds `UINT16_MAX`, and
+/// while a DPLPMTUD context is attached (use `wireguard_pmtu_update_v1`).
 ///
 /// Both numeric refusals are the same refusal: neither value can bound
 /// anything. Zero does not mean "a zero-byte MTU", it means *no clamp at all*,
@@ -2213,7 +2274,13 @@ pub unsafe extern "C" fn wireguard_set_content_padding_mtu(
     let Some(tunnel) = tunnel.as_ref() else {
         return false;
     };
-    tunnel.lock().set_content_padding_mtu(mtu);
+    let mut tunnel = tunnel.lock();
+    // While a DPLPMTUD context is attached the padding MTU changes only
+    // through `wireguard_pmtu_update_v1`; the refusal is counted.
+    if tunnel.legacy_refused() {
+        return false;
+    }
+    tunnel.set_content_padding_mtu(mtu);
     true
 }
 
@@ -2229,7 +2296,8 @@ pub unsafe extern "C" fn wireguard_set_content_padding_mtu(
 /// call. Keeps sessions and queued packets; turning keepalives on owes one at
 /// the next tick, as the constructors do.
 ///
-/// Returns false, changing nothing, for a NULL tunnel or `low > high`.
+/// Returns false, changing nothing, for a NULL tunnel or `low > high`, and
+/// while a DPLPMTUD context is attached (use `wireguard_pmtu_update_v1`).
 #[no_mangle]
 pub unsafe extern "C" fn wireguard_set_persistent_keepalive_range(
     tunnel: *const Mutex<Tunn>,
