@@ -48,6 +48,7 @@ use std::fmt;
 use rand_core::{OsRng, RngCore};
 
 use super::budget::OutputBudget;
+use super::errors::WireGuardError;
 use super::header_protection::NONCE_SIZE;
 use super::op_report::PacketKind as ReportKind;
 use super::rate_limiter::Source;
@@ -830,6 +831,26 @@ pub(crate) struct ReadReport {
     pub(crate) path_adopted: bool,
     pub(crate) control: Option<Disposition>,
     pub(crate) evidence: Option<ControlEvidence>,
+    /// An authenticated handshake message was not committed because its
+    /// mandatory answer could not be owned after this receive's own effects
+    /// ([`AnswerHold`]); its adoption, if any, stands.
+    pub(crate) answer_held: bool,
+}
+
+/// What would keep a mandatory WG answer -- the response to an initiation,
+/// the keepalive completing a response -- from being owned once this
+/// receive's own effects are applied, beyond the call's caps (which
+/// `authenticate_with_budget` checks before authentication). The DPLPMTUD
+/// owner allocates no output handle while a cancellation record awaits its
+/// host, and adopting a candidate cancels the old path's unsent outputs; a
+/// new current session cancels an unsent initiated request. Either is known
+/// only after authentication, so it is decided there, before the commit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AnswerHold {
+    /// Adopting the candidate path would leave the answer unownable.
+    pub(crate) on_adoption: bool,
+    /// A handshake response's new current session would.
+    pub(crate) on_session_change: bool,
 }
 
 /// Bounded, saturating local diagnostics. Counts only; no bytes.
@@ -1494,6 +1515,7 @@ pub(crate) struct ReadHook<'c> {
     exact: bool,
     candidate_path: u64,
     now: u64,
+    hold: AnswerHold,
 }
 
 impl Tunn {
@@ -1798,6 +1820,26 @@ impl Tunn {
         datagram: &[u8],
         dst: &'a mut [u8],
     ) -> (TunnResult<'a>, ReadReport) {
+        self.pmtu_read_holding(ctx, entropy, ingress, AnswerHold::default(), datagram, dst)
+    }
+
+    /// [`Self::pmtu_read`], refusing to commit an authenticated handshake
+    /// message whose mandatory answer `hold` says could not be owned once
+    /// this receive's adoption or session change is applied. Such a refusal
+    /// is `OutputBudgetExceeded` with nothing accepted: the handshake state
+    /// and its replay timestamp are untouched, and an eligible adoption --
+    /// authenticated and replay-checked first -- still happens, so the
+    /// invalidations it causes reach the owner before the identical datagram
+    /// is retried.
+    pub(crate) fn pmtu_read_holding<'a>(
+        &mut self,
+        ctx: &mut PmtuControl,
+        entropy: &mut dyn ControlEntropy,
+        ingress: Ingress,
+        hold: AnswerHold,
+        datagram: &[u8],
+        dst: &'a mut [u8],
+    ) -> (TunnResult<'a>, ReadReport) {
         let now = ingress.now;
         let mut report = ReadReport::default();
         if datagram.is_empty() {
@@ -1822,6 +1864,7 @@ impl Tunn {
             exact,
             candidate_path: ingress.candidate_path,
             now: now.0,
+            hold,
         };
         self.meta.begin_receive();
         let result = self.decapsulate_source_with(
@@ -1853,6 +1896,19 @@ impl Tunn {
         if moves && hook.candidate_path > hook.ctx.path {
             hook.ctx.path_changed(hook.candidate_path);
             hook.report.path_adopted = true;
+        }
+        let held = match packet {
+            Authenticated::HandshakeInit(_) => hook.report.path_adopted && hook.hold.on_adoption,
+            Authenticated::HandshakeResponse(_) => {
+                (hook.report.path_adopted && hook.hold.on_adoption) || hook.hold.on_session_change
+            }
+            Authenticated::CookieReply(_) | Authenticated::Data { .. } => false,
+        };
+        if held {
+            // The answer could not be owned: refuse the response-producing
+            // commit, as a capacity refusal before authentication would.
+            hook.report.answer_held = true;
+            return TunnResult::Err(WireGuardError::OutputBudgetExceeded);
         }
         if !hook.ctx.config.enabled {
             return self.commit_with_imitation_and_budget(packet, datagram, hint, dst, budget);
@@ -2442,6 +2498,7 @@ impl Tunn {
             exact,
             candidate_path: ingress.candidate_path,
             now: now.0,
+            hold: AnswerHold::default(),
         };
         self.meta.begin_receive();
         let result = self.commit_pmtu(

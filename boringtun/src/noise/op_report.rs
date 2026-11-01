@@ -298,6 +298,15 @@ impl Tunn {
         }
     }
 
+    /// The kind the latest network output was recorded as by the site that
+    /// produced it (`note_output`), whichever entry point produced it. The
+    /// DPLPMTUD owner reads it right after a producer returned network output,
+    /// to bound a timer output or WG answer by the right host cap.
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn last_output_kind(&self) -> PacketKind {
+        self.meta.output_kind
+    }
+
     /// The serial of the session in slot `current`, 0 when that slot is empty.
     fn selected_session_serial(&self) -> u64 {
         let slot = self.current % N_SESSIONS;

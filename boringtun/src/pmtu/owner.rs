@@ -47,6 +47,7 @@ use std::collections::VecDeque;
 use std::convert::TryFrom;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::inner::{
     classify_inner, make_feedback, FeedbackContext, FeedbackLimiter, FeedbackOutcome, FragmentStep,
@@ -60,10 +61,11 @@ use super::{
 };
 use crate::noise::budget::{transport_frame, transport_plaintext_room};
 use crate::noise::errors::WireGuardError;
+use crate::noise::op_report::PacketKind;
 use crate::noise::pmtu_control::{
-    Completion, ControlConfig, ControlEntropy, ControlSizes, Disposition as Control, EncodeInput,
-    Ingress, Limits, MandatoryRefusal, MandatorySizes, OsEntropy, PmtuControl, Refusal, MAX_U,
-    SUPPORTED_V1,
+    AnswerHold, Completion, ControlConfig, ControlEntropy, ControlSizes, Disposition as Control,
+    EncodeInput, Ingress, Limits, MandatoryRefusal, MandatorySizes, OsEntropy, PmtuControl,
+    Refusal, MAX_U, SUPPORTED_V1,
 };
 use crate::noise::{Tunn, TunnResult};
 
@@ -474,11 +476,50 @@ struct Output {
     session: Option<u64>,
     data: bool,
     len: u32,
+    /// Which of a call's host caps bounds it: checked again at every call
+    /// that supplies limits, until it is sent.
+    cap: CapClass,
     state: OutState,
     /// When it was returned to the host.
     issued_at: u64,
     /// `now >= deadline` expires it unsent.
     deadline: u64,
+}
+
+/// The host cap of `wgp_limits_v1` that bounds an output: transport frames
+/// (data, fragments, drains, keepalives), control datagrams (handshakes, WG
+/// responses, cookie replies, junk, imitation, CAP_REQ and E responses), and
+/// the one-call candidate cap, for a PROBE only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapClass {
+    Transport,
+    Control,
+    Candidate,
+}
+
+impl CapClass {
+    fn of(kind: Kind, produced: PacketKind) -> Self {
+        match kind {
+            Kind::Data | Kind::Fragment | Kind::Drain => CapClass::Transport,
+            Kind::Probe => CapClass::Candidate,
+            Kind::CapReq | Kind::ControlAck | Kind::Cookie | Kind::Handshake => CapClass::Control,
+            // A timer output or a WG answer is a transport keepalive or a
+            // control datagram, as the producing site recorded it.
+            Kind::Timer | Kind::WgResponse => match produced {
+                PacketKind::TransportData | PacketKind::TransportKeepalive => CapClass::Transport,
+                _ => CapClass::Control,
+            },
+        }
+    }
+
+    fn limit(self, host: Limits) -> u32 {
+        let (transport, control, candidate) = host.parts();
+        match self {
+            CapClass::Transport => transport,
+            CapClass::Control => control,
+            CapClass::Candidate => candidate,
+        }
+    }
 }
 
 /// The current trusted path.
@@ -540,6 +581,11 @@ pub(crate) struct Counters {
     pub(crate) retired_input: u64,
     pub(crate) control_malformed: u64,
     pub(crate) legacy_refused: u64,
+    /// Unsent outputs a smaller host cap canceled.
+    pub(crate) host_cap_canceled: u64,
+    /// Authenticated handshakes not committed because their answer could
+    /// not be owned after the receive's own effects (`AnswerHold`).
+    pub(crate) answer_held: u64,
 }
 
 /// See the module documentation.
@@ -572,6 +618,15 @@ pub(crate) struct Owner {
     last_inner: Option<InnerIpBytes>,
     /// An admission deferral's retry instant (host clock).
     retry_at: Option<u64>,
+    /// When Noise's own timers next need service, in the host clock: the
+    /// converted [`Tunn::pmtu_timer_wakeup`] as of the last call that
+    /// entered. Part of the advertised deadline; see `noise_wake_at`.
+    noise_wake: Option<u64>,
+    /// A due Noise demand a poll could not produce waits until this instant
+    /// (host clock), so a host following the deadline never spins on it.
+    noise_retry_at: Option<u64>,
+    /// The call in progress passed `enter`, so `now` is the host's time.
+    entered: bool,
     last_now: u64,
     wants_handshake: bool,
     stopped: Option<OwnerReason>,
@@ -954,6 +1009,9 @@ impl Owner {
             inner_facts: InnerFacts::default(),
             last_inner: None,
             retry_at: None,
+            noise_wake: None,
+            noise_retry_at: None,
+            entered: false,
             last_now: now.0,
             wants_handshake: false,
             stopped: None,
@@ -989,6 +1047,34 @@ impl Owner {
     #[cfg(test)]
     pub(crate) fn pending_cancellations(&self) -> usize {
         self.cancellations.len()
+    }
+
+    /// Everything a rejected call must leave as it was: the clock, profile
+    /// tokens, outputs (state, size, deadline), records, notices, retained
+    /// storage, handles, the controller's status, demands and the Noise
+    /// wakeup. For the tests that check a refusal moved nothing.
+    #[cfg(test)]
+    pub(crate) fn fingerprint(&self) -> String {
+        format!(
+            "{} {} {} {:?} {:?} {} {} {} {:?} {:?} {} {:?} {:?} {:?}",
+            self.last_now,
+            self.profile,
+            self.host_profile,
+            self.outputs
+                .iter()
+                .map(|o| o.map(|o| (o.handle, o.state, o.len, o.deadline, o.host_profile)))
+                .collect::<Vec<_>>(),
+            self.cancellations,
+            self.legacy_pending,
+            self.last_handle,
+            self.notice.is_some(),
+            self.retained.as_ref().map(|r| r.reserved),
+            self.controller.status(),
+            self.wants_handshake,
+            self.pending_probe.map(|(_, at)| at),
+            self.noise_wake,
+            self.noise_retry_at,
+        )
     }
 
     #[cfg(test)]
@@ -1304,6 +1390,7 @@ impl Owner {
             session,
             data,
             len: len as u32,
+            cap: CapClass::of(kind, tunnel.last_output_kind()),
             state: OutState::Ready,
             issued_at: now,
             deadline,
@@ -1404,6 +1491,39 @@ impl Owner {
         }
     }
 
+    /// Apply a validated call's host caps to every unsent output, before
+    /// anything in that call allocates or produces: one larger than the cap
+    /// of its class is canceled (a host-visible record), so a later Writable
+    /// or Sent for it is stale. Host caps only constrain output: nothing here
+    /// is path evidence, and an accepted send cannot be recalled. A larger
+    /// cap later never revives a canceled output.
+    fn apply_host_caps(&mut self, host: Limits, now: u64) {
+        for class in Class::ALL {
+            let Some(out) = self.outputs[class.index()] else {
+                continue;
+            };
+            if !matches!(out.state, OutState::Ready | OutState::Blocked)
+                || out.len <= out.cap.limit(host)
+            {
+                continue;
+            }
+            self.counters.host_cap_canceled += 1;
+            self.cancel(class, OwnerReason::LocalBound, now);
+            // An initiated request canceled by a local restriction is local
+            // pressure for the controller, never a network loss.
+            if let (Class::Initiated, Some(h), Some(b)) = (class, out.internal, out.binding) {
+                self.event(
+                    now,
+                    Event::LocalFailure {
+                        binding: b,
+                        handle: h,
+                        failure: LocalFailure::Refused,
+                    },
+                );
+            }
+        }
+    }
+
     /// The output a host event names, if live and bound as the event says.
     fn find(&self, handle: u64, path: u64, profile: u64) -> Option<Class> {
         Class::ALL.iter().copied().find(|c| {
@@ -1411,6 +1531,12 @@ impl Owner {
                 o.handle == handle && o.host_path == path && o.host_profile == profile
             })
         })
+    }
+
+    /// Whether `class` holds an output not yet accepted by the host.
+    fn unsent(&self, class: Class) -> bool {
+        self.outputs[class.index()]
+            .is_some_and(|o| matches!(o.state, OutState::Ready | OutState::Blocked))
     }
 
     fn has_poll_work(&self) -> bool {
@@ -1491,13 +1617,9 @@ impl Owner {
     /// controller's time and owned deadlines, all at `now`, before any cap,
     /// evidence or output is used.
     fn enter(&mut self, tunnel: &mut Tunn, now: MonotonicMillis) -> Result<u64, OwnerError> {
-        if !tunnel.pmtu_owned_by(&self.cap) {
-            return Err(OwnerError::InvalidRecord);
-        }
-        if now.0 < self.last_now {
-            return Err(OwnerError::InvalidBounds);
-        }
+        self.check_entry(tunnel, now)?;
         self.last_now = now.0;
+        self.entered = true;
         let now = now.0;
         if tunnel.pmtu_take_legacy_refused() > 0 {
             self.counters.legacy_refused += 1;
@@ -1508,6 +1630,18 @@ impl Owner {
         self.event(now, Event::Tick);
         self.expire_outputs(tunnel, now);
         Ok(now)
+    }
+
+    /// `enter`'s checks alone: the capability and a non-regressing clock.
+    /// Changes nothing.
+    fn check_entry(&self, tunnel: &Tunn, now: MonotonicMillis) -> Result<(), OwnerError> {
+        if !tunnel.pmtu_owned_by(&self.cap) {
+            return Err(OwnerError::InvalidRecord);
+        }
+        if now.0 < self.last_now {
+            return Err(OwnerError::InvalidBounds);
+        }
+        Ok(())
     }
 
     /// Refresh Noise's cached clock -- key age, session retirement, cookie
@@ -1534,11 +1668,60 @@ impl Owner {
             })
             .min();
         let last = self.last_now;
-        IntoIterator::into_iter([controller, codec, outputs, self.retry_at])
+        let owned = IntoIterator::into_iter([controller, codec, outputs, self.retry_at])
             .flatten()
-            .filter(|&d| d > last)
-            .min()
-            .map(MonotonicMillis)
+            .filter(|&d| d > last);
+        // A Noise demand due at `last` is advertised as `last` itself: the
+        // next poll produces it (see `noise_wake_at`).
+        let noise = self.noise_wake.filter(|&d| d >= last);
+        owned.chain(noise).min().map(MonotonicMillis)
+    }
+
+    /// Noise's next service instant in the host clock, as `now` (the time of
+    /// the call that just entered) plus the wait Noise reports at the same
+    /// instant, rounded up. A demand due now is advertised only while the
+    /// ordinary class and the handle barrier let a poll produce it -- else
+    /// the occupying output's completion or deadline, or the cancellation
+    /// record, already wakes the host -- and, once a poll could not produce
+    /// it, not before `noise_retry_at`. Never earlier than `now`.
+    fn noise_wake_at(&self, tunnel: &Tunn, now: u64) -> Option<u64> {
+        if self.stopped.is_some() {
+            return None;
+        }
+        let mut wait = tunnel.pmtu_timer_wakeup();
+        if self.wants_handshake && !tunnel.pmtu_has_usable_session() {
+            // An Activate demand's handshake cycle: produced by the next poll.
+            wait = Some(Duration::ZERO);
+        }
+        let ms = u64::try_from(wait?.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
+        if ms > 0 {
+            return Some(now.saturating_add(ms));
+        }
+        if !self.can_allocate(Class::Ordinary) {
+            return None;
+        }
+        Some(self.noise_retry_at.map_or(now, |r| r.max(now)))
+    }
+
+    /// The end of every public call: refresh the Noise wakeup if the call
+    /// entered (an invalid call changes nothing), and give a result that is
+    /// not a network output the context's next deadline.
+    fn finish(&mut self, tunnel: &Tunn, mut o: CallOutcome) -> CallOutcome {
+        self.refresh_wake(tunnel);
+        if o.kind != OutputKind::Network {
+            o.next_deadline = self.next_deadline();
+        }
+        o
+    }
+
+    fn refresh_wake(&mut self, tunnel: &Tunn) {
+        if std::mem::take(&mut self.entered) {
+            let now = self.last_now;
+            if self.noise_retry_at.is_some_and(|r| r <= now) {
+                self.noise_retry_at = None;
+            }
+            self.noise_wake = self.noise_wake_at(tunnel, now);
+        }
     }
 
     fn status_fingerprint(&self) -> [u64; 6] {
@@ -1557,7 +1740,7 @@ impl Owner {
 // ------------------------------------------------------------------ write
 
 impl Owner {
-    pub(crate) fn write(
+    fn write_call(
         &mut self,
         tunnel: &mut Tunn,
         src: &[u8],
@@ -1577,6 +1760,7 @@ impl Owner {
             Ok(n) => n,
             Err(e) => return self.outcome(Err(e)),
         };
+        self.apply_host_caps(host, now);
         if self.stopped.is_some() {
             return self.outcome(Err(OwnerError::Unavailable));
         }
@@ -1889,7 +2073,7 @@ enum Got {
 }
 
 impl Owner {
-    pub(crate) fn read(
+    fn read_call(
         &mut self,
         tunnel: &mut Tunn,
         src: &[u8],
@@ -1921,6 +2105,7 @@ impl Owner {
             Ok(n) => n,
             Err(e) => return self.outcome(Err(e)),
         };
+        self.apply_host_caps(host, now);
         // Storage first: plaintext, a mandatory answer or a cookie reply all
         // fit this before anything authenticates or consumes replay state.
         let required = src
@@ -1958,9 +2143,19 @@ impl Owner {
         let Some(internal) = internal else {
             return self.outcome(Err(OwnerError::Busy));
         };
-        // A mandatory WG answer must be ownable before its state commits.
+        // A mandatory WG answer must be ownable before its state commits:
+        // now, by its class and a handle (else the caps refuse it before
+        // authentication), and after this receive's own effects (else the
+        // tunnel refuses the commit after authentication, `AnswerHold`).
+        // Adopting the candidate cancels every unsent output, and a new
+        // current session the unsent initiated request; either queues a
+        // record that bars the answer's handle until the host polls it.
         let busy = !self.can_allocate(Class::Response);
         let limits = self.limits(host, busy, tentative.then_some(cand.hard_u));
+        let hold = AnswerHold {
+            on_adoption: tentative && Class::ALL.iter().any(|&c| self.unsent(c)),
+            on_session_change: self.unsent(Class::Initiated),
+        };
         let session_before = self.ctx_session();
         let ingress = Ingress {
             original_u: rx.original_u,
@@ -1973,8 +2168,14 @@ impl Owner {
         };
         let window = tentative.then(|| tunnel.begin_new_path());
         let base = dst.as_ptr();
-        let (result, report) =
-            tunnel.pmtu_read(&mut self.ctx, self.entropy.as_mut(), ingress, src, dst);
+        let (result, report) = tunnel.pmtu_read_holding(
+            &mut self.ctx,
+            self.entropy.as_mut(),
+            ingress,
+            hold,
+            src,
+            dst,
+        );
         let mut event_flags = 0;
         if report.accepted.is_some() {
             event_flags |= flags::INPUT_ACCEPTED;
@@ -2086,8 +2287,11 @@ impl Owner {
                         self.network(&out, true)
                     }
                     _ => {
-                        // Never sent; a WG answer was admitted before its
-                        // commit, so only an optional cookie reaches this.
+                        // Never sent. A WG answer was admitted against this
+                        // receive's own effects before its commit
+                        // (`AnswerHold`), so only an optional cookie reply
+                        // reaches this.
+                        debug_assert!(cookie, "a committed WG answer had no owner");
                         match cookie {
                             true => self.counters.cookie_dropped += 1,
                             false => self.counters.response_dropped += 1,
@@ -2098,8 +2302,12 @@ impl Owner {
             }
             Got::Refused => {
                 // A mandatory answer that could not be owned: refused before
-                // its commit, so the same datagram can be retried.
+                // its commit, so the same datagram can be retried -- after
+                // the host polls the records an adoption here just queued.
                 self.counters.response_refused += 1;
+                if report.answer_held {
+                    self.counters.answer_held += 1;
+                }
                 let mut o = self.outcome(Ok(CallDisposition::Backpressure));
                 o.required_len = Some(self.mandatory.response.max(self.mandatory.keepalive));
                 o.allowed_len = Some(limits.parts().1);
@@ -2189,7 +2397,7 @@ impl Owner {
 // ------------------------------------------------------------------ poll
 
 impl Owner {
-    pub(crate) fn poll(
+    fn poll_call(
         &mut self,
         tunnel: &mut Tunn,
         host: &CallLimits,
@@ -2204,6 +2412,7 @@ impl Owner {
             Ok(n) => n,
             Err(e) => return self.outcome(Err(e)),
         };
+        self.apply_host_caps(host, now);
         let mut need = 0usize;
         for _ in 0..2 {
             if let Some(o) = self.take_notice(dst, &mut need) {
@@ -2218,6 +2427,17 @@ impl Owner {
             if self.cancellations.is_empty() && self.notice.is_none() {
                 break;
             }
+        }
+        if self.stopped.is_none()
+            && self.can_allocate(Class::Ordinary)
+            && tunnel.pmtu_timer_wakeup() == Some(Duration::ZERO)
+            && self.noise_retry_at.map_or(true, |r| r <= now)
+        {
+            // Noise service was due and this poll could not produce it (a
+            // cap or `dst` refusal gives the demand back): advertise it
+            // again one service interval from now. An earlier poll inside
+            // that interval does not postpone it.
+            self.noise_retry_at = Some(now.saturating_add(NOISE_RETRY_MS));
         }
         let print = self.status_fingerprint();
         if self.reported != Some(print) {
@@ -2575,7 +2795,7 @@ impl Owner {
 // ------------------------------------------------------------------ events
 
 impl Owner {
-    pub(crate) fn host_event(
+    fn host_event_call(
         &mut self,
         tunnel: &mut Tunn,
         event: &HostEvent,
@@ -2842,12 +3062,13 @@ impl Owner {
 // ------------------------------------------------------------------ status, path, update
 
 impl Owner {
-    pub(crate) fn status(
+    fn status_call(
         &mut self,
         tunnel: &mut Tunn,
         now: MonotonicMillis,
     ) -> Result<OwnerStatus, OwnerError> {
         self.enter(tunnel, now)?;
+        self.refresh_wake(tunnel);
         let s = self.controller.status();
         let get = |u: Option<UdpPayloadBytes>| u.map(UdpPayloadBytes::get);
         let s4 = self.s4(tunnel);
@@ -2896,7 +3117,7 @@ impl Owner {
     }
 
     /// A trusted host route/socket change, even at unchanged endpoint bytes.
-    pub(crate) fn path_change(
+    fn path_change_call(
         &mut self,
         tunnel: &mut Tunn,
         facts: &PathFacts,
@@ -2925,13 +3146,18 @@ impl Owner {
 
     /// The attached update surface: content-padding MTU and keepalive range,
     /// atomically after validation, as a same-path profile change.
-    pub(crate) fn update(
+    ///
+    /// The whole transaction is validated before `enter`: an invalid update
+    /// changes nothing -- not the owner's clock, not a deadline, notice,
+    /// output or Noise timer (R3 section 9). Only a valid one is processed at
+    /// `now`, deadlines first, and then applied.
+    fn update_call(
         &mut self,
         tunnel: &mut Tunn,
         update: &ProfileUpdate,
         now: MonotonicMillis,
     ) -> Result<(), OwnerError> {
-        let now = self.enter(tunnel, now)?;
+        self.check_entry(tunnel, now)?;
         if update.new_profile_generation <= self.host_profile {
             return Err(OwnerError::InvalidBounds);
         }
@@ -2964,7 +3190,13 @@ impl Owner {
             &self.path.facts,
         )?;
         let profile = self.profile.checked_add(1).ok_or(OwnerError::Busy)?;
+        // Drawn before `enter`, so a failed draw moves nothing either.
         let nonce = self.nonce().ok_or(OwnerError::Entropy)?;
+        let now = self.enter(tunnel, now)?;
+        if self.stopped.is_some() {
+            // Valid, but the deadlines it processed stopped the owner.
+            return Err(OwnerError::Unavailable);
+        }
         if let Some(m) = mtu {
             tunnel.pmtu_owned_padding_mtu(&self.cap, m);
         }
@@ -2994,6 +3226,97 @@ impl Owner {
             },
         );
         Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ public calls
+
+/// How long a due Noise demand that a poll could not produce waits before it
+/// is advertised again: the Device's own Noise service interval.
+const NOISE_RETRY_MS: u64 = 250;
+
+/// Every call ends in `finish`/`refresh_wake`, so its result and the next
+/// status carry the deadline of everything the owner -- Noise included --
+/// does without input.
+impl Owner {
+    pub(crate) fn write(
+        &mut self,
+        tunnel: &mut Tunn,
+        src: &[u8],
+        inner: &InnerFacts,
+        host: &CallLimits,
+        now: MonotonicMillis,
+        dst: &mut [u8],
+    ) -> CallOutcome {
+        let o = self.write_call(tunnel, src, inner, host, now, dst);
+        self.finish(tunnel, o)
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        tunnel: &mut Tunn,
+        src: &[u8],
+        rx: &RxFacts,
+        host: &CallLimits,
+        now: MonotonicMillis,
+        dst: &mut [u8],
+    ) -> CallOutcome {
+        let o = self.read_call(tunnel, src, rx, host, now, dst);
+        self.finish(tunnel, o)
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        tunnel: &mut Tunn,
+        host: &CallLimits,
+        now: MonotonicMillis,
+        dst: &mut [u8],
+    ) -> CallOutcome {
+        let o = self.poll_call(tunnel, host, now, dst);
+        self.finish(tunnel, o)
+    }
+
+    pub(crate) fn host_event(
+        &mut self,
+        tunnel: &mut Tunn,
+        event: &HostEvent,
+        now: MonotonicMillis,
+    ) -> Result<(), OwnerError> {
+        let r = self.host_event_call(tunnel, event, now);
+        self.refresh_wake(tunnel);
+        r
+    }
+
+    pub(crate) fn status(
+        &mut self,
+        tunnel: &mut Tunn,
+        now: MonotonicMillis,
+    ) -> Result<OwnerStatus, OwnerError> {
+        let r = self.status_call(tunnel, now);
+        self.refresh_wake(tunnel);
+        r
+    }
+
+    pub(crate) fn path_change(
+        &mut self,
+        tunnel: &mut Tunn,
+        facts: &PathFacts,
+        now: MonotonicMillis,
+    ) -> Result<(), OwnerError> {
+        let r = self.path_change_call(tunnel, facts, now);
+        self.refresh_wake(tunnel);
+        r
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        tunnel: &mut Tunn,
+        update: &ProfileUpdate,
+        now: MonotonicMillis,
+    ) -> Result<(), OwnerError> {
+        let r = self.update_call(tunnel, update, now);
+        self.refresh_wake(tunnel);
+        r
     }
 }
 
