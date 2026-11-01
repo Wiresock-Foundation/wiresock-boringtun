@@ -238,9 +238,14 @@ class Cell:
         with open(path, "w") as f:
             f.write(rules)
         self.ex("r", "nft", "-f", path)
-        time.sleep(0.5)
+        # Neighbor discovery and link-local addresses settle within a few
+        # seconds; a lab whose own paths never work qualifies nothing.
         for dst in (self.addr4["b"], self.addr6["b"]):
-            if self.ex("a", "ping", "-c", "1", "-W", "2", dst, check=False).returncode != 0:
+            for attempt in range(6):
+                if self.ex("a", "ping", "-c", "1", "-W", "2", dst, check=False).returncode == 0:
+                    break
+                time.sleep(1)
+            else:
                 raise SetupError("lab reachability %s failed" % dst)
 
     def set_rb_mtu(self, mtu):

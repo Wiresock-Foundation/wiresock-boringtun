@@ -57,7 +57,7 @@ host_state() {
     sysctl net.ipv4.ip_forward net.ipv6.conf.all.forwarding
     nft list ruleset 2>&1 | sha256sum
     ip netns list
-    ls /var/run/wireguard /var/run/amneziawg 2>/dev/null
+    find /var/run/wireguard /var/run/amneziawg -type s 2>/dev/null | sort
   } 2>&1 | sed -E 's/ (qlen|link-netnsid) [0-9]+//g'
 }
 cleanup() {
