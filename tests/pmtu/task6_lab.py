@@ -555,9 +555,17 @@ class Lab:
         data_us = {APP_LEN + 8 + 20 + 32 + pad for pad in range(0, 16)}
         reqs = a_requests(ra, data_us)
         over = {}
-        for u in reqs:
-            if u > obs["ceiling_u"]:
+        max_u = 1472 if family == 4 else 1452
+        base = 1200 if family == 4 else 1232
+        not_requests = 0
+        for p in ra:
+            u = p.get("u")
+            if p.get("sport") == WG_A and u is not None and u > obs["ceiling_u"]:
                 over[u] = over.get(u, 0) + 1
+                # Only an E request may exceed the path: on the 8-byte grid,
+                # or the configured maximum or base itself.
+                if u % 8 and u not in (max_u, base):
+                    not_requests += 1
         rbs = task6_pcap.udp_summary(rb, WG_A)
         ras = task6_pcap.udp_summary(ra, WG_A)
         obs.update(
@@ -566,6 +574,7 @@ class Lab:
             fragments=rbs["fragments"] + ras["fragments"],
             df_off=rbs["df_off"] + ras["df_off"],
             max_oversize_per_length=max(over.values()) if over else 0,
+            oversize_not_requests=not_requests,
             oversize_lengths=sorted(over),
             datagrams_rb=rbs["count"],
         )
@@ -668,10 +677,21 @@ class Lab:
             c.app_send("a", APP_LEN, count=100, interval=2.0, tag=1, wait=False)
             c.app_send("b", APP_LEN, count=100, interval=2.0, tag=2, wait=False)
             ever = []
-            c.poll("a", lambda s: ever.append(s.get("pmtu_confirmed_u", "none") != "none"
-                                              or s.get("pmtu_capability") == "confirmed") and False,
-                   150)
+            t0 = time.time()
+
+            def outcome(s):
+                ever.append(s.get("pmtu_confirmed_u", "none") != "none"
+                            or s.get("pmtu_capability") == "confirmed")
+                return s.get("pmtu_capability") in ("unconfirmed", "confirmed")
+
+            # The first capability outcome comes after three timed-out
+            # attempts (about 3T), before WireGuard's first rekey restarts
+            # the cycle; judge the state there.
+            c.poll("a", outcome, 100)
+            t_outcome = time.time()
             st = c.status("a")
+            obs["outcome_ms"] = int((t_outcome - t0) * 1000)
+            c.poll("a", lambda s: outcome(s) and False, 20)
             obs["ever_confirmed"] = any(ever)
             obs["capability"] = st.get("pmtu_capability")
             obs["state"] = st.get("pmtu_state")
@@ -680,7 +700,7 @@ class Lab:
             obs["b_to_a_delivered"] = len([g for g in c.received("a") if g["tag"] == 2])
         finally:
             c.stop()
-        ra = c.pcap("ra")
+        ra = [p for p in c.pcap("ra") if p["ts"] <= t_outcome]
         reqs = a_requests(ra, {APP_LEN + 8 + 20 + 32 + p for p in range(16)})
         obs["cap_req_sends"] = reqs.count(CAP_REQ_U)
         obs["probe_sends"] = len([u for u in reqs if u != CAP_REQ_U])
@@ -758,7 +778,12 @@ class Lab:
             pa.wait(timeout=120)
             pb.wait(timeout=120)
             time.sleep(3)
+            # Judge the policy at its capability outcome (three attempts
+            # time out after about 3T), before a rekey restarts the cycle.
+            if keys:
+                c.poll("a", lambda s: s.get("pmtu_capability") not in ("pending",), 40)
             st = c.status("a")
+            t_outcome = time.time()
             obs["a_to_b_delivered"] = len([g for g in c.received("b") if g["tag"] == 11])
             obs["b_to_a_delivered"] = len([g for g in c.received("a") if g["tag"] == 21])
             obs["sent_each"] = 12
@@ -769,7 +794,8 @@ class Lab:
             obs["capability"] = st.get("pmtu_capability", "absent")
         finally:
             c.stop()
-        reqs = a_requests(c.pcap("ra"), {APP_LEN + 8 + 20 + 32 + p for p in range(16)})
+        ra = [p for p in c.pcap("ra") if p["ts"] <= t_outcome]
+        reqs = a_requests(ra, {APP_LEN + 8 + 20 + 32 + p for p in range(16)})
         obs["cap_req_sends"] = reqs.count(CAP_REQ_U)
         obs["probe_sends"] = len([u for u in reqs if u != CAP_REQ_U])
         obs["oracle"] = oracle
@@ -788,17 +814,33 @@ class Lab:
                     ("ipv6-probe", c.addr6["b"], 1400))):
                 cap = c.capture("r", "ra", mode)
                 sport = 40000 + i
+                recv = os.path.join(c.dir, "recv-%s.jsonl" % mode)
+                c.bg("b", ["python3", "-I", os.path.join(HERE, "task6_lab.py"), "app-recv",
+                           "--bind", "::" if ":" in dst else "0.0.0.0", "--port", "9999",
+                           "--out", recv, "--seconds", "4"], recv + ".log")
+                time.sleep(0.5)
                 r = c.ex("a", "python3", "-I", os.path.join(HERE, "task6_lab.py"), "udp-control",
                          "--mode", mode, "--dst", dst, "--port", "9999", "--sport", str(sport),
                          "--len", str(length), "--segment", "400", check=False)
                 time.sleep(1.5)
                 c.caps[mode][0].send_signal(signal.SIGINT)
                 c.caps[mode][0].wait(timeout=10)
+                time.sleep(3)
                 pk = task6_pcap.packets(cap)
                 verdict, detail = task6_pcap.qualification(pk, length, sport)
+                # The receiving socket's view: one datagram of the sent
+                # length, or the transport split it (GSO segments are one
+                # super-packet on the sender's veth but several datagrams
+                # at the receiver).
+                got = []
+                if os.path.exists(recv):
+                    with open(recv) as f:
+                        got = [json.loads(line)["len"] for line in f if line.strip()]
+                if got != [length] and verdict == "QUALIFIED":
+                    verdict, detail = "UNQUALIFIED", "receiver got datagrams of %s" % got
                 out["transport_controls/" + mode] = {"verdict": verdict, "detail": detail,
                                                      "send": r.stdout.strip()[-100:],
-                                                     "captured": len(pk)}
+                                                     "captured": len(pk), "received": got}
         finally:
             c.stop()
         return out
