@@ -5421,7 +5421,6 @@ mod independent_v6 {
             accepted_at_ms: wgp_u64::new(if kind == 1 { now } else { 0 }),
             code,
             numeric_limit_u: limit,
-            ..Default::default()
         };
         unsafe { wireguard_pmtu_event_v1(p.c, &e, wgp_u64::new(now)) }
     }
@@ -5648,7 +5647,7 @@ mod independent_v6 {
         assert_eq!(activate_at(&a, 1000), 0);
         let (_, r, _) = poll(&a, 1000, 1472, 0);
         assert_eq!(r.next_deadline_ms.get(), 1250);
-        let mut pkt = vec![0u8; 100];
+        let mut pkt = [0u8; 100];
         pkt[0] = 0x45;
         pkt[2..4].copy_from_slice(&100u16.to_be_bytes());
         pkt[8] = 64;
@@ -5746,7 +5745,7 @@ mod independent_v6 {
             at(now);
         }
         assert!(
-            now >= 1000 + 90_000 && now <= 1000 + 90_250,
+            (1000 + 90_000..=1000 + 90_250).contains(&now),
             "lapsed at {}",
             now
         );
