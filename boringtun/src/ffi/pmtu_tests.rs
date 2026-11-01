@@ -2773,7 +2773,32 @@ fn pmtu_ffi_cancellations_precede_handle_allocation() {
     let bd = net.data_sent(B, 100);
     let (ret, r, _) = net.read(A, &bd);
     assert_eq!((ret, r.kind), (0, 2), "receive still delivers");
+    // A fresh initiation from B needs a mandatory WG answer, which needs a
+    // handle: with records pending it is refused before its commit (the
+    // initiation is produced through the crate-internal door of B's tunnel,
+    // a test fabrication of B's next datagram).
+    let init = {
+        let mut t = unsafe { &*net.b.tunnel }.lock();
+        let mut d = vec![0u8; 2048];
+        match t.format_handshake_initiation_with_budget(
+            &mut d,
+            true,
+            crate::noise::budget::OutputBudget::UNBOUNDED,
+        ) {
+            TunnResult::WriteToNetwork(w) => w.to_vec(),
+            other => panic!("{:?}", other),
+        }
+    };
+    let (ret, r, _) = net.read(A, &init);
+    assert_eq!(
+        (ret, r.input_consumed),
+        (2, 0),
+        "no answer can be owned while records wait"
+    );
     assert_eq!(net.last_handle(A), last, "no allocation while records wait");
+    // Once per-peer pacing allows it, the new path's CAP_REQ is ready: a
+    // poll that put outputs ahead of the records would return it first.
+    net.advance(1_500);
     // Poll: both cancellations first, before any output.
     let (ret, c1, _) = net.poll(A);
     assert_eq!((ret, c1.kind, c1.reason), (0, 6, 2));
@@ -2791,9 +2816,14 @@ fn pmtu_ffi_cancellations_precede_handle_allocation() {
     // A stale Sent cannot revive a canceled attempt.
     assert_eq!(net.sent_at(A, &data, data.output_len, net.now), -7);
     assert_eq!(net.sent_at(A, &cap, cap.output_len, net.now), -7);
-    // Now outputs flow, with fresh handles; every draw saw no record.
-    let (r, _) = net.data(A, 100);
-    assert!(r.handle.get() > last);
+    // Now outputs flow, with fresh handles: the paced CAP_REQ, then the
+    // identical initiation answered; every draw saw no record pending.
+    let (next, bytes) = net.take(A).expect("the new path's CAP_REQ");
+    assert_eq!(bytes.len(), 160);
+    assert!(next.handle.get() > last);
+    let (ret, r, resp) = net.read(A, &init);
+    assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1), "answered now");
+    assert_eq!(resp.len(), 92);
     assert!(
         net.draws_clean(A),
         "a handle was drawn with a record pending"
