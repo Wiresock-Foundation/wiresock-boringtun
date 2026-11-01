@@ -536,6 +536,12 @@ def run(opts):
         try:
             d, hosts = lab.start_pair("R23_deadline_only", duration=25000)
             a, b = hosts["a"], hosts["b"]
+            # No kernel IPv6 traffic (router solicitations, MLD) on the TUNs:
+            # a TUN read would wake the host and its kept packet's retry
+            # could re-send the initiation, hiding a missing deadline.
+            for h in (a, b):
+                lab.ns(h["ns"], "sysctl", "-q", "-w", f"net.ipv6.conf.{h['tun']}.disable_ipv6=1",
+                       check=True)
             rx = lab.bg(lab.nsb, "python3", os.path.join(lab.here, "task5_ffi_conformance.py"),
                         "app-recv", "--bind", "10.77.0.2", "--port", "7000", "--seconds", "18",
                         log=os.path.join(d, "b-app.json"))
@@ -548,23 +554,29 @@ def run(opts):
         lab.stop(hosts)
         la = log_lines(a["log"])
         sched = [l.get("schedule") for l in la if "create" in l]
-        inits = [l for l in la if l.get("send") is not None and l.get("len") == 148
-                 and l.get("result") == "sent"]
-        times = [l["t"] for l in inits]
+        idx = [i for i, l in enumerate(la) if l.get("send") is not None and l.get("len") == 148
+               and l.get("result") == "sent"]
+        times = [la[i]["t"] for i in idx]
         gap = times[1] - times[0] if len(times) >= 2 else None
-        # The sleep that ended in the retransmission's wake: its target was
-        # the deadline the library advertised.
-        plan = None
-        if len(inits) >= 2:
-            before = [l for l in la if "sleep" in l and l["t"] <= inits[1]["t"]]
-            plan = before[-1] if before else None
+        plan, producer, between = None, None, None
+        if len(idx) >= 2:
+            first, retry = idx[0], idx[1]
+            # In log order: the call that produced the retransmission, the
+            # last sleep before it, and every wake between the two sends.
+            calls = [l for l in la[first:retry] if "call" in l and l.get("len") == 148]
+            producer = calls[-1].get("call") if calls else None
+            sleeps = [l for l in la[first:retry] if "sleep" in l]
+            plan = sleeps[-1] if sleeps else None
+            between = [l["woke"] for l in la[first:retry] if "woke" in l]
         got = app_json(os.path.join(d, "b-app.json")).get("received", [])
         ok = (sched == ["deadline"] and gap is not None and 5000 <= gap <= 5600
-              and plan is not None and plan["advertised"] != 0
-              and plan["advertised"] <= inits[1]["t"] <= plan["advertised"] + 200
+              and producer == "poll" and between == ["deadline"]
+              and plan is not None and plan["advertised"] != 0 and plan["until"] == plan["advertised"]
+              and plan["advertised"] <= times[1] <= plan["advertised"] + 200
               and len(got) == 1 and got[0]["sha256"] == send.get("sha256"))
         lab.row("R23_deadline_only_host_retries_lost_initiation", ok, schedule=sched,
-                initiation_times=times[:4], gap_ms=gap, wake_plan=plan, delivered=len(got),
+                initiation_times=times[:4], gap_ms=gap, produced_by=producer,
+                wakes_between=between, wake_plan=plan, delivered=len(got),
                 loss="real: router blackhole route for 2 s", clock="real",
                 sleeps=sum(1 for l in la if "sleep" in l),
                 wakes_by_deadline=sum(1 for l in la if l.get("woke") == "deadline"))
