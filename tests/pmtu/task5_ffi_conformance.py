@@ -322,6 +322,11 @@ class Lab:
                         ["ip", "-6", "addr", "add", h["inner6"] + "/64", "dev", h["tun"], "nodad"]):
                 r = self.ns(n, *cmd)
                 setup.write(f"{side}: {' '.join(cmd)} -> {r.returncode} {r.stdout.strip()}\n")
+                if r.returncode != 0 and h["proc"].poll() is None:
+                    # A running host whose interface could not be set up
+                    # makes every row of this pair meaningless: incomplete.
+                    setup.close()
+                    raise RuntimeError(f"INCOMPLETE: {side}: {' '.join(cmd)}: {r.stdout.strip()}")
             setup.write(self.ns(n, "ip", "addr", "show", "dev", h["tun"]).stdout)
         setup.close()
         time.sleep(0.5)

@@ -47,7 +47,10 @@ fi
 if [ "$(id -u)" != 0 ]; then
   echo "needs root for its own network namespaces (sudo -E)" >&2; exit 2
 fi
-for tool in git cargo gcc ip tcpdump python3 sha256sum; do
+# Namespace setup needs the administrator tools wherever the caller's PATH
+# leaves them out.
+export PATH="$PATH:/usr/sbin:/sbin"
+for tool in git cargo gcc ip tcpdump python3 sha256sum sysctl; do
   command -v "$tool" >/dev/null || { echo "INCOMPLETE: missing $tool" >&2; exit 3; }
 done
 [ -c /dev/net/tun ] || { echo "INCOMPLETE: no /dev/net/tun" >&2; exit 3; }
@@ -180,10 +183,12 @@ ip -n "$nsa" route add default via 10.241.1.2
 ip -n "$nsb" route add default via 10.241.2.1
 ip -n "$nsa" -6 route add default via fd41:5:1::2
 ip -n "$nsb" -6 route add default via fd41:5:2::1
-ip netns exec "$nsr" sysctl -q -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+ip netns exec "$nsr" sysctl -q -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1   || { echo "INCOMPLETE: router forwarding could not be set"; exit 3; }
 sleep 1
-ip netns exec "$nsa" ping -c1 -W2 10.241.2.2 >/dev/null || echo "ipv4 reachability check failed"
-ip netns exec "$nsa" ping -6 -c1 -W2 fd41:5:2::2 >/dev/null || echo "ipv6 reachability check failed"
+# A lab whose own paths do not work cannot qualify anything: incomplete,
+# never a row result.
+ip netns exec "$nsa" ping -c1 -W2 10.241.2.2 >/dev/null   || { echo "INCOMPLETE: ipv4 reachability check failed"; exit 3; }
+ip netns exec "$nsa" ping -6 -c1 -W2 fd41:5:2::2 >/dev/null   || { echo "INCOMPLETE: ipv6 reachability check failed"; exit 3; }
 
 echo "== rows"
 python3 "$src/tests/pmtu/task5_ffi_conformance.py" run --evidence "$evidence" --host "$host" \
