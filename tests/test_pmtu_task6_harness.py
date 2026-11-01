@@ -419,22 +419,19 @@ class Cleanup(unittest.TestCase):
                              candidate="0" * 40)
             cell = task6_lab.Cell(task6_lab.Lab(d, d, args), "unit", 3)
             sent = []
-            cell.uapi = lambda side, text: sent.append(text) or "errno=0
 
-"
-            cell.configure("a", 4, "pmtu_policy=endpoint_required
-pmtu_activate=true")
+            def capture(side, text):
+                sent.append(text)
+                return "errno=0\n\n"
+
+            cell.uapi = capture
+            cell.configure("a", 4, "pmtu_policy=endpoint_required\npmtu_activate=true")
             cell.configure("b", 6, "")
             cell.uapi_set("a", "pmtu_policy=disabled")
             for text in sent:
-                self.assertTrue(text.startswith("set=1
-"), text)
-                self.assertTrue(text.endswith("
-
-"), text)
-                self.assertNotIn("
-
-", text[:-2], "an empty line ends a section early")
+                self.assertTrue(text.startswith("set=1\n"), text)
+                self.assertTrue(text.endswith("\n\n"), text)
+                self.assertNotIn("\n\n", text[:-2], "an empty line ends a section early")
             self.assertIn("pmtu_activate=true", sent[0])
             self.assertIn("endpoint=[fd61:6:3::1]:51820", sent[1])
 
