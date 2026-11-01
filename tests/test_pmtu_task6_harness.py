@@ -413,6 +413,31 @@ class Cleanup(unittest.TestCase):
             self.assertFalse(os.path.exists(sock))
             self.assertFalse(any("list" in c for c in calls), "never enumerates namespaces")
 
+    def test_uapi_sections_are_terminated(self):
+        with tempfile.TemporaryDirectory() as d:
+            args = mock.Mock(tag="t6unit2", repo=d, old_ref="x", awg_go=None, awg31_go=None,
+                             candidate="0" * 40)
+            cell = task6_lab.Cell(task6_lab.Lab(d, d, args), "unit", 3)
+            sent = []
+            cell.uapi = lambda side, text: sent.append(text) or "errno=0
+
+"
+            cell.configure("a", 4, "pmtu_policy=endpoint_required
+pmtu_activate=true")
+            cell.configure("b", 6, "")
+            cell.uapi_set("a", "pmtu_policy=disabled")
+            for text in sent:
+                self.assertTrue(text.startswith("set=1
+"), text)
+                self.assertTrue(text.endswith("
+
+"), text)
+                self.assertNotIn("
+
+", text[:-2], "an empty line ends a section early")
+            self.assertIn("pmtu_activate=true", sent[0])
+            self.assertIn("endpoint=[fd61:6:3::1]:51820", sent[1])
+
     def test_x25519_matches_rfc7748(self):
         k = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
         pub = task6_lab.x25519(k, (9).to_bytes(32, "little")).hex()

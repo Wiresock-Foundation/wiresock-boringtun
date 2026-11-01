@@ -317,17 +317,20 @@ class Cell:
         addr = self.addr4[other] if family == 4 else "[%s]" % self.addr6[other]
         port_self = WG_A if side == "a" else WG_B
         port_peer = WG_B if side == "a" else WG_A
-        text = ("set=1\nprivate_key=%s\nlisten_port=%d\npublic_key=%s\nendpoint=%s:%d\n"
-                "allowed_ip=%s/32\nallowed_ip=%s/128\n%s\n" % (
-                    priv, port_self, peer_pub, addr, port_peer, self.inner4[other],
-                    self.inner6[other], keys_extra))
-        reply = self.uapi(side, text.replace("\n\n\n", "\n\n"))
+        lines = ["set=1", "private_key=" + priv, "listen_port=%d" % port_self,
+                 "public_key=" + peer_pub, "endpoint=%s:%d" % (addr, port_peer),
+                 "allowed_ip=%s/32" % self.inner4[other], "allowed_ip=%s/128" % self.inner6[other]]
+        lines += [line for line in keys_extra.split("\n") if line]
+        # A UAPI section ends with one empty line.
+        reply = self.uapi(side, "\n".join(lines) + "\n\n")
         if "errno=0" not in reply:
             raise SetupError("UAPI set on %s refused: %r" % (side, reply.strip()))
 
     def uapi_set(self, side, lines):
         other = "b" if side == "a" else "a"
-        return self.uapi(side, "set=1\npublic_key=%s\n%s\n\n" % (self.keys[other][1], lines))
+        body = [line for line in lines.split("\n") if line]
+        return self.uapi(side, "\n".join(["set=1", "public_key=" + self.keys[other][1]] + body)
+                         + "\n\n")
 
     def status(self, side):
         other = "b" if side == "a" else "a"
