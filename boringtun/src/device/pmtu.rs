@@ -2017,6 +2017,9 @@ impl PeerPmtu {
     /// Drain the bounded cancellation records: the owner is its own host,
     /// so the records are consumed once every canceled byte is discarded.
     fn drain_cancellations(&mut self) {
+        // A record's output left its class, bytes and all, when canceled.
+        let live = |id| self.outputs.iter().flatten().any(|o| o.id == id);
+        debug_assert!(!self.cancellations.iter().any(|r| live(r.id)));
         self.cancellations.clear();
     }
 
@@ -2024,11 +2027,19 @@ impl PeerPmtu {
     /// class free and an identity reserved for it (taken from the process
     /// now if the last one was used; a spent allocator leaves none, and the
     /// response-producing reading is refused before its commit).
+    ///
+    /// Cancellation priority: no new identity is drawn while a cancellation
+    /// record is pending. Every canceled output's bytes and codec completion
+    /// were disposed of when it was canceled, and the owner is the records'
+    /// host, so pending records -- from a configuration commit or from this
+    /// entry -- are consumed here, before the draw. An identity reserved
+    /// earlier is kept and needs no draw.
     fn response_admissible(&mut self) -> bool {
         if self.outputs[Class::Response.index()].is_some() {
             return false;
         }
         if self.response_spare.is_none() {
+            self.drain_cancellations();
             self.response_spare = ProcessPmtu::next_id(&self.process.next_output);
             #[cfg(test)]
             self.draws
