@@ -6755,10 +6755,19 @@ allowed_ip=10.66.66.2/32",
                 },
             )
             .unwrap();
+            // The workers already wait in their event loops holding the
+            // read lock: the upgrade asks them to yield, as the UAPI
+            // handlers do, or it can wait for them forever.
             handle
                 .device
                 .read()
-                .try_writeable(|_| {}, |d| d.set_pmtu_process(Arc::clone(process)))
+                .try_writeable(
+                    |d| d.trigger_yield(),
+                    |d| {
+                        d.cancel_yield();
+                        d.set_pmtu_process(Arc::clone(process))
+                    },
+                )
                 .unwrap();
             let secret = StaticSecret::random_from_rng(OsRng);
             let public = PublicKey::from(&secret);
