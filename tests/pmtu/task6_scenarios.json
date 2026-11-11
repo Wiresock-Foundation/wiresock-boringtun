@@ -9891,6 +9891,11 @@
       ],
       "checks": [
        {
+        "metric": "contexts_granted",
+        "op": ">=",
+        "ref": "distinct_floor"
+       },
+       {
         "metric": "worst_grants_1s",
         "op": "<=",
         "value": 20
@@ -9962,8 +9967,7 @@
        {
         "metric": "contexts_granted",
         "op": ">=",
-        "ref": "distinct_floor",
-        "offset": -10
+        "ref": "distinct_floor"
        },
        {
         "metric": "worst_grants_1s",
@@ -10035,6 +10039,11 @@
       ],
       "checks": [
        {
+        "metric": "contexts_granted",
+        "op": ">=",
+        "ref": "distinct_floor"
+       },
+       {
         "metric": "worst_grants_1s",
         "op": "<=",
         "value": 20
@@ -10065,6 +10074,342 @@
       "T6OBS line from the named test",
       "relay datagram log",
       "UAPI status of the production Device"
+     ]
+    },
+    {
+     "id": "feasible-fixed-order",
+     "method": "in_process",
+     "surface": "ffi",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "endpoint_preferred",
+     "mandatory": true,
+     "params": {
+      "pairs": 40,
+      "contexts": 80,
+      "round_ms": 100,
+      "horizon_ms": 40000
+     },
+     "source": {
+      "kind": "cargo_test",
+      "test": "task6_feasible_fair_admission",
+      "obs_row": "T6-16",
+      "obs_subcase": "feasible-fixed-order"
+     },
+     "metrics": {
+      "required": [
+       "contexts",
+       "window",
+       "first_grant_bound_ms",
+       "worst_first_grant_ms",
+       "never_served",
+       "overtaken_bound",
+       "worst_overtaken",
+       "bypasses",
+       "grants",
+       "queue_bypassed"
+      ],
+      "checks": [
+       {
+        "metric": "queue_bypassed",
+        "op": "==",
+        "value": false
+       },
+       {
+        "metric": "never_served",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "worst_first_grant_ms",
+        "op": "<=",
+        "ref": "first_grant_bound_ms"
+       },
+       {
+        "metric": "worst_overtaken",
+        "op": "<=",
+        "ref": "overtaken_bound"
+       }
+      ]
+     },
+     "evidence": [
+      "T6OBS line from the named test",
+      "relay datagram log",
+      "UAPI status of the production Device"
+     ]
+    },
+    {
+     "id": "feasible-rotating",
+     "method": "in_process",
+     "surface": "ffi",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "endpoint_preferred",
+     "mandatory": true,
+     "params": {
+      "pairs": 40,
+      "contexts": 80,
+      "round_ms": 100,
+      "horizon_ms": 40000
+     },
+     "source": {
+      "kind": "cargo_test",
+      "test": "task6_feasible_fair_admission",
+      "obs_row": "T6-16",
+      "obs_subcase": "feasible-rotating"
+     },
+     "metrics": {
+      "required": [
+       "contexts",
+       "window",
+       "first_grant_bound_ms",
+       "worst_first_grant_ms",
+       "never_served",
+       "overtaken_bound",
+       "worst_overtaken",
+       "bypasses",
+       "grants",
+       "queue_bypassed"
+      ],
+      "checks": [
+       {
+        "metric": "queue_bypassed",
+        "op": "==",
+        "value": false
+       },
+       {
+        "metric": "never_served",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "worst_first_grant_ms",
+        "op": "<=",
+        "ref": "first_grant_bound_ms"
+       },
+       {
+        "metric": "worst_overtaken",
+        "op": "<=",
+        "ref": "overtaken_bound"
+       }
+      ]
+     },
+     "evidence": [
+      "T6OBS line from the named test",
+      "relay datagram log",
+      "UAPI status of the production Device"
+     ]
+    },
+    {
+     "id": "feasible-permuted",
+     "method": "in_process",
+     "surface": "ffi",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "endpoint_preferred",
+     "mandatory": true,
+     "params": {
+      "pairs": 40,
+      "contexts": 80,
+      "round_ms": 100,
+      "horizon_ms": 40000
+     },
+     "source": {
+      "kind": "cargo_test",
+      "test": "task6_feasible_fair_admission",
+      "obs_row": "T6-16",
+      "obs_subcase": "feasible-permuted"
+     },
+     "metrics": {
+      "required": [
+       "contexts",
+       "window",
+       "first_grant_bound_ms",
+       "worst_first_grant_ms",
+       "never_served",
+       "overtaken_bound",
+       "worst_overtaken",
+       "bypasses",
+       "grants",
+       "queue_bypassed"
+      ],
+      "checks": [
+       {
+        "metric": "queue_bypassed",
+        "op": "==",
+        "value": false
+       },
+       {
+        "metric": "never_served",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "worst_first_grant_ms",
+        "op": "<=",
+        "ref": "first_grant_bound_ms"
+       },
+       {
+        "metric": "worst_overtaken",
+        "op": "<=",
+        "ref": "overtaken_bound"
+       }
+      ]
+     },
+     "evidence": [
+      "T6OBS line from the named test",
+      "relay datagram log",
+      "UAPI status of the production Device"
+     ]
+    },
+    {
+     "id": "feasible-fixed-order-restored",
+     "method": "in_process",
+     "surface": "ffi",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "endpoint_preferred",
+     "mandatory": true,
+     "params": {
+      "pairs": 40,
+      "contexts": 80,
+      "round_ms": 100,
+      "horizon_ms": 40000
+     },
+     "source": {
+      "kind": "cargo_test",
+      "test": "task6_feasible_fair_admission",
+      "obs_row": "T6-16",
+      "obs_subcase": "feasible-fixed-order-restored"
+     },
+     "metrics": {
+      "required": [
+       "contexts",
+       "window",
+       "first_grant_bound_ms",
+       "worst_first_grant_ms",
+       "never_served",
+       "overtaken_bound",
+       "worst_overtaken",
+       "bypasses",
+       "grants",
+       "queue_bypassed"
+      ],
+      "checks": [
+       {
+        "metric": "queue_bypassed",
+        "op": "==",
+        "value": false
+       },
+       {
+        "metric": "never_served",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "worst_first_grant_ms",
+        "op": "<=",
+        "ref": "first_grant_bound_ms"
+       },
+       {
+        "metric": "worst_overtaken",
+        "op": "<=",
+        "ref": "overtaken_bound"
+       }
+      ]
+     },
+     "evidence": [
+      "T6OBS line from the named test",
+      "relay datagram log",
+      "UAPI status of the production Device"
+     ]
+    },
+    {
+     "id": "feasible-fixed-order-bypassed",
+     "method": "in_process",
+     "surface": "ffi",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "endpoint_preferred",
+     "mandatory": true,
+     "params": {
+      "pairs": 40,
+      "contexts": 80,
+      "round_ms": 100,
+      "horizon_ms": 40000,
+      "negative_control": true
+     },
+     "source": {
+      "kind": "cargo_test",
+      "test": "task6_feasible_fair_admission",
+      "obs_row": "T6-16",
+      "obs_subcase": "feasible-fixed-order-bypassed"
+     },
+     "metrics": {
+      "required": [
+       "contexts",
+       "window",
+       "first_grant_bound_ms",
+       "worst_first_grant_ms",
+       "never_served",
+       "overtaken_bound",
+       "worst_overtaken",
+       "bypasses",
+       "grants",
+       "queue_bypassed"
+      ],
+      "checks": [
+       {
+        "metric": "queue_bypassed",
+        "op": "==",
+        "value": true
+       },
+       {
+        "metric": "worst_overtaken",
+        "op": ">",
+        "ref": "overtaken_bound"
+       },
+       {
+        "metric": "worst_first_grant_ms",
+        "op": ">",
+        "ref": "first_grant_bound_ms"
+       }
+      ]
+     },
+     "evidence": [
+      "negative control: the process initiation queue bypassed must violate the published bound"
+     ]
+    },
+    {
+     "id": "unit-t6-f3-one-queue-orders-device-owners-and-contexts",
+     "method": "unit_reused",
+     "surface": "ffi",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "n/a",
+     "mandatory": true,
+     "source": {
+      "kind": "cargo_test_existing",
+      "test": "pmtu::shared::tests::t6_f3_one_queue_orders_device_owners_and_contexts"
+     },
+     "evidence": [
+      "accepted test passes on the exact candidate"
+     ]
+    },
+    {
+     "id": "unit-t6-f3-ffi-waiting-context-cannot-take-a-refill-ahead-of-older-ones",
+     "method": "unit_reused",
+     "surface": "ffi",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "n/a",
+     "mandatory": true,
+     "source": {
+      "kind": "cargo_test_existing",
+      "test": "ffi::pmtu_tests::t6_f3_ffi_waiting_context_cannot_take_a_refill_ahead_of_older_ones"
+     },
+     "evidence": [
+      "accepted test passes on the exact candidate"
      ]
     },
     {

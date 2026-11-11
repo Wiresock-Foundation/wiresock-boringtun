@@ -33,7 +33,8 @@
 //! lock while taking a peer lock, so workers cannot deadlock on them.
 //!
 //! Scheduling: initiations (CAP_REQ/PROBE) of every owner of every Device
-//! and worker are arbitrated by one process-wide FIFO ([`InitQueue`]), with
+//! and worker -- and of every FFI context of the process -- are arbitrated
+//! by one process-wide FIFO ([`crate::pmtu::shared::InitQueue`]), with
 //! confirmation-due owners in a priority lane; only the first
 //! [`INIT_WINDOW`] waiting owners may ask the shared admission -- still the
 //! one accounting authority -- for a grant, whichever entry point (timer,
@@ -85,25 +86,15 @@ use crate::pmtu::inner::{
     classify_inner, make_feedback, FeedbackContext, FeedbackLimiter, FeedbackOutcome, FragmentStep,
     InnerDisposition, Ipv4Fragmenter, LinkLayer,
 };
-use crate::pmtu::shared::Accounting;
+use crate::pmtu::shared::{Accounting, Initiator};
+#[cfg(test)]
+pub(super) use crate::pmtu::shared::{InitQueue, INIT_DROP_MS, INIT_STALE_MS, INIT_WINDOW};
 use crate::pmtu::{
     Actions, Binding, CapabilityOutcome, Config, Controller, Event, Family, InnerHandling,
     InnerIpBytes, IpPacketBytes, LocalFailure, MonotonicMillis, Policy, ProbeRequest,
     Qualification, Reason, RequestKind, SendHandle, State, Tier, UdpPayloadBytes,
 };
 
-/// How many of the oldest waiting initiators may ask for an admission grant
-/// at once: the initiation burst, so a refill is never left unused for want
-/// of an eligible owner, and no owner jumps more than this many others.
-pub(super) const INIT_WINDOW: usize = 10;
-/// A waiting initiator not serviced for this long gives its turn away (to
-/// the back of its lane): a stalled Device or a busy initiated slot cannot
-/// hold the window.
-pub(super) const INIT_STALE_MS: u64 = 2_000;
-/// A waiting entry whose owner has not asked for this long -- it fell back,
-/// went idle or stopped -- is dropped when it reaches the window; asking
-/// again queues it afresh.
-pub(super) const INIT_DROP_MS: u64 = 30_000;
 /// The period of a Device's due-time tick.
 pub(super) const DUE_TICK_MS: u64 = 10;
 
@@ -279,141 +270,10 @@ pub(super) struct ProcessPmtu {
     next_output: AtomicU64,
     /// The owner id last granted an initiation; the next round starts after it.
     rr_cursor: AtomicU64,
-    /// Initiation arbitration across every Device and worker.
-    init: Mutex<InitQueue>,
     /// A test's manual clock, shared by every worker (`u64::MAX`: off).
     /// Mock time is per thread and frozen in a Device's workers.
     #[cfg(test)]
     manual_clock: AtomicU64,
-}
-
-/// One waiting initiator.
-#[derive(Clone, Copy, Debug)]
-struct Waiting {
-    urgent: bool,
-    seen: u64,
-    /// The grant time its last admission deferral named, if it was deferred.
-    ready: Option<u64>,
-}
-
-/// The process-wide initiation order: owners with a serializable request,
-/// first come first served, confirmation-due owners ahead of the rest. One
-/// entry per owner. It is removed when the owner's request is serialized or
-/// the owner goes, and kept while the controller replaces an unsent request
-/// that expired waiting (its place is not lost to the gap); an entry whose
-/// owner stopped asking is dropped at the window. Resources are O(owners).
-#[derive(Debug, Default)]
-pub(super) struct InitQueue {
-    urgent: VecDeque<u64>,
-    normal: VecDeque<u64>,
-    waiting: HashMap<u64, Waiting>,
-    /// Turns given away by stale entries, and entries dropped.
-    pub(super) rotated: u64,
-    pub(super) dropped: u64,
-}
-
-impl InitQueue {
-    fn lane(&mut self, urgent: bool) -> &mut VecDeque<u64> {
-        if urgent {
-            &mut self.urgent
-        } else {
-            &mut self.normal
-        }
-    }
-
-    fn unlink(&mut self, owner: u64, urgent: bool) {
-        let lane = self.lane(urgent);
-        if let Some(i) = lane.iter().position(|&o| o == owner) {
-            lane.remove(i);
-        }
-    }
-
-    /// Whether `owner` may ask for an initiation grant at `now`: it joins
-    /// (or refreshes its place in) the queue, waiting initiators ahead of it
-    /// in the window that were not serviced for [`INIT_STALE_MS`] give their
-    /// turn away, and it may ask when it is among the first [`INIT_WINDOW`].
-    pub(super) fn turn(&mut self, owner: u64, urgent: bool, now: u64) -> bool {
-        match self.waiting.get(&owner).copied() {
-            Some(w) if w.urgent == urgent || !urgent => {
-                self.waiting.insert(owner, Waiting { seen: now, ..w });
-            }
-            previous => {
-                if let Some(w) = previous {
-                    self.unlink(owner, w.urgent);
-                }
-                self.lane(urgent).push_back(owner);
-                let ready = previous.and_then(|w| w.ready);
-                self.waiting.insert(
-                    owner,
-                    Waiting {
-                        urgent,
-                        seen: now,
-                        ready,
-                    },
-                );
-            }
-        }
-        // An older entry whose deferral has come due goes first: younger ones
-        // yield to it until it is serviced, so the grant order within the
-        // window is the queue's, not the order Devices happen to run in.
-        let mut yield_to_older = false;
-        let mut live = 0;
-        for urgent in [true, false] {
-            let mut rotations = self.lane(urgent).len();
-            let mut i = 0;
-            while live < INIT_WINDOW && i < self.lane(urgent).len() {
-                let o = self.lane(urgent)[i];
-                let idle = match self.waiting.get(&o) {
-                    Some(w) if o != owner => now.saturating_sub(w.seen),
-                    _ => 0,
-                };
-                if idle >= INIT_DROP_MS {
-                    self.dropped += 1;
-                    self.waiting.remove(&o);
-                    self.lane(urgent).remove(i);
-                    continue;
-                }
-                if idle >= INIT_STALE_MS && rotations > 0 {
-                    rotations -= 1;
-                    self.rotated += 1;
-                    let lane = self.lane(urgent);
-                    lane.remove(i);
-                    lane.push_back(o);
-                    continue;
-                }
-                if o == owner {
-                    return !yield_to_older;
-                }
-                yield_to_older |= self
-                    .waiting
-                    .get(&o)
-                    .and_then(|w| w.ready)
-                    .is_some_and(|r| r <= now);
-                live += 1;
-                i += 1;
-            }
-        }
-        false
-    }
-
-    /// `owner` asked and was deferred until `ready`, or refused (`None`).
-    pub(super) fn deferred(&mut self, owner: u64, ready: Option<u64>) {
-        if let Some(w) = self.waiting.get_mut(&owner) {
-            w.ready = ready;
-        }
-    }
-
-    /// `owner` no longer waits: serialized, ended or gone.
-    pub(super) fn leave(&mut self, owner: u64) {
-        if let Some(w) = self.waiting.remove(&owner) {
-            self.unlink(owner, w.urgent);
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.waiting.len()
-    }
 }
 
 /// One Device's coalesced wakeups: at most one due time per owner -- the
@@ -495,35 +355,37 @@ impl ProcessPmtu {
             next_owner: AtomicU64::new(1),
             next_output: AtomicU64::new(1),
             rr_cursor: AtomicU64::new(0),
-            init: Mutex::new(InitQueue::default()),
             #[cfg(test)]
             manual_clock: AtomicU64::new(u64::MAX),
         }
     }
 
     /// Initiation arbitration: whether `owner` may ask for a grant now.
+    /// The queue is the accounting authority's, shared with every FFI
+    /// context; Device time is that authority's clock.
     fn init_turn(&self, owner: u64, urgent: bool, now: u64) -> bool {
-        self.init.lock().turn(owner, urgent, now)
+        self.accounting
+            .init_turn(Initiator::Device(owner), urgent, now)
     }
 
     fn init_deferred(&self, owner: u64, ready: Option<u64>) {
-        self.init.lock().deferred(owner, ready);
+        self.accounting
+            .init_deferred(Initiator::Device(owner), ready);
     }
 
     fn init_leave(&self, owner: u64) {
-        self.init.lock().leave(owner);
+        self.accounting.init_leave(Initiator::Device(owner));
     }
 
     #[cfg(test)]
     pub(super) fn init_moves(&self) -> (u64, u64) {
-        let q = self.init.lock();
-        (q.rotated, q.dropped)
+        self.accounting.init_moves()
     }
 
     /// How many owners wait to initiate, process-wide.
     #[cfg(test)]
     pub(super) fn init_waiting(&self) -> usize {
-        self.init.lock().len()
+        self.accounting.init_waiting()
     }
 
     /// The process's one instance, shared by every Device, spending from

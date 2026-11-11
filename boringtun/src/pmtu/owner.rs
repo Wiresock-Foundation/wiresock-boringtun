@@ -53,7 +53,7 @@ use super::inner::{
     classify_inner, make_feedback, FeedbackContext, FeedbackLimiter, FeedbackOutcome, FragmentStep,
     InnerDisposition, InnerError, Ipv4Fragmenter, LinkLayer,
 };
-use super::shared::Accounting;
+use super::shared::{Accounting, Initiator, INIT_TURN_RETRY_MS};
 use super::{
     Actions, Binding, CapabilityOutcome, Config, Controller, Event, Family, InnerHandling,
     InnerIpBytes, IpPacketBytes, LocalFailure, MonotonicMillis, Policy, ProbeRequest,
@@ -590,6 +590,13 @@ pub(crate) struct Counters {
     pub(crate) answer_lost: u64,
 }
 
+/// A destroyed context never holds a place in the initiation queue.
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.leave_queue();
+    }
+}
+
 /// See the module documentation.
 pub(crate) struct Owner {
     cap: Attachment,
@@ -620,6 +627,9 @@ pub(crate) struct Owner {
     last_inner: Option<InnerIpBytes>,
     /// An admission deferral's retry instant (host clock).
     retry_at: Option<u64>,
+    /// Waiting in the process initiation queue (left on serialization,
+    /// detach or drop).
+    queued: bool,
     /// When Noise's own timers next need service, in the host clock: the
     /// converted [`Tunn::pmtu_timer_wakeup`] as of the last call that
     /// entered. Part of the advertised deadline; see `noise_wake_at`.
@@ -1023,6 +1033,7 @@ impl Owner {
             inner_facts: InnerFacts::default(),
             last_inner: None,
             retry_at: None,
+            queued: false,
             noise_wake: None,
             noise_retry_at: None,
             prepared_nonces: VecDeque::new(),
@@ -1046,6 +1057,7 @@ impl Owner {
         self.outputs = [None, None, None];
         self.cancellations.clear();
         self.pending_probe = None;
+        self.leave_queue();
         self.release_retained();
         self.release_notice();
         tunnel.pmtu_detach(&self.cap);
@@ -1053,6 +1065,14 @@ impl Owner {
 
     pub(crate) fn token(&self) -> u64 {
         self.cap.token
+    }
+
+    /// Give up this context's place in the process initiation queue.
+    fn leave_queue(&mut self) {
+        if std::mem::take(&mut self.queued) {
+            self.accounting
+                .init_leave(Initiator::Context(self.cap.token));
+        }
     }
 
     #[cfg(test)]
@@ -2659,10 +2679,25 @@ impl Owner {
             *need = (*need).max(target);
             return None;
         }
-        let limits = self.limits(host, false, None);
-        let srtt_ms = self.controller.status().srtt_ms;
         let accounting = Arc::clone(&self.accounting);
         let acct = accounting.now();
+        // Process-wide arbitration before any admission check: the context
+        // waits its turn among every initiator of the process, so the
+        // shared budget goes first come first served, not to whichever
+        // context the host happens to call first after a refill.
+        let who = Initiator::Context(self.cap.token);
+        let urgent = self
+            .controller
+            .status()
+            .confirmation_due
+            .is_some_and(|d| d.0 <= now);
+        self.queued = true;
+        if !accounting.init_turn(who, urgent, acct.0) {
+            self.retry_at = Some(now.saturating_add(INIT_TURN_RETRY_MS));
+            return None;
+        }
+        let limits = self.limits(host, false, None);
+        let srtt_ms = self.controller.status().srtt_ms;
         let base = dst.as_ptr();
         let encoded = {
             let mut shared = accounting.admission();
@@ -2698,6 +2733,8 @@ impl Owner {
                 let len = place(dst, off, len);
                 self.pending_probe = None;
                 self.retry_at = None;
+                self.queued = false;
+                accounting.init_leave(who);
                 self.event(now, serialized);
                 let handle = self.allocate(Class::Initiated).expect("checked free");
                 let kind = match kind {
@@ -2722,6 +2759,8 @@ impl Owner {
                 // Global or per-peer pacing: wait, spend nothing, never spin.
                 self.counters.deferred += 1;
                 self.retry_at = Some(retry_at.0);
+                let wait = retry_at.0.saturating_sub(now);
+                accounting.init_deferred(who, Some(acct.0.saturating_add(wait)));
                 None
             }
             Err(Refusal::InitiationBusy) => None,
@@ -2730,6 +2769,7 @@ impl Owner {
                 None
             }
             Err(_) => {
+                accounting.init_deferred(who, None);
                 // A local refusal before serialization (the call's candidate
                 // cap below the target, a stale binding): no nonce or token
                 // was spent; the controller records it as local pressure.

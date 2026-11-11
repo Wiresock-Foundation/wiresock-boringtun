@@ -3687,6 +3687,162 @@ mod fair {
         v
     }
 
+    /// T6-16, feasible contested admission: 40 C-ABI pairs (80 contexts),
+    /// all eligible from the same instant once their sessions exist, each
+    /// needing only a few initiations (capability, base, maximum probe),
+    /// far fewer than the budget supplies before any demand deadline. Every
+    /// context is polled once per 100 ms round. The fair bound is derived and
+    /// printed before any check, from the accepted process queue: first come
+    /// first served, where the first `INIT_WINDOW` (W) waiting initiators
+    /// may ask at once, so no initiator is overtaken by more than W - 1
+    /// others. A context waits for at most the contenders ahead of it plus
+    /// those W - 1, so every first grant comes within
+    /// (contexts - burst + W - 1) / rate + one round, and at most W - 1
+    /// repeat grants go to already-served contexts while any one context
+    /// still waits for its first ("overtaken"). Repeat grants made while
+    /// anyone waits are reported in total ("bypasses"). Fixed, rotating and
+    /// seeded permuted host orders must all meet the bound: the host polls
+    /// every context fairly, the order is not its burden.
+    ///
+    /// Negative control: the fixed order again with the process queue
+    /// bypassed (every context may ask the shared buckets directly, as
+    /// before the repair) must violate the bound, and the queue restored
+    /// afterwards must meet it again.
+    #[cfg(feature = "mock-instant")]
+    fn task6_feasible_fair_admission_body() {
+        const N: usize = 40;
+        let contexts = 2 * N;
+        let (rate, burst, round) = (10u64, 10u64, 100u64);
+        let window = crate::pmtu::shared::INIT_WINDOW as u64;
+        let bound_ms = (contexts as u64 - burst + window - 1) * 1000 / rate + round;
+        let overtaken_bound = window as usize - 1;
+        let mut failures = Vec::new();
+        let runs = [
+            ("fixed-order", false),
+            ("rotating", false),
+            ("permuted", false),
+            ("fixed-order", true),
+            ("fixed-order", false),
+        ];
+        for (n, (schedule, bypass)) in runs.iter().copied().enumerate() {
+            let subcase = match (bypass, n) {
+                (true, _) => format!("feasible-{}-bypassed", schedule),
+                (false, 4) => format!("feasible-{}-restored", schedule),
+                _ => format!("feasible-{}", schedule),
+            };
+            let start = 1_000u64;
+            let acct = Arc::new(Accounting::with_manual_clock(start));
+            acct.set_init_bypass(bypass);
+            let mut ps = pairs(N, &acct, start);
+            let mut w = World::default();
+            let mut buf = vec![0u8; 65535];
+            let now = start;
+            for (i, p) in ps.iter_mut().enumerate() {
+                let pkt = packet_v4(p.a.local, p.b.local, 100, i as u16, true);
+                let (ret, r) = p.a.write(&pkt, now, &mut buf);
+                assert_eq!((ret, r.kind), (0, 1), "initiation");
+                let init = buf[..r.output_len as usize].to_vec();
+                deliver(p, i, true, init, &r, now, &mut w);
+            }
+            w.requests.clear();
+            w.responses.clear();
+            println!(
+                "T6BOUND {{\"subcase\":\"{}\",\"contexts\":{},\"rate_per_s\":{},\"burst\":{},\"window\":{},\"round_ms\":{},\"first_grant_bound_ms\":{},\"overtaken_bound\":{}}}",
+                subcase, contexts, rate, burst, window, round, bound_ms, overtaken_bound
+            );
+            let mut rng = Rng::new(0x5eed);
+            let mut now = start;
+            let mut bypasses = 0usize;
+            let mut seen = 0usize;
+            for round_no in 0..400u64 {
+                now += round;
+                acct.set_manual(now);
+                #[cfg(feature = "mock-instant")]
+                mock_instant::thread_local::MockClock::advance(Duration::from_millis(round));
+                for c in order(schedule, round_no, contexts, &mut rng) {
+                    service(&mut ps[c / 2], c / 2, c % 2 == 0, now, &mut w, &mut buf);
+                }
+                // A repeat grant while some context still has none bypasses it.
+                for k in seen..w.requests.len() {
+                    let (_, ctx, _) = w.requests[k];
+                    let first_of_ctx = w.requests[..k].iter().all(|x| x.1 != ctx);
+                    let waiting = (0..contexts)
+                        .filter(|c| w.requests[..k].iter().all(|x| x.1 != *c))
+                        .count();
+                    if !first_of_ctx && waiting > 0 {
+                        bypasses += 1;
+                    }
+                }
+                seen = w.requests.len();
+            }
+            let mut first = vec![None; contexts];
+            for &(t, ctx, _) in &w.requests {
+                first[ctx].get_or_insert(t - start);
+            }
+            let never = first.iter().filter(|f| f.is_none()).count();
+            let worst = first.iter().flatten().copied().max().unwrap_or(0);
+            // Per waiting context: repeat grants to served contexts before
+            // its own first grant.
+            let mut served = vec![false; contexts];
+            let mut overtaken = vec![0usize; contexts];
+            for &(_, ctx, _) in &w.requests {
+                if served[ctx] {
+                    for (c, o) in overtaken.iter_mut().enumerate() {
+                        if !served[c] {
+                            *o += 1;
+                        }
+                    }
+                }
+                served[ctx] = true;
+            }
+            let worst_overtaken = overtaken.iter().copied().max().unwrap_or(0);
+            let waiting_after = acct.init_waiting();
+            observe(
+                "T6-16",
+                &subcase,
+                &[
+                    ("method", "in_process_c_abi".to_owned()),
+                    ("schedule", schedule.to_owned()),
+                    ("queue_bypassed", bypass.to_string()),
+                    ("contexts", contexts.to_string()),
+                    ("offered_per_context", "400".to_owned()),
+                    ("window", window.to_string()),
+                    ("first_grant_bound_ms", bound_ms.to_string()),
+                    ("worst_first_grant_ms", worst.to_string()),
+                    ("never_served", never.to_string()),
+                    ("overtaken_bound", overtaken_bound.to_string()),
+                    ("worst_overtaken", worst_overtaken.to_string()),
+                    ("bypasses", bypasses.to_string()),
+                    ("grants", w.requests.len().to_string()),
+                    ("horizon_ms", (now - start).to_string()),
+                    ("queue_entries_after", waiting_after.to_string()),
+                ],
+            );
+            let violated = never > 0 || worst > bound_ms || worst_overtaken > overtaken_bound;
+            if violated != bypass {
+                failures.push(format!(
+                    "{}: never served {}, worst first grant {} ms (bound {}), worst overtaken {} (bound {}), bypasses {}",
+                    subcase, never, worst, bound_ms, worst_overtaken, overtaken_bound, bypasses
+                ));
+            }
+            drop(ps);
+            // Destroyed contexts keep no place in the queue.
+            assert_eq!(acct.init_waiting(), 0, "{}: stale queue entries", subcase);
+        }
+        assert!(failures.is_empty(), "unfair admission: {:?}", failures);
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn task6_feasible_fair_admission() {
+        isolated(
+            module_path!(),
+            "task6_feasible_fair_admission",
+            SCENARIO_LIMIT,
+            task6_feasible_fair_admission_body,
+        );
+    }
+
     /// T6-16: at least 1000 host pairs (2000 contexts) over the real C ABI,
     /// all spending from one accounting authority, every context with its
     /// own enable-time demand and each A host also activated by one
@@ -3702,9 +3858,9 @@ mod fair {
     /// once (2000 initiations need at least 200 s) and every demand ends at
     /// its 9T activation deadline, so no order grants every context; no
     /// such promise is made, and an unserviced context is not expected to
-    /// progress. A rotating start must spread the grants that exist over
-    /// distinct contexts; how the fixed and permuted orders spread them is
-    /// reported, not asserted.
+    /// progress. With the process initiation queue, every order must spread
+    /// the grants that exist over distinct contexts: a context is granted a
+    /// second initiation only after every context that asked before it.
     #[test]
     #[cfg(feature = "mock-instant")]
     fn task6_shared_budgets_fair_service() {
@@ -3863,17 +4019,15 @@ mod fair {
             );
             // Every demand ends at its 9T activation deadline, so only the
             // grants that fit before it exist; no order can reach every
-            // context. A rotating start must spread them over distinct
-            // contexts. The other orders are measured and reported: the
-            // library has no cross-context arbitration of its own (T6-F3).
-            if schedule == "rotating" {
-                assert!(
-                    granted + 10 >= req.len().min(2 * N),
-                    "rotating: {} distinct contexts for {} grants",
-                    granted,
-                    req.len()
-                );
-            }
+            // context. Whatever the host order, the process queue spreads
+            // them over distinct contexts (T6-F3).
+            assert!(
+                granted >= req.len().min(2 * N),
+                "{}: {} distinct contexts for {} grants",
+                schedule,
+                granted,
+                req.len()
+            );
             drop(ps);
         }
     }

@@ -231,7 +231,7 @@ class OracleSensitivity(unittest.TestCase):
                    lambda o: o.update(tun_leak=1), "task6_stale_identity")
 
     def test_budget_and_fairness(self):
-        good = {"row": "T6-16", "subcase": "rotating", "contexts_granted": 1440,
+        good = {"row": "T6-16", "subcase": "rotating", "contexts_granted": 1448,
                 "distinct_floor": 1448, "contexts": 2000, "worst_grants_1s": 19,
                 "worst_bytes_1s": 13000, "grants": 1448, "grant_cap_over_horizon": 3010,
                 "pending_max": 1, "answers": 1448, "worst_first_grant_wait_ms": 143900,
@@ -242,8 +242,13 @@ class OracleSensitivity(unittest.TestCase):
                        lambda o: o.update(grants=3011, distinct_floor=2000),
                        lambda o: o.update(pending_max=2),
                        lambda o: o.update(answers=1449),
-                       lambda o: o.update(contexts_granted=1437)):
+                       lambda o: o.update(contexts_granted=1447)):
             self.check("T6-16", "rotating", good, mutate, test)
+        # T6-F3: every host order must spread the grants (the c99f774
+        # measurements of the fixed and permuted orders now fail).
+        for sub, before in (("fixed-order", 729), ("permuted", 1080)):
+            g = dict(good, subcase=sub)
+            self.check("T6-16", sub, g, lambda o, b=before: o.update(contexts_granted=b), test)
 
     def test_completeness_and_qualification(self):
         man = manifest()

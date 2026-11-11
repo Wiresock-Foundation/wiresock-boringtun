@@ -6274,3 +6274,83 @@ fn t6_f2_ffi_oversized_mandatory_profile_is_still_refused() {
         tunnel_free(t);
     }
 }
+
+/// A's next network output or deferral, past any non-network records.
+fn t6_f3_poll(n: &mut Net) -> (i32, wgp_result_v1) {
+    for _ in 0..8 {
+        let (ret, r, _) = n.poll(A);
+        if ret != 0 || r.kind == 1 {
+            return (ret, r);
+        }
+    }
+    panic!("records without end");
+}
+
+/// T6-F3 at the C ABI: one accounting authority, eleven contexts that each
+/// have a CAP_REQ to send while the initiation budget is empty. The first
+/// ten to ask hold the process queue's window; the eleventh waits outside
+/// it and, polled first when the next token refills, does not take that
+/// token from the ten waiting ahead of it -- the first of them the host
+/// polls does. With the queue bypassed (the negative control, as before the
+/// repair) the eleventh takes it; restored, it does not. Destroyed contexts
+/// leave nothing queued.
+#[test]
+fn t6_f3_ffi_waiting_context_cannot_take_a_refill_ahead_of_older_ones() {
+    for (run, bypass) in [false, true, false].iter().copied().enumerate() {
+        let acct = Arc::new(Accounting::with_manual_clock(1_000));
+        acct.set_init_bypass(bypass);
+        let mut nets: Vec<Net> = (0..11)
+            .map(|_| Net::shared(1, 1, 1472, None, Arc::clone(&acct)))
+            .collect();
+        for n in &mut nets {
+            n.handshake_by_hand();
+        }
+        acct.admission().exhaust_initiation(acct.now());
+        for (i, n) in nets.iter_mut().enumerate() {
+            let (ret, r) = t6_f3_poll(n);
+            assert_eq!(
+                ret, 1,
+                "run {} context {}: deferred, nothing to send: kind {} len {}",
+                run, i, r.kind, r.output_len
+            );
+            let d = r.next_deadline_ms.get();
+            assert!(
+                d > n.now && d <= n.now + 100,
+                "run {} context {}: retry within one token interval, got {}",
+                run,
+                i,
+                d
+            );
+        }
+        if !bypass {
+            assert_eq!(acct.init_waiting(), 11, "run {}: all eleven queued", run);
+        }
+        for n in &mut nets {
+            n.advance(100);
+        }
+        let (ret, r) = t6_f3_poll(&mut nets[10]);
+        let late_took = ret == 0 && r.kind == 1 && r.output_len == 160;
+        assert_eq!(
+            late_took, bypass,
+            "run {}: the eleventh context took the refill ahead of ten waiting",
+            run
+        );
+        if !bypass {
+            let (ret, r) = t6_f3_poll(&mut nets[0]);
+            assert_eq!(
+                (ret, r.kind, r.output_len),
+                (0, 1, 160),
+                "run {}: the oldest waiting context gets the token",
+                run
+            );
+            assert_eq!(acct.init_waiting(), 10, "run {}: the granted one left", run);
+        }
+        drop(nets);
+        assert_eq!(
+            acct.init_waiting(),
+            0,
+            "run {}: destroyed contexts left the queue",
+            run
+        );
+    }
+}
