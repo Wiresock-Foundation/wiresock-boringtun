@@ -4480,7 +4480,7 @@
      "mandatory": true,
      "source": {
       "kind": "cargo_test_existing",
-      "test": "ffi::pmtu_tests::independent_activate_without_storage_has_future_wakeup"
+      "test": "ffi::pmtu_tests::independent_v6::independent_activate_without_storage_has_future_wakeup"
      },
      "evidence": [
       "accepted test passes on the exact candidate"
@@ -4496,7 +4496,7 @@
      "mandatory": true,
      "source": {
       "kind": "cargo_test_existing",
-      "test": "ffi::pmtu_tests::coordinator_indfix_fresh_activate_after_lapse_starts_a_new_demand"
+      "test": "ffi::pmtu_tests::independent_v6::coordinator_indfix_fresh_activate_after_lapse_starts_a_new_demand"
      },
      "evidence": [
       "accepted test passes on the exact candidate"
@@ -4512,7 +4512,7 @@
      "mandatory": true,
      "source": {
       "kind": "cargo_test_existing",
-      "test": "ffi::pmtu_tests::indfix_c1_fresh_activate_is_judged_against_settled_state"
+      "test": "ffi::pmtu_tests::independent_v6::indfix_c1_fresh_activate_is_judged_against_settled_state"
      },
      "evidence": [
       "accepted test passes on the exact candidate"
@@ -5671,7 +5671,7 @@
      "mandatory": true,
      "source": {
       "kind": "cargo_test_existing",
-      "test": "ffi::pmtu_tests::indfix_f4_lowered_ceiling_invalidates_retained_output_at_once"
+      "test": "ffi::pmtu_tests::independent_v6::indfix_f4_lowered_ceiling_invalidates_retained_output_at_once"
      },
      "evidence": [
       "accepted test passes on the exact candidate"

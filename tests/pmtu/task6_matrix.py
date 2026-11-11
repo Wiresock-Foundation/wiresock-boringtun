@@ -377,6 +377,48 @@ def evaluate_checks(sub, obs):
     return "PASS", "all checks hold"
 
 
+def source_outcome(run, name):
+    """("PASS"|"FAIL"|"INCOMPLETE", reason) for one Rust source process.
+
+    PASS only for a complete libtest summary of exactly one selected test
+    that passed, with exit 0. An assertion failure in the source is an
+    observed FAIL; everything else that is not a clean pass (missing run,
+    foreign evidence, unresolved name, zero or several selected tests, a
+    missing or truncated summary, a timeout, a signal, a nonzero exit
+    without a failure summary) is INCOMPLETE coverage.
+    """
+    if run is None:
+        return "INCOMPLETE", "test %s was not run" % name
+    if run.get("foreign"):
+        return "INCOMPLETE", "foreign or stale evidence: %s" % run["foreign"]
+    if run.get("missing"):
+        return "INCOMPLETE", run["missing"]
+    if run.get("timed_out"):
+        return "INCOMPLETE", "test %s timed out (exit %s)" % (name, run.get("exit"))
+    passed, failed, exit_code = run.get("passed"), run.get("failed"), run.get("exit")
+    if passed is None or failed is None:
+        return "INCOMPLETE", "test %s printed no complete summary (exit %s)" % (name, exit_code)
+    if failed >= 1:
+        return "FAIL", "test %s failed (exit %s)" % (name, exit_code)
+    if passed + failed != 1 or run.get("selected", 1) != 1:
+        return "INCOMPLETE", "test %s selected %s tests" % (name, passed + failed)
+    if exit_code != 0:
+        return "INCOMPLETE", "test %s exited %s after its summary" % (name, exit_code)
+    return "PASS", "source passed"
+
+
+def observation(run, src):
+    """(observation, duplicate-reason) for a cell: exactly one record with
+    the cell's identity, or a refusal. Duplicates are refused whatever their
+    order or content; nothing is chosen first or last."""
+    matches = [o for o in run.get("obs", [])
+               if o.get("row") == src["obs_row"] and o.get("subcase") == src["obs_subcase"]]
+    if len(matches) > 1:
+        return None, "duplicate observations (%d) for %s/%s" % (
+            len(matches), src["obs_row"], src["obs_subcase"])
+    return (matches[0] if matches else None), None
+
+
 def evaluate_cell(row, sub, ctx, done):
     """One cell's result record. `ctx` holds collected observations;
     `done` the results already computed (for derived cells)."""
@@ -393,41 +435,27 @@ def evaluate_cell(row, sub, ctx, done):
         "source": src,
     }
     status, reason, obs = "INCOMPLETE", "not run", None
-    if kind == "cargo_test":
+    if kind in ("cargo_test", "cargo_test_existing"):
         run = ctx.get("cargo", {}).get(src["test"])
-        if run is None:
-            reason = "test %s was not run" % src["test"]
-        elif run.get("foreign"):
-            reason = "foreign or stale evidence: %s" % run["foreign"]
-        else:
-            obs = next((o for o in run.get("obs", [])
-                        if o.get("row") == src["obs_row"] and o.get("subcase") == src["obs_subcase"]), None)
-            failed = (run.get("failed") or 0) >= 1
-            if run.get("passed") != 1 and not failed:
-                reason = "test %s ran %s tests" % (src["test"], run.get("passed"))
-                obs = None
-            elif failed and obs is None:
-                # The test failed before observing this cell: a failure,
-                # never a gap that a later run could quietly fill.
-                status, reason = "FAIL", "test %s failed before observing it" % src["test"]
-            else:
-                # A failed test's other cells are judged on their own
-                # observations; the failing cell's checks catch it.
-                status, reason = evaluate_checks(sub, obs)
-                if failed and status == "PASS":
-                    reason = "observation passes; test %s failed on another cell" % src["test"]
-    elif kind == "cargo_test_existing":
-        run = ctx.get("cargo", {}).get(src["test"])
-        if run is None:
-            reason = "accepted test %s was not run" % src["test"]
-        elif run.get("foreign"):
-            reason = "foreign or stale evidence: %s" % run["foreign"]
-        elif run.get("passed") == 1 and run.get("exit") == 0:
+        outcome, why = source_outcome(run, src["test"])
+        if outcome != "PASS":
+            # A source that failed, timed out, was signalled, selected
+            # anything but exactly one test, or never completed its summary
+            # cannot pass a cell, whatever it printed first. Its
+            # observation, if any, is kept for the record only.
+            status, reason = outcome, why
+            if kind == "cargo_test" and run is not None:
+                obs, dup = observation(run, src)
+                if obs is not None:
+                    rec["observation_checks"] = evaluate_checks(sub, obs)[0]
+        elif kind == "cargo_test_existing":
             status, reason = "PASS", "accepted test passed"
-        elif run.get("failed", 0) >= 1:
-            status, reason = "FAIL", "accepted test failed"
         else:
-            reason = "accepted test selected %s tests" % run.get("passed")
+            obs, dup = observation(run, src)
+            if dup:
+                status, reason, obs = "INCOMPLETE", dup, None
+            else:
+                status, reason = evaluate_checks(sub, obs)
     elif kind == "lab":
         obs = ctx.get("lab", {}).get("%s/%s" % (src["scenario"], src["obs_subcase"]))
         status, reason = evaluate_checks(sub, obs)
@@ -503,14 +531,22 @@ def evaluate(manifest, ctx, selected):
     return results
 
 
-def verdict(results, platform="linux"):
-    """(overall, exit) for the initial scope on `platform`."""
+def verdict(results, platform="linux", sources=None):
+    """(overall, exit) for the initial scope on `platform`.
+
+    `sources` maps each Rust source run to its record; a mandatory cell's
+    failed source is a failure of the run even if no cell recorded it."""
     mandatory = [x for x in results if x["mandatory"] and x["platform"] == platform]
     if not mandatory:
         return "INCOMPLETE", 3
-    if any(x["status"] == "FAIL" for x in mandatory):
+    source_states = set()
+    for x in mandatory:
+        name = (x.get("source") or {}).get("test")
+        if sources is not None and name is not None:
+            source_states.add(source_outcome(sources.get(name), name)[0])
+    if any(x["status"] == "FAIL" for x in mandatory) or "FAIL" in source_states:
         return "FAIL", 1
-    if all(x["status"] == "PASS" for x in mandatory):
+    if all(x["status"] == "PASS" for x in mandatory) and source_states <= {"PASS"}:
         return "PASS", 0
     return "INCOMPLETE", 3
 
@@ -572,6 +608,7 @@ def summary_markdown(meta, manifest, results, overall):
 
 OBS = re.compile(r"T6OBS (\{.*\})\s*$")
 RESULT = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed")
+RUNNING = re.compile(r"^running (\d+) tests?$", re.M)
 
 
 def parse_test_output(text):
@@ -585,9 +622,60 @@ def parse_test_output(text):
             except ValueError:
                 pass
     passed = failed = None
-    for m in RESULT.finditer(text):
-        passed, failed = int(m.group(2)), int(m.group(3))
-    return {"obs": obs, "passed": passed, "failed": failed}
+    results = list(RESULT.finditer(text))
+    if len(results) == 1:
+        passed, failed = int(results[0].group(2)), int(results[0].group(3))
+    running = [int(m.group(1)) for m in RUNNING.finditer(text)]
+    return {"obs": obs, "passed": passed, "failed": failed,
+            "selected": running[0] if len(running) == 1 else None,
+            "summaries": len(results)}
+
+
+def list_tests(listing):
+    """Test names from `<binary> --list` output (`name: test`, also with an
+    annotation such as `name: test (ignored)`); benchmarks are not tests."""
+    names = []
+    for line in listing.splitlines():
+        m = re.match(r"^(\S+): test(?: .*)?$", line.strip())
+        if m:
+            names.append(m.group(1))
+    return names
+
+
+def resolve_names(present, names):
+    """Each required name mapped to exactly one listed test, or an error.
+    Accepted tests are named by their full path and must match it exactly;
+    new task6_ scenarios by their final path segment."""
+    resolved, errors = {}, {}
+    for name in names:
+        if "::" in name:
+            full = [p for p in present if p == name]
+        else:
+            full = [p for p in present if p == name or p.endswith("::" + name)]
+        if len(full) == 1:
+            resolved[name] = full[0]
+        else:
+            errors[name] = "selected %d tests named %s" % (len(full), name)
+    return resolved, errors
+
+
+def thread_states(pid):
+    """Each thread's name, wait channel and kernel stack (Linux), for a
+    process the watchdog is about to terminate."""
+    out = []
+    base = "/proc/%d/task" % pid
+    if not os.path.isdir(base):
+        return "(no /proc thread data)\n"
+    for tid in sorted(os.listdir(base)):
+        parts = []
+        for name in ("comm", "wchan", "stack"):
+            try:
+                with open(os.path.join(base, tid, name)) as fh:
+                    parts.append(fh.read().strip())
+            except OSError as e:
+                parts.append("(%s)" % e)
+        out.append("== %s %s %s\n%s" % (tid, parts[0], parts[1], parts[2]))
+    return "\n".join(out) + "\n"
 
 
 def sha256_file(path):
@@ -603,13 +691,16 @@ def run_cmd(cmd, log, cwd=None, env=None, timeout=None):
     with open(log, "w", encoding="utf-8", errors="replace") as f:
         f.write("$ %s\n" % " ".join(cmd))
         f.flush()
+        p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT)
         try:
-            p = subprocess.run(cmd, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT,
-                               timeout=timeout)
-            code = p.returncode
+            code = p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             code = 124
-            f.write("\nTIMEOUT after %ss\n" % timeout)
+            f.write("\nTIMEOUT after %ss: thread states before the kill\n" % timeout)
+            f.write(thread_states(p.pid))
+            f.flush()
+            p.kill()
+            p.wait()
     with open(log, encoding="utf-8", errors="replace") as f:
         text = f.read()
     return code, text, time.time() - started
@@ -667,23 +758,24 @@ def build_tests(src, target, log):
     return code, exe, fresh
 
 
-def run_tests(exe, names, outdir, timeout=7200):
+def preflight_names(exe, names):
+    """(resolved, errors) for every required Rust name against the binary's
+    own inventory, before anything expensive runs."""
+    listing = subprocess.run([exe, "--list"], capture_output=True, text=True).stdout
+    return resolve_names(list_tests(listing), names)
+
+
+def run_tests(exe, resolved, outdir, timeout=7200):
     """Each exactly named test alone, single-threaded, with its output."""
     os.makedirs(outdir, exist_ok=True)
     runs = {}
-    listing = subprocess.run([exe, "--list"], capture_output=True, text=True).stdout
-    present = {l.split(": test")[0] for l in listing.splitlines() if l.endswith(": test")}
-    for name in names:
-        full = [p for p in present if p == name or p.endswith("::" + name)]
-        if len(full) != 1:
-            runs[name] = {"passed": 0, "failed": 0, "exit": None,
-                          "missing": "selected %d tests named %s" % (len(full), name)}
-            continue
-        log = os.path.join(outdir, full[0].replace("::", "__") + ".log")
-        code, text, secs = run_cmd([exe, full[0], "--exact", "--nocapture", "--test-threads=1"],
+    for name, full in sorted(resolved.items()):
+        log = os.path.join(outdir, full.replace("::", "__") + ".log")
+        code, text, secs = run_cmd([exe, full, "--exact", "--nocapture", "--test-threads=1"],
                                    log, timeout=timeout)
         r = parse_test_output(text)
-        r.update(exit=code, seconds=round(secs, 1), log=log, full_name=full[0])
+        r.update(exit=code, seconds=round(secs, 1), log=log, full_name=full,
+                 timed_out=code == 124)
         runs[name] = r
     return runs
 
@@ -779,7 +871,17 @@ def run(args):
         if code != 0 or not exe or fresh:
             print("INCOMPLETE: test build failed or reused a fresh artifact", code, fresh)
         else:
-            ctx["cargo"] = run_tests(exe, tests, os.path.join(ev, "cargo"))
+            resolved, errors = preflight_names(exe, tests)
+            meta["name_preflight"] = {"resolved": resolved, "errors": errors}
+            if errors:
+                # A required source that does not resolve to exactly one
+                # test makes the run incomplete before any long execution.
+                print("INCOMPLETE: unresolved test names:", json.dumps(errors))
+                for name, why in errors.items():
+                    ctx["cargo"][name] = {"missing": why}
+                kinds = set()
+            else:
+                ctx["cargo"] = run_tests(exe, resolved, os.path.join(ev, "cargo"))
     if "python_unittest" in kinds:
         for _, s in selected:
             if s["source"]["kind"] == "python_unittest":
@@ -801,10 +903,11 @@ def run(args):
                 lab.cleanup()
             meta["lab"] = lab.meta
     results = evaluate(manifest, ctx, selected)
-    overall, code = verdict(results, args.platform)
+    overall, code = verdict(results, args.platform, ctx["cargo"])
     meta["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     meta["overall"] = overall
-    out = {"meta": meta, "results": results, "platforms": platform_table(manifest, results)}
+    out = {"meta": meta, "results": results, "platforms": platform_table(manifest, results),
+           "sources": ctx["cargo"]}
     with open(os.path.join(ev, "results.json"), "w") as f:
         json.dump(out, f, indent=1)
     with open(os.path.join(ev, "summary.md"), "w") as f:
@@ -830,8 +933,10 @@ def evaluate_only(args):
     if old["meta"].get("candidate") != args.candidate:
         print("INVALID: foreign evidence (candidate %s)" % old["meta"].get("candidate"))
         return 3
-    print(summary_markdown(old["meta"], manifest, old["results"], old["meta"].get("overall")))
-    return verdict(old["results"])[1]
+    overall, code = verdict(old["results"], old["meta"].get("platform", "linux"),
+                            old.get("sources", {}))
+    print(summary_markdown(old["meta"], manifest, old["results"], overall))
+    return code
 
 
 def main(argv=None):

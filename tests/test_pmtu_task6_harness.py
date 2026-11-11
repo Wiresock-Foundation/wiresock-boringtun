@@ -443,3 +443,106 @@ class Cleanup(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FailClosed(unittest.TestCase):
+    """T6-H6/H5: a source failure or ambiguous evidence never passes."""
+
+    CELL = ("T6-01", "ipv4-shared-1420")
+
+    def run_record(self, obs, passed=1, failed=0, exit_code=0, selected=1, timed_out=False):
+        return {"obs": obs, "passed": passed, "failed": failed, "exit": exit_code,
+                "selected": selected, "summaries": 1, "timed_out": timed_out}
+
+    def judge(self, record, cell=CELL, test="task6_mtu_matrix"):
+        man = manifest()
+        ctx = {"cargo": {test: record}}
+        rec = evaluate_one(man, cell[0], cell[1], ctx)
+        return rec, m.verdict([rec], "linux", ctx["cargo"])
+
+    def test_control_passes(self):
+        rec, v = self.judge(self.run_record([GOOD_01]))
+        self.assertEqual((rec["status"], v), ("PASS", ("PASS", 0)))
+
+    def test_failed_source_after_good_observation_fails(self):
+        rec, v = self.judge(self.run_record([GOOD_01], passed=0, failed=1, exit_code=101))
+        self.assertEqual(rec["status"], "FAIL")
+        self.assertEqual(rec["observation_checks"], "PASS", "the measurement is kept, not trusted")
+        self.assertEqual(v, ("FAIL", 1))
+
+    def test_timeout_or_nonzero_exit_after_a_pass_record_is_incomplete(self):
+        for kwargs in ({"exit_code": 124, "timed_out": True}, {"exit_code": 1}, {"exit_code": -9}):
+            rec, v = self.judge(self.run_record([GOOD_01], **kwargs))
+            self.assertEqual(rec["status"], "INCOMPLETE", kwargs)
+            self.assertEqual(v, ("INCOMPLETE", 3), kwargs)
+
+    def test_duplicates_are_refused_in_either_order(self):
+        bad = dict(GOOD_01, confirmed_u=2000)
+        for obs in ([GOOD_01, bad], [bad, GOOD_01], [GOOD_01, dict(GOOD_01)]):
+            rec, v = self.judge(self.run_record(obs))
+            self.assertEqual(rec["status"], "INCOMPLETE", obs)
+            self.assertIn("duplicate", rec["reason"])
+            self.assertEqual(v, ("INCOMPLETE", 3))
+
+    def test_missing_completion_and_zero_selection_are_incomplete(self):
+        for record in (self.run_record([GOOD_01], passed=None, failed=None),
+                       self.run_record([], passed=0, failed=0, selected=0),
+                       self.run_record([GOOD_01], passed=2, failed=0, selected=2),
+                       {"missing": "selected 0 tests named task6_mtu_matrix"}):
+            rec, v = self.judge(record)
+            self.assertEqual(rec["status"], "INCOMPLETE", record)
+            self.assertEqual(v[1], 3)
+
+    def test_all_observations_then_a_failing_final_invariant_fails_every_cell(self):
+        man = manifest()
+        obs = []
+        for _, s in m.cells(man):
+            src = s["source"]
+            if src.get("test") == "task6_mtu_matrix":
+                o = {"row": src["obs_row"], "subcase": src["obs_subcase"]}
+                o.update({k: 0 for k in s["metrics"]["required"]})
+                obs.append(o)
+        ctx = {"cargo": {"task6_mtu_matrix": self.run_record(obs, passed=0, failed=1, exit_code=101)}}
+        recs = [m.evaluate_cell(r, s, ctx, {}) for r, s in m.cells(man)
+                if s["source"].get("test") == "task6_mtu_matrix"]
+        self.assertTrue(recs)
+        self.assertTrue(all(r["status"] == "FAIL" for r in recs))
+        self.assertEqual(m.verdict(recs, "linux", ctx["cargo"]), ("FAIL", 1))
+
+    def test_a_failed_mandatory_source_fails_the_run_even_if_cells_say_pass(self):
+        rec, _ = self.judge(self.run_record([GOOD_01]))
+        sources = {"task6_mtu_matrix": self.run_record([GOOD_01], passed=0, failed=1, exit_code=101)}
+        self.assertEqual(m.verdict([rec], "linux", sources), ("FAIL", 1))
+
+    def test_evaluate_cli_rechecks_recorded_sources(self):
+        rec, _ = self.judge(self.run_record([GOOD_01]))
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "results.json"), "w") as f:
+                json.dump({"meta": {"candidate": "0" * 40, "platform": "linux"}, "results": [rec],
+                           "sources": {"task6_mtu_matrix": self.run_record(
+                               [GOOD_01], passed=0, failed=1, exit_code=101)}}, f)
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = m.main(["--evaluate", "--scenarios", MANIFEST, "--evidence-dir", d,
+                               "--candidate", "0" * 40])
+        self.assertEqual(code, 1)
+
+    def test_libtest_summary_parsing_is_strict(self):
+        r = m.parse_test_output("running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored")
+        self.assertEqual((r["selected"], r["passed"]), (0, 0))
+        r = m.parse_test_output("test result: ok. 1 passed; 0 failed\ntest result: ok. 1 passed; 0 failed")
+        self.assertIsNone(r["passed"], "two summaries are not one complete run")
+
+    def test_name_resolution(self):
+        listing = ("a::b::task6_x: test\nffi::pmtu_tests::independent_v6::y: test\n"
+                   "c::task6_dup: test\nd::task6_dup: test\ne::z: test (ignored)\nf::bench: benchmark\n")
+        present = m.list_tests(listing)
+        self.assertIn("e::z", present)
+        self.assertNotIn("f::bench", present)
+        resolved, errors = m.resolve_names(present, [
+            "task6_x", "ffi::pmtu_tests::independent_v6::y", "ffi::pmtu_tests::y", "task6_dup",
+            "task6_none"])
+        self.assertEqual(resolved, {"task6_x": "a::b::task6_x",
+                                    "ffi::pmtu_tests::independent_v6::y":
+                                        "ffi::pmtu_tests::independent_v6::y"})
+        self.assertEqual(sorted(errors), ["ffi::pmtu_tests::y", "task6_dup", "task6_none"],
+                         "a full path never matches by suffix; ambiguity and absence fail")

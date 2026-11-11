@@ -888,10 +888,14 @@ class Lab:
                             results[key] = {"incomplete": "%s: %s" % (type(e).__name__, e)}
                     return
                 with self.lock:
-                    if isinstance(r, dict):
-                        results.update(r)
-                    else:
-                        results["%s/%s" % (fn.__name__, r[0])] = r[1]
+                    items = r.items() if isinstance(r, dict) else [("%s/%s" % (fn.__name__, r[0]), r[1])]
+                    for key, value in items:
+                        # One observation per identity: a second record for
+                        # the same key is refused, never chosen first or last.
+                        if key in results:
+                            results[key] = {"incomplete": "duplicate observation for %s" % key}
+                        else:
+                            results[key] = value
 
         threads = [threading.Thread(target=work, args=j) for j in jobs]
         if "transport_controls" in families:
