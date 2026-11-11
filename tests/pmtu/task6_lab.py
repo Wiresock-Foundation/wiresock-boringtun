@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -430,28 +431,143 @@ def inner_sized(u):
     return lambda total_len: 32 + -(-total_len // 16) * 16 == u
 
 
-def classify_u160(outer, inner, a_inner_addr):
-    """Split A's outer U=160 data datagrams into (requests, inner-carrying).
+def raw_packets(path):
+    """(timestamp, IP packet bytes) of every IP packet in a capture."""
+    out = []
+    for ts, link, frame in task6_pcap.frames(path):
+        ip = task6_pcap.ip_of(link, frame)
+        if ip:
+            out.append((ts, bytes(ip)))
+    return out
+
+
+def capture_complete(path):
+    """(complete, why): the capture exists and tcpdump, stopped normally,
+    reported its counts with no packet dropped by the kernel."""
+    if not os.path.exists(path):
+        return False, "capture missing: %s" % path
+    try:
+        with open(path + ".txt") as f:
+            report = f.read()
+    except OSError:
+        return False, "no tcpdump report for %s" % path
+    m = re.search(r"(\d+) packets? dropped by kernel", report)
+    if not m:
+        return False, "tcpdump reported no final counts for %s" % path
+    if int(m.group(1)):
+        return False, "%s packets dropped by the kernel in %s" % (m.group(1), path)
+    return True, ""
+
+
+def ipv4_src(raw):
+    return ".".join(str(b) for b in raw[12:16]) if len(raw) >= 20 and raw[0] >> 4 == 4 else None
+
+
+ASSIGNMENT_LIMIT = 4096
+
+
+def resolve_u160(outer, a_inner, b_inner, a_addr, probes=()):
+    """Which of A's outer U160 data datagrams are E requests (T6-O1).
 
     A CAP_REQ seals to U 160, and so does any inner packet of 113..128
-    bytes (an ICMP port-unreachable for a 64-byte UDP datagram is 120). A's
-    own tunnel capture shows every inner packet A's kernel handed to the
-    Device; an outer U=160 within 100 ms after an unmatched inner packet of
-    that size from A carries it, and is no E request."""
+    bytes; the encryption hides which is which. The evidence is causal, not
+    a time window. Each such inner packet that A's kernel handed to A's
+    tunnel (`a_inner`, src `a_addr`) is a candidate. Its carrier is an outer
+    U160 (`outer`, captured at the router on A's side) sent no earlier than
+    the candidate left A's kernel and captured no later than the same bytes
+    appear on B's tunnel (`b_inner`): the legacy oracles deliver only IP to
+    their tunnel and drop E control messages, so an E request never appears
+    there. A candidate never seen on B's tunnel may have been carried by any
+    later U160, or not sent at all.
+
+    Every injective assignment of candidates to carriers consistent with
+    that is enumerated. The result is `determined` only if all of them give
+    the same request count and pacing outcome (no two consecutive E requests
+    -- these and `probes`, timestamps of larger E requests -- less than 1 s
+    apart); otherwise `ambiguous`. A candidate seen on B with no outer U160
+    inside its bracket is `inconsistent`. Neither of those yields a request
+    count or pacing result."""
     fits = inner_sized(CAP_REQ_U)
-    pool = sorted(p["ts"] for p in inner
-                  if p.get("src") == a_inner_addr and fits(p.get("total_len") or 0))
-    used = set()
-    reqs, carried = [], []
-    for o in outer:
-        match = next((i for i, t in enumerate(pool)
-                      if i not in used and o["ts"] - 0.1 <= t <= o["ts"] + 0.01), None)
-        if match is None:
-            reqs.append(o)
+    cands = [(t, raw) for t, raw in a_inner if ipv4_src(raw) == a_addr and fits(len(raw))]
+    used_twins, options = set(), []
+    for t_a, raw in cands:
+        twin = next((i for i, (t, r) in enumerate(b_inner)
+                     if i not in used_twins and r == raw and t >= t_a), None)
+        if twin is None:
+            opts = [i for i, o in enumerate(outer) if o["ts"] >= t_a] + [None]
         else:
-            used.add(match)
-            carried.append(o)
-    return reqs, carried
+            used_twins.add(twin)
+            t_b = b_inner[twin][0]
+            opts = [i for i, o in enumerate(outer) if t_a <= o["ts"] <= t_b]
+            if not opts:
+                return {"classification": "inconsistent", "candidates": len(cands),
+                        "why": "an inner packet reached B's tunnel with no outer U160 "
+                               "between its departure from A and its arrival"}
+        options.append(opts)
+    assignments = []
+
+    def walk(k, taken):
+        if len(assignments) > ASSIGNMENT_LIMIT:
+            return
+        if k == len(options):
+            assignments.append(dict(taken))
+            return
+        for o in options[k]:
+            if o is not None and o in taken.values():
+                continue
+            taken[k] = o
+            walk(k + 1, taken)
+            del taken[k]
+
+    walk(0, {})
+    base = {"candidates": len(cands), "twins_at_b": len(used_twins),
+            "assignments": len(assignments)}
+    if len(assignments) > ASSIGNMENT_LIMIT:
+        return dict(base, classification="ambiguous", why="too many possible assignments")
+    outcomes, gap_sets, carrier_sets = set(), [], []
+    for asg in assignments:
+        carriers = {o for o in asg.values() if o is not None}
+        times = sorted([o["ts"] for i, o in enumerate(outer) if i not in carriers] + list(probes))
+        diffs = [b - a for a, b in zip(times, times[1:])]
+        violations = len([d for d in diffs if d < 1.0])
+        outcomes.add((len(outer) - len(carriers), violations))
+        gap_sets.append([round(d * 1000) for d in diffs])
+        carrier_sets.append(sorted(outer[o]["ts"] for o in carriers))
+    if len(outcomes) != 1:
+        return dict(base, classification="ambiguous",
+                    why="possible assignments disagree: %s" % sorted(outcomes))
+    (count, violations), = outcomes
+    return dict(base, classification="determined", cap_req_sends=count,
+                pacing_violations=violations, carriers=len(carrier_sets[0]),
+                request_gaps_ms=gap_sets[0] if len(gap_sets) == 1 else gap_sets,
+                carrier_times=carrier_sets[0] if len(carrier_sets) == 1 else carrier_sets)
+
+
+def legacy_request_obs(outer, a_inner, b_inner, a_addr, probes, captures):
+    """The legacy cells' request observation: size-only and resolved counts,
+    pacing, and the evidence behind them. A request count and a pacing result
+    are reported only from complete captures and a determined resolution;
+    otherwise they are absent -- with `classification`, set only when
+    determined -- so the cell is INCOMPLETE unless another observed check
+    proves a failure. `classification_state` always says which case it was."""
+    obs = {"cap_req_sends_size_only": len(outer)}
+    problems = [why for ok, why in captures if not ok]
+    if problems:
+        obs["classification_state"] = "capture_incomplete"
+        obs["classification_why"] = problems
+        return obs
+    r = resolve_u160(outer, a_inner, b_inner, a_addr, probes)
+    obs["classification_state"] = r["classification"]
+    for k in ("candidates", "twins_at_b", "assignments", "why", "carrier_times"):
+        if k in r:
+            obs["u160_" + k if k != "why" else "classification_why"] = r[k]
+    if r["classification"] == "determined":
+        obs["classification"] = "determined"
+        obs["cap_req_sends"] = r["cap_req_sends"]
+        obs["pacing_violations"] = r["pacing_violations"]
+        obs["u160_carrying_inner"] = r["carriers"]
+        obs["request_gaps_ms"] = r["request_gaps_ms"]
+    return obs
 
 
 def copy_evidence(src, dst, skip=("target", "target-jni", "export", "src")):
@@ -881,8 +997,11 @@ class Lab:
             c.capture("r", "ra", "ra")
             c.start("a", self.cli, connected=False)
             c.start("b", binary, kind=kind)
-            # A's tunnel side: every inner packet A's kernel hands its Device.
+            # Both tunnel sides: every inner packet A's kernel hands its
+            # Device, and every inner packet B's implementation delivers --
+            # the two ends of each carrier's causal bracket.
             c.capture("a", c.ifname["a"], "a-inner")
+            c.capture("b", c.ifname["b"], "b-inner")
             c.app_recv("a", 300)
             c.app_recv("b", 300)
             # No packet before both receivers listen (c99f774 raced this).
@@ -946,24 +1065,22 @@ class Lab:
         ra = [p for p in c.pcap("ra") if p["ts"] <= t_outcome]
         inner = [p for p in c.pcap("a-inner") if p["ts"] <= t_outcome]
         reqs = a_requests(ra, {APP_LEN + 8 + 20 + 32 + p for p in range(16)})
-        u160 = [p for p in ra if p.get("sport") == WG_A and p.get("u") == CAP_REQ_U]
-        cap_reqs, carried = classify_u160(u160, inner, c.inner4["a"])
-        obs["cap_req_sends_size_only"] = reqs.count(CAP_REQ_U)
-        obs["cap_req_sends"] = len(cap_reqs)
-        obs["u160_carrying_inner"] = len(carried)
+        u160 = [p for p in ra if p.get("sport") == WG_A and p.get("u") == CAP_REQ_U
+                and not p.get("fragment")]
+        probes = [p["ts"] for p in ra if p.get("sport") == WG_A and (p.get("u") or 0) >= 548
+                  and p["u"] not in {APP_LEN + 8 + 20 + 32 + q for q in range(16)}]
+        # Per-peer pacing (R3: one CAP_REQ/PROBE per >= 1 s, also across a
+        # new cycle) over the resolved E requests; see `resolve_u160`.
+        obs.update(legacy_request_obs(
+            u160,
+            [x for x in raw_packets(c.caps["a-inner"][1]) if x[0] <= t_outcome],
+            raw_packets(c.caps["b-inner"][1]),
+            c.inner4["a"], probes,
+            [capture_complete(c.caps[k][1]) for k in ("ra", "a-inner", "b-inner")]))
         obs["a_inner_icmp"] = len([p for p in inner if p.get("src") == c.inner4["a"]
                                    and p.get("proto") == 1])
-        obs["probe_sends"] = len([u for u in reqs if u != CAP_REQ_U])
+        obs["probe_sends"] = len(probes)
         obs["oracle"] = oracle
-        # Per-peer pacing (R3: one CAP_REQ/PROBE per >= 1 s, also across a
-        # new cycle): consecutive E requests closer than 1 s are violations,
-        # whatever session they were sealed on.
-        probes = [p for p in ra if p.get("sport") == WG_A and (p.get("u") or 0) >= 548
-                  and p["u"] not in {APP_LEN + 8 + 20 + 32 + q for q in range(16)}]
-        times = sorted(p["ts"] for p in cap_reqs + probes)
-        gaps = [round((b - a) * 1000) for a, b in zip(times, times[1:])]
-        obs["request_gaps_ms"] = gaps
-        obs["pacing_violations"] = len([g for g in gaps if g < 1000])
         if keys:
             gens = sorted({(x["pmtu_path_generation"], x["pmtu_session_generation"],
                             x["pmtu_profile_generation"]) for x in trace

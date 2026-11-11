@@ -7339,7 +7339,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -7366,13 +7367,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -7403,7 +7410,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -7430,13 +7438,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -7467,7 +7481,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -7495,13 +7510,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -7532,7 +7553,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -7560,13 +7582,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -7597,7 +7625,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -7641,13 +7670,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -7678,7 +7713,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -7722,13 +7758,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -7759,7 +7801,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -7781,13 +7824,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -7818,7 +7867,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -7840,13 +7890,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -7877,7 +7933,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -7904,13 +7961,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -7941,7 +8004,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -7968,13 +8032,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -8005,7 +8075,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -8033,13 +8104,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -8070,7 +8147,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -8098,13 +8176,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -8135,7 +8219,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -8179,13 +8264,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -8216,7 +8307,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -8260,13 +8352,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -8297,7 +8395,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -8319,13 +8418,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -8356,7 +8461,8 @@
        "tier",
        "confirmed_u",
        "capability",
-       "pacing_violations"
+       "pacing_violations",
+       "classification"
       ],
       "checks": [
        {
@@ -8378,13 +8484,19 @@
         "metric": "pacing_violations",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
        }
       ]
      },
      "evidence": [
       "router pcap",
       "both receiving applications",
-      "oracle identity (git ref / go version -m)"
+      "oracle identity (git ref / go version -m)",
+      "A's and B's tunnel captures: each U160 carrier bracketed causally (resolve_u160)"
      ]
     },
     {
@@ -8717,7 +8829,10 @@
        "a_inner_icmp",
        "pacing_violations",
        "probe_sends",
-       "capability"
+       "capability",
+       "classification",
+       "u160_candidates",
+       "u160_twins_at_b"
       ],
       "checks": [
        {
@@ -8754,13 +8869,29 @@
         "metric": "capability",
         "op": "==",
         "value": "unconfirmed"
+       },
+       {
+        "metric": "classification",
+        "op": "==",
+        "value": "determined"
+       },
+       {
+        "metric": "u160_candidates",
+        "op": "==",
+        "value": 1
+       },
+       {
+        "metric": "u160_twins_at_b",
+        "op": "==",
+        "value": 1
        }
       ]
      },
      "evidence": [
       "router pcap",
       "A's tunnel capture (inner packets A's kernel sent)",
-      "T6-O1: an inner ICMP port-unreachable seals to U 160 like a CAP_REQ"
+      "B's tunnel capture (inner packets B received)",
+      "T6-O1: an inner ICMP port-unreachable seals to U 160 like a CAP_REQ; its carrier is the only U160 between its departure from A and its arrival at B, or the cell is INCOMPLETE"
      ]
     },
     {

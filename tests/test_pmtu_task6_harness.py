@@ -483,8 +483,22 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("event_queue_fd_growth", metrics)
 
 
+def inner_ip(length, src, ident, dst="10.77.0.2"):
+    """A raw IPv4 packet of `length` bytes from `src` (protocol ICMP); the
+    identification makes each one distinct, as on the wire."""
+    b = bytearray(length)
+    b[0] = 0x45
+    b[2:4] = length.to_bytes(2, "big")
+    b[4:6] = ident.to_bytes(2, "big")
+    b[8], b[9] = 64, 1
+    b[12:16] = bytes(int(x) for x in src.split("."))
+    b[16:20] = bytes(int(x) for x in dst.split("."))
+    return bytes(b)
+
+
 class U160Classification(unittest.TestCase):
-    """T6-O1: an outer U=160 that carries A's own inner packet is no CAP_REQ."""
+    """T6-O1 / C194-R2: an outer U160 is a CAP_REQ unless causal evidence
+    makes it the carrier of A's own inner packet of the same size."""
 
     A = "10.77.0.1"
 
@@ -495,23 +509,186 @@ class U160Classification(unittest.TestCase):
         self.assertFalse(fits(92), "the lab's own 64-byte UDP datagram is U 128")
 
     def test_icmp_carrier_is_separated_from_requests(self):
+        icmp = inner_ip(120, self.A, 1)
         outer = [{"ts": 10.010}, {"ts": 10.095}, {"ts": 26.178}, {"ts": 42.236}]
-        inner = [{"ts": 10.094, "src": self.A, "total_len": 120},  # ICMP reply
-                 {"ts": 26.170, "src": "10.77.0.2", "total_len": 120},  # not A's
-                 {"ts": 40.000, "src": self.A, "total_len": 120}]  # too early
-        reqs, carried = task6_lab.classify_u160(outer, inner, self.A)
-        self.assertEqual([o["ts"] for o in carried], [10.095])
-        self.assertEqual([o["ts"] for o in reqs], [10.010, 26.178, 42.236])
+        a_inner = [(10.094, icmp), (26.170, inner_ip(120, "10.77.0.2", 2))]  # not A's
+        b_inner = [(10.0953, icmp)]
+        r = task6_lab.resolve_u160(outer, a_inner, b_inner, self.A)
+        self.assertEqual(r["classification"], "determined")
+        self.assertEqual((r["cap_req_sends"], r["carriers"], r["pacing_violations"]), (3, 1, 0))
+        self.assertEqual(r["carrier_times"], [10.095])
 
     def test_one_inner_packet_explains_one_datagram(self):
+        icmp = inner_ip(116, self.A, 3)
         outer = [{"ts": 5.00}, {"ts": 5.02}]
-        inner = [{"ts": 4.99, "src": self.A, "total_len": 116}]
-        reqs, carried = task6_lab.classify_u160(outer, inner, self.A)
-        self.assertEqual((len(reqs), len(carried)), (1, 1))
+        r = task6_lab.resolve_u160(outer, [(4.99, icmp)], [(5.021, icmp)], self.A)
+        self.assertEqual((r["classification"], r["cap_req_sends"], r["carriers"]),
+                         ("determined", 1, 1))
 
     def test_without_inner_traffic_every_u160_is_a_request(self):
         outer = [{"ts": 1.0}, {"ts": 17.0}]
-        self.assertEqual(task6_lab.classify_u160(outer, [], self.A), (outer, []))
+        r = task6_lab.resolve_u160(outer, [], [], self.A)
+        self.assertEqual((r["classification"], r["cap_req_sends"], r["request_gaps_ms"]),
+                         ("determined", 2, [16000]))
+
+
+class U160Oracle(unittest.TestCase):
+    """C194-R2: the closed-port cell and the aggregate verdict on traces
+    whose packet identities are known. Incorrect or ambiguous traces never
+    PASS; the valid trace passes, also restored after each of them."""
+
+    A = "10.77.0.1"
+    CELLS = {
+        # The closed-port reproduction: four U160s, one of them the ICMP.
+        "closed": ("legacy-boringtun-ea0f5f8-preferred-oracle-initiates-closed-port",
+                   {"a_inner_icmp": 1, "capability": "unconfirmed"}),
+        # An ordinary preferred cell: three requests, deliveries checked.
+        "ordinary": ("legacy-boringtun-ea0f5f8-preferred-oracle-initiates",
+                     {"capability": "unconfirmed", "a_to_b_delivered": 12,
+                      "b_to_a_delivered": 12, "sent_each": 12, "state": "error",
+                      "tier": "none", "confirmed_u": "none"}),
+    }
+    OK = [(True, "")] * 3
+
+    def judge(self, outer, a_inner, b_inner, captures=None, probes=(), cell="closed"):
+        key, extra = self.CELLS[cell]
+        obs = task6_lab.legacy_request_obs(outer, a_inner, b_inner, self.A, probes,
+                                           captures or self.OK)
+        obs.update(extra, probe_sends=len(probes))
+        man = manifest()
+        ctx = {"lab": {"legacy_oracle/" + key: obs}}
+        rec = evaluate_one(man, "T6-13", "real-" + key[len("legacy-"):], ctx)
+        return rec["status"], m.verdict([rec], "linux", {})[0], obs
+
+    def valid(self):
+        """The real closed-port shape: the ICMP leaves A at 10.0599, is
+        carried at 10.060 and reaches B at 10.0603; three CAP_REQs 16 s apart."""
+        icmp = inner_ip(120, self.A, 7)
+        outer = [{"ts": 10.005}, {"ts": 10.060}, {"ts": 26.129}, {"ts": 42.130}]
+        return outer, [(10.0599, icmp)], [(10.0603, icmp)]
+
+    def assert_restores(self):
+        status, verdict, obs = self.judge(*self.valid())
+        self.assertEqual((status, verdict), ("PASS", "PASS"), obs)
+
+    def test_valid_control_passes(self):
+        self.assert_restores()
+
+    def test_coordinator_995_ms_trace_is_never_a_pass(self):
+        # Actual: CAP_REQs at 10.000, 10.995, 42.000; the ICMP (left A at
+        # 10.990) carried at 11.005, delivered at 11.006. Both 10.995 and
+        # 11.005 lie inside its bracket, and the two assignments disagree
+        # (995 ms is a violation, 1005 ms is not).
+        icmp = inner_ip(120, self.A, 9)
+        outer = [{"ts": 10.000}, {"ts": 10.995}, {"ts": 11.005}, {"ts": 42.000}]
+        status, verdict, obs = self.judge(outer, [(10.990, icmp)], [(11.006, icmp)])
+        self.assertEqual(obs["classification_state"], "ambiguous")
+        self.assertNotIn("pacing_violations", obs)
+        self.assertNotIn("classification", obs)
+        self.assertEqual((status, verdict), ("INCOMPLETE", "INCOMPLETE"))
+        self.assert_restores()
+
+    def test_unambiguous_995_ms_violation_fails(self):
+        # The same requests with the ICMP carried later and out of the way:
+        # the 995 ms gap is proven, and the cell fails.
+        icmp = inner_ip(120, self.A, 10)
+        outer = [{"ts": 10.000}, {"ts": 10.995}, {"ts": 11.500}, {"ts": 42.000}]
+        status, verdict, obs = self.judge(outer, [(11.2, icmp)], [(11.501, icmp)])
+        self.assertEqual((obs["classification"], obs["pacing_violations"]), ("determined", 1))
+        self.assertEqual((status, verdict), ("FAIL", "FAIL"))
+        self.assert_restores()
+
+    def test_overlapping_possible_matches_that_disagree_are_incomplete(self):
+        # Two ICMPs with overlapping brackets: the first covers the U160s at
+        # 25.9995 and 26.5, the second those at 26.5 and 27.2. The three
+        # assignments leave a different third request; one of them sits
+        # 999.5 ms after the request at 25.0.
+        i1, i2 = inner_ip(120, self.A, 11), inner_ip(124, self.A, 12)
+        outer = [{"ts": 25.0}, {"ts": 25.9995}, {"ts": 26.5}, {"ts": 27.2}, {"ts": 42.0}]
+        a_inner = [(25.999, i1), (26.4, i2)]
+        b_inner = [(26.6, i1), (27.3, i2)]
+        status, verdict, obs = self.judge(outer, a_inner, b_inner, cell="ordinary")
+        self.assertEqual((obs["classification_state"], obs["u160_assignments"]),
+                         ("ambiguous", 3))
+        self.assertEqual((status, verdict), ("INCOMPLETE", "INCOMPLETE"))
+        # Overlapping brackets whose assignments all agree are determined.
+        outer = [{"ts": 10.0}, {"ts": 25.9995}, {"ts": 26.5}, {"ts": 27.2}, {"ts": 42.0}]
+        status, _, obs = self.judge(outer, a_inner, b_inner, cell="ordinary")
+        self.assertEqual((obs["classification_state"], status), ("determined", "PASS"))
+        self.assert_restores()
+
+    def test_near_simultaneous_ordinary_and_e_sends(self):
+        icmp = inner_ip(120, self.A, 13)
+        outer = [{"ts": 0.0}, {"ts": 5.0001}, {"ts": 5.0002}, {"ts": 21.0}]
+        # Either assignment leaves requests >= 1 s apart: determined, passes.
+        status, _, obs = self.judge(outer, [(5.0000, icmp)], [(5.0004, icmp)],
+                                    cell="ordinary")
+        self.assertEqual((obs["classification"], status), ("determined", "PASS"))
+        # A request 999.95 ms before one of them: the assignments disagree.
+        outer = [{"ts": 4.00015}, {"ts": 5.0001}, {"ts": 5.0002}, {"ts": 21.0}]
+        status, verdict, obs = self.judge(outer, [(5.0000, icmp)], [(5.0004, icmp)],
+                                          cell="ordinary")
+        self.assertEqual(obs["classification_state"], "ambiguous")
+        self.assertEqual((status, verdict), ("INCOMPLETE", "INCOMPLETE"))
+        self.assert_restores()
+
+    def test_same_size_inner_packet_never_delivered(self):
+        # Seen leaving A, never on B: it may have been carried by any later
+        # U160 or dropped; the count is not established.
+        icmp = inner_ip(120, self.A, 14)
+        outer = [{"ts": 10.005}, {"ts": 10.060}, {"ts": 26.129}, {"ts": 42.130}]
+        status, verdict, obs = self.judge(outer, [(10.0599, icmp)], [])
+        self.assertEqual(obs["classification_state"], "ambiguous")
+        # The closed-port reproduction requires the ICMP's arrival at B:
+        # without it the reproduction itself failed.
+        self.assertEqual((status, verdict), ("FAIL", "FAIL"))
+        # An ordinary cell has no measurement at all.
+        outer = [{"ts": 10.005}, {"ts": 10.060}, {"ts": 26.129}]
+        status, verdict, obs = self.judge(outer, [(10.0599, icmp)], [], cell="ordinary")
+        self.assertEqual(obs["classification_state"], "ambiguous")
+        self.assertEqual((status, verdict), ("INCOMPLETE", "INCOMPLETE"))
+        self.assert_restores()
+
+    def test_delivered_without_any_carrier_is_inconsistent(self):
+        icmp = inner_ip(120, self.A, 15)
+        outer = [{"ts": 10.005}, {"ts": 10.070}, {"ts": 26.129}, {"ts": 42.130}]
+        status, _, obs = self.judge(outer, [(10.0599, icmp)], [(10.0603, icmp)])
+        self.assertEqual((obs["classification_state"], status), ("inconsistent", "INCOMPLETE"))
+        self.assert_restores()
+
+    def test_missing_or_partial_capture_is_incomplete(self):
+        for captures in ([(True, ""), (False, "capture missing: b-inner.pcap"), (True, "")],
+                         [(True, ""), (True, ""), (False, "3 packets dropped by the kernel")]):
+            status, verdict, obs = self.judge(*self.valid(), captures=captures)
+            self.assertEqual(obs["classification_state"], "capture_incomplete")
+            self.assertNotIn("cap_req_sends", obs)
+            self.assertEqual((status, verdict), ("INCOMPLETE", "INCOMPLETE"))
+        self.assert_restores()
+
+    def test_capture_report_parsing(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.pcap")
+            self.assertFalse(task6_lab.capture_complete(path)[0], "missing file")
+            open(path, "wb").close()
+            self.assertFalse(task6_lab.capture_complete(path)[0], "no report")
+            with open(path + ".txt", "w") as f:
+                f.write("listening\n")
+            self.assertFalse(task6_lab.capture_complete(path)[0], "killed before counts")
+            with open(path + ".txt", "w") as f:
+                f.write("12 packets captured\n12 packets received by filter\n"
+                        "2 packets dropped by kernel\n")
+            self.assertFalse(task6_lab.capture_complete(path)[0], "kernel drops")
+            with open(path + ".txt", "w") as f:
+                f.write("12 packets captured\n12 packets received by filter\n"
+                        "0 packets dropped by kernel\n")
+            self.assertEqual(task6_lab.capture_complete(path), (True, ""))
+
+    def test_every_legacy_cell_requires_a_determined_classification(self):
+        for r, sub in m.cells(manifest()):
+            if sub["source"].get("scenario") == "legacy_oracle" and r["id"] == "T6-13":
+                checks = {(c["metric"], c["op"], c.get("value"))
+                          for c in sub["metrics"]["checks"]}
+                self.assertIn(("classification", "==", "determined"), checks, sub["id"])
 
 
 class NestedSuites(unittest.TestCase):
