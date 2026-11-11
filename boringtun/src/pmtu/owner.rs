@@ -829,6 +829,7 @@ fn controller_config(
         local_max: u(p.hard_u)?,
         serializer_max: u(MAX_U)?,
         mandatory_control: u(mandatory.max().max(1))?,
+        capability_request: u(mandatory.cap_req)?,
         qualification: qualification(p.qualification_bits),
         inner_handling: InnerHandling::SUPPORTED,
     })

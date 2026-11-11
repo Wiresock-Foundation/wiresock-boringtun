@@ -1165,6 +1165,7 @@ fn controller_config(
         local_max: u(local_u.min(MAX_U))?,
         serializer_max: u(MAX_U)?,
         mandatory_control: u(mandatory_max)?,
+        capability_request: u(mandatory.cap_req)?,
         qualification: if qualified {
             Qualification::DIRECT_UDP
         } else {

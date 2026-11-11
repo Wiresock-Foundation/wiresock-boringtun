@@ -146,7 +146,14 @@ pub struct Config {
     pub receive_max: UdpPayloadBytes,
     pub local_max: UdpPayloadBytes,
     pub serializer_max: UdpPayloadBytes,
+    /// The largest mandatory datagram of the profile (handshake, keepalive,
+    /// E control, imitation, protocol junk): what the bootstrap and recovery
+    /// caps must fit before activation.
     pub mandatory_control: UdpPayloadBytes,
+    /// The exact U of a CAP_REQ under the profile, `128 + 32 + S4` (R3
+    /// section 4). The capability request targets this size, never the
+    /// mandatory maximum, which a larger handshake datagram can exceed.
+    pub capability_request: UdpPayloadBytes,
     pub qualification: Qualification,
     pub inner_handling: InnerHandling,
 }
@@ -169,6 +176,7 @@ impl Default for Config {
             local_max: UdpPayloadBytes(1472),
             serializer_max: UdpPayloadBytes(65507),
             mandatory_control: UdpPayloadBytes(160),
+            capability_request: UdpPayloadBytes(160),
             qualification: Qualification::DIRECT_UDP,
             inner_handling: InnerHandling::SUPPORTED,
         }

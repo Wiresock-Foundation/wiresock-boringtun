@@ -140,6 +140,11 @@ impl Config {
         if self.initial.get() != base || self.floor.get() != floor {
             return Err(ConfigError::InvalidProfile);
         }
+        // A CAP_REQ is one of the mandatory datagrams: it can never be larger
+        // than their maximum, which the activation fit checks bound.
+        if self.capability_request > self.mandatory_control {
+            return Err(ConfigError::InvalidSize);
+        }
         if self.policy != Policy::Disabled
             && !(self.inner_handling.feedback
                 && self.inner_handling.ipv4_fragments
@@ -1165,7 +1170,7 @@ impl Controller {
     }
     fn choose(&mut self, now: u64, a: &mut Actions) -> Option<(Purpose, UdpPayloadBytes)> {
         if self.capability != CapabilityOutcome::Confirmed {
-            return Some((Purpose::Capability, self.config.mandatory_control));
+            return Some((Purpose::Capability, self.config.capability_request));
         }
         let Some(lower) = self.confirmed else {
             if self

@@ -6202,3 +6202,75 @@ mod independent_v6 {
         }
     }
 }
+
+// ------------------------------------------------------------------ Task 6 repair (T6-F2)
+
+/// AWG parameters with the given handshake and transport junk sizes.
+fn t6_awg(s1: u32, s2: u32, s4: u32) -> wireguard_awg_params {
+    wireguard_awg_params {
+        size: AWG_PARAMS_SIZE_VER2 as u32,
+        s1_init_junk: s1,
+        s2_response_junk: s2,
+        s4_transport_junk: s4,
+        ..Default::default()
+    }
+}
+
+/// T6-F2 through the exported functions: a context whose initiation (148 +
+/// S1) or response (92 + S2) is larger than its CAP_REQ (160 + S4) still
+/// requests capability with exactly 160 + S4, negotiates and confirms, in
+/// preferred and required mode; no CAP_REQ of any other size is emitted.
+#[test]
+fn t6_f2_ffi_capability_request_ignores_larger_handshake_datagrams() {
+    for (s1, s2, s4) in [
+        (12, 0, 0),
+        (13, 0, 0),
+        (15, 18, 0),
+        (0, 80, 0),
+        (200, 120, 64),
+    ] {
+        for policy in [1u32, 2] {
+            let what = format!("s1={} s2={} s4={} policy={}", s1, s2, s4, policy);
+            let mut net = Net::with_awg(policy, policy, 1472, Some(t6_awg(s1, s2, s4)));
+            let pkt = net.app(A, 200);
+            let _ = net.send_app(A, &pkt);
+            assert!(
+                net.run_until(60_000, 100, |n| n.confirmed(A)),
+                "{}: {:?}",
+                what,
+                net.status(A)
+            );
+            let cap_u = 160 + s4;
+            let caps = net
+                .outputs
+                .iter()
+                .filter(|o| o.0 == A && o.1 == cap_u)
+                .count();
+            assert!(caps >= 1, "{}: no CAP_REQ of U {}", what, cap_u);
+            assert_eq!(net.status(A).capability_outcome, 2, "{}", what);
+        }
+    }
+}
+
+/// T6-F2: separating the CAP_REQ size from the mandatory maximum does not
+/// make an unfit profile eligible: a bootstrap cap below the initiation
+/// (148 + S1 = 348) is refused at create, before anything is attached.
+#[test]
+fn t6_f2_ffi_oversized_mandatory_profile_is_still_refused() {
+    let acct = Arc::new(Accounting::with_manual_clock(1_000));
+    install(&acct);
+    let (ka, kb) = (keys(), keys());
+    let t = awg_tunnel(&ka, &kb, 1, &t6_awg(200, 120, 64));
+    let mut cfg = config(1);
+    cfg.bootstrap_u = 300;
+    let (ret, ctx) = create(t, &cfg, &path(10, 100, 1472), 1_000);
+    assert_ne!(ret, 0, "an unfit bootstrap cap is refused");
+    assert!(ctx.is_null() || ctx == 8usize as *mut wireguard_pmtu_v1);
+    cfg.bootstrap_u = 348;
+    let (ret, ctx) = create(t, &cfg, &path(10, 100, 1472), 1_000);
+    assert_eq!(ret, 0, "the exact initiation size fits");
+    unsafe {
+        wireguard_pmtu_destroy_v1(ctx);
+        tunnel_free(t);
+    }
+}

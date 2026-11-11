@@ -534,6 +534,7 @@ fn ctl_config(policy: Policy, s4: u32) -> Config {
         policy,
         fallback: Some(u(1200)),
         mandatory_control: u(160 + s4),
+        capability_request: u(160 + s4),
         ..Config::default()
     }
 }

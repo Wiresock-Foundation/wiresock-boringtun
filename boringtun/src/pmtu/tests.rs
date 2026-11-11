@@ -4476,3 +4476,60 @@ fn followup_review_f11_idle_preserves_local_fallback() {
         }
     }
 }
+
+// Task 6 repair (T6-F2): the capability request is the exact CAP_REQ U.
+
+#[test]
+fn t6_f2_capability_request_targets_exact_cap_req_not_mandatory_maximum() {
+    // S1=13 / S4=0: the initiation (161) is the largest mandatory datagram;
+    // the CAP_REQ is 160 and must stay 160 through emission, Serialized,
+    // Sent and the matching confirmation.
+    let mut s = Sim::new(Config {
+        mandatory_control: u(161),
+        capability_request: u(160),
+        ..config()
+    });
+    s.start();
+    let p = s.transmit();
+    assert_eq!(p.kind, RequestKind::Capability);
+    assert_eq!(p.target, u(160));
+    s.deliver(p, 100);
+    assert_eq!(s.c.status().capability, CapabilityOutcome::Confirmed);
+    s.step(1000, Event::Tick);
+    let base = s.transmit();
+    assert_eq!(base.kind, RequestKind::Probe);
+    assert_eq!(
+        base.target,
+        u(1200),
+        "base follows the confirmed capability"
+    );
+}
+
+#[test]
+fn t6_f2_capability_request_larger_than_mandatory_maximum_is_invalid() {
+    let bad = Config {
+        mandatory_control: u(160),
+        capability_request: u(161),
+        ..config()
+    };
+    assert_eq!(
+        Controller::new(bad, [1; 16]).err(),
+        Some(ConfigError::InvalidSize)
+    );
+}
+
+#[test]
+fn t6_f2_mandatory_maximum_above_bootstrap_is_still_unsupportable() {
+    // Exact CAP_REQ sizing does not make an unfit profile eligible: the
+    // mandatory maximum (initiation 348) above the bootstrap cap still
+    // stops activation before any request.
+    let mut s = Sim::new(Config {
+        mandatory_control: u(348),
+        capability_request: u(224),
+        bootstrap: u(300),
+        ..config()
+    });
+    s.start();
+    assert!(s.output.is_none(), "no request from an unfit profile");
+    assert_eq!(s.c.status().reason, Reason::BootstrapProfileTooLarge);
+}
