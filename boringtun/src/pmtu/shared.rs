@@ -75,6 +75,7 @@ pub(crate) const INIT_DROP_MS: u64 = 30_000;
 /// initiation token interval (10/s), the soonest the window can move for
 /// want of a token. Well below [`INIT_STALE_MS`], so a host that follows the
 /// advertised deadline never loses its context's place.
+#[cfg_attr(not(feature = "ffi-bindings"), allow(dead_code))]
 pub(crate) const INIT_TURN_RETRY_MS: u64 = 100;
 
 /// One initiator in the process-wide initiation queue: a Device owner (by

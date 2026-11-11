@@ -55,7 +55,7 @@
 //! the process; the global instance's epoch is the accounting clock, so a
 //! Device charges the shared buckets on that clock directly.
 
-use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::convert::TryFrom;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
