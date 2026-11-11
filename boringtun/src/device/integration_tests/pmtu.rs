@@ -421,6 +421,9 @@ pub(super) struct Record {
     pub(super) len: usize,
     /// The first byte: WireGuard's message type when no H1-H4 remap applies.
     pub(super) kind: u8,
+    /// A transport message's receiver index (bytes 4..8): which session
+    /// it was sealed on. `None` for other message types.
+    pub(super) receiver: Option<u32>,
     pub(super) verdict: Verdict,
 }
 
@@ -649,11 +652,14 @@ impl RelayState {
                 verdict = Verdict::Held;
             }
         }
+        let receiver = (kind == 4 && len >= 16)
+            .then(|| u32::from_le_bytes([datagram[4], datagram[5], datagram[6], datagram[7]]));
         self.log.push(Record {
             at,
             dir,
             len,
             kind,
+            receiver,
             verdict,
         });
         let mut out = Vec::new();
@@ -1071,6 +1077,95 @@ fn histogram(log: &[Record]) -> String {
             .or_default() += 1;
     }
     format!("{:?}", by)
+}
+
+/// A's capability requests (A -> B, U `CAP_REQ_U`) by WireGuard session.
+#[derive(Debug)]
+pub(super) struct Cycles {
+    /// (receiver index, requests) per session, in order of first request.
+    pub(super) sessions: Vec<(u32, usize)>,
+    /// Requests in the last session's cycle.
+    pub(super) final_cycle: usize,
+    /// Milliseconds between consecutive requests, across sessions.
+    pub(super) gaps: Vec<u64>,
+}
+
+/// Capability cycles of a legacy-peer run, or why they break the rules. A
+/// session change (a second handshake: A's own activation can start one
+/// before the responder session it just made is confirmed by the peer's
+/// first data) ends a cycle and starts a new one with three attempts of its
+/// own. So: at most three requests per session, sessions not interleaved
+/// (a cycle is abandoned only by the next session), and every two
+/// consecutive requests at least 1 s apart, also across sessions.
+pub(super) fn request_cycles(log: &[Record]) -> Result<Cycles, String> {
+    let reqs: Vec<&Record> = log
+        .iter()
+        .filter(|r| r.dir == Dir::AtoB && r.len == CAP_REQ_U)
+        .collect();
+    let mut sessions: Vec<(u32, usize)> = Vec::new();
+    let mut last: Option<u32> = None;
+    for r in &reqs {
+        let rx = r
+            .receiver
+            .ok_or("a request that is not a transport message")?;
+        if last != Some(rx) && sessions.iter().any(|(s, _)| *s == rx) {
+            return Err(format!("sessions interleave: {:?}", sessions));
+        }
+        last = Some(rx);
+        match sessions.iter_mut().find(|(s, _)| *s == rx) {
+            Some(e) => e.1 += 1,
+            None => sessions.push((rx, 1)),
+        }
+    }
+    if let Some(e) = sessions.iter().find(|e| e.1 > 3) {
+        return Err(format!("{} requests in session {:08x}", e.1, e.0));
+    }
+    let gaps: Vec<u64> = reqs.windows(2).map(|w| w[1].at - w[0].at).collect();
+    if let Some(g) = gaps.iter().find(|g| **g < 1000) {
+        return Err(format!("requests {} ms apart: {:?}", g, gaps));
+    }
+    Ok(Cycles {
+        final_cycle: sessions.last().map_or(0, |e| e.1),
+        sessions,
+        gaps,
+    })
+}
+
+/// `request_cycles` on traces with known identities: the session change
+/// observed in the parallel suite (one request on the first session at
+/// 751 ms, then a full cycle on the second) passes; four requests on one
+/// session, a request under 1 s after the previous one in another session,
+/// and interleaved sessions do not.
+#[test]
+fn task6_legacy_request_cycles_by_session() {
+    let req = |at: u64, rx: u32| Record {
+        at,
+        dir: Dir::AtoB,
+        len: CAP_REQ_U,
+        kind: 4,
+        receiver: Some(rx),
+        verdict: Verdict::Forwarded,
+    };
+    let observed = [req(751, 1), req(2001, 2), req(20001, 2), req(40001, 2)];
+    let c = request_cycles(&observed).expect("a session change restarts the cycle");
+    assert_eq!((c.sessions, c.final_cycle), (vec![(1, 1), (2, 3)], 3));
+    assert_eq!(c.gaps, vec![1250, 18000, 20000]);
+    let one = [req(1, 1), req(17001, 1), req(35001, 1)];
+    assert_eq!(request_cycles(&one).unwrap().final_cycle, 3);
+    let four = [req(1, 1), req(17001, 1), req(35001, 1), req(53001, 1)];
+    assert!(request_cycles(&four).unwrap_err().contains("4 requests"));
+    let fast = [req(751, 1), req(1750, 2), req(20001, 2), req(40001, 2)];
+    assert!(request_cycles(&fast).unwrap_err().contains("999 ms"));
+    let interleaved = [req(1, 1), req(2001, 2), req(20001, 1)];
+    assert!(request_cycles(&interleaved)
+        .unwrap_err()
+        .contains("interleave"));
+    let short = [req(751, 1), req(2001, 2), req(20001, 2)];
+    assert_eq!(
+        request_cycles(&short).unwrap().final_cycle,
+        2,
+        "the caller requires 3"
+    );
 }
 
 /// The E requests A sent that crossed (or reached) the relay: every A -> B
@@ -2811,6 +2906,8 @@ fn task6_legacy_fallback_body() {
             assert_eq!(probes, 0, "{}: a probe without capability", cell);
             assert_eq!(b_non_ip, 0, "{}: control reached the legacy TUN", cell);
             assert!(handshakes >= 2, "{}: no handshake", cell);
+            let cycles = request_cycles(&log).unwrap_or_else(|e| panic!("{}: {}", cell, e));
+            let (sessions, final_cycle) = (&cycles.sessions, cycles.final_cycle);
             match name {
                 "disabled" => {
                     assert_eq!(cap_reqs, 0, "{}", cell);
@@ -2819,12 +2916,12 @@ fn task6_legacy_fallback_body() {
                     assert!(s.get("pmtu_policy").is_none(), "{}: not legacy", cell);
                 }
                 "preferred" => {
-                    assert!(cap_reqs <= 3, "{}", cell);
+                    assert_eq!(final_cycle, 3, "{}: {:?}", cell, sessions);
                     assert!(s.is("pmtu_capability", "unconfirmed"), "{}", s.summary());
                     assert!(b_delivered >= b_sent.len() - 1, "{}: inbound", cell);
                 }
                 "preferred-fallback1300" => {
-                    assert!(cap_reqs <= 3, "{}", cell);
+                    assert_eq!(final_cycle, 3, "{}: {:?}", cell, sessions);
                     assert!(s.is("pmtu_state", "local_fallback"), "{}", s.summary());
                     assert!(s.is("pmtu_tier", "l"), "{}", cell);
                     assert!(s.is("pmtu_confirmed_u", "none"), "{}", cell);
@@ -2843,7 +2940,7 @@ fn task6_legacy_fallback_body() {
                     assert_eq!(pair.b_got(&full), 1, "{}: fallback MPS", cell);
                 }
                 _ => {
-                    assert!(cap_reqs <= 3, "{}", cell);
+                    assert_eq!(final_cycle, 3, "{}: {:?}", cell, sessions);
                     assert_eq!(a_delivered, 0, "{}: required sent data", cell);
                     assert_eq!(b_delivered, 0, "{}: required accepted data", cell);
                     assert!(s.is("pmtu_outbound_ready", "0"), "{}", cell);
@@ -2862,6 +2959,14 @@ fn task6_legacy_fallback_body() {
                     ("b_to_a_delivered", b_delivered.to_string()),
                     ("b_to_a_sent", b_sent.len().to_string()),
                     ("handshake_datagrams", handshakes.to_string()),
+                    ("request_sessions", sessions.len().to_string()),
+                    ("final_cycle_requests", final_cycle.to_string()),
+                    (
+                        "max_session_requests",
+                        sessions.iter().map(|e| e.1).max().unwrap_or(0).to_string(),
+                    ),
+                    ("pacing_violations", "0".to_owned()),
+                    ("request_gaps_ms", format!("{:?}", cycles.gaps)),
                     ("state", s.state().to_owned()),
                     ("tier", s.get("pmtu_tier").unwrap_or("absent").to_owned()),
                     ("legacy_tun_non_ip", b_non_ip.to_string()),

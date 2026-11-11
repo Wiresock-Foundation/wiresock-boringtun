@@ -8518,7 +8518,10 @@
       "required": [
        "cap_req_sends",
        "probe_sends",
-       "legacy_tun_non_ip"
+       "legacy_tun_non_ip",
+       "max_session_requests",
+       "final_cycle_requests",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -8528,6 +8531,21 @@
        },
        {
         "metric": "legacy_tun_non_ip",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "max_session_requests",
+        "op": "<=",
+        "value": 3
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "final_cycle_requests",
         "op": "==",
         "value": 0
        }
@@ -8556,7 +8574,10 @@
       "required": [
        "cap_req_sends",
        "probe_sends",
-       "legacy_tun_non_ip"
+       "legacy_tun_non_ip",
+       "max_session_requests",
+       "final_cycle_requests",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -8566,6 +8587,21 @@
        },
        {
         "metric": "legacy_tun_non_ip",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "max_session_requests",
+        "op": "<=",
+        "value": 3
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "final_cycle_requests",
         "op": "==",
         "value": 0
        }
@@ -8594,7 +8630,10 @@
       "required": [
        "cap_req_sends",
        "probe_sends",
-       "legacy_tun_non_ip"
+       "legacy_tun_non_ip",
+       "max_session_requests",
+       "final_cycle_requests",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -8606,6 +8645,21 @@
         "metric": "legacy_tun_non_ip",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "max_session_requests",
+        "op": "<=",
+        "value": 3
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "final_cycle_requests",
+        "op": "==",
+        "value": 3
        }
       ]
      },
@@ -8632,7 +8686,10 @@
       "required": [
        "cap_req_sends",
        "probe_sends",
-       "legacy_tun_non_ip"
+       "legacy_tun_non_ip",
+       "max_session_requests",
+       "final_cycle_requests",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -8644,6 +8701,21 @@
         "metric": "legacy_tun_non_ip",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "max_session_requests",
+        "op": "<=",
+        "value": 3
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "final_cycle_requests",
+        "op": "==",
+        "value": 3
        }
       ]
      },
@@ -8670,7 +8742,10 @@
       "required": [
        "cap_req_sends",
        "probe_sends",
-       "legacy_tun_non_ip"
+       "legacy_tun_non_ip",
+       "max_session_requests",
+       "final_cycle_requests",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -8682,6 +8757,21 @@
         "metric": "legacy_tun_non_ip",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "max_session_requests",
+        "op": "<=",
+        "value": 3
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "final_cycle_requests",
+        "op": "==",
+        "value": 3
        }
       ]
      },
@@ -8708,7 +8798,10 @@
       "required": [
        "cap_req_sends",
        "probe_sends",
-       "legacy_tun_non_ip"
+       "legacy_tun_non_ip",
+       "max_session_requests",
+       "final_cycle_requests",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -8720,6 +8813,21 @@
         "metric": "legacy_tun_non_ip",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "max_session_requests",
+        "op": "<=",
+        "value": 3
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "final_cycle_requests",
+        "op": "==",
+        "value": 3
        }
       ]
      },
@@ -8746,7 +8854,10 @@
       "required": [
        "cap_req_sends",
        "probe_sends",
-       "legacy_tun_non_ip"
+       "legacy_tun_non_ip",
+       "max_session_requests",
+       "final_cycle_requests",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -8758,6 +8869,21 @@
         "metric": "legacy_tun_non_ip",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "max_session_requests",
+        "op": "<=",
+        "value": 3
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "final_cycle_requests",
+        "op": "==",
+        "value": 3
        }
       ]
      },
@@ -8784,7 +8910,10 @@
       "required": [
        "cap_req_sends",
        "probe_sends",
-       "legacy_tun_non_ip"
+       "legacy_tun_non_ip",
+       "max_session_requests",
+       "final_cycle_requests",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -8796,6 +8925,21 @@
         "metric": "legacy_tun_non_ip",
         "op": "==",
         "value": 0
+       },
+       {
+        "metric": "max_session_requests",
+        "op": "<=",
+        "value": 3
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "final_cycle_requests",
+        "op": "==",
+        "value": 3
        }
       ]
      },
@@ -8956,6 +9100,22 @@
      },
      "evidence": [
       "the script's own evidence directory and exit status: only with an already loaded amneziawg kernel module"
+     ]
+    },
+    {
+     "id": "unit-task6-legacy-request-cycles-by-session",
+     "method": "unit_reused",
+     "surface": "harness",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "n/a",
+     "mandatory": true,
+     "source": {
+      "kind": "cargo_test_existing",
+      "test": "device::integration_tests::pmtu::task6_legacy_request_cycles_by_session"
+     },
+     "evidence": [
+      "accepted test passes on the exact candidate"
      ]
     },
     {
