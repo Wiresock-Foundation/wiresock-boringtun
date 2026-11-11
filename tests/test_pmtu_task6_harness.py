@@ -452,6 +452,37 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class Lifecycle(unittest.TestCase):
+    """C194-R1: no per-Device descriptor allowance in the lifecycle cell."""
+
+    GOOD = {"row": "T6-18", "subcase": "native-fixture-lifecycle", "socket_growth": 0,
+            "thread_growth": 0, "other_fd_growth": 0, "early_error_released": True,
+            "event_queue_fd_growth": 0, "cycle_growth": 0}
+
+    def judge(self, obs):
+        man = manifest()
+        return evaluate_one(man, "T6-18", "native-fixture-lifecycle",
+                            run_with([obs], "task6_native_fixture_lifecycle"))["status"]
+
+    def test_zero_growth_passes_and_any_leak_fails(self):
+        self.assertEqual(self.judge(self.GOOD), "PASS")
+        # c194b06's measured leak: 7 per Device, 14 per pair cycle, 70 at the end.
+        for bad in ({"event_queue_fd_growth": 70, "cycle_growth": 140,
+                     "early_error_released": False},
+                    {"event_queue_fd_growth": 1},
+                    {"cycle_growth": 1},
+                    {"early_error_released": False},
+                    {"socket_growth": 1}, {"thread_growth": -1}):
+            self.assertEqual(self.judge(dict(self.GOOD, **bad)), "FAIL", bad)
+
+    def test_old_allowance_metric_is_gone(self):
+        man = manifest()
+        sub = cell(man, "T6-18", "native-fixture-lifecycle")[1]
+        metrics = {c["metric"] for c in sub["metrics"]["checks"]}
+        self.assertNotIn("event_queue_fds_per_device", metrics)
+        self.assertIn("event_queue_fd_growth", metrics)
+
+
 class U160Classification(unittest.TestCase):
     """T6-O1: an outer U=160 that carries A's own inner packet is no CAP_REQ."""
 

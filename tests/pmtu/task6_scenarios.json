@@ -10787,7 +10787,8 @@
        "thread_growth",
        "other_fd_growth",
        "early_error_released",
-       "event_queue_fds_per_device"
+       "event_queue_fd_growth",
+       "cycle_growth"
       ],
       "checks": [
        {
@@ -10811,15 +10812,21 @@
         "value": true
        },
        {
-        "metric": "event_queue_fds_per_device",
-        "op": "<=",
-        "value": 8
+        "metric": "event_queue_fd_growth",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "cycle_growth",
+        "op": "==",
+        "value": 0
        }
       ]
      },
      "evidence": [
       "native-clock fixture: real WireGuard and PMTU time",
-      "lib test binary built without mock-instant"
+      "lib test binary built without mock-instant",
+      "per-kind descriptor and thread counts after warm-up, each cycle and the unwind, in one living process"
      ]
     },
     {

@@ -4035,25 +4035,46 @@ mod fair {
 
 // ---------------------------------------------------------------- native fixture
 
-/// Open descriptors of this process by kind (sockets, anonymous inodes --
-/// epoll, timerfd, eventfd -- and the rest) and its live threads.
+/// This process's open descriptors by kind -- `socket`, `pipe`, each
+/// anonymous-inode kind (`[eventpoll]`, `[timerfd]`, `[eventfd]`,
+/// `[signalfd]`, ...) and `other` -- plus `threads`, its live threads.
 #[cfg(not(feature = "mock-instant"))]
-fn resources() -> (usize, usize, usize, usize) {
-    let (mut sockets, mut anon, mut other) = (0, 0, 0);
+fn resources() -> std::collections::BTreeMap<String, i64> {
+    let mut kinds = std::collections::BTreeMap::new();
     for e in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
         let target = std::fs::read_link(e.path())
             .map(|t| t.display().to_string())
             .unwrap_or_default();
-        if target.starts_with("socket:") {
-            sockets += 1;
-        } else if target.starts_with("anon_inode:") {
-            anon += 1;
+        let kind = if let Some(k) = target.strip_prefix("anon_inode:") {
+            k.to_owned()
+        } else if target.starts_with("socket:") {
+            "socket".to_owned()
+        } else if target.starts_with("pipe:") {
+            "pipe".to_owned()
         } else {
-            other += 1;
-        }
+            "other".to_owned()
+        };
+        *kinds.entry(kind).or_insert(0) += 1;
     }
     let threads = std::fs::read_dir("/proc/self/task").unwrap().count();
-    (sockets, anon, other, threads)
+    kinds.insert("threads".to_owned(), threads as i64);
+    kinds
+}
+
+/// The kinds whose count differs from `base`, with the difference.
+#[cfg(not(feature = "mock-instant"))]
+fn growth(
+    base: &std::collections::BTreeMap<String, i64>,
+    now: &std::collections::BTreeMap<String, i64>,
+) -> std::collections::BTreeMap<String, i64> {
+    base.keys()
+        .chain(now.keys())
+        .map(|k| {
+            let d = now.get(k).copied().unwrap_or(0) - base.get(k).copied().unwrap_or(0);
+            (k.clone(), d)
+        })
+        .filter(|(_, d)| *d != 0)
+        .collect()
 }
 
 /// One native-clock pair: A negotiates E with B on real time and delivers
@@ -4120,15 +4141,19 @@ fn native_cycle(process: &Arc<ProcessPmtu>, tag: u16) -> Duration {
 }
 
 /// Native-clock fixture coverage, in every Device build: one real process
-/// clock for WireGuard and PMTU, four create/use/close cycles of a Device
-/// pair (shared and connected sockets alternating) that each negotiate E
-/// and deliver data, then a controlled early-error path that unwinds out
-/// of a half-used pair. After every cycle the threads and sockets are back
-/// to their baseline. The only growth is the event queue's timerfd and
-/// eventfd descriptors, the same exact count for every Device: the
-/// accepted `EventPoll` drop closes only its epoll descriptor (Task 6
-/// boundary finding T6-O2, outside this repair's scope), which is why the
-/// scenarios run isolated.
+/// clock for WireGuard and PMTU; after one warm-up cycle (process-wide
+/// lazily created state), four create/use/close cycles of a Device pair
+/// (shared and connected sockets alternating) that each negotiate E and
+/// deliver data, then a controlled early-error path that unwinds out of a
+/// half-used pair -- all in this one living process. After every cycle and
+/// after the unwind, every descriptor kind (sockets, epoll, timerfd,
+/// eventfd, signalfd, pipes, the rest) and the thread count are back to the
+/// post-warm-up baseline: zero growth, no per-Device allowance.
+///
+/// The scenario runs in a child process only so other tests of the binary
+/// cannot open or close descriptors while it counts; the child is never
+/// restarted between the measured cycles, so its exit releases nothing that
+/// is measured.
 ///
 /// Native builds only: with `mock-instant`, `ProcessPmtu::new` reads the
 /// same frozen per-thread mock time as WireGuard, so no PMTU timer would
@@ -4143,30 +4168,17 @@ fn task6_native_fixture_lifecycle() {
         Duration::from_secs(600),
         || {
             let process = Arc::new(ProcessPmtu::new());
-            // Warm-up: process-wide lazily created state.
             native_cycle(&process, 0);
-            let (s0, a0, o0, t0) = resources();
+            let base = resources();
             let mut took = Vec::new();
+            let mut cycles = Vec::new();
             for tag in 1..=4u16 {
                 took.push(native_cycle(&process, tag).as_millis());
+                cycles.push(growth(&base, &resources()));
             }
-            let (s1, a1, o1, t1) = resources();
-            assert_eq!(s1, s0, "sockets released");
-            assert_eq!(o1, o0, "other descriptors released");
-            assert_eq!(t1, t0, "every worker and relay thread joined");
-            let grown = a1 - a0;
-            assert_eq!(
-                grown % 8,
-                0,
-                "the same leak for each of 8 Devices: {}",
-                grown
-            );
-            let per_device = grown / 8;
-            assert!(per_device <= 8, "{} per Device", per_device);
             // A fixture error after the pair is built and used: the unwind
-            // releases it exactly like a normal close.
-            // The pair is dropped by the unwind; the shared process is only
-            // read afterwards.
+            // releases everything a normal close does. The shared process
+            // is only read afterwards.
             let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut pair = Pair::on_process(
                     Arc::clone(&process),
@@ -4180,13 +4192,19 @@ fn task6_native_fixture_lifecycle() {
                 panic!("a deliberate fixture error");
             }));
             assert!(unwound.is_err());
-            let (s2, a2, o2, t2) = resources();
-            assert_eq!((s2, o2, t2), (s1, o1, t1), "the unwind released the pair");
-            assert_eq!(
-                a2 - a1,
-                2 * per_device,
-                "the same per-Device leak on unwind"
-            );
+            let after = resources();
+            let unwind = growth(&base, &after);
+            let event_queue = ["[eventpoll]", "[timerfd]", "[eventfd]", "[signalfd]"];
+            let sum = |g: &std::collections::BTreeMap<String, i64>, keys: &[&str]| -> i64 {
+                g.iter()
+                    .filter(|(k, _)| keys.contains(&k.as_str()))
+                    .map(|(_, v)| *v)
+                    .sum()
+            };
+            let total = |g: &std::collections::BTreeMap<String, i64>| -> i64 {
+                g.values().map(|v| v.abs()).sum()
+            };
+            let cycle_growth: i64 = cycles.iter().map(total).sum();
             observe(
                 "T6-18",
                 "native-fixture-lifecycle",
@@ -4194,13 +4212,37 @@ fn task6_native_fixture_lifecycle() {
                     ("method", "in_process_native_clock".to_owned()),
                     ("cycles", "4".to_owned()),
                     ("confirm_ms", format!("{:?}", took)),
-                    ("socket_growth", (s2 - s0).to_string()),
-                    ("thread_growth", (t2 - t0).to_string()),
-                    ("other_fd_growth", (o2 - o0).to_string()),
-                    ("event_queue_fds_per_device", per_device.to_string()),
-                    ("early_error_released", "true".to_owned()),
+                    ("baseline", format!("{:?}", base)),
+                    ("after_unwind", format!("{:?}", after)),
+                    ("cycle_growth_by_kind", format!("{:?}", cycles)),
+                    ("unwind_growth_by_kind", format!("{:?}", unwind)),
+                    ("cycle_growth", cycle_growth.to_string()),
+                    (
+                        "event_queue_fd_growth",
+                        sum(&unwind, &event_queue).to_string(),
+                    ),
+                    ("socket_growth", sum(&unwind, &["socket"]).to_string()),
+                    ("thread_growth", sum(&unwind, &["threads"]).to_string()),
+                    (
+                        "other_fd_growth",
+                        (total(&unwind)
+                            - sum(&unwind, &event_queue).abs()
+                            - sum(&unwind, &["socket"]).abs()
+                            - sum(&unwind, &["threads"]).abs())
+                        .to_string(),
+                    ),
+                    ("early_error_released", unwind.is_empty().to_string()),
                 ],
             );
+            for (n, g) in cycles.iter().enumerate() {
+                assert!(
+                    g.is_empty(),
+                    "cycle {}: growth after warm-up {:?}",
+                    n + 1,
+                    g
+                );
+            }
+            assert!(unwind.is_empty(), "the unwind left {:?}", unwind);
         },
     );
 }
