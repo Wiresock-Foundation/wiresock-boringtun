@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import signal
 import socket
 import struct
@@ -352,10 +353,21 @@ class Cell:
                        "--seconds", str(seconds)], os.path.join(self.dir, "recv-%s.log" % side))
         return out
 
-    def app_send(self, side, length, count=1, interval=0.0, df="default", tag=1, dst=None, wait=True):
+    def wait_listening(self, side, port, seconds=10):
+        """Until a UDP socket listens on `port` in `side`'s namespace."""
+        end = time.time() + seconds
+        while time.time() < end:
+            r = self.ex(side, "ss", "-Hlun", "sport = :%d" % port, check=False)
+            if r.stdout.strip():
+                return
+            time.sleep(0.05)
+        raise SetupError("no listener on %s:%d" % (side, port))
+
+    def app_send(self, side, length, count=1, interval=0.0, df="default", tag=1, dst=None,
+                 wait=True, port=APP_PORT):
         other = "b" if side == "a" else "a"
         cmd = ["python3", "-I", os.path.join(HERE, "task6_lab.py"), "app-send",
-               "--dst", dst or self.inner4[other], "--port", str(APP_PORT), "--len", str(length),
+               "--dst", dst or self.inner4[other], "--port", str(port), "--len", str(length),
                "--count", str(count), "--interval", str(interval), "--df", df, "--tag", str(tag)]
         if not wait:
             return self.bg(side, cmd, os.path.join(self.dir, "send-%s-%d.log" % (side, tag)))
@@ -412,6 +424,71 @@ def ceiling(family, mtu):
     return mtu - (28 if family == 4 else 48)
 
 
+def inner_sized(u):
+    """Whether an outer WireGuard data U could carry an inner packet of the
+    same size: U = 32 + the inner length padded to 16."""
+    return lambda total_len: 32 + -(-total_len // 16) * 16 == u
+
+
+def classify_u160(outer, inner, a_inner_addr):
+    """Split A's outer U=160 data datagrams into (requests, inner-carrying).
+
+    A CAP_REQ seals to U 160, and so does any inner packet of 113..128
+    bytes (an ICMP port-unreachable for a 64-byte UDP datagram is 120). A's
+    own tunnel capture shows every inner packet A's kernel handed to the
+    Device; an outer U=160 within 100 ms after an unmatched inner packet of
+    that size from A carries it, and is no E request."""
+    fits = inner_sized(CAP_REQ_U)
+    pool = sorted(p["ts"] for p in inner
+                  if p.get("src") == a_inner_addr and fits(p.get("total_len") or 0))
+    used = set()
+    reqs, carried = [], []
+    for o in outer:
+        match = next((i for i, t in enumerate(pool)
+                      if i not in used and o["ts"] - 0.1 <= t <= o["ts"] + 0.01), None)
+        if match is None:
+            reqs.append(o)
+        else:
+            used.add(match)
+            carried.append(o)
+    return reqs, carried
+
+
+def copy_evidence(src, dst, skip=("target", "target-jni", "export", "src")):
+    """Copy a nested suite's evidence tree, minus build and export trees,
+    and record every copied file's SHA-256 (and what was left out)."""
+    files, skipped = {}, []
+    for root, dirs, names in os.walk(src):
+        rel_root = os.path.relpath(root, src)
+        keep = []
+        for d in sorted(dirs):
+            rel = os.path.normpath(os.path.join(rel_root, d))
+            if rel_root == "." and d in skip:
+                skipped.append(rel)
+            else:
+                keep.append(d)
+        dirs[:] = keep
+        for n in sorted(names):
+            a = os.path.join(root, n)
+            rel = os.path.normpath(os.path.join(rel_root, n))
+            if not os.path.isfile(a) or os.path.islink(a):
+                skipped.append(rel + " (not a regular file)")
+                continue
+            b = os.path.join(dst, rel)
+            os.makedirs(os.path.dirname(b), exist_ok=True)
+            shutil.copyfile(a, b)
+            h = hashlib.sha256()
+            with open(b, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            files[rel] = h.hexdigest()
+    meta = {"source": src, "files": files, "skipped": skipped}
+    os.makedirs(dst, exist_ok=True)
+    with open(os.path.join(dst, "copied-manifest.json"), "w") as f:
+        json.dump(meta, f, indent=1, sort_keys=True)
+    return {"copied_to": dst, "files": len(files), "skipped": skipped}
+
+
 def a_requests(pkts, data_us):
     """A's E requests on the wire: CAP_REQs and probes (never data/keepalive)."""
     out = []
@@ -442,9 +519,11 @@ def cell_keys(family, args):
     if family == "inner_feedback":
         return ["inner_feedback/inner-feedback-ipv4-1280"]
     if family == "legacy_oracle":
-        oracle, pol, ci = args
-        return ["legacy_oracle/legacy-%s-%s-%s" % (oracle, pol, "candidate-initiates" if ci else
-                                                   "oracle-initiates")]
+        oracle, pol, ci = args[:3]
+        closed = len(args) > 3 and args[3]
+        return ["legacy_oracle/legacy-%s-%s-%s%s" % (oracle, pol, "candidate-initiates" if ci else
+                                                     "oracle-initiates",
+                                                     "-closed-port" if closed else "")]
     if family == "transport_controls":
         return ["transport_controls/" + m for m in TRANSPORT_MODES]
     return ["%s/unknown" % family]
@@ -581,51 +660,81 @@ class Lab:
         return name, obs
 
     def drop_raise(self):
+        """1500 -> 1280 -> 1500 on real sockets, in separate phases.
+
+        After the initial search completes at the 1500 ceiling, the raise
+        timer is armed (600..660 s) and is retained through a later clamp.
+        The drop is clamped (<= 82 s) and the base re-confirmed (U 1200);
+        the path stays reduced while the controller waits for the retained
+        raise deadline and searches again, until the research completes near
+        the 1280 ceiling (U 1252 allows confirmed 1248). Only then is the path
+        raised, and the next raise (<= 660 s + tick after that completion)
+        finds the 1500 ceiling again. Base 1200 is never taken for the end of
+        the research; every phase's time is recorded as measured."""
         name = "drop-raise-ipv4-shared"
         c = self.next_cell(name)
         obs = {}
         hi, lo = ceiling(4, 1500), ceiling(4, 1280)
+        reduced = lambda s: s.get("pmtu_confirmed_u", "none") not in ("none", "absent") \
+            and lo - 7 <= int(s["pmtu_confirmed_u"]) <= lo
         try:
             c.topology(mtu_rb=1500)
             c.capture("r", "ra", "ra")
             c.start("a", self.cli, connected=False)
             c.start("b", self.cli, connected=False)
-            c.app_recv("b", 2400)
+            c.app_recv("b", 3600)
+            c.wait_listening("b", APP_PORT)
             c.configure("b", 4, "pmtu_policy=endpoint_preferred")
             c.configure("a", 4, "pmtu_policy=endpoint_preferred\npmtu_activate=true")
-            c.app_send("a", APP_LEN, count=1200, interval=2.0, tag=1, wait=False)
-            ok, st = c.poll("a", lambda s: s.get("pmtu_state") == "complete", 300)
+            c.app_send("a", APP_LEN, count=1700, interval=2.0, tag=1, wait=False)
+            ok, st = c.poll("a", lambda s: s.get("pmtu_state") == "complete", 300, every=0.5)
             if not ok or st.get("pmtu_confirmed_u") != str(hi):
                 raise SetupError("no initial confirmation at %d: %s" % (hi, st.get("pmtu_confirmed_u")))
+            # The raise timer is armed at this completion (observed within
+            # one 0.5 s poll after it).
+            t_complete = time.time()
             t_drop = time.time()
             c.set_rb_mtu(1280)
             lost = c.app_send("a", hi - 32 - 28, df="dont", tag=77)
-            ok, st = c.poll("a", lambda s: s.get("pmtu_operational_u", "none") != "none"
+            ok, st = c.poll("a", lambda s: s.get("pmtu_operational_u", "none") not in ("none", "absent")
                             and int(s["pmtu_operational_u"]) <= lo, 180, every=0.5)
             obs["clamp_ms"] = int((time.time() - t_drop) * 1000) if ok else -1
-            t_clamp = time.time()
-            ok, st = c.poll("a", lambda s: s.get("pmtu_state") == "complete"
-                            and s.get("pmtu_confirmed_u", "none") != "none"
-                            and int(s["pmtu_confirmed_u"]) <= lo, 900)
+            obs["reason_at_clamp"] = st.get("pmtu_reason")
+            ok, st = c.poll("a", lambda s: s.get("pmtu_confirmed_u") == "1200", 300, every=0.5)
+            obs["base_reconfirmed_ms"] = int((time.time() - t_drop) * 1000) if ok else -1
+            obs["state_at_base"] = st.get("pmtu_state")
+            # Hold the reduced path until the research really completes:
+            # the retained raise deadline plus the search itself.
+            budget = t_complete + 661 + 900 - time.time()
+            ok, st = c.poll("a", lambda s: s.get("pmtu_state") == "complete" and reduced(s),
+                            max(budget, 60), every=0.5)
             t_done = time.time()
-            obs["research_ms"] = int((t_done - t_clamp) * 1000) if ok else -1
+            obs["research_done_ms"] = int((t_done - t_drop) * 1000) if ok else -1
             obs["reconfirmed_u"] = int(st.get("pmtu_confirmed_u", "-1").replace("none", "-1"))
             obs["reason_after_research"] = st.get("pmtu_reason")
             obs["lost_delivered"] = any(g["tag"] == 77 for g in c.received("b"))
             obs["lost_sent"] = lost.get("sent", 0)
-            c.set_rb_mtu(1500)
+            pk = task6_pcap.packets(c.caps["ra"][1])
+            base_seen = t_drop + obs["base_reconfirmed_ms"] / 1000.0
+            research = [p["ts"] for p in pk if p["ts"] > base_seen and p.get("sport") == WG_A
+                        and 1200 < (p.get("u") or 0) and p["u"] not in (CAP_REQ_U, ACK_U)]
+            obs["research_start_after_completion_ms"] = \
+                int((research[0] - t_complete) * 1000) if research else -1
+            if ok:
+                c.set_rb_mtu(1500)
             up = None
             deadline = t_done + 760
-            while time.time() < deadline and up is None:
+            while ok and time.time() < deadline and up is None:
                 time.sleep(5)
                 for p in task6_pcap.packets(c.caps["ra"][1]):
                     if p["ts"] >= t_done and p.get("sport") == WG_A and (p.get("u") or 0) > lo:
                         up = p["ts"]
                         break
             obs["raise_start_ms"] = int((up - t_done) * 1000) if up else -1
-            ok, st = c.poll("a", lambda s: s.get("pmtu_state") == "complete"
-                            and s.get("pmtu_confirmed_u", "none") not in ("none",)
-                            and int(s["pmtu_confirmed_u"]) > lo, 600)
+            if up:
+                ok, st = c.poll("a", lambda s: s.get("pmtu_state") == "complete"
+                                and s.get("pmtu_confirmed_u", "none") not in ("none", "absent")
+                                and int(s["pmtu_confirmed_u"]) > lo, 600, every=0.5)
             obs["raised_u"] = int(st.get("pmtu_confirmed_u", "-1").replace("none", "-1"))
         finally:
             c.stop()
@@ -744,9 +853,15 @@ class Lab:
         obs["icmp_df"] = bool(icmp) and icmp[0]["df"]
         return name, obs
 
-    def legacy_oracle(self, oracle, policy_name, candidate_initiates):
-        name = "legacy-%s-%s-%s" % (oracle, policy_name,
-                                    "candidate-initiates" if candidate_initiates else "oracle-initiates")
+    def legacy_oracle(self, oracle, policy_name, candidate_initiates, closed_port=False):
+        """One candidate/oracle pair. `closed_port`: the oracle's first packet
+        goes to a closed inner port of A, so A's kernel answers it with an
+        ICMP port-unreachable that seals to U 160 like a CAP_REQ -- the
+        deterministic form of the c99f774 startup race (a receiver not yet
+        bound), which the U-only count took for a fourth request."""
+        name = "legacy-%s-%s-%s%s" % (oracle, policy_name,
+                                      "candidate-initiates" if candidate_initiates else "oracle-initiates",
+                                      "-closed-port" if closed_port else "")
         c = self.next_cell(name)
         keys = {
             "disabled": "",
@@ -766,12 +881,39 @@ class Lab:
             c.capture("r", "ra", "ra")
             c.start("a", self.cli, connected=False)
             c.start("b", binary, kind=kind)
+            # A's tunnel side: every inner packet A's kernel hands its Device.
+            c.capture("a", c.ifname["a"], "a-inner")
             c.app_recv("a", 300)
             c.app_recv("b", 300)
+            # No packet before both receivers listen (c99f774 raced this).
+            c.wait_listening("a", APP_PORT)
+            c.wait_listening("b", APP_PORT)
             c.configure("b", 4, "")
+            # A's identities through startup, every 25 ms, for the pacing
+            # trace: which path, session, profile and evidence generation
+            # each CAP_REQ was sent under.
+            trace, stop = [], threading.Event()
+
+            def sample():
+                while not stop.is_set():
+                    try:
+                        st = c.status("a")
+                    except OSError:
+                        st = {}
+                    trace.append({"t": time.time()} | {
+                        k: st.get(k) for k in (
+                            "pmtu_path_generation", "pmtu_session_generation",
+                            "pmtu_profile_generation", "pmtu_evidence_generation",
+                            "pmtu_capability", "pmtu_pending_probes",
+                            "pmtu_accepted_attempts", "pmtu_state", "pmtu_reason")})
+                    time.sleep(0.025)
+
             c.configure("a", 4, keys)
+            sampler = threading.Thread(target=sample)
+            sampler.start()
             first = "a" if candidate_initiates else "b"
-            c.app_send(first, APP_LEN, tag=10 if first == "a" else 20)
+            c.app_send(first, APP_LEN, tag=10 if first == "a" else 20,
+                       port=APP_PORT + 1 if closed_port else APP_PORT)
             time.sleep(1)
             pa = c.app_send("a", APP_LEN, count=12, interval=3.0, tag=11, wait=False)
             pb = c.app_send("b", APP_LEN, count=12, interval=3.0, tag=21, wait=False)
@@ -784,6 +926,10 @@ class Lab:
                 c.poll("a", lambda s: s.get("pmtu_capability") not in ("pending",), 40)
             st = c.status("a")
             t_outcome = time.time()
+            stop.set()
+            sampler.join()
+            with open(os.path.join(c.dir, "identity-trace.json"), "w") as f:
+                json.dump(trace, f)
             obs["a_to_b_delivered"] = len([g for g in c.received("b") if g["tag"] == 11])
             obs["b_to_a_delivered"] = len([g for g in c.received("a") if g["tag"] == 21])
             obs["sent_each"] = 12
@@ -792,13 +938,37 @@ class Lab:
             obs["confirmed_u"] = st.get("pmtu_confirmed_u", "absent")
             obs["operational_u"] = st.get("pmtu_operational_u", "absent")
             obs["capability"] = st.get("pmtu_capability", "absent")
+            obs["accepted_attempts"] = st.get("pmtu_accepted_attempts", "absent")
+            obs["feedback"] = st.get("pmtu_feedback", "absent")
+            obs["inner_drops"] = st.get("pmtu_inner_drops", "absent")
         finally:
             c.stop()
         ra = [p for p in c.pcap("ra") if p["ts"] <= t_outcome]
+        inner = [p for p in c.pcap("a-inner") if p["ts"] <= t_outcome]
         reqs = a_requests(ra, {APP_LEN + 8 + 20 + 32 + p for p in range(16)})
-        obs["cap_req_sends"] = reqs.count(CAP_REQ_U)
+        u160 = [p for p in ra if p.get("sport") == WG_A and p.get("u") == CAP_REQ_U]
+        cap_reqs, carried = classify_u160(u160, inner, c.inner4["a"])
+        obs["cap_req_sends_size_only"] = reqs.count(CAP_REQ_U)
+        obs["cap_req_sends"] = len(cap_reqs)
+        obs["u160_carrying_inner"] = len(carried)
+        obs["a_inner_icmp"] = len([p for p in inner if p.get("src") == c.inner4["a"]
+                                   and p.get("proto") == 1])
         obs["probe_sends"] = len([u for u in reqs if u != CAP_REQ_U])
         obs["oracle"] = oracle
+        # Per-peer pacing (R3: one CAP_REQ/PROBE per >= 1 s, also across a
+        # new cycle): consecutive E requests closer than 1 s are violations,
+        # whatever session they were sealed on.
+        probes = [p for p in ra if p.get("sport") == WG_A and (p.get("u") or 0) >= 548
+                  and p["u"] not in {APP_LEN + 8 + 20 + 32 + q for q in range(16)}]
+        times = sorted(p["ts"] for p in cap_reqs + probes)
+        gaps = [round((b - a) * 1000) for a, b in zip(times, times[1:])]
+        obs["request_gaps_ms"] = gaps
+        obs["pacing_violations"] = len([g for g in gaps if g < 1000])
+        if keys:
+            gens = sorted({(x["pmtu_path_generation"], x["pmtu_session_generation"],
+                            x["pmtu_profile_generation"]) for x in trace
+                           if x.get("pmtu_path_generation")})
+            obs["identity_generations"] = [list(g) for g in gens]
         return name, obs
 
     def transport_controls(self):
@@ -875,6 +1045,7 @@ class Lab:
                 for pol in ("disabled", "preferred", "preferred-fallback1300", "required"):
                     for ci in (True, False):
                         jobs.append((self.legacy_oracle, (oracle, pol, ci)))
+            jobs.append((self.legacy_oracle, ("boringtun-ea0f5f8", "preferred", False, True)))
         results = {}
         sem = threading.Semaphore(12)
 
@@ -909,23 +1080,44 @@ class Lab:
         return results
 
     def run_scripts(self, scripts):
+        """Run the retained suites. A suite that keeps FIFOs, sockets or
+        build trees in its evidence directory runs on a newly created
+        directory of the run's own local ext4 work directory (never the
+        evidence directory, which may be a mounted host filesystem); after it
+        finishes, its complete evidence -- logs, captures, meta, everything
+        but build trees -- is copied into the matrix evidence with a SHA-256
+        manifest, failed runs included."""
         out = {}
         base = os.path.join(self.ev, "scripts")
         os.makedirs(base, exist_ok=True)
         cli = self.cli
         awg_go = getattr(self.args, "awg_go", None)
         awg31 = getattr(self.args, "awg31_go", None)
+        nested_root = os.path.join(self.args.work_dir, "nested")
+        fs = subprocess.run(["stat", "-f", "-c", "%T", self.args.work_dir],
+                            capture_output=True, text=True).stdout.strip()
+        local_ext4 = fs == "ext2/ext3"
         for name in scripts:
             log = os.path.join(base, name + ".log")
             env = dict(os.environ)
+            nested = os.path.join(nested_root, name)
+            if name in ("task4_socket_smoke", "task5_ffi_conformance", "awg31_interop"):
+                if not local_ext4:
+                    out[name] = {"incomplete": "work dir %s is %r, not local ext4"
+                                               % (self.args.work_dir, fs)}
+                    continue
+                if os.path.exists(nested):
+                    out[name] = {"incomplete": "nested directory %s already exists" % nested}
+                    continue
+                os.makedirs(nested_root, exist_ok=True)
             if name == "task4_socket_smoke":
                 cmd = ["bash", os.path.join(self.src, "tests/pmtu/task4_socket_smoke.sh"),
-                       "--evidence-dir", os.path.join(base, "task4")]
+                       "--evidence-dir", nested]
             elif name == "task5_ffi_conformance":
                 cmd = ["bash", os.path.join(self.src, "tests/pmtu/task5_ffi_conformance.sh"),
                        "--candidate", self.args.candidate,
                        "--base", "de27f03f8006a5825e40efdf8daa672f80252260",
-                       "--repo", self.args.repo, "--evidence-dir", os.path.join(base, "task5")]
+                       "--repo", self.args.repo, "--evidence-dir", nested]
             elif name == "awg_go_interop":
                 if not (cli and awg_go):
                     out[name] = {"unavailable": "no verified amneziawg-go"}
@@ -941,7 +1133,7 @@ class Lab:
                     out[name] = {"unavailable": "no pinned amneziawg-go v3.1.20260828"}
                     continue
                 cmd = ["bash", os.path.join(self.src, "scripts/awg31-interop.sh"), cli, awg31]
-                env["AWG31_EVIDENCE_DIR"] = os.path.join(base, "awg31")
+                env["AWG31_EVIDENCE_DIR"] = nested
             elif name == "awg_interop_poc":
                 if not os.path.isdir("/sys/module/amneziawg"):
                     out[name] = {"unavailable": "amneziawg kernel module not loaded; loading host "
@@ -954,6 +1146,8 @@ class Lab:
             with open(log, "w") as f:
                 r = subprocess.run(cmd, cwd=self.src, env=env, stdout=f, stderr=subprocess.STDOUT)
             out[name] = {"exit": r.returncode, "log": log, "seconds": int(time.time() - started)}
+            if os.path.isdir(nested):
+                out[name]["nested"] = copy_evidence(nested, os.path.join(base, name))
         return out
 
     def cleanup(self):

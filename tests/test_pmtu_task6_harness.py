@@ -87,6 +87,8 @@ class ManifestValidation(unittest.TestCase):
             for pol in ("disabled", "preferred", "preferred-fallback1300", "required"):
                 for ci in (True, False):
                     keys.update(task6_lab.cell_keys("legacy_oracle", (oracle, pol, ci)))
+        keys.update(task6_lab.cell_keys("legacy_oracle",
+                                        ("boringtun-ea0f5f8", "preferred", False, True)))
         keys.update(task6_lab.cell_keys("transport_controls", ()))
         for _, s in m.cells(manifest()):
             src = s["source"]
@@ -443,6 +445,93 @@ class Cleanup(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class U160Classification(unittest.TestCase):
+    """T6-O1: an outer U=160 that carries A's own inner packet is no CAP_REQ."""
+
+    A = "10.77.0.1"
+
+    def test_inner_sizes_that_seal_to_cap_req_u(self):
+        fits = task6_lab.inner_sized(task6_lab.CAP_REQ_U)
+        self.assertEqual([n for n in range(100, 140) if fits(n)], list(range(113, 129)))
+        self.assertTrue(fits(120), "ICMP port-unreachable for a 64-byte UDP datagram")
+        self.assertFalse(fits(92), "the lab's own 64-byte UDP datagram is U 128")
+
+    def test_icmp_carrier_is_separated_from_requests(self):
+        outer = [{"ts": 10.010}, {"ts": 10.095}, {"ts": 26.178}, {"ts": 42.236}]
+        inner = [{"ts": 10.094, "src": self.A, "total_len": 120},  # ICMP reply
+                 {"ts": 26.170, "src": "10.77.0.2", "total_len": 120},  # not A's
+                 {"ts": 40.000, "src": self.A, "total_len": 120}]  # too early
+        reqs, carried = task6_lab.classify_u160(outer, inner, self.A)
+        self.assertEqual([o["ts"] for o in carried], [10.095])
+        self.assertEqual([o["ts"] for o in reqs], [10.010, 26.178, 42.236])
+
+    def test_one_inner_packet_explains_one_datagram(self):
+        outer = [{"ts": 5.00}, {"ts": 5.02}]
+        inner = [{"ts": 4.99, "src": self.A, "total_len": 116}]
+        reqs, carried = task6_lab.classify_u160(outer, inner, self.A)
+        self.assertEqual((len(reqs), len(carried)), (1, 1))
+
+    def test_without_inner_traffic_every_u160_is_a_request(self):
+        outer = [{"ts": 1.0}, {"ts": 17.0}]
+        self.assertEqual(task6_lab.classify_u160(outer, [], self.A), (outer, []))
+
+
+class NestedSuites(unittest.TestCase):
+    """T6-H4: nested suites run on ext4 work storage; evidence is copied."""
+
+    def test_refused_nested_suite_is_incomplete_not_failed(self):
+        man = manifest()
+        for r, sub in m.cells(man):
+            if sub["source"]["kind"] == "lab_script" and \
+                    sub["source"]["script"] == "task5_ffi_conformance":
+                break
+        ctx = {"scripts": {"task5_ffi_conformance": {"incomplete": "work dir is 'v9fs'"}}}
+        rec = evaluate_one(man, r["id"], sub["id"], ctx)
+        self.assertEqual(rec["status"], "INCOMPLETE")
+
+    def test_evidence_copy_keeps_everything_but_build_trees(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            os.makedirs(os.path.join(src, "target", "debug"))
+            with open(os.path.join(src, "target", "debug", "lib.so"), "wb") as f:
+                f.write(b"x" * 10)
+            os.makedirs(os.path.join(src, "pcaps"))
+            for rel in ("meta.json", "run.log", os.path.join("pcaps", "a.pcap")):
+                with open(os.path.join(src, rel), "w") as f:
+                    f.write(rel)
+            out = task6_lab.copy_evidence(src, os.path.join(dst, "copy"))
+            self.assertEqual(out["files"], 3)
+            self.assertEqual(out["skipped"], ["target"])
+            with open(os.path.join(dst, "copy", "copied-manifest.json")) as f:
+                meta = json.load(f)
+            self.assertEqual(sorted(meta["files"]),
+                             sorted(["meta.json", "run.log", os.path.join("pcaps", "a.pcap")]))
+            self.assertFalse(os.path.exists(os.path.join(dst, "copy", "target")))
+
+
+class Builds(unittest.TestCase):
+    """T6-H1: native-clock sources run from a binary without mock-instant."""
+
+    def test_native_lifecycle_cell_names_the_native_build(self):
+        man = manifest()
+        src = cell(man, "T6-18", "native-fixture-lifecycle")[1]["source"]
+        self.assertEqual(src.get("build"), "native")
+        self.assertNotIn("mock-instant", m.BUILDS["native"])
+        self.assertIn("mock-instant", m.BUILDS["mock"])
+
+    def test_every_other_cargo_source_uses_the_mock_build(self):
+        for r in manifest()["rows"]:
+            for sub in r["subcases"]:
+                src = sub["source"]
+                if src["kind"] in ("cargo_test", "cargo_test_existing") and \
+                        src["test"] != "task6_native_fixture_lifecycle":
+                    self.assertEqual(m.source_build(src), "mock", sub["id"])
+
+    def test_unknown_build_is_invalid(self):
+        man = manifest()
+        cell(man, "T6-18", "native-fixture-lifecycle")[1]["source"]["build"] = "release"
+        self.assertTrue(any("unknown build" in e for e in m.validate(man)))
 
 
 class FailClosed(unittest.TestCase):

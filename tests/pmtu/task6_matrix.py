@@ -137,6 +137,9 @@ def _validate_source(sub, where, errors):
     for k in need:
         if not src.get(k):
             errors.append("%s: source %s is unbound (no %s)" % (where, kind, k))
+    if kind in ("cargo_test", "cargo_test_existing") and \
+            src.get("build", "mock") not in BUILDS:
+        errors.append("%s: unknown build %r" % (where, src.get("build")))
     if kind == "cargo_test" and not str(src.get("test", "")).startswith("task6_"):
         errors.append("%s: new in-process scenarios are task6_ tests" % where)
     if kind == "cargo_test_existing" and "::" not in str(src.get("test", "")):
@@ -465,6 +468,8 @@ def evaluate_cell(row, sub, ctx, done):
             reason = "script %s was not run" % src["script"]
         elif run.get("unavailable"):
             status, reason = "UNAVAILABLE", run["unavailable"]
+        elif run.get("incomplete"):
+            reason = run["incomplete"]
         elif run.get("exit") == 0:
             status, reason = "PASS", "script exit 0"
         elif run.get("exit") == 3:
@@ -737,10 +742,23 @@ def export_candidate(repo, candidate, dest):
     return {"tree": tree, "files": files, "mismatches": bad}
 
 
-def build_tests(src, target, log):
+# The lib test binaries a source may name. The scenarios need `mock-instant`
+# (frozen per-thread WireGuard time beside a manual PMTU clock); the native
+# fixture tests need one real clock for both, so a build without it.
+BUILDS = {
+    "mock": "device,ffi-bindings,mock-instant",
+    "native": "device",
+}
+
+
+def source_build(src):
+    return src.get("build", "mock")
+
+
+def build_tests(src, target, log, features=BUILDS["mock"]):
     """The lib test binary of `src`, rebuilt (never a fresh cached one)."""
     cmd = ["cargo", "+stable", "test", "--locked", "-p", "boringtun", "--lib",
-           "--no-default-features", "--features", "device,ffi-bindings,mock-instant",
+           "--no-default-features", "--features", features,
            "--no-run", "--message-format=json"]
     env = dict(os.environ, CARGO_TARGET_DIR=target)
     code, text, _ = run_cmd(cmd, log, cwd=src, env=env, timeout=3600)
@@ -862,26 +880,39 @@ def run(args):
         print("INCOMPLETE: byte audit mismatches", audit["mismatches"][:5])
         return 3
     kinds = {s["source"]["kind"] for _, s in selected}
-    tests = sorted({s["source"]["test"] for _, s in selected
-                    if s["source"]["kind"] in ("cargo_test", "cargo_test_existing")})
-    if tests:
-        code, exe, fresh = build_tests(src, os.path.join(work, "target"), os.path.join(ev, "build.log"))
-        meta["test_binary"] = {"exit": code, "path": exe, "fresh": fresh,
-                               "sha256": sha256_file(exe) if exe and os.path.exists(exe) else None}
+    by_build = {}
+    for _, s in selected:
+        if s["source"]["kind"] in ("cargo_test", "cargo_test_existing"):
+            by_build.setdefault(source_build(s["source"]), set()).add(s["source"]["test"])
+    # Every binary is built and every name resolved before any test runs.
+    meta["test_binaries"], meta["name_preflight"], ready = {}, {}, {}
+    for build in sorted(by_build):
+        tests = sorted(by_build[build])
+        code, exe, fresh = build_tests(src, os.path.join(work, "target-" + build),
+                                       os.path.join(ev, "build-%s.log" % build), BUILDS[build])
+        meta["test_binaries"][build] = {
+            "features": BUILDS[build], "exit": code, "path": exe, "fresh": fresh,
+            "sha256": sha256_file(exe) if exe and os.path.exists(exe) else None}
         if code != 0 or not exe or fresh:
-            print("INCOMPLETE: test build failed or reused a fresh artifact", code, fresh)
+            print("INCOMPLETE: %s test build failed or reused a fresh artifact" % build, code, fresh)
+            for name in tests:
+                ctx["cargo"][name] = {"missing": "%s build failed" % build}
+            continue
+        resolved, errors = preflight_names(exe, tests)
+        meta["name_preflight"][build] = {"resolved": resolved, "errors": errors}
+        if errors:
+            # A required source that does not resolve to exactly one test
+            # makes the run incomplete before any long execution.
+            print("INCOMPLETE: unresolved %s test names:" % build, json.dumps(errors))
+            for name, why in errors.items():
+                ctx["cargo"][name] = {"missing": why}
         else:
-            resolved, errors = preflight_names(exe, tests)
-            meta["name_preflight"] = {"resolved": resolved, "errors": errors}
-            if errors:
-                # A required source that does not resolve to exactly one
-                # test makes the run incomplete before any long execution.
-                print("INCOMPLETE: unresolved test names:", json.dumps(errors))
-                for name, why in errors.items():
-                    ctx["cargo"][name] = {"missing": why}
-                kinds = set()
-            else:
-                ctx["cargo"] = run_tests(exe, resolved, os.path.join(ev, "cargo"))
+            ready[build] = (exe, resolved)
+    if any(build not in ready for build in by_build):
+        kinds = set()
+    else:
+        for build, (exe, resolved) in sorted(ready.items()):
+            ctx["cargo"].update(run_tests(exe, resolved, os.path.join(ev, "cargo-" + build)))
     if "python_unittest" in kinds:
         for _, s in selected:
             if s["source"]["kind"] == "python_unittest":

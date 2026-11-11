@@ -3199,10 +3199,12 @@
      "metrics": {
       "required": [
        "clamp_ms",
+       "base_reconfirmed_ms",
+       "research_start_after_completion_ms",
+       "research_done_ms",
        "reconfirmed_u",
        "to_u",
-       "lost_delivered",
-       "research_ms"
+       "lost_delivered"
       ],
       "checks": [
        {
@@ -3214,6 +3216,26 @@
         "metric": "clamp_ms",
         "op": "<=",
         "value": 82000
+       },
+       {
+        "metric": "base_reconfirmed_ms",
+        "op": ">=",
+        "ref": "clamp_ms"
+       },
+       {
+        "metric": "research_start_after_completion_ms",
+        "op": ">=",
+        "value": 599000
+       },
+       {
+        "metric": "research_start_after_completion_ms",
+        "op": "<=",
+        "value": 661000
+       },
+       {
+        "metric": "research_done_ms",
+        "op": ">",
+        "value": 0
        },
        {
         "metric": "reconfirmed_u",
@@ -3234,10 +3256,9 @@
       ]
      },
      "evidence": [
-      "router pcaps decoded by task6_pcap.py",
-      "UAPI status trace",
-      "receiving application log",
-      "binary and source identities"
+      "router pcap",
+      "UAPI status polled every 0.5 s",
+      "phases: clamp, base reconfirmation, retained raise, research"
      ]
     },
     {
@@ -4252,6 +4273,219 @@
       "T6OBS line from the named test",
       "relay datagram log",
       "UAPI status of the production Device"
+     ]
+    },
+    {
+     "id": "sparse-writes-cadence-20s",
+     "method": "in_process",
+     "surface": "device",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "endpoint_preferred",
+     "mandatory": true,
+     "params": {
+      "write_interval_ms": 20000,
+      "synthetic_5s_traffic": false
+     },
+     "source": {
+      "kind": "cargo_test",
+      "test": "task6_sparse_accepted_writes",
+      "obs_row": "T6-06",
+      "obs_subcase": "sparse-writes-cadence-20s"
+     },
+     "metrics": {
+      "required": [
+       "confirmed_u",
+       "ceiling_u",
+       "first_upward_probe_ms",
+       "handoff_cleared_ms",
+       "completed_ms",
+       "base_probes"
+      ],
+      "checks": [
+       {
+        "metric": "confirmed_u",
+        "op": "<=",
+        "ref": "ceiling_u"
+       },
+       {
+        "metric": "confirmed_u",
+        "op": ">=",
+        "ref": "ceiling_u",
+        "offset": -7
+       },
+       {
+        "metric": "first_upward_probe_ms",
+        "op": ">=",
+        "ref": "handoff_cleared_ms",
+        "offset": -1000
+       },
+       {
+        "metric": "completed_ms",
+        "op": "<=",
+        "value": 660000
+       },
+       {
+        "metric": "base_probes",
+        "op": "<=",
+        "value": 6
+       }
+      ]
+     },
+     "evidence": [
+      "T6OBS line from the named test",
+      "relay datagram log",
+      "UAPI status of the production Device"
+     ]
+    },
+    {
+     "id": "sparse-writes-cadence-25s",
+     "method": "in_process",
+     "surface": "device",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "endpoint_preferred",
+     "mandatory": true,
+     "params": {
+      "write_interval_ms": 25000,
+      "synthetic_5s_traffic": false
+     },
+     "source": {
+      "kind": "cargo_test",
+      "test": "task6_sparse_accepted_writes",
+      "obs_row": "T6-06",
+      "obs_subcase": "sparse-writes-cadence-25s"
+     },
+     "metrics": {
+      "required": [
+       "confirmed_u",
+       "ceiling_u",
+       "first_upward_probe_ms",
+       "handoff_cleared_ms",
+       "completed_ms",
+       "base_probes"
+      ],
+      "checks": [
+       {
+        "metric": "confirmed_u",
+        "op": "<=",
+        "ref": "ceiling_u"
+       },
+       {
+        "metric": "confirmed_u",
+        "op": ">=",
+        "ref": "ceiling_u",
+        "offset": -7
+       },
+       {
+        "metric": "first_upward_probe_ms",
+        "op": ">=",
+        "ref": "handoff_cleared_ms",
+        "offset": -1000
+       },
+       {
+        "metric": "completed_ms",
+        "op": "<=",
+        "value": 660000
+       },
+       {
+        "metric": "base_probes",
+        "op": "<=",
+        "value": 6
+       }
+      ]
+     },
+     "evidence": [
+      "T6OBS line from the named test",
+      "relay datagram log",
+      "UAPI status of the production Device"
+     ]
+    },
+    {
+     "id": "sparse-writes-none",
+     "method": "in_process",
+     "surface": "device",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "endpoint_preferred",
+     "mandatory": true,
+     "params": {},
+     "source": {
+      "kind": "cargo_test",
+      "test": "task6_sparse_accepted_writes",
+      "obs_row": "T6-06",
+      "obs_subcase": "sparse-writes-none"
+     },
+     "metrics": {
+      "required": [
+       "confirmed_after_handoff",
+       "upward_probes"
+      ],
+      "checks": [
+       {
+        "metric": "confirmed_after_handoff",
+        "op": "==",
+        "value": "none"
+       },
+       {
+        "metric": "upward_probes",
+        "op": "==",
+        "value": 0
+       }
+      ]
+     },
+     "evidence": [
+      "T6OBS line from the named test",
+      "relay datagram log",
+      "UAPI status of the production Device"
+     ]
+    },
+    {
+     "id": "unit-t6-f1-handoff-expiry-keeps-live-accepted-activity",
+     "method": "unit_reused",
+     "surface": "controller",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "n/a",
+     "mandatory": true,
+     "source": {
+      "kind": "cargo_test_existing",
+      "test": "pmtu::tests::t6_f1_handoff_expiry_keeps_live_accepted_activity"
+     },
+     "evidence": [
+      "accepted test passes on the exact candidate"
+     ]
+    },
+    {
+     "id": "unit-t6-f1-idle-deadline-equal-to-handoff-expiry-recovers",
+     "method": "unit_reused",
+     "surface": "controller",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "n/a",
+     "mandatory": true,
+     "source": {
+      "kind": "cargo_test_existing",
+      "test": "pmtu::tests::t6_f1_idle_deadline_equal_to_handoff_expiry_recovers"
+     },
+     "evidence": [
+      "accepted test passes on the exact candidate"
+     ]
+    },
+    {
+     "id": "unit-t6-f1-no-or-blocked-writes-keep-handoff-recovery",
+     "method": "unit_reused",
+     "surface": "controller",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "n/a",
+     "mandatory": true,
+     "source": {
+      "kind": "cargo_test_existing",
+      "test": "pmtu::tests::t6_f1_no_or_blocked_writes_keep_handoff_recovery"
+     },
+     "evidence": [
+      "accepted test passes on the exact candidate"
      ]
     },
     {
@@ -5725,7 +5959,8 @@
        "inner_mps",
        "full_mps_delivered",
        "cap_req_seen",
-       "acks_seen"
+       "acks_seen",
+       "accepted_requests"
       ],
       "checks": [
        {
@@ -5762,6 +5997,11 @@
         "metric": "acks_seen",
         "op": ">=",
         "value": 2
+       },
+       {
+        "metric": "accepted_requests",
+        "op": "<=",
+        "value": 37
        }
       ]
      },
@@ -5794,7 +6034,8 @@
        "inner_mps",
        "full_mps_delivered",
        "cap_req_seen",
-       "acks_seen"
+       "acks_seen",
+       "accepted_requests"
       ],
       "checks": [
        {
@@ -5831,6 +6072,11 @@
         "metric": "acks_seen",
         "op": ">=",
         "value": 2
+       },
+       {
+        "metric": "accepted_requests",
+        "op": "<=",
+        "value": 37
        }
       ]
      },
@@ -5863,7 +6109,8 @@
        "inner_mps",
        "full_mps_delivered",
        "cap_req_seen",
-       "acks_seen"
+       "acks_seen",
+       "accepted_requests"
       ],
       "checks": [
        {
@@ -5900,6 +6147,11 @@
         "metric": "acks_seen",
         "op": ">=",
         "value": 2
+       },
+       {
+        "metric": "accepted_requests",
+        "op": "<=",
+        "value": 37
        }
       ]
      },
@@ -5932,7 +6184,8 @@
        "inner_mps",
        "full_mps_delivered",
        "cap_req_seen",
-       "acks_seen"
+       "acks_seen",
+       "accepted_requests"
       ],
       "checks": [
        {
@@ -5969,6 +6222,11 @@
         "metric": "acks_seen",
         "op": ">=",
         "value": 2
+       },
+       {
+        "metric": "accepted_requests",
+        "op": "<=",
+        "value": 37
        }
       ]
      },
@@ -6001,7 +6259,8 @@
        "inner_mps",
        "full_mps_delivered",
        "cap_req_seen",
-       "acks_seen"
+       "acks_seen",
+       "accepted_requests"
       ],
       "checks": [
        {
@@ -6038,6 +6297,11 @@
         "metric": "acks_seen",
         "op": ">=",
         "value": 2
+       },
+       {
+        "metric": "accepted_requests",
+        "op": "<=",
+        "value": 37
        }
       ]
      },
@@ -6070,7 +6334,8 @@
        "inner_mps",
        "full_mps_delivered",
        "cap_req_seen",
-       "acks_seen"
+       "acks_seen",
+       "accepted_requests"
       ],
       "checks": [
        {
@@ -6107,6 +6372,11 @@
         "metric": "acks_seen",
         "op": ">=",
         "value": 2
+       },
+       {
+        "metric": "accepted_requests",
+        "op": "<=",
+        "value": 37
        }
       ]
      },
@@ -6139,7 +6409,8 @@
        "inner_mps",
        "full_mps_delivered",
        "cap_req_seen",
-       "acks_seen"
+       "acks_seen",
+       "accepted_requests"
       ],
       "checks": [
        {
@@ -6176,6 +6447,236 @@
         "metric": "acks_seen",
         "op": ">=",
         "value": 2
+       },
+       {
+        "metric": "accepted_requests",
+        "op": "<=",
+        "value": 37
+       }
+      ]
+     },
+     "evidence": [
+      "T6OBS line from the named test",
+      "relay datagram log",
+      "UAPI status of the production Device"
+     ]
+    },
+    {
+     "id": "s2-80-s4-0-response-above-cap-req",
+     "method": "in_process",
+     "surface": "device",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "endpoint_preferred",
+     "mandatory": true,
+     "params": {},
+     "source": {
+      "kind": "cargo_test",
+      "test": "task6_awg_boundaries",
+      "obs_row": "T6-11",
+      "obs_subcase": "s2-80-s4-0-response-above-cap-req"
+     },
+     "metrics": {
+      "required": [
+       "negotiated",
+       "state",
+       "confirmed_u",
+       "inner_mps",
+       "full_mps_delivered",
+       "cap_req_seen",
+       "acks_seen",
+       "accepted_requests"
+      ],
+      "checks": [
+       {
+        "metric": "negotiated",
+        "op": "==",
+        "value": true
+       },
+       {
+        "metric": "state",
+        "op": "==",
+        "value": "complete"
+       },
+       {
+        "metric": "confirmed_u",
+        "op": "<=",
+        "value": 1392
+       },
+       {
+        "metric": "confirmed_u",
+        "op": ">=",
+        "value": 1385
+       },
+       {
+        "metric": "full_mps_delivered",
+        "op": "==",
+        "value": true
+       },
+       {
+        "metric": "cap_req_seen",
+        "op": ">=",
+        "value": 1
+       },
+       {
+        "metric": "acks_seen",
+        "op": ">=",
+        "value": 2
+       },
+       {
+        "metric": "accepted_requests",
+        "op": "<=",
+        "value": 37
+       }
+      ]
+     },
+     "evidence": [
+      "T6OBS line from the named test",
+      "relay datagram log",
+      "UAPI status of the production Device"
+     ]
+    },
+    {
+     "id": "s1-13-s4-0-initiation-above-cap-req-required",
+     "method": "in_process",
+     "surface": "device",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "endpoint_required",
+     "mandatory": true,
+     "params": {},
+     "source": {
+      "kind": "cargo_test",
+      "test": "task6_awg_boundaries",
+      "obs_row": "T6-11",
+      "obs_subcase": "s1-13-s4-0-initiation-above-cap-req-required"
+     },
+     "metrics": {
+      "required": [
+       "negotiated",
+       "state",
+       "confirmed_u",
+       "inner_mps",
+       "full_mps_delivered",
+       "cap_req_seen",
+       "acks_seen",
+       "accepted_requests"
+      ],
+      "checks": [
+       {
+        "metric": "negotiated",
+        "op": "==",
+        "value": true
+       },
+       {
+        "metric": "state",
+        "op": "==",
+        "value": "complete"
+       },
+       {
+        "metric": "confirmed_u",
+        "op": "<=",
+        "value": 1392
+       },
+       {
+        "metric": "confirmed_u",
+        "op": ">=",
+        "value": 1385
+       },
+       {
+        "metric": "full_mps_delivered",
+        "op": "==",
+        "value": true
+       },
+       {
+        "metric": "cap_req_seen",
+        "op": ">=",
+        "value": 1
+       },
+       {
+        "metric": "acks_seen",
+        "op": ">=",
+        "value": 2
+       },
+       {
+        "metric": "accepted_requests",
+        "op": "<=",
+        "value": 37
+       }
+      ]
+     },
+     "evidence": [
+      "T6OBS line from the named test",
+      "relay datagram log",
+      "UAPI status of the production Device"
+     ]
+    },
+    {
+     "id": "awg-v1-required",
+     "method": "in_process",
+     "surface": "device",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "endpoint_required",
+     "mandatory": true,
+     "params": {},
+     "source": {
+      "kind": "cargo_test",
+      "test": "task6_awg_boundaries",
+      "obs_row": "T6-11",
+      "obs_subcase": "awg-v1-required"
+     },
+     "metrics": {
+      "required": [
+       "negotiated",
+       "state",
+       "confirmed_u",
+       "inner_mps",
+       "full_mps_delivered",
+       "cap_req_seen",
+       "acks_seen",
+       "accepted_requests"
+      ],
+      "checks": [
+       {
+        "metric": "negotiated",
+        "op": "==",
+        "value": true
+       },
+       {
+        "metric": "state",
+        "op": "==",
+        "value": "complete"
+       },
+       {
+        "metric": "confirmed_u",
+        "op": "<=",
+        "value": 1392
+       },
+       {
+        "metric": "confirmed_u",
+        "op": ">=",
+        "value": 1385
+       },
+       {
+        "metric": "full_mps_delivered",
+        "op": "==",
+        "value": true
+       },
+       {
+        "metric": "cap_req_seen",
+        "op": ">=",
+        "value": 1
+       },
+       {
+        "metric": "acks_seen",
+        "op": ">=",
+        "value": 2
+       },
+       {
+        "metric": "accepted_requests",
+        "op": "<=",
+        "value": 37
        }
       ]
      },
@@ -6208,7 +6709,8 @@
        "inner_mps",
        "full_mps_delivered",
        "cap_req_seen",
-       "acks_seen"
+       "acks_seen",
+       "accepted_requests"
       ],
       "checks": [
        {
@@ -6245,6 +6747,11 @@
         "metric": "acks_seen",
         "op": ">=",
         "value": 2
+       },
+       {
+        "metric": "accepted_requests",
+        "op": "<=",
+        "value": 37
        }
       ]
      },
@@ -6252,6 +6759,86 @@
       "T6OBS line from the named test",
       "relay datagram log",
       "UAPI status of the production Device"
+     ]
+    },
+    {
+     "id": "unit-t6-f2-capability-request-targets-exact-cap-req-not-mandatory-maximum",
+     "method": "unit_reused",
+     "surface": "controller",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "n/a",
+     "mandatory": true,
+     "source": {
+      "kind": "cargo_test_existing",
+      "test": "pmtu::tests::t6_f2_capability_request_targets_exact_cap_req_not_mandatory_maximum"
+     },
+     "evidence": [
+      "accepted test passes on the exact candidate"
+     ]
+    },
+    {
+     "id": "unit-t6-f2-capability-request-larger-than-mandatory-maximum-is-invalid",
+     "method": "unit_reused",
+     "surface": "controller",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "n/a",
+     "mandatory": true,
+     "source": {
+      "kind": "cargo_test_existing",
+      "test": "pmtu::tests::t6_f2_capability_request_larger_than_mandatory_maximum_is_invalid"
+     },
+     "evidence": [
+      "accepted test passes on the exact candidate"
+     ]
+    },
+    {
+     "id": "unit-t6-f2-mandatory-maximum-above-bootstrap-is-still-unsupportable",
+     "method": "unit_reused",
+     "surface": "controller",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "n/a",
+     "mandatory": true,
+     "source": {
+      "kind": "cargo_test_existing",
+      "test": "pmtu::tests::t6_f2_mandatory_maximum_above_bootstrap_is_still_unsupportable"
+     },
+     "evidence": [
+      "accepted test passes on the exact candidate"
+     ]
+    },
+    {
+     "id": "unit-t6-f2-ffi-capability-request-ignores-larger-handshake-datagrams",
+     "method": "unit_reused",
+     "surface": "ffi",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "n/a",
+     "mandatory": true,
+     "source": {
+      "kind": "cargo_test_existing",
+      "test": "ffi::pmtu_tests::t6_f2_ffi_capability_request_ignores_larger_handshake_datagrams"
+     },
+     "evidence": [
+      "accepted test passes on the exact candidate"
+     ]
+    },
+    {
+     "id": "unit-t6-f2-ffi-oversized-mandatory-profile-is-still-refused",
+     "method": "unit_reused",
+     "surface": "ffi",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "n/a",
+     "mandatory": true,
+     "source": {
+      "kind": "cargo_test_existing",
+      "test": "ffi::pmtu_tests::t6_f2_ffi_oversized_mandatory_profile_is_still_refused"
+     },
+     "evidence": [
+      "accepted test passes on the exact candidate"
      ]
     },
     {
@@ -6751,7 +7338,8 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -6773,6 +7361,11 @@
         "metric": "b_to_a_delivered",
         "op": "==",
         "ref": "sent_each"
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
        }
       ]
      },
@@ -6809,7 +7402,8 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -6831,6 +7425,11 @@
         "metric": "b_to_a_delivered",
         "op": "==",
         "ref": "sent_each"
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
        }
       ]
      },
@@ -6867,12 +7466,13 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
         "metric": "cap_req_sends",
-        "op": "<=",
+        "op": "==",
         "value": 3
        },
        {
@@ -6890,6 +7490,11 @@
         "op": ">=",
         "ref": "sent_each",
         "offset": -1
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
        }
       ]
      },
@@ -6926,12 +7531,13 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
         "metric": "cap_req_sends",
-        "op": "<=",
+        "op": "==",
         "value": 3
        },
        {
@@ -6949,6 +7555,11 @@
         "op": ">=",
         "ref": "sent_each",
         "offset": -1
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
        }
       ]
      },
@@ -6985,12 +7596,13 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
         "metric": "cap_req_sends",
-        "op": "<=",
+        "op": "==",
         "value": 3
        },
        {
@@ -7024,6 +7636,11 @@
         "op": ">=",
         "ref": "sent_each",
         "offset": -1
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
        }
       ]
      },
@@ -7060,12 +7677,13 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
         "metric": "cap_req_sends",
-        "op": "<=",
+        "op": "==",
         "value": 3
        },
        {
@@ -7099,6 +7717,11 @@
         "op": ">=",
         "ref": "sent_each",
         "offset": -1
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
        }
       ]
      },
@@ -7135,7 +7758,8 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -7150,6 +7774,11 @@
        },
        {
         "metric": "b_to_a_delivered",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "pacing_violations",
         "op": "==",
         "value": 0
        }
@@ -7188,7 +7817,8 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -7203,6 +7833,11 @@
        },
        {
         "metric": "b_to_a_delivered",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "pacing_violations",
         "op": "==",
         "value": 0
        }
@@ -7241,7 +7876,8 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -7263,6 +7899,11 @@
         "metric": "b_to_a_delivered",
         "op": "==",
         "ref": "sent_each"
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
        }
       ]
      },
@@ -7299,7 +7940,8 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -7321,6 +7963,11 @@
         "metric": "b_to_a_delivered",
         "op": "==",
         "ref": "sent_each"
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
        }
       ]
      },
@@ -7357,12 +8004,13 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
         "metric": "cap_req_sends",
-        "op": "<=",
+        "op": "==",
         "value": 3
        },
        {
@@ -7380,6 +8028,11 @@
         "op": ">=",
         "ref": "sent_each",
         "offset": -1
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
        }
       ]
      },
@@ -7416,12 +8069,13 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
         "metric": "cap_req_sends",
-        "op": "<=",
+        "op": "==",
         "value": 3
        },
        {
@@ -7439,6 +8093,11 @@
         "op": ">=",
         "ref": "sent_each",
         "offset": -1
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
        }
       ]
      },
@@ -7475,12 +8134,13 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
         "metric": "cap_req_sends",
-        "op": "<=",
+        "op": "==",
         "value": 3
        },
        {
@@ -7514,6 +8174,11 @@
         "op": ">=",
         "ref": "sent_each",
         "offset": -1
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
        }
       ]
      },
@@ -7550,12 +8215,13 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
         "metric": "cap_req_sends",
-        "op": "<=",
+        "op": "==",
         "value": 3
        },
        {
@@ -7589,6 +8255,11 @@
         "op": ">=",
         "ref": "sent_each",
         "offset": -1
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
        }
       ]
      },
@@ -7625,7 +8296,8 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -7640,6 +8312,11 @@
        },
        {
         "metric": "b_to_a_delivered",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "pacing_violations",
         "op": "==",
         "value": 0
        }
@@ -7678,7 +8355,8 @@
        "state",
        "tier",
        "confirmed_u",
-       "capability"
+       "capability",
+       "pacing_violations"
       ],
       "checks": [
        {
@@ -7693,6 +8371,11 @@
        },
        {
         "metric": "b_to_a_delivered",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "pacing_violations",
         "op": "==",
         "value": 0
        }
@@ -8006,6 +8689,78 @@
      },
      "evidence": [
       "same implementation with DPLPMTUD unconfigured; supporting evidence only, never an external oracle"
+     ]
+    },
+    {
+     "id": "real-boringtun-ea0f5f8-preferred-oracle-initiates-closed-port",
+     "method": "real_kernel",
+     "surface": "cli",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "endpoint_preferred",
+     "mandatory": true,
+     "params": {
+      "oracle": "boringtun-ea0f5f8",
+      "initiator": "oracle-initiates",
+      "first_packet_port": "closed"
+     },
+     "source": {
+      "kind": "lab",
+      "scenario": "legacy_oracle",
+      "obs_subcase": "legacy-boringtun-ea0f5f8-preferred-oracle-initiates-closed-port"
+     },
+     "metrics": {
+      "required": [
+       "cap_req_sends",
+       "cap_req_sends_size_only",
+       "u160_carrying_inner",
+       "a_inner_icmp",
+       "pacing_violations",
+       "probe_sends",
+       "capability"
+      ],
+      "checks": [
+       {
+        "metric": "cap_req_sends",
+        "op": "==",
+        "value": 3
+       },
+       {
+        "metric": "cap_req_sends_size_only",
+        "op": "==",
+        "value": 4
+       },
+       {
+        "metric": "u160_carrying_inner",
+        "op": "==",
+        "value": 1
+       },
+       {
+        "metric": "a_inner_icmp",
+        "op": ">=",
+        "value": 1
+       },
+       {
+        "metric": "pacing_violations",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "probe_sends",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "capability",
+        "op": "==",
+        "value": "unconfirmed"
+       }
+      ]
+     },
+     "evidence": [
+      "router pcap",
+      "A's tunnel capture (inner packets A's kernel sent)",
+      "T6-O1: an inner ICMP port-unreachable seals to U 160 like a CAP_REQ"
      ]
     },
     {
@@ -9663,6 +10418,95 @@
      },
      "evidence": [
       "mutated traces fail per class; exact restoration passes; incomplete inputs never pass"
+     ]
+    },
+    {
+     "id": "native-fixture-lifecycle",
+     "method": "in_process",
+     "surface": "device",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "endpoint_preferred",
+     "mandatory": true,
+     "params": {},
+     "source": {
+      "kind": "cargo_test",
+      "test": "task6_native_fixture_lifecycle",
+      "obs_row": "T6-18",
+      "obs_subcase": "native-fixture-lifecycle",
+      "build": "native"
+     },
+     "metrics": {
+      "required": [
+       "socket_growth",
+       "thread_growth",
+       "other_fd_growth",
+       "early_error_released",
+       "event_queue_fds_per_device"
+      ],
+      "checks": [
+       {
+        "metric": "socket_growth",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "thread_growth",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "other_fd_growth",
+        "op": "==",
+        "value": 0
+       },
+       {
+        "metric": "early_error_released",
+        "op": "==",
+        "value": true
+       },
+       {
+        "metric": "event_queue_fds_per_device",
+        "op": "<=",
+        "value": 8
+       }
+      ]
+     },
+     "evidence": [
+      "native-clock fixture: real WireGuard and PMTU time",
+      "lib test binary built without mock-instant"
+     ]
+    },
+    {
+     "id": "unit-task6-native-isolation-watchdog",
+     "method": "unit_reused",
+     "surface": "harness",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "n/a",
+     "mandatory": true,
+     "source": {
+      "kind": "cargo_test_existing",
+      "test": "device::integration_tests::pmtu::task6_native_isolation_watchdog"
+     },
+     "evidence": [
+      "accepted test passes on the exact candidate"
+     ]
+    },
+    {
+     "id": "unit-task6-native-fixture-upgrade-with-running-workers",
+     "method": "unit_reused",
+     "surface": "harness",
+     "platform": "linux",
+     "profile": "profile-1",
+     "policy": "n/a",
+     "mandatory": true,
+     "source": {
+      "kind": "cargo_test_existing",
+      "test": "device::integration_tests::pmtu::task6_native_fixture_upgrade_with_running_workers"
+     },
+     "evidence": [
+      "accepted test passes on the exact candidate"
      ]
     }
    ]

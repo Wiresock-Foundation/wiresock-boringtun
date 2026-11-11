@@ -26,6 +26,25 @@
 //! matrix harness (`tests/pmtu/task6_matrix.py`), which evaluates them
 //! against `tests/pmtu/task6_scenarios.json`. The assertions here are the
 //! in-process gate; the harness keeps the per-cell record.
+//!
+//! Clock domains. The scenarios advance only the PMTU process clock, by up
+//! to tens of minutes per test, while WireGuard's own timers must not run:
+//! with `mock-instant` they read per-thread mock time, frozen in the
+//! Device workers. Without it the two clocks diverge and the scenarios are
+//! meaningless, so they are compiled only with `mock-instant`. The native
+//! fixture tests at the end use one real clock for both and run in every
+//! Device build.
+//!
+//! Resources. Every Device leaks the timerfd and eventfd descriptors of its
+//! event queue when it is dropped (`EventPoll` closes only its epoll
+//! descriptor; see `task6_native_fixture_lifecycle`). That is accepted
+//! production code outside this test's scope, so each scenario runs its
+//! body in a child process of this test binary (`isolated`), under a
+//! watchdog: the child's descriptors die with it, the parent's descriptor
+//! table and the rest of a parallel suite are untouched, and a hang is a
+//! bounded, recorded failure instead of a stuck suite.
+
+#![cfg_attr(not(feature = "mock-instant"), allow(dead_code))]
 
 use crate::device::pmtu::ProcessPmtu;
 use crate::device::{DeviceConfig, DeviceHandle};
@@ -38,10 +57,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::unix::io::IntoRawFd;
 use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const UAPI_OK: &str = "errno=0\n\n";
 const MAX_DATAGRAM: usize = 65535;
@@ -87,7 +107,12 @@ impl Dev {
         let (uapi_end, uapi) = UnixStream::pair().unwrap();
         uapi.set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
+        uapi.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         tun.set_read_timeout(Some(Duration::from_millis(2)))
+            .unwrap();
+        // A Device that stops reading its TUN cannot block the test thread.
+        tun.set_write_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let handle = DeviceHandle::new(
             &device_end.into_raw_fd().to_string(),
@@ -100,11 +125,7 @@ impl Dev {
             },
         )
         .unwrap();
-        handle
-            .device
-            .read()
-            .try_writeable(|_| {}, |d| d.set_pmtu_process(Arc::clone(process)))
-            .unwrap();
+        install_process(&handle, process);
         let secret = StaticSecret::random_from_rng(OsRng);
         let public = PublicKey::from(&secret);
         let mut dev = Dev {
@@ -186,6 +207,37 @@ impl Dev {
     }
 }
 
+/// Give a running Device the test's process PMTU state. Its workers are
+/// already in their event loops, each holding the read lock while it waits
+/// for events, so the write upgrade must ask them to yield (and withdraw
+/// the request once it holds the lock), exactly as the UAPI handlers do. An
+/// upgrade that does not ask waits forever for a worker that never wakes
+/// (`task6_native_fixture_upgrade_with_running_workers`).
+fn install_process(handle: &DeviceHandle, process: &Arc<ProcessPmtu>) {
+    handle
+        .device
+        .read()
+        .try_writeable(
+            |d| d.trigger_yield(),
+            |d| {
+                d.cancel_yield();
+                d.set_pmtu_process(Arc::clone(process))
+            },
+        )
+        .unwrap();
+}
+
+impl Drop for Dev {
+    /// Stop the workers and wait for them, so a Device never outlives its
+    /// fixture (its sockets and threads are released here, in order, also
+    /// on unwind). The workers leave at the exit notification; their TUN
+    /// and UAPI peers are this fixture's own sockets, never blocking I/O.
+    fn drop(&mut self) {
+        self.handle.device.read().trigger_exit();
+        self.handle.wait();
+    }
+}
+
 /// One peer's parsed `pmtu_*` status lines.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Status {
@@ -234,6 +286,106 @@ impl Status {
         }
         s
     }
+}
+
+// ---------------------------------------------------------------- isolation
+
+/// The watchdog limit of one isolated scenario.
+pub(super) const SCENARIO_LIMIT: Duration = Duration::from_secs(1800);
+
+/// Run `body` in a child process of this test binary, under a watchdog.
+///
+/// The parent re-executes its own test (`module::name`, exactly, one
+/// thread) with `T6_CHILD` naming it; the child runs `body`. The parent
+/// forwards the child's output except libtest's own framing lines, so its
+/// single `test result:` stays the only one, and fails unless the child
+/// exits successfully. On the deadline it records each child thread's name,
+/// wait channel and kernel stack, then kills only the child.
+pub(super) fn isolated(module: &str, name: &str, limit: Duration, body: impl FnOnce()) {
+    if std::env::var("T6_CHILD").ok().as_deref() == Some(name) {
+        body();
+        return;
+    }
+    let path = format!(
+        "{}::{}",
+        module.strip_prefix("boringtun::").unwrap_or(module),
+        name
+    );
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([path.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+        .env("T6_CHILD", name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the isolated scenario");
+    let forward = |stream: Box<dyn std::io::Read + Send>, err: bool| {
+        thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let framing = line.starts_with("test result:")
+                    || (line.starts_with("running ") && line.ends_with(" test"))
+                    || (line.starts_with("running ") && line.ends_with(" tests"));
+                if framing {
+                    continue;
+                }
+                if err {
+                    eprintln!("{}", line);
+                } else {
+                    println!("{}", line);
+                }
+            }
+        })
+    };
+    let out = forward(Box::new(child.stdout.take().unwrap()), false);
+    let err = forward(Box::new(child.stderr.take().unwrap()), true);
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let status = match status {
+        Some(status) => status,
+        None => {
+            let pid = child.id();
+            let mut states = String::new();
+            if let Ok(tasks) = std::fs::read_dir(format!("/proc/{}/task", pid)) {
+                for t in tasks.flatten() {
+                    let read = |f: &str| {
+                        std::fs::read_to_string(t.path().join(f)).unwrap_or_else(|e| e.to_string())
+                    };
+                    let _ = writeln!(
+                        states,
+                        "== {:?} {} {}\n{}",
+                        t.file_name(),
+                        read("comm").trim(),
+                        read("wchan").trim(),
+                        read("stack").trim()
+                    );
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out.join();
+            let _ = err.join();
+            panic!(
+                "{}: the isolated scenario did not finish within {:?}; child thread states:\n{}",
+                name, limit, states
+            );
+        }
+    };
+    let _ = out.join();
+    let _ = err.join();
+    assert!(
+        status.success(),
+        "{}: the isolated scenario failed: {}",
+        name,
+        status
+    );
 }
 
 // ---------------------------------------------------------------- relay
@@ -675,6 +827,18 @@ impl Pair {
         device_setting: &str,
     ) -> Pair {
         let process = Arc::new(ProcessPmtu::with_manual_clock(1));
+        Pair::on_process(process, ipv6, connected, a, b, device_setting)
+    }
+
+    /// As `with_devices`, on `process` (a real clock for native tests).
+    pub(super) fn on_process(
+        process: Arc<ProcessPmtu>,
+        ipv6: bool,
+        connected: bool,
+        a: Side,
+        b: Side,
+        device_setting: &str,
+    ) -> Pair {
         let mut dev_a = Dev::with_setting(connected, &process, device_setting);
         let mut dev_b = Dev::with_setting(connected, &process, device_setting);
         let relay = Relay::new(ipv6, dev_a.port(), dev_b.port(), &process);
@@ -970,8 +1134,8 @@ pub(super) fn search(pair: &mut Pair, limit_ms: u64) -> Search {
 /// ordinary datagram exceeds the path, data of the confirmed inner MPS
 /// arrives whole, and the search takes at most 37 accepted request sends
 /// and 37 * (T + 1 s + RTT) of clock time.
-#[test]
-fn task6_mtu_matrix() {
+#[cfg(feature = "mock-instant")]
+fn task6_mtu_matrix_body() {
     for ipv6 in [false, true] {
         for connected in [false, true] {
             for mtu in [1500usize, 1420, 1280] {
@@ -1102,8 +1266,8 @@ fn mtu_cell(ipv6: bool, connected: bool, mtu: usize) {
 /// most 37 accepted requests (counted on the wire, CAP_REQ included) and
 /// 37 * (T + 1 s tick + RTT) of clock time, and every request is on the
 /// 8-byte grid or one of the fixed targets.
-#[test]
-fn task6_attempt_bound() {
+#[cfg(feature = "mock-instant")]
+fn task6_attempt_bound_body() {
     for ceiling in [1060usize, 900, 700, 556, 548] {
         let mut pair = Pair::new(
             false,
@@ -1206,8 +1370,8 @@ fn first_request_after(pair: &Pair, after: u64, above: usize) -> Option<u64> {
 /// time). User data lost in the drop is never replayed. After the rise the
 /// upward search starts within 660 s + tick of the last completed search
 /// and converges to the higher ceiling.
-#[test]
-fn task6_drop_and_raise() {
+#[cfg(feature = "mock-instant")]
+fn task6_drop_and_raise_body() {
     for (ipv6, connected) in [(false, false), (true, true)] {
         let cell = format!(
             "{}-{}",
@@ -1385,8 +1549,8 @@ fn task6_drop_and_raise() {
 /// open its inbound gate, and what it observes inbound never becomes its
 /// outbound confirmation (B's own enable-time base confirmation, if any,
 /// is backed by a probe B sent on the reverse path).
-#[test]
-fn task6_asymmetric_required() {
+#[cfg(feature = "mock-instant")]
+fn task6_asymmetric_required_body() {
     for policy in ["endpoint_preferred", "endpoint_required"] {
         for (fwd, rev) in [(1500usize, 1280usize), (1280, 1500)] {
             let cell = format!("{}-fwd{}-rev{}", policy, fwd, rev);
@@ -1488,8 +1652,8 @@ fn task6_asymmetric_required() {
 /// bounded and the outcome is explicit: preferred falls back to its finite
 /// configured L (never above the provisional base already in use),
 /// preferred without one has no operational cap, required blocks. Then the R3 handoff trace (see `handoff_trace`).
-#[test]
-fn task6_ack_outage_and_handoff() {
+#[cfg(feature = "mock-instant")]
+fn task6_ack_outage_and_handoff_body() {
     for (name, a_side) in [
         ("preferred", Side::policy("endpoint_preferred")),
         (
@@ -1795,8 +1959,8 @@ fn densest_10s(requests: &[Record]) -> usize {
 /// promotion above the path, no operational value below the floor, no
 /// request storm; isolated losses never lower the confirmed size; a stable
 /// clean period completes the search within the raise interval.
-#[test]
-fn task6_loss_reorder() {
+#[cfg(feature = "mock-instant")]
+fn task6_loss_reorder_body() {
     for seed in [11u64, 22, 33] {
         let ceiling = 1392;
         let mut pair = Pair::new(
@@ -1956,8 +2120,8 @@ fn away_from_maintenance(pair: &mut Pair, margin: u64) {
 /// new path or another peer, nothing reaches a TUN, and the invalid update
 /// changes nothing. Everything goes through the real authentication and the
 /// Device's adoption-before-dispatch ordering.
-#[test]
-fn task6_stale_identity() {
+#[cfg(feature = "mock-instant")]
+fn task6_stale_identity_body() {
     let mut pair = Pair::new(
         false,
         false,
@@ -2227,8 +2391,8 @@ struct Profile {
 /// is larger than its CAP_REQ (160 + S4) does not negotiate at this head
 /// (Task 6 finding T6-F2), and fails here visibly rather than being dropped
 /// from the matrix.
-#[test]
-fn task6_awg_boundaries() {
+#[cfg(feature = "mock-instant")]
+fn task6_awg_boundaries_body() {
     let hp = format!("header_protection_key={}\n", "5a".repeat(32));
     let tags = "h1=1234567\nh2=2234567\nh3=3234567\nh4=4234567\n";
     let ranges = "h1=1234567-1234667\nh2=2234567-2234667\nh3=3234567-3234667\nh4=4234567-4234667\n";
@@ -2294,6 +2458,30 @@ fn task6_awg_boundaries() {
 ".to_owned(),
             s1: 13,
             s2: 0,
+            s4: 0,
+            optional_bytes: false,
+        },
+        Profile {
+            name: "s2-80-s4-0-response-above-cap-req",
+            device: "s2=80\n".to_owned(),
+            s1: 0,
+            s2: 80,
+            s4: 0,
+            optional_bytes: false,
+        },
+        Profile {
+            name: "s1-13-s4-0-initiation-above-cap-req-required",
+            device: "s1=13\n".to_owned(),
+            s1: 13,
+            s2: 0,
+            s4: 0,
+            optional_bytes: false,
+        },
+        Profile {
+            name: "awg-v1-required",
+            device: format!("jc=3\njmin=40\njmax=70\ns1=15\ns2=18\n{}", tags),
+            s1: 15,
+            s2: 18,
             s4: 0,
             optional_bytes: false,
         },
@@ -2457,8 +2645,8 @@ fn reassemble(inbox: &[Vec<u8>], id: u16) -> Option<(Vec<u8>, usize)> {
 /// allows it. These Devices have no TUN facts (socketpair TUN), so source
 /// feedback is suppressed and counted rather than guessed; generated and
 /// injected feedback toward a real source is the lab runner's real-TUN row.
-#[test]
-fn task6_inner_feedback() {
+#[cfg(feature = "mock-instant")]
+fn task6_inner_feedback_body() {
     let mut pair = confirmed_pair(
         false,
         false,
@@ -2560,8 +2748,8 @@ fn task6_inner_feedback() {
 /// the provisional base: min(1300, 1200)) with data flowing;
 /// required blocks peer data in both directions while the handshake still
 /// completes. The legacy peer never writes a control message to its TUN.
-#[test]
-fn task6_legacy_fallback() {
+#[cfg(feature = "mock-instant")]
+fn task6_legacy_fallback_body() {
     for (name, a_side) in [
         ("disabled", Side::policy("disabled")),
         ("preferred", Side::policy("endpoint_preferred").activated()),
@@ -2711,8 +2899,8 @@ fn task6_legacy_fallback() {
 /// one retry; all lost is unconfirmed; a late CAP_ACK from the expired
 /// cycle changes nothing. A same-path fallback never raises the cap above
 /// what E had confirmed on that path.
-#[test]
-fn task6_capability_outcomes() {
+#[cfg(feature = "mock-instant")]
+fn task6_capability_outcomes_body() {
     for policy in ["endpoint_preferred", "endpoint_required"] {
         for case in [
             "supported",
@@ -2845,8 +3033,8 @@ fn task6_capability_outcomes() {
 /// and never as delivery; ENOBUFS is queue pressure; EAGAIN waits for a
 /// writable event. None of these lowers the confirmed size or the hard
 /// maximum, and evidence keeps being earned only by authenticated ACKs.
-#[test]
-fn task6_local_completions() {
+#[cfg(feature = "mock-instant")]
+fn task6_local_completions_body() {
     use crate::device::udp_diagnostics::{FaultRule, Op, Step};
     for (name, errno, counter) in [
         ("emsgsize", libc::EMSGSIZE, "emsgsize"),
@@ -2923,11 +3111,16 @@ fn task6_local_completions() {
 /// observed (`negotiated=false`, with its local refusal count) and reported
 /// as an error rather than panicking, so every profile is recorded.
 fn awg_profile_cell(p: &Profile, ceiling: usize) -> Result<(), String> {
+    let policy = if p.name.ends_with("-required") {
+        "endpoint_required"
+    } else {
+        "endpoint_preferred"
+    };
     let mut pair = Pair::with_devices(
         false,
         false,
-        Side::policy("endpoint_preferred").activated(),
-        Side::policy("endpoint_preferred"),
+        Side::policy(policy).activated(),
+        Side::policy(policy),
         &p.device,
     );
     pair.traffic_len = 40;
@@ -2943,6 +3136,12 @@ fn awg_profile_cell(p: &Profile, ceiling: usize) -> Result<(), String> {
     let log = pair.relay.log();
     let count = |dir: Dir, len: usize| log.iter().filter(|r| r.dir == dir && r.len == len).count();
     let cap_req = count(Dir::AtoB, CAP_REQ_U + p.s4);
+    // A's accepted E requests on the wire: CAP_REQs and probes (the data
+    // here is 40-byte inner packets, far below 548).
+    let requests = log
+        .iter()
+        .filter(|r| r.dir == Dir::AtoB && (r.len == CAP_REQ_U + p.s4 || r.len >= 548))
+        .count();
     let acks = count(Dir::BtoA, ACK_U + p.s4);
     let initiation = count(Dir::AtoB, 148 + p.s1);
     let response = count(Dir::BtoA, 92 + p.s2);
@@ -2959,6 +3158,8 @@ fn awg_profile_cell(p: &Profile, ceiling: usize) -> Result<(), String> {
         ("initiation_u", (148 + p.s1).to_string()),
         ("cap_req_seen", cap_req.to_string()),
         ("acks_seen", acks.to_string()),
+        ("accepted_requests", requests.to_string()),
+        ("policy", policy.to_owned()),
         ("initiations_seen", initiation.to_string()),
         ("responses_seen", response.to_string()),
         ("negotiated", negotiated.to_string()),
@@ -3019,10 +3220,145 @@ fn awg_profile_cell(p: &Profile, ceiling: usize) -> Result<(), String> {
     why.map_or(Ok(()), Err)
 }
 
+// ---------------------------------------------------------------- isolated scenarios
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task6_mtu_matrix() {
+    isolated(
+        module_path!(),
+        "task6_mtu_matrix",
+        SCENARIO_LIMIT,
+        task6_mtu_matrix_body,
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task6_attempt_bound() {
+    isolated(
+        module_path!(),
+        "task6_attempt_bound",
+        SCENARIO_LIMIT,
+        task6_attempt_bound_body,
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task6_drop_and_raise() {
+    isolated(
+        module_path!(),
+        "task6_drop_and_raise",
+        SCENARIO_LIMIT,
+        task6_drop_and_raise_body,
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task6_asymmetric_required() {
+    isolated(
+        module_path!(),
+        "task6_asymmetric_required",
+        SCENARIO_LIMIT,
+        task6_asymmetric_required_body,
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task6_ack_outage_and_handoff() {
+    isolated(
+        module_path!(),
+        "task6_ack_outage_and_handoff",
+        SCENARIO_LIMIT,
+        task6_ack_outage_and_handoff_body,
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task6_loss_reorder() {
+    isolated(
+        module_path!(),
+        "task6_loss_reorder",
+        SCENARIO_LIMIT,
+        task6_loss_reorder_body,
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task6_stale_identity() {
+    isolated(
+        module_path!(),
+        "task6_stale_identity",
+        SCENARIO_LIMIT,
+        task6_stale_identity_body,
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task6_awg_boundaries() {
+    isolated(
+        module_path!(),
+        "task6_awg_boundaries",
+        SCENARIO_LIMIT,
+        task6_awg_boundaries_body,
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task6_inner_feedback() {
+    isolated(
+        module_path!(),
+        "task6_inner_feedback",
+        SCENARIO_LIMIT,
+        task6_inner_feedback_body,
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task6_legacy_fallback() {
+    isolated(
+        module_path!(),
+        "task6_legacy_fallback",
+        SCENARIO_LIMIT,
+        task6_legacy_fallback_body,
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task6_capability_outcomes() {
+    isolated(
+        module_path!(),
+        "task6_capability_outcomes",
+        SCENARIO_LIMIT,
+        task6_capability_outcomes_body,
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task6_local_completions() {
+    isolated(
+        module_path!(),
+        "task6_local_completions",
+        SCENARIO_LIMIT,
+        task6_local_completions_body,
+    );
+}
+
 /// T6-16 through the C ABI: 1000 host pairs on one process accounting
 /// authority.
 #[cfg(feature = "ffi-bindings")]
 mod fair {
+    #![cfg_attr(not(feature = "mock-instant"), allow(dead_code, unused_imports))]
     use super::*;
     use crate::ffi::pmtu::*;
     use crate::ffi::{new_tunnel, tunnel_free};
@@ -3370,7 +3706,18 @@ mod fair {
     /// distinct contexts; how the fixed and permuted orders spread them is
     /// reported, not asserted.
     #[test]
+    #[cfg(feature = "mock-instant")]
     fn task6_shared_budgets_fair_service() {
+        isolated(
+            module_path!(),
+            "task6_shared_budgets_fair_service",
+            SCENARIO_LIMIT,
+            task6_shared_budgets_fair_service_body,
+        );
+    }
+
+    #[cfg(feature = "mock-instant")]
+    fn task6_shared_budgets_fair_service_body() {
         const N: usize = 1000;
         for schedule in ["fixed-order", "rotating", "permuted"] {
             let start = 1_000u64;
@@ -3530,4 +3877,380 @@ mod fair {
             drop(ps);
         }
     }
+}
+
+// ---------------------------------------------------------------- native fixture
+
+/// Open descriptors of this process by kind (sockets, anonymous inodes --
+/// epoll, timerfd, eventfd -- and the rest) and its live threads.
+#[cfg(not(feature = "mock-instant"))]
+fn resources() -> (usize, usize, usize, usize) {
+    let (mut sockets, mut anon, mut other) = (0, 0, 0);
+    for e in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+        let target = std::fs::read_link(e.path())
+            .map(|t| t.display().to_string())
+            .unwrap_or_default();
+        if target.starts_with("socket:") {
+            sockets += 1;
+        } else if target.starts_with("anon_inode:") {
+            anon += 1;
+        } else {
+            other += 1;
+        }
+    }
+    let threads = std::fs::read_dir("/proc/self/task").unwrap().count();
+    (sockets, anon, other, threads)
+}
+
+/// One native-clock pair: A negotiates E with B on real time and delivers
+/// data, then everything is closed. Returns the time to confirmation.
+#[cfg(not(feature = "mock-instant"))]
+fn native_cycle(process: &Arc<ProcessPmtu>, tag: u16) -> Duration {
+    let mut pair = Pair::on_process(
+        Arc::clone(process),
+        false,
+        tag % 2 == 1,
+        Side::policy("endpoint_preferred").activated(),
+        Side::policy("endpoint_preferred"),
+        "",
+    );
+    let first = pair.a_sends(SMALL_INNER, false);
+    let start = Instant::now();
+    // A once-a-second trace of A's scheduling state, kept for a failure.
+    let mut series = Vec::new();
+    let mut next_sample = Duration::ZERO;
+    loop {
+        pair.drain();
+        let s = pair.a_status();
+        if s.is("pmtu_capability", "confirmed") && s.u("pmtu_confirmed_u").is_some() {
+            break;
+        }
+        if start.elapsed() >= next_sample {
+            next_sample += Duration::from_secs(1);
+            series.push(format!(
+                "{}ms state={} next={} pending={} attempts={} out={} deferred={}",
+                start.elapsed().as_millis(),
+                s.state(),
+                s.get("pmtu_next_deadline_in_ms").unwrap_or("?"),
+                s.get("pmtu_pending_probes").unwrap_or("?"),
+                s.get("pmtu_accepted_attempts").unwrap_or("?"),
+                s.get("pmtu_outstanding_outputs").unwrap_or("?"),
+                s.counter("pmtu_local_failures", "deferred")
+            ));
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "cycle {}: no native confirmation: {} trace {:?} wire {}",
+            tag,
+            s.summary(),
+            series,
+            histogram(&pair.relay.log())
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let took = start.elapsed();
+    let data = pair.a_sends(400, false);
+    let until = Instant::now() + Duration::from_secs(5);
+    while pair.b_got(&data) == 0 && Instant::now() < until {
+        pair.drain();
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(pair.b_got(&first), 1, "cycle {}: the first packet", tag);
+    assert_eq!(
+        pair.b_got(&data),
+        1,
+        "cycle {}: data after confirmation",
+        tag
+    );
+    took
+}
+
+/// Native-clock fixture coverage, in every Device build: one real process
+/// clock for WireGuard and PMTU, four create/use/close cycles of a Device
+/// pair (shared and connected sockets alternating) that each negotiate E
+/// and deliver data, then a controlled early-error path that unwinds out
+/// of a half-used pair. After every cycle the threads and sockets are back
+/// to their baseline. The only growth is the event queue's timerfd and
+/// eventfd descriptors, the same exact count for every Device: the
+/// accepted `EventPoll` drop closes only its epoll descriptor (Task 6
+/// boundary finding T6-O2, outside this repair's scope), which is why the
+/// scenarios run isolated.
+///
+/// Native builds only: with `mock-instant`, `ProcessPmtu::new` reads the
+/// same frozen per-thread mock time as WireGuard, so no PMTU timer would
+/// fire in the Device workers. The matrix runs it from a binary built
+/// without that feature.
+#[test]
+#[cfg(not(feature = "mock-instant"))]
+fn task6_native_fixture_lifecycle() {
+    isolated(
+        module_path!(),
+        "task6_native_fixture_lifecycle",
+        Duration::from_secs(600),
+        || {
+            let process = Arc::new(ProcessPmtu::new());
+            // Warm-up: process-wide lazily created state.
+            native_cycle(&process, 0);
+            let (s0, a0, o0, t0) = resources();
+            let mut took = Vec::new();
+            for tag in 1..=4u16 {
+                took.push(native_cycle(&process, tag).as_millis());
+            }
+            let (s1, a1, o1, t1) = resources();
+            assert_eq!(s1, s0, "sockets released");
+            assert_eq!(o1, o0, "other descriptors released");
+            assert_eq!(t1, t0, "every worker and relay thread joined");
+            let grown = a1 - a0;
+            assert_eq!(
+                grown % 8,
+                0,
+                "the same leak for each of 8 Devices: {}",
+                grown
+            );
+            let per_device = grown / 8;
+            assert!(per_device <= 8, "{} per Device", per_device);
+            // A fixture error after the pair is built and used: the unwind
+            // releases it exactly like a normal close.
+            // The pair is dropped by the unwind; the shared process is only
+            // read afterwards.
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut pair = Pair::on_process(
+                    Arc::clone(&process),
+                    false,
+                    false,
+                    Side::policy("endpoint_preferred").activated(),
+                    Side::policy("endpoint_preferred"),
+                    "",
+                );
+                pair.a_sends(SMALL_INNER, false);
+                panic!("a deliberate fixture error");
+            }));
+            assert!(unwound.is_err());
+            let (s2, a2, o2, t2) = resources();
+            assert_eq!((s2, o2, t2), (s1, o1, t1), "the unwind released the pair");
+            assert_eq!(
+                a2 - a1,
+                2 * per_device,
+                "the same per-Device leak on unwind"
+            );
+            observe(
+                "T6-18",
+                "native-fixture-lifecycle",
+                &[
+                    ("method", "in_process_native_clock".to_owned()),
+                    ("cycles", "4".to_owned()),
+                    ("confirm_ms", format!("{:?}", took)),
+                    ("socket_growth", (s2 - s0).to_string()),
+                    ("thread_growth", (t2 - t0).to_string()),
+                    ("other_fd_growth", (o2 - o0).to_string()),
+                    ("event_queue_fds_per_device", per_device.to_string()),
+                    ("early_error_released", "true".to_owned()),
+                ],
+            );
+        },
+    );
+}
+
+/// The fixture's write upgrade with the Device's workers already blocked
+/// in their event loops, holding the read lock: it completes (an upgrade
+/// that does not ask the workers to yield hangs here; in c99f774's fixture
+/// that was a rare, load-dependent hang of whichever scenario lost the
+/// race). Each round waits until both workers have had time to enter their
+/// loops, then upgrades under a 20 s watchdog.
+#[test]
+fn task6_native_fixture_upgrade_with_running_workers() {
+    isolated(
+        module_path!(),
+        "task6_native_fixture_upgrade_with_running_workers",
+        Duration::from_secs(20),
+        || {
+            for _ in 0..5 {
+                let (device_end, _tun) = UnixDatagram::pair().unwrap();
+                let (uapi_end, _uapi) = UnixStream::pair().unwrap();
+                let mut handle = DeviceHandle::new(
+                    &device_end.into_raw_fd().to_string(),
+                    DeviceConfig {
+                        n_threads: 2,
+                        use_connected_socket: false,
+                        use_multi_queue: false,
+                        uapi_fd: uapi_end.into_raw_fd(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                thread::sleep(Duration::from_millis(200));
+                install_process(&handle, &Arc::new(ProcessPmtu::with_manual_clock(1)));
+                handle.device.read().trigger_exit();
+                handle.wait();
+            }
+        },
+    );
+}
+
+/// The isolation itself: a scenario whose body panics fails its test, and
+/// one that exceeds its watchdog is killed and fails with its thread
+/// states recorded (here a body that sleeps past a one-second limit).
+#[test]
+fn task6_native_isolation_watchdog() {
+    let failed = std::panic::catch_unwind(|| {
+        isolated(
+            module_path!(),
+            "task6_native_isolation_watchdog",
+            Duration::from_secs(1),
+            || {
+                if std::env::var("T6_WATCHDOG_CASE").ok().as_deref() == Some("panic") {
+                    panic!("a deliberate scenario failure");
+                }
+                thread::sleep(Duration::from_secs(30));
+            },
+        )
+    });
+    if std::env::var("T6_CHILD").is_ok() {
+        return;
+    }
+    let message = failed
+        .expect_err("a sleeping child must time out")
+        .downcast::<String>()
+        .map(|m| *m)
+        .unwrap_or_default();
+    assert!(message.contains("did not finish"), "{}", message);
+    assert!(
+        message.contains("== "),
+        "thread states recorded: {}",
+        message
+    );
+}
+
+/// T6-F1 through two Devices: an application that writes, accepted, only
+/// every 20 s or 25 s -- under the 30 s idle threshold, slower than T --
+/// still completes the search after the readiness handoff. There is no
+/// upward probe during the handoff, the handoff expiry keeps the base
+/// evidence, and the next probe above base follows it. Without any write
+/// after an explicit activation, the handoff expiry recovers and nothing is
+/// probed above base.
+#[cfg(feature = "mock-instant")]
+fn task6_sparse_accepted_writes_body() {
+    let ceiling = 1392;
+    for cadence in [20_000u64, 25_000] {
+        let cell = format!("cadence-{}s", cadence / 1000);
+        let mut pair = Pair::new(
+            false,
+            false,
+            Side::policy("endpoint_preferred").activated(),
+            Side::policy("endpoint_preferred"),
+        );
+        pair.relay.set_max(Dir::AtoB, ceiling);
+        pair.relay.set_max(Dir::BtoA, ceiling);
+        let t0 = pair.now();
+        pair.a_sends(SMALL_INNER, false);
+        pair.traffic = Some(cadence);
+        pair.last_traffic = t0;
+        let mut handoff_end = None;
+        let mut base_at = None;
+        let done = pair
+            .run_until(40 * 60_000, 250, |p, s| {
+                if base_at.is_none() && s.u("pmtu_confirmed_u") == Some(1200) {
+                    base_at = Some(p.now() - t0);
+                }
+                if handoff_end.is_none()
+                    && base_at.is_some()
+                    && s.is("pmtu_readiness_deadline_in_ms", "none")
+                {
+                    handoff_end = Some(p.now() - t0);
+                }
+                s.state() == "complete"
+            })
+            .unwrap_or_else(|| panic!("{}: no completion: {}", cell, pair.a_status().summary()));
+        let confirmed = done.u("pmtu_confirmed_u").unwrap() as usize;
+        assert!(ceiling - confirmed <= 7, "{}: {}", cell, done.summary());
+        let log = pair.relay.log();
+        let base_at = base_at.expect("base confirmation");
+        let handoff_end = handoff_end.expect("handoff expiry");
+        let first_up = log
+            .iter()
+            .find(|r| r.dir == Dir::AtoB && r.len > 1200 && r.len != SMALL_U)
+            .map(|r| r.at - t0)
+            .expect("an upward probe");
+        assert!(
+            first_up >= handoff_end.saturating_sub(TICK_MS),
+            "{}: upward work during the handoff",
+            cell
+        );
+        let bases = log
+            .iter()
+            .filter(|r| r.dir == Dir::AtoB && r.len == 1200)
+            .count();
+        let writes = pair.sent_by_a.len();
+        observe(
+            "T6-06",
+            &format!("sparse-writes-{}", cell),
+            &[
+                ("method", "in_process".to_owned()),
+                ("write_interval_ms", cadence.to_string()),
+                ("base_confirmed_ms", base_at.to_string()),
+                ("handoff_cleared_ms", handoff_end.to_string()),
+                ("first_upward_probe_ms", first_up.to_string()),
+                ("completed_ms", (pair.now() - t0).to_string()),
+                ("confirmed_u", confirmed.to_string()),
+                ("ceiling_u", ceiling.to_string()),
+                ("base_probes", bases.to_string()),
+                ("accepted_writes", writes.to_string()),
+            ],
+        );
+    }
+    // No write after an explicit activation: the handoff ends in recovery.
+    let mut pair = Pair::new(
+        false,
+        false,
+        Side::policy("endpoint_preferred").activated(),
+        Side::policy("endpoint_preferred"),
+    );
+    pair.relay.set_max(Dir::AtoB, ceiling);
+    pair.relay.set_max(Dir::BtoA, ceiling);
+    let t0 = pair.now();
+    pair.run_until(60_000, 250, |_, s| s.u("pmtu_confirmed_u") == Some(1200))
+        .expect("base confirmation");
+    let lapsed = pair
+        .run_until(30_000, 250, |_, s| {
+            s.is("pmtu_reason", "readiness_handoff_expired")
+        })
+        .expect("the handoff lapses");
+    assert!(
+        lapsed.is("pmtu_confirmed_u", "none"),
+        "{}",
+        lapsed.summary()
+    );
+    pair.run_until(5 * 60_000, 250, |_, _| false);
+    let up = pair
+        .relay
+        .log()
+        .iter()
+        .filter(|r| r.dir == Dir::AtoB && r.len > 1200)
+        .count();
+    assert_eq!(up, 0, "no upward probe without accepted activity");
+    observe(
+        "T6-06",
+        "sparse-writes-none",
+        &[
+            ("method", "in_process".to_owned()),
+            (
+                "reason_after_handoff",
+                "readiness_handoff_expired".to_owned(),
+            ),
+            ("confirmed_after_handoff", "none".to_owned()),
+            ("upward_probes", up.to_string()),
+            ("horizon_ms", (pair.now() - t0).to_string()),
+        ],
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task6_sparse_accepted_writes() {
+    isolated(
+        module_path!(),
+        "task6_sparse_accepted_writes",
+        SCENARIO_LIMIT,
+        task6_sparse_accepted_writes_body,
+    );
 }
