@@ -78,7 +78,9 @@ struct Event<H> {
     needs_read: bool,   // This event needs to be read to be cleared
     drain_eof: bool,    // Stream handler must consume buffered bytes before EOF
     /// `fd` itself when the poll created it; `None` when the caller owns it.
-    /// Dropped with the event, after the handler.
+    /// Dropped with the event, after the handler. Never read: it is held
+    /// only for its `Drop`, which closes the descriptor.
+    #[allow(dead_code)]
     owned: Option<QueueFd>,
 }
 
@@ -302,7 +304,7 @@ mod tests {
     /// survival.
     fn identity(fd: RawFd) -> Option<(u64, u64)> {
         let mut st: stat = unsafe { std::mem::zeroed() };
-        (unsafe { fstat(fd, &mut st) } == 0).then(|| (st.st_dev as u64, st.st_ino as u64))
+        (unsafe { fstat(fd, &mut st) } == 0).then_some((st.st_dev as u64, st.st_ino as u64))
     }
 
     fn alive(fd: RawFd, id: Option<(u64, u64)>) -> bool {
