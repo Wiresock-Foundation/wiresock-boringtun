@@ -802,11 +802,19 @@ impl Controller {
             return;
         }
         if self.readiness.is_some_and(|d| now >= d) {
-            self.recover(Reason::ReadinessHandoffExpired, a);
-            self.active = false;
             self.readiness = None;
-            self.lease = None;
-            return;
+            // The handoff is only a grace period (R3 section 6): when it ends,
+            // the ordinary idle rule applies. Accepted real activity whose idle
+            // deadline is still ahead keeps the peer active with its evidence;
+            // without it, or at or past that deadline, the peer recovers.
+            if self.active && self.idle.is_some_and(|d| now < d) {
+                self.reason = Reason::ReadinessHandoffExpired;
+            } else {
+                self.recover(Reason::ReadinessHandoffExpired, a);
+                self.active = false;
+                self.lease = None;
+                return;
+            }
         }
         if self.demand.is_none() && self.readiness.is_none() && self.idle.is_some_and(|d| now >= d)
         {

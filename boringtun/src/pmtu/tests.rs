@@ -4533,3 +4533,107 @@ fn t6_f2_mandatory_maximum_above_bootstrap_is_still_unsupportable() {
     assert!(s.output.is_none(), "no request from an unfit profile");
     assert_eq!(s.c.status().reason, Reason::BootstrapProfileTooLarge);
 }
+
+// Task 6 repair (T6-F1): handoff expiry applies the ordinary idle rule.
+
+/// Preferred, an accepted real write at t=0 (idle deadline t=30000),
+/// capability at t=100, base sent at t=1000 and ACKed at `base_ack`.
+fn t6_f1_confirmed_base(accepted_write: bool, base_ack: u64) -> Sim {
+    let mut s = Sim::new(Config {
+        policy: Policy::Preferred,
+        ..config()
+    });
+    s.start();
+    s.step(
+        0,
+        Event::RealTraffic {
+            accepted: accepted_write,
+        },
+    );
+    if !accepted_write {
+        s.step(
+            0,
+            Event::Activate {
+                epoch_nonce: [3; 16],
+            },
+        );
+    }
+    let cap = s.transmit();
+    assert_eq!(cap.kind, RequestKind::Capability);
+    s.deliver(cap, 100);
+    s.step(1000, Event::Tick);
+    let base = s.transmit();
+    assert_eq!(base.target, u(1200));
+    s.deliver(base, base_ack);
+    assert_eq!(s.c.status().confirmed, Some(u(1200)));
+    assert_eq!(
+        s.c.status().readiness_deadline,
+        Some(MonotonicMillis(base_ack + 16000))
+    );
+    s
+}
+
+#[test]
+fn t6_f1_handoff_expiry_keeps_live_accepted_activity() {
+    let mut s = t6_f1_confirmed_base(true, 1100);
+    // No upward work merely to fill the handoff.
+    for t in (2000..=17000).step_by(1000) {
+        s.step(t, Event::Tick);
+        assert!(
+            s.output.is_none(),
+            "upward work during the handoff at {}",
+            t
+        );
+    }
+    // The grace ends at 17100; activity accepted at t=0 lives until 30000.
+    s.step(17100, Event::Tick);
+    let st = s.c.status();
+    assert_eq!(st.readiness_deadline, None, "the handoff is cleared");
+    assert_eq!(
+        st.reason,
+        Reason::ReadinessHandoffExpired,
+        "its expiry is reported"
+    );
+    assert_eq!(st.confirmed, Some(u(1200)), "safe evidence is kept");
+    assert_ne!(st.state, State::Recovery);
+    let up = s.output.expect("ordinary active scheduling resumes");
+    assert!(
+        up.target > u(1200),
+        "an upward candidate, got {:?}",
+        up.target
+    );
+}
+
+#[test]
+fn t6_f1_idle_deadline_equal_to_handoff_expiry_recovers() {
+    // Base ACK at 14000: the handoff ends at 30000, exactly the idle
+    // deadline of the write at t=0. Deadlines precede events: idle.
+    let mut s = t6_f1_confirmed_base(true, 14000);
+    s.step(30000, Event::Tick);
+    let st = s.c.status();
+    assert_eq!(st.readiness_deadline, None);
+    assert_eq!(st.confirmed, None, "idle at equality ends the evidence");
+    assert_eq!(st.state, State::Recovery);
+    assert!(s.output.is_none());
+}
+
+#[test]
+fn t6_f1_no_or_blocked_writes_keep_handoff_recovery() {
+    for blocked in [false, true] {
+        let mut s = t6_f1_confirmed_base(false, 1100);
+        if blocked {
+            // A blocked write is demand, never accepted activity.
+            s.step(5000, Event::RealTraffic { accepted: false });
+        }
+        s.step(17100, Event::Tick);
+        let st = s.c.status();
+        assert_eq!(
+            st.reason,
+            Reason::ReadinessHandoffExpired,
+            "blocked={}",
+            blocked
+        );
+        assert_eq!(st.confirmed, None, "blocked={}", blocked);
+        assert!(s.output.is_none(), "blocked={}", blocked);
+    }
+}
