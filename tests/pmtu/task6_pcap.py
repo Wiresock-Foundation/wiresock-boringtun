@@ -7,8 +7,25 @@ headers and inner ICMP errors with the standard library only. Nothing here
 imports or mirrors product code: an observation is what the captured bytes
 say, judged against the R3 size equation (U = UDP length - 8) and the IP
 headers' own DF/MF/offset fields.
+
+A capture is evidence only when it is complete (`evidence`, `packets`,
+`check`): a supported classic pcap global header; every record header and
+body complete up to a clean end of file; each record no longer than the
+snaplen, never longer than the packet it records, and shorter only when cut
+at the snaplen; IP and UDP lengths consistent with the recorded packet; and
+tcpdump's own final report beside it (`<capture>.txt`) with no packet
+dropped by the kernel and exactly as many `packets captured` as the file
+holds records (`packets received by filter` is a different count). With
+`full=True` every record must also hold its whole packet, for checks that
+compare packet bytes. Anything else raises `CaptureError` with the reason;
+nothing is ever returned as a shortened trace. A header-only file with a
+report of zero captured packets is a valid, empty capture. `live_packets`
+reads a capture still being written, for progress monitoring only: it is
+never evidence.
 """
 
+import os
+import re
 import struct
 
 LINK_ETHERNET = 1
@@ -17,31 +34,167 @@ LINK_DLT_RAW = 12
 LINK_LINUX_SLL = 113
 LINK_LINUX_SLL2 = 276
 
+# Link-layer header length before the IP packet, per supported link type.
+LINK_HEADER = {LINK_ETHERNET: 14, LINK_RAW: 0, LINK_DLT_RAW: 0, LINK_LINUX_SLL: 16,
+               LINK_LINUX_SLL2: 20}
 
-def frames(path):
-    """Yield (timestamp_seconds, link_type, frame_bytes) from a pcap file."""
+
+class CaptureError(ValueError):
+    """A capture that is not complete evidence; the message says why."""
+
+
+def _read_records(path, full=False, lenient=False):
+    """(link, snaplen, [(ts, frame, orig_len)]) of a classic pcap file.
+
+    Strict unless `lenient` (then the valid prefix of a capture still being
+    written is returned, for monitoring only)."""
+    if not os.path.exists(path):
+        raise CaptureError("capture missing: %s" % path)
     with open(path, "rb") as f:
-        head = f.read(24)
-        if len(head) < 24:
-            return
-        magic = struct.unpack("<I", head[:4])[0]
-        if magic in (0xA1B2C3D4, 0xA1B23C4D):
-            e = "<"
-        elif magic in (0xD4C3B2A1, 0x4D3CB2A1):
-            e = ">"
-        else:
-            raise ValueError("not a classic pcap file: %s" % path)
-        nano = magic in (0xA1B23C4D, 0x4D3CB2A1)
-        link = struct.unpack(e + "I", head[20:24])[0]
-        while True:
-            rec = f.read(16)
-            if len(rec) < 16:
-                return
-            sec, frac, incl, _orig = struct.unpack(e + "IIII", rec)
-            data = f.read(incl)
-            if len(data) < incl:
-                return
-            yield sec + frac / (1e9 if nano else 1e6), link, data
+        data = f.read()
+    if len(data) < 24:
+        raise CaptureError("short global header (%d bytes): %s" % (len(data), path))
+    magic = struct.unpack("<I", data[:4])[0]
+    if magic in (0xA1B2C3D4, 0xA1B23C4D):
+        e = "<"
+    elif magic in (0xD4C3B2A1, 0x4D3CB2A1):
+        e = ">"
+    else:
+        raise CaptureError("not a classic pcap file: %s" % path)
+    nano = magic in (0xA1B23C4D, 0x4D3CB2A1)
+    major, minor, _zone, _sigfigs, snaplen, link = struct.unpack(e + "HHiIII", data[4:24])
+    if (major, minor) != (2, 4):
+        raise CaptureError("unsupported pcap version %d.%d: %s" % (major, minor, path))
+    if snaplen == 0:
+        raise CaptureError("snaplen 0: %s" % path)
+    if link not in LINK_HEADER:
+        raise CaptureError("unsupported link type %d: %s" % (link, path))
+    scale = 1e9 if nano else 1e6
+    records, off = [], 24
+    while off < len(data):
+        n = len(records) + 1
+        if len(data) - off < 16:
+            if lenient:
+                break
+            raise CaptureError("partial header of record %d (%d of 16 bytes): %s"
+                               % (n, len(data) - off, path))
+        sec, frac, incl, orig = struct.unpack(e + "IIII", data[off:off + 16])
+        if frac >= scale:
+            raise CaptureError("record %d: timestamp fraction %d out of range: %s" % (n, frac, path))
+        if incl > snaplen:
+            raise CaptureError("record %d: %d bytes exceed the snaplen %d: %s"
+                               % (n, incl, snaplen, path))
+        if incl > orig:
+            raise CaptureError("record %d: %d captured bytes of a %d-byte packet: %s"
+                               % (n, incl, orig, path))
+        if incl < orig and incl != snaplen:
+            raise CaptureError("record %d: %d of %d bytes, not cut at the snaplen %d: %s"
+                               % (n, incl, orig, snaplen, path))
+        if len(data) - off - 16 < incl:
+            if lenient:
+                break
+            raise CaptureError("partial body of record %d (%d of %d bytes): %s"
+                               % (n, len(data) - off - 16, incl, path))
+        frame = data[off + 16:off + 16 + incl]
+        off += 16 + incl
+        if full and incl < orig:
+            raise CaptureError("record %d holds %d of %d bytes; full packets are required: %s"
+                               % (n, incl, orig, path))
+        if not lenient:
+            _check_lengths(link, frame, orig, full, n, path)
+        records.append((sec + frac / scale, frame, orig))
+    return link, snaplen, records
+
+
+def _check_lengths(link, frame, orig, full, n, path):
+    """The IP and UDP length fields must fit the recorded packet: within its
+    original length, and within the captured bytes when `full`. Link-layer
+    padding after the IP packet is allowed; non-IP records are not judged."""
+    ip = ip_of(link, frame)
+    if ip is None or len(ip) < 1:
+        return
+    # The IP packet's recorded length: the captured bytes when `full`, else
+    # the original packet's length less its link-layer header.
+    avail = len(ip) if full else orig - (len(frame) - len(ip))
+    v = ip[0] >> 4
+    if v == 4 and len(ip) >= 20:
+        ihl = (ip[0] & 0x0F) * 4
+        total = struct.unpack("!H", ip[2:4])[0]
+        flags = struct.unpack("!H", ip[6:8])[0]
+        if ihl < 20 or total < ihl:
+            raise CaptureError("record %d: IPv4 header lengths %d/%d invalid: %s" % (n, ihl, total, path))
+        if total > avail:
+            raise CaptureError("record %d: IPv4 length %d exceeds the %d recorded bytes: %s"
+                               % (n, total, avail, path))
+        first = (flags & 0x1FFF) == 0
+        if ip[9] == 17 and first and len(ip) >= ihl + 8:
+            ulen = struct.unpack("!H", ip[ihl + 4:ihl + 6])[0]
+            if not flags & 0x2000 and (ulen < 8 or ulen > total - ihl):
+                raise CaptureError("record %d: UDP length %d does not fit IPv4 payload %d: %s"
+                                   % (n, ulen, total - ihl, path))
+    elif v == 6 and len(ip) >= 40:
+        total = 40 + struct.unpack("!H", ip[4:6])[0]
+        if total > avail:
+            raise CaptureError("record %d: IPv6 length %d exceeds the %d recorded bytes: %s"
+                               % (n, total, avail, path))
+        if ip[6] == 17 and len(ip) >= 48:
+            ulen = struct.unpack("!H", ip[44:46])[0]
+            if ulen < 8 or ulen > total - 40:
+                raise CaptureError("record %d: UDP length %d does not fit IPv6 payload %d: %s"
+                                   % (n, ulen, total - 40, path))
+    elif full:
+        raise CaptureError("record %d: truncated IP header: %s" % (n, path))
+
+
+def report(path):
+    """tcpdump's final counts for `path` (its stderr, `<path>.txt`):
+    {captured, received, dropped}. Raises `CaptureError` unless all three
+    final counts are there."""
+    try:
+        with open(path + ".txt") as f:
+            text = f.read()
+    except OSError:
+        raise CaptureError("no tcpdump report for %s" % path)
+    counts = {}
+    for key, label in (("captured", "captured"), ("received", "received by filter"),
+                       ("dropped", "dropped by kernel")):
+        m = re.findall(r"^(\d+) packets? %s$" % label, text, re.M)
+        if len(m) != 1:
+            raise CaptureError("tcpdump report for %s has %s final '%s' counts"
+                               % (path, "no" if not m else "several", label))
+        counts[key] = int(m[0])
+    return counts
+
+
+def evidence(path, full=False):
+    """(link, [(ts, frame)]) of a complete capture with its matching report;
+    raises `CaptureError` otherwise. `full`: every record holds its whole
+    packet."""
+    link, _snap, records = _read_records(path, full)
+    counts = report(path)
+    if counts["dropped"]:
+        raise CaptureError("%d packets dropped by the kernel in %s" % (counts["dropped"], path))
+    if counts["captured"] != len(records):
+        raise CaptureError("%s holds %d records but tcpdump captured %d"
+                           % (path, len(records), counts["captured"]))
+    return link, [(ts, frame) for ts, frame, _ in records]
+
+
+def check(path, full=False):
+    """(True, "") for a complete capture, else (False, reason)."""
+    try:
+        evidence(path, full)
+    except CaptureError as e:
+        return False, str(e)
+    return True, ""
+
+
+def frames(path, full=False):
+    """Yield (timestamp_seconds, link_type, frame_bytes) of a complete
+    capture; raises `CaptureError` for anything else."""
+    link, records = evidence(path, full)
+    for ts, frame in records:
+        yield ts, link, frame
 
 
 def ip_of(link, frame):
@@ -149,10 +302,9 @@ def decode_ip(ip):
     return d
 
 
-def packets(path):
-    """Every decodable IP packet in a capture, with its timestamp."""
+def _decode_all(link, records):
     out = []
-    for ts, link, frame in frames(path):
+    for ts, frame in records:
         ip = ip_of(link, frame)
         if ip is None:
             continue
@@ -161,6 +313,24 @@ def packets(path):
             d["ts"] = ts
             out.append(d)
     return out
+
+
+def packets(path, full=False):
+    """Every decodable IP packet of a complete capture, with its timestamp;
+    raises `CaptureError` for an incomplete or invalid capture."""
+    link, records = evidence(path, full)
+    return _decode_all(link, records)
+
+
+def live_packets(path):
+    """The decodable packets of a capture tcpdump may still be writing: the
+    valid prefix, no report required. For progress monitoring only -- never
+    evidence for a cell."""
+    try:
+        link, _snap, records = _read_records(path, lenient=True)
+    except CaptureError:
+        return []
+    return _decode_all(link, [(ts, frame) for ts, frame, _ in records])
 
 
 def udp_summary(pkts, port):

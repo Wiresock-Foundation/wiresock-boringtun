@@ -401,8 +401,10 @@ class Cell:
                 p.kill()
         self.procs = []
 
-    def pcap(self, label):
-        return task6_pcap.packets(self.caps[label][1])
+    def pcap(self, label, full=False):
+        """The decoded packets of a stopped, complete capture; raises
+        `task6_pcap.CaptureError` (the cell becomes INCOMPLETE) otherwise."""
+        return task6_pcap.packets(self.caps[label][1], full)
 
     def poll(self, side, pred, seconds, every=1.0, trace=None):
         end = time.time() + seconds
@@ -432,31 +434,59 @@ def inner_sized(u):
 
 
 def raw_packets(path):
-    """(timestamp, IP packet bytes) of every IP packet in a capture."""
+    """(timestamp, IP packet bytes) of every IP packet in a complete capture
+    of whole packets; raises `task6_pcap.CaptureError` otherwise."""
     out = []
-    for ts, link, frame in task6_pcap.frames(path):
+    for ts, link, frame in task6_pcap.frames(path, full=True):
         ip = task6_pcap.ip_of(link, frame)
         if ip:
             out.append((ts, bytes(ip)))
     return out
 
 
-def capture_complete(path):
-    """(complete, why): the capture exists and tcpdump, stopped normally,
-    reported its counts with no packet dropped by the kernel."""
-    if not os.path.exists(path):
-        return False, "capture missing: %s" % path
-    try:
-        with open(path + ".txt") as f:
-            report = f.read()
-    except OSError:
-        return False, "no tcpdump report for %s" % path
-    m = re.search(r"(\d+) packets? dropped by kernel", report)
-    if not m:
-        return False, "tcpdump reported no final counts for %s" % path
-    if int(m.group(1)):
-        return False, "%s packets dropped by the kernel in %s" % (m.group(1), path)
-    return True, ""
+def capture_complete(path, full=False):
+    """(complete, why) for one capture: see `task6_pcap.evidence` --
+    complete framing and lengths, whole packets when `full`, and tcpdump's
+    final report with no kernel drop and a captured count equal to the
+    file's records."""
+    return task6_pcap.check(path, full)
+
+
+def legacy_capture_obs(ra_path, a_inner_path, b_inner_path, a_addr, t_outcome):
+    """The legacy cells' capture-derived observation, read at the evidence
+    boundary. The router capture must be complete (headers suffice: sizes
+    are length fields); both tunnel captures must be complete with whole
+    packets (carriers are identified by packet bytes). If any is not, the
+    request count, pacing, probe count and inner ICMP count are absent --
+    the cell cannot pass -- and only explicitly untrusted diagnostics from
+    the readable prefix are kept."""
+    captures = [capture_complete(ra_path), capture_complete(a_inner_path, full=True),
+                capture_complete(b_inner_path, full=True)]
+    data_us = {APP_LEN + 8 + 20 + 32 + q for q in range(16)}
+    if not all(ok for ok, _ in captures):
+        obs = legacy_request_obs([], [], [], a_addr, (), captures)
+        prefix = task6_pcap.live_packets(ra_path)
+        obs["untrusted_diagnostics"] = {
+            "note": "readable prefix of an incomplete capture; not evidence",
+            "u160_in_prefix": len([p for p in prefix if p.get("sport") == WG_A
+                                   and p.get("u") == CAP_REQ_U and not p.get("fragment")]),
+        }
+        return obs
+    ra = [p for p in task6_pcap.packets(ra_path) if p["ts"] <= t_outcome]
+    inner = [p for p in task6_pcap.packets(a_inner_path, full=True) if p["ts"] <= t_outcome]
+    u160 = [p for p in ra if p.get("sport") == WG_A and p.get("u") == CAP_REQ_U
+            and not p.get("fragment")]
+    probes = [p["ts"] for p in ra if p.get("sport") == WG_A and (p.get("u") or 0) >= 548
+              and p["u"] not in data_us]
+    # Per-peer pacing (R3: one CAP_REQ/PROBE per >= 1 s, also across a new
+    # cycle) over the resolved E requests; see `resolve_u160`.
+    obs = legacy_request_obs(
+        u160, [x for x in raw_packets(a_inner_path) if x[0] <= t_outcome],
+        raw_packets(b_inner_path), a_addr, probes, captures)
+    obs["a_inner_icmp"] = len([p for p in inner if p.get("src") == a_addr
+                               and p.get("proto") == 1])
+    obs["probe_sends"] = len(probes)
+    return obs
 
 
 def ipv4_src(raw):
@@ -830,23 +860,20 @@ class Lab:
             obs["reason_after_research"] = st.get("pmtu_reason")
             obs["lost_delivered"] = any(g["tag"] == 77 for g in c.received("b"))
             obs["lost_sent"] = lost.get("sent", 0)
-            pk = task6_pcap.packets(c.caps["ra"][1])
             base_seen = t_drop + obs["base_reconfirmed_ms"] / 1000.0
-            research = [p["ts"] for p in pk if p["ts"] > base_seen and p.get("sport") == WG_A
-                        and 1200 < (p.get("u") or 0) and p["u"] not in (CAP_REQ_U, ACK_U)]
-            obs["research_start_after_completion_ms"] = \
-                int((research[0] - t_complete) * 1000) if research else -1
             if ok:
                 c.set_rb_mtu(1500)
+            # Waiting for the raise reads the capture as tcpdump writes it:
+            # progress only. The measurements below come from the completed
+            # capture after it stops.
             up = None
             deadline = t_done + 760
             while ok and time.time() < deadline and up is None:
                 time.sleep(5)
-                for p in task6_pcap.packets(c.caps["ra"][1]):
+                for p in task6_pcap.live_packets(c.caps["ra"][1]):
                     if p["ts"] >= t_done and p.get("sport") == WG_A and (p.get("u") or 0) > lo:
                         up = p["ts"]
                         break
-            obs["raise_start_ms"] = int((up - t_done) * 1000) if up else -1
             if up:
                 ok, st = c.poll("a", lambda s: s.get("pmtu_state") == "complete"
                                 and s.get("pmtu_confirmed_u", "none") not in ("none", "absent")
@@ -855,6 +882,19 @@ class Lab:
         finally:
             c.stop()
         obs["from_u"], obs["to_u"] = hi, lo
+        try:
+            pk = c.pcap("ra")
+        except task6_pcap.CaptureError as e:
+            # No research or raise timing without the complete capture.
+            obs["capture_error"] = str(e)
+            return name, obs
+        research = [p["ts"] for p in pk if p["ts"] > base_seen and p.get("sport") == WG_A
+                    and 1200 < (p.get("u") or 0) and p["u"] not in (CAP_REQ_U, ACK_U)]
+        obs["research_start_after_completion_ms"] = \
+            int((research[0] - t_complete) * 1000) if research else -1
+        raised = [p["ts"] for p in pk if p["ts"] >= t_done and p.get("sport") == WG_A
+                  and (p.get("u") or 0) > lo] if ok else []
+        obs["raise_start_ms"] = int((raised[0] - t_done) * 1000) if raised else -1
         return name, obs
 
     def asymmetry(self, policy, fwd_narrow):
@@ -1062,24 +1102,9 @@ class Lab:
             obs["inner_drops"] = st.get("pmtu_inner_drops", "absent")
         finally:
             c.stop()
-        ra = [p for p in c.pcap("ra") if p["ts"] <= t_outcome]
-        inner = [p for p in c.pcap("a-inner") if p["ts"] <= t_outcome]
-        reqs = a_requests(ra, {APP_LEN + 8 + 20 + 32 + p for p in range(16)})
-        u160 = [p for p in ra if p.get("sport") == WG_A and p.get("u") == CAP_REQ_U
-                and not p.get("fragment")]
-        probes = [p["ts"] for p in ra if p.get("sport") == WG_A and (p.get("u") or 0) >= 548
-                  and p["u"] not in {APP_LEN + 8 + 20 + 32 + q for q in range(16)}]
-        # Per-peer pacing (R3: one CAP_REQ/PROBE per >= 1 s, also across a
-        # new cycle) over the resolved E requests; see `resolve_u160`.
-        obs.update(legacy_request_obs(
-            u160,
-            [x for x in raw_packets(c.caps["a-inner"][1]) if x[0] <= t_outcome],
-            raw_packets(c.caps["b-inner"][1]),
-            c.inner4["a"], probes,
-            [capture_complete(c.caps[k][1]) for k in ("ra", "a-inner", "b-inner")]))
-        obs["a_inner_icmp"] = len([p for p in inner if p.get("src") == c.inner4["a"]
-                                   and p.get("proto") == 1])
-        obs["probe_sends"] = len(probes)
+        # Captures are read only now, stopped and with tcpdump's report.
+        obs.update(legacy_capture_obs(c.caps["ra"][1], c.caps["a-inner"][1],
+                                      c.caps["b-inner"][1], c.inner4["a"], t_outcome))
         obs["oracle"] = oracle
         if keys:
             gens = sorted({(x["pmtu_path_generation"], x["pmtu_session_generation"],
@@ -1113,7 +1138,11 @@ class Lab:
                 c.caps[mode][0].send_signal(signal.SIGINT)
                 c.caps[mode][0].wait(timeout=10)
                 time.sleep(3)
-                pk = task6_pcap.packets(cap)
+                try:
+                    pk = task6_pcap.packets(cap)
+                except task6_pcap.CaptureError as e:
+                    out["transport_controls/" + mode] = {"incomplete": "capture: %s" % e}
+                    continue
                 verdict, detail = task6_pcap.qualification(pk, length, sport)
                 # The receiving socket's view: one datagram of the sent
                 # length, or the transport split it (GSO segments are one

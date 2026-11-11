@@ -342,12 +342,34 @@ def ipv4_icmp_frag_needed(mtu):
     return ip + body
 
 
-def write_pcap(path, packets, link=101):
+def write_pcap(path, packets, link=101, report=True, snaplen=65535, endian="<",
+               nano=False, captured=None, dropped=0):
+    """A classic pcap of `packets` -- each bytes, or (ts, bytes), or
+    (ts, bytes, orig_len) -- and, with `report`, tcpdump's final report
+    beside it (`captured` defaults to the record count)."""
+    magic = 0xA1B23C4D if nano else 0xA1B2C3D4
+    scale = 10 ** 9 if nano else 10 ** 6
     with open(path, "wb") as f:
-        f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, link))
+        f.write(struct.pack(endian + "IHHiIII", magic, 2, 4, 0, 0, snaplen, link))
         for i, p in enumerate(packets):
-            f.write(struct.pack("<IIII", i, 0, len(p), len(p)))
-            f.write(p)
+            ts, data, orig = (i, p, None) if isinstance(p, (bytes, bytearray)) else \
+                (p + (None,) if len(p) == 2 else p)
+            data = bytes(data)
+            orig = len(data) if orig is None else orig
+            sec = int(ts)
+            frac = int(round((ts - sec) * scale))
+            f.write(struct.pack(endian + "IIII", sec, frac, len(data), orig))
+            f.write(data)
+    if not report:
+        if os.path.exists(path + ".txt"):
+            os.remove(path + ".txt")
+        return
+    if report:
+        n = len(packets) if captured is None else captured
+        with open(path + ".txt", "w") as f:
+            f.write("tcpdump: listening on x, link-type RAW, snapshot length %d bytes\n"
+                    "%d packets captured\n%d packets received by filter\n"
+                    "%d packets dropped by kernel\n" % (snaplen, n, n + 1, dropped))
 
 
 class Captures(unittest.TestCase):
@@ -375,11 +397,20 @@ class Captures(unittest.TestCase):
         self.assertEqual(self.verdict([whole, whole]), "UNQUALIFIED")
 
     def test_partial_capture_is_not_a_pass(self):
+        # A valid, passing prefix followed by a damaged record: the prefix
+        # alone would qualify, but the capture is not evidence.
         path = os.path.join(self.dir.name, "t.pcap")
-        write_pcap(path, [ipv4_udp(1400, 40000, 9999)])
-        with open(path, "r+b") as f:
-            f.truncate(os.path.getsize(path) - 10)
-        self.assertEqual(task6_pcap.packets(path), [])
+        write_pcap(path, [ipv4_udp(1400, 40000, 9999), ipv4_udp(1400, 40001, 9999)])
+        self.assertEqual(task6_pcap.qualification(task6_pcap.packets(path), 1400, 40000)[0],
+                         "QUALIFIED")
+        for cut in (1, 10, 1444 - 8):  # last byte, partial body, partial header
+            write_pcap(path, [ipv4_udp(1400, 40000, 9999), ipv4_udp(1400, 40001, 9999)])
+            with open(path, "r+b") as f:
+                f.truncate(os.path.getsize(path) - cut)
+            with self.assertRaises(task6_pcap.CaptureError, msg=cut):
+                task6_pcap.packets(path)
+            self.assertFalse(task6_lab.capture_complete(path)[0], cut)
+            self.assertEqual(len(task6_pcap.live_packets(path)), 1, "monitoring sees the prefix")
 
     def test_udp_summary_and_icmp(self):
         path = os.path.join(self.dir.name, "s.pcap")
@@ -668,19 +699,28 @@ class U160Oracle(unittest.TestCase):
     def test_capture_report_parsing(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "x.pcap")
+            clean = ("2 packets captured\n3 packets received by filter\n"
+                     "0 packets dropped by kernel\n")
             self.assertFalse(task6_lab.capture_complete(path)[0], "missing file")
             open(path, "wb").close()
-            self.assertFalse(task6_lab.capture_complete(path)[0], "no report")
             with open(path + ".txt", "w") as f:
-                f.write("listening\n")
-            self.assertFalse(task6_lab.capture_complete(path)[0], "killed before counts")
+                f.write(clean)
+            self.assertFalse(task6_lab.capture_complete(path)[0],
+                             "a zero-byte file is no capture, whatever its report says")
+            # A real two-record capture: the passing control.
+            write_pcap(path, [ipv4_udp(160, 51820, 51821)] * 2, report=False)
+            for text, why in (("", "no report"), ("listening\n", "killed before counts"),
+                              (clean.replace("0 packets dropped", "2 packets dropped"),
+                               "kernel drops"),
+                              (clean.replace("2 packets captured", "3 packets captured"),
+                               "count mismatch"),
+                              ("3 packets received by filter\n0 packets dropped by kernel\n",
+                               "no captured count (received-by-filter is not it)")):
+                with open(path + ".txt", "w") as f:
+                    f.write(text)
+                self.assertFalse(task6_lab.capture_complete(path)[0], why)
             with open(path + ".txt", "w") as f:
-                f.write("12 packets captured\n12 packets received by filter\n"
-                        "2 packets dropped by kernel\n")
-            self.assertFalse(task6_lab.capture_complete(path)[0], "kernel drops")
-            with open(path + ".txt", "w") as f:
-                f.write("12 packets captured\n12 packets received by filter\n"
-                        "0 packets dropped by kernel\n")
+                f.write(clean)
             self.assertEqual(task6_lab.capture_complete(path), (True, ""))
 
     def test_every_legacy_cell_requires_a_determined_classification(self):
@@ -689,6 +729,194 @@ class U160Oracle(unittest.TestCase):
                 checks = {(c["metric"], c["op"], c.get("value"))
                           for c in sub["metrics"]["checks"]}
                 self.assertIn(("classification", "==", "determined"), checks, sub["id"])
+
+
+class CaptureIntegrity(unittest.TestCase):
+    """804-R1: an incomplete capture never becomes a passing trace. Each case
+    writes real pcap files and tcpdump reports, reads them through the lab's
+    evidence boundary (`legacy_capture_obs`), and judges the legacy cell and
+    the aggregate verdict; every negative case then restores the valid
+    files and the original outcome returns."""
+
+    A = "10.77.0.1"
+    ORDINARY = ("legacy-boringtun-ea0f5f8-preferred-oracle-initiates",
+                {"capability": "unconfirmed", "a_to_b_delivered": 12, "b_to_a_delivered": 12,
+                 "sent_each": 12, "state": "error", "tier": "none", "confirmed_u": "none"})
+    CLOSED = ("legacy-boringtun-ea0f5f8-preferred-oracle-initiates-closed-port",
+              {"capability": "unconfirmed"})
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        self.paths = [os.path.join(self.d, n) for n in ("ra.pcap", "a-inner.pcap", "b-inner.pcap")]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def request(ts):
+        return (ts, ipv4_udp(160, 51820, 51821))
+
+    def write(self, outer, a_inner=(), b_inner=(), **kw):
+        write_pcap(self.paths[0], list(outer), **kw.get("ra", {}))
+        write_pcap(self.paths[1], list(a_inner), **kw.get("a", {}))
+        write_pcap(self.paths[2], list(b_inner), **kw.get("b", {}))
+
+    def judge(self, cell=None):
+        key, extra = cell or self.ORDINARY
+        obs = task6_lab.legacy_capture_obs(*self.paths, self.A, float("inf"))
+        obs.update(extra)
+        rec = evaluate_one(manifest(), "T6-13", "real-" + key[len("legacy-"):],
+                           {"lab": {"legacy_oracle/" + key: obs}})
+        return rec["status"], m.verdict([rec], "linux", {})[0], obs
+
+    def four(self):
+        return [self.request(t) for t in (0.0, 16.0, 32.0, 48.0)]
+
+    def three(self):
+        return [self.request(t) for t in (0.0, 16.0, 32.0)]
+
+    def assert_outcome(self, expected, cell=None):
+        status, verdict, obs = self.judge(cell)
+        self.assertEqual((status, verdict), (expected, expected), obs)
+        return obs
+
+    def assert_not_pass(self, cell=None):
+        status, verdict, obs = self.judge(cell)
+        self.assertNotEqual(status, "PASS", obs)
+        self.assertNotEqual(verdict, "PASS", obs)
+        self.assertNotIn("cap_req_sends", obs)
+        self.assertNotIn("pacing_violations", obs)
+        return obs
+
+    def truncate(self, path, n):
+        with open(path, "r+b") as f:
+            f.truncate(os.path.getsize(path) - n)
+
+    def test_four_requests_fail_and_a_lost_byte_cannot_hide_one(self):
+        self.write(self.four())
+        self.assertEqual(self.assert_outcome("FAIL")["cap_req_sends"], 4)
+        self.truncate(self.paths[0], 1)
+        obs = self.assert_not_pass()
+        self.assertEqual(obs["classification_state"], "capture_incomplete")
+        self.assertIn("partial body of record 4", " ".join(obs["classification_why"]))
+        self.assertEqual(obs["untrusted_diagnostics"]["u160_in_prefix"], 3)
+        self.write(self.four())
+        self.assertEqual(self.assert_outcome("FAIL")["cap_req_sends"], 4)
+
+    def test_a_missing_last_record_contradicts_the_report(self):
+        self.write(self.three(), ra={"captured": 4})
+        obs = self.assert_not_pass()
+        self.assertIn("holds 3 records but tcpdump captured 4", " ".join(obs["classification_why"]))
+        self.write(self.four())
+        self.assert_outcome("FAIL")
+
+    def test_framing_damage_is_never_a_pass(self):
+        for name, damage in (
+                ("short global header", lambda: self.truncate(self.paths[0], os.path.getsize(self.paths[0]) - 20)),
+                ("partial record header", lambda: self.truncate(self.paths[0], 188 + 16 - 8)),
+                ("partial record body", lambda: self.truncate(self.paths[0], 5)),
+                ("zero-byte tunnel capture", lambda: open(self.paths[1], "wb").close())):
+            self.write(self.three())
+            damage()
+            obs = self.assert_not_pass()
+            self.assertEqual(obs["classification_state"], "capture_incomplete", name)
+        self.write(self.three())
+        self.assert_outcome("PASS")
+
+    def test_lengths_must_be_backed_by_captured_evidence(self):
+        icmp = inner_ip(120, self.A, 21)
+        cases = {
+            # A whole record cut at the snaplen: fine for header-level sizes
+            # on the router, not for byte identity on a tunnel.
+            "tunnel record cut at the snaplen": dict(a_inner=[(10.0, icmp[:100], 120)],
+                                                    kw={"a": {"snaplen": 100}}),
+            "captured bytes longer than the packet": dict(a_inner=[(10.0, icmp, 100)], kw={}),
+            "short record not cut at the snaplen": dict(outer_cut=True, kw={}),
+            "IP length beyond the captured packet": dict(a_inner=[(10.0, icmp[:110])], kw={}),
+            "UDP length beyond the IP payload": dict(bad_udp=True, kw={}),
+        }
+        for name, c in cases.items():
+            outer = self.three()
+            if c.get("outer_cut"):
+                outer[1] = (16.0, outer[1][1][:150], 188)
+            if c.get("bad_udp"):
+                pkt = bytearray(outer[1][1])
+                pkt[24:26] = (400).to_bytes(2, "big")
+                outer[1] = (16.0, bytes(pkt))
+            self.write(outer, c.get("a_inner", ()), (), **c["kw"])
+            obs = self.assert_not_pass()
+            self.assertEqual(obs["classification_state"], "capture_incomplete", name)
+        self.write(self.three())
+        self.assert_outcome("PASS")
+
+    def test_router_records_cut_at_the_snaplen_keep_their_sizes(self):
+        # The lab captures with a 256-byte snaplen: large outer packets are
+        # recorded as prefixes and measured by their length fields.
+        big = ipv4_udp(1400, 51820, 51821)
+        outer = self.three() + [(40.0, big[:256], len(big))]
+        self.write(outer, ra={"snaplen": 256})
+        status, _, obs = self.judge()
+        self.assertEqual(obs["classification_state"], "determined")
+        self.assertEqual(obs["probe_sends"], 1, "the 1400-byte datagram was measured")
+        # ... and a probe without capability fails the cell, as before.
+        self.assertEqual(status, "FAIL")
+
+    def test_report_problems_are_never_a_pass(self):
+        for name, kw in (("nonzero kernel drops", {"dropped": 1}),
+                         ("captured count mismatch", {"captured": 2}),
+                         ("no report", {"report": False})):
+            self.write(self.three(), ra=kw)
+            self.assert_not_pass()
+            self.write(self.three(), b=kw)
+            self.assert_not_pass()
+        for text in ("listening\n",
+                     "3 packets received by filter\n0 packets dropped by kernel\n"):
+            self.write(self.three())
+            with open(self.paths[0] + ".txt", "w") as f:
+                f.write(text)
+            self.assert_not_pass()
+        self.write(self.three())
+        self.assert_outcome("PASS")
+
+    def test_header_only_capture_with_a_zero_report_is_valid_and_empty(self):
+        self.write(self.three())
+        self.assertEqual(task6_pcap.packets(self.paths[1], full=True), [])
+        self.assertEqual(task6_lab.capture_complete(self.paths[1], full=True), (True, ""))
+        obs = self.assert_outcome("PASS")
+        self.assertEqual((obs["u160_candidates"], obs["cap_req_sends"]), (0, 3))
+        # Empty captures carry no measurement of their own: an empty router
+        # capture still fails the three-request obligation.
+        self.write([])
+        self.assert_outcome("FAIL")
+
+    def test_valid_closed_port_trace_passes_before_and_after_damage(self):
+        icmp = inner_ip(120, self.A, 22)
+        args = ([self.request(t) for t in (0.0, 0.0512, 16.1135, 32.1137)],
+                [(0.05105, icmp)], [(0.05136, icmp)])
+        self.write(*args)
+        obs = self.assert_outcome("PASS", self.CLOSED)
+        self.assertEqual((obs["u160_carrying_inner"], obs["a_inner_icmp"], obs["cap_req_sends"]),
+                         (1, 1, 3))
+        self.write(*args)
+        self.truncate(self.paths[2], 1)  # the twin's arrival evidence damaged
+        self.assert_not_pass(self.CLOSED)
+        self.write(*args)
+        self.assert_outcome("PASS", self.CLOSED)
+
+    def test_byte_orders_resolutions_and_non_ip_records(self):
+        # A non-IP record is a record: counted against the report, not
+        # decoded. Big-endian and nanosecond files read the same.
+        non_ip = (8.0, bytes([0x00] * 40))
+        for kw in ({}, {"endian": ">"}, {"nano": True}, {"endian": ">", "nano": True}):
+            self.write(self.three() + [non_ip], ra=kw, a=kw, b=kw)
+            obs = self.assert_outcome("PASS")
+            self.assertEqual(obs["request_gaps_ms"], [16000, 16000], kw)
+        # Ethernet with padding after a short IP packet is legitimate.
+        eth = bytes(12) + b"\x08\x00"
+        small = inner_ip(40, "10.0.0.9", 1)
+        write_pcap(self.paths[0], [(1.0, eth + small + bytes(6))], link=1)
+        self.assertEqual(len(task6_pcap.packets(self.paths[0], full=True)), 1)
 
 
 class NestedSuites(unittest.TestCase):
