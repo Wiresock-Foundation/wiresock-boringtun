@@ -817,11 +817,34 @@ IDENTITY_HASHES = ("running_sha256", "candidate_sha256")
 SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 
 
+def read_selected_manifest(path):
+    """(manifest, None) for a readable, parseable --scenarios file, or
+    (None, reason) when it is missing, unreadable or not JSON. A run or
+    evaluation that cannot read its selected manifest is incomplete."""
+    try:
+        return load(path), None
+    except (OSError, ManifestError) as e:
+        return None, "the selected manifest %s cannot be read: %s" % (path, e)
+
+
 def candidate_blob(repo, candidate, rel):
     """The committed bytes of `rel` in commit `candidate`, or None."""
-    p = subprocess.run(git(repo, "cat-file", "blob", "%s:%s" % (candidate, rel)),
-                       capture_output=True)
+    try:
+        p = subprocess.run(git(repo, "cat-file", "blob", "%s:%s" % (candidate, rel)),
+                           capture_output=True)
+    except OSError:
+        return None
     return p.stdout if p.returncode == 0 else None
+
+
+def _running_sha256(path):
+    """(sha256, None) of a readable file, or (None, why it is unavailable)."""
+    if not os.path.isfile(path):
+        return None, "running file %s is missing" % path
+    try:
+        return sha256_file(path), None
+    except OSError as e:
+        return None, "running file %s cannot be read: %s" % (path, e)
 
 
 def verify_identity(here, scenarios, repo, candidate):
@@ -834,13 +857,13 @@ def verify_identity(here, scenarios, repo, candidate):
     pairs = [(n, os.path.join(here, n), "tests/pmtu/" + n) for n in IDENTITY_FILES]
     pairs.append(("manifest", os.path.abspath(scenarios), CANDIDATE_MANIFEST))
     for name, running, rel in pairs:
-        mine = sha256_file(running) if os.path.isfile(running) else None
+        mine, unavailable = _running_sha256(running)
         blob = candidate_blob(repo, candidate, rel)
         theirs = hashlib.sha256(blob).hexdigest() if blob is not None else None
         ident["files"][name] = {"running_path": running, "running_sha256": mine,
                                 "candidate_path": rel, "candidate_sha256": theirs}
         if mine is None:
-            errors.append("%s: running file %s is missing" % (name, running))
+            errors.append("%s: %s" % (name, unavailable))
         elif theirs is None:
             errors.append("%s: %s is absent from candidate %s" % (name, rel, candidate))
         elif mine != theirs:
@@ -865,7 +888,11 @@ def harness_identity(here, src):
 
 def run(args):
     here = os.path.dirname(os.path.abspath(__file__))
-    manifest = load(args.scenarios)
+    manifest, unreadable = read_selected_manifest(args.scenarios)
+    if unreadable:
+        print("INCOMPLETE:", unreadable)
+        print("INCOMPLETE: nothing was exported, built or run")
+        return 3
     errors = validate(manifest)
     if errors:
         for e in errors:
@@ -1107,14 +1134,29 @@ def evaluate_only(args):
     manifest must be the candidate's committed bytes (read from --repo), and
     the run must have recorded a verified identity of those same bytes, its
     candidate and candidate tree; otherwise exit 3 with the reason."""
-    manifest = load(args.scenarios)
+    manifest, unreadable = read_selected_manifest(args.scenarios)
+    if unreadable:
+        print("INCOMPLETE:", unreadable)
+        print("INCOMPLETE: not a qualification evaluation of this candidate")
+        return 3
     errors = validate(manifest)
     if errors:
         for e in errors:
             print("INVALID:", e)
         return 3
-    with open(os.path.join(args.evidence_dir, "results.json")) as f:
-        old = json.load(f)
+    path = os.path.join(args.evidence_dir, "results.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = json.load(f)
+    except (OSError, ValueError) as e:
+        print("INCOMPLETE: the run's results %s cannot be read: %s" % (path, e))
+        print("INCOMPLETE: not a qualification evaluation of this candidate")
+        return 3
+    if not isinstance(old, dict) or not isinstance(old.get("meta"), dict) or \
+            not isinstance(old.get("results"), list):
+        print("INCOMPLETE: the run's results %s are not a record with meta and results" % path)
+        print("INCOMPLETE: not a qualification evaluation of this candidate")
+        return 3
     if old["meta"].get("candidate") != args.candidate:
         print("INVALID: foreign evidence (candidate %s)" % old["meta"].get("candidate"))
         return 3

@@ -1316,6 +1316,140 @@ class RecordedIdentityStructure(BoundDiagnostics):
         self.assertEqual(self.evaluate(self.evidence(self.results(ok)))[0], 0)
 
 
+class UnavailableQualificationInput(BoundDiagnostics):
+    """C54-R2: a selected manifest, identity file or results record that is
+    missing, unreadable or malformed is INCOMPLETE/3 with a reason and no
+    traceback, before any export, build or lab scenario."""
+
+    def run_main(self, scenarios, mod=None, tag="run"):
+        """(native exit, stdout, export called, build called) of `--run --all`
+        through main(), with export and build as sentinels."""
+        mod = mod or m
+        ev, work = os.path.join(self.d, tag + "-ev"), os.path.join(self.d, tag + "-work")
+        with mock.patch.object(mod, "export_candidate", side_effect=Reached) as export, \
+                mock.patch.object(mod, "build_tests", side_effect=Reached) as build, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                code = mod.main(["--run", "--candidate", self.sha, "--repo", self.repo,
+                                 "--scenarios", scenarios, "--evidence-dir", ev,
+                                 "--work-dir", work, "--platform", "linux", "--all"])
+            except Reached:
+                code = "reached"
+        if code != "reached":
+            self.assertFalse(os.path.exists(work), "nothing was exported")
+        return code, out.getvalue(), export.called, build.called
+
+    def unavailable_manifests(self):
+        """(label, path, patch) for a missing file, a directory, invalid JSON,
+        undecodable bytes and a read that fails with a permission error."""
+        missing = os.path.join(self.d, "no-such-scenarios.json")
+        folder = os.path.join(self.d, "a-directory.json")
+        os.makedirs(folder)
+        broken = os.path.join(self.d, "broken.json")
+        with open(broken, "w") as f:
+            f.write('{"schema_version": 1,')
+        undecodable = os.path.join(self.d, "undecodable.json")
+        with open(undecodable, "wb") as f:
+            f.write(b"\xff\xfe\x00{")
+        denied = os.path.join(self.d, "denied.json")
+        shutil.copyfile(MANIFEST, denied)
+        real_load = m.load
+
+        def deny(path):
+            if os.path.abspath(path) == os.path.abspath(denied):
+                raise PermissionError(13, "Permission denied", path)
+            return real_load(path)
+        return [("missing", missing, None), ("directory", folder, None),
+                ("not JSON", broken, None), ("undecodable", undecodable, None),
+                ("unreadable", denied, deny)]
+
+    def test_run_refuses_an_unavailable_manifest_before_export(self):
+        for label, path, patch in self.unavailable_manifests():
+            with mock.patch.object(m, "load", side_effect=patch) if patch else contextlib.nullcontext():
+                code, out, exported, built = self.run_main(path, tag="m-" + label.replace(" ", "-"))
+            self.assertEqual(code, 3, (label, out))
+            self.assertFalse(exported or built, label)
+            self.assertIn("the selected manifest", out, label)
+            self.assertIn("cannot be read", out, label)
+            self.assertNotIn(PASS_LINE, out)
+        # Controls: the candidate's manifest, also from another path and
+        # name, passes the preflight; a changed one there is refused.
+        self.assertEqual(self.run_main(MANIFEST, tag="ok")[0], "reached")
+        other = os.path.join(self.d, "elsewhere", "chosen.json")
+        os.makedirs(os.path.dirname(other))
+        shutil.copyfile(MANIFEST, other)
+        self.assertEqual(self.run_main(other, tag="other")[0], "reached")
+        with open(other, "ab") as f:
+            f.write(b"\n")
+        code, out, exported, built = self.run_main(other, tag="changed")
+        self.assertEqual(code, 3)
+        self.assertFalse(exported or built)
+        self.assertIn("manifest:", out)
+
+    def test_evaluate_refuses_an_unavailable_manifest(self):
+        ev = self.evidence(self.results(self.good))
+        for label, path, patch in self.unavailable_manifests():
+            with mock.patch.object(m, "load", side_effect=patch) if patch else contextlib.nullcontext():
+                code, out = self.evaluate(ev, scenarios=path)
+            self.assertEqual(code, 3, (label, out))
+            self.assertIn("cannot be read", out, label)
+            self.assertNotIn(PASS_LINE, out)
+        # Controls: equal bytes elsewhere evaluate; changed bytes refuse.
+        other = os.path.join(self.d, "copy-of-manifest.json")
+        shutil.copyfile(MANIFEST, other)
+        self.assertEqual(self.evaluate(ev, scenarios=other)[0], 0)
+        with open(other, "ab") as f:
+            f.write(b" ")
+        code, out = self.evaluate(ev, scenarios=other)
+        self.assertEqual(code, 3)
+        self.assertIn("manifest:", out)
+
+    def test_an_unreadable_identity_file_is_incomplete(self):
+        target = os.path.join(os.path.dirname(os.path.abspath(m.__file__)), "task6_pcap.py")
+        real = m.sha256_file
+
+        def deny(path):
+            if os.path.abspath(path) == target:
+                raise PermissionError(13, "Permission denied", path)
+            return real(path)
+        with mock.patch.object(m, "sha256_file", side_effect=deny):
+            code, out, exported, built = self.run_main(MANIFEST, tag="pcap")
+            self.assertEqual(code, 3, out)
+            self.assertFalse(exported or built)
+            self.assertIn("task6_pcap.py: running file", out)
+            self.assertIn("cannot be read", out)
+            code, out = self.evaluate(self.evidence(self.results(self.good)))
+        self.assertEqual(code, 3, out)
+        self.assertIn("task6_pcap.py: running file", out)
+        self.assertNotIn(PASS_LINE, out)
+
+    def test_missing_or_malformed_results_are_incomplete(self):
+        missing = os.path.join(self.d, "empty-evidence")
+        os.makedirs(missing)
+        cases = [("missing", missing)]
+        for label, raw in (("not JSON", b"{\"meta\":"), ("undecodable", b"\xff\xfe{}"),
+                           ("a list", b"[]"), ("meta a list", b'{"meta": [], "results": []}'),
+                           ("no results", json.dumps({"meta": self.good}).encode()),
+                           ("results a mapping",
+                            json.dumps({"meta": self.good, "results": {}}).encode())):
+            cases.append((label, self.evidence(raw=raw)))
+        for label, ev in cases:
+            code, out = self.evaluate(ev)
+            self.assertEqual(code, 3, (label, out))
+            self.assertIn("INCOMPLETE: the run's results", out, label)
+            self.assertNotIn(PASS_LINE, out)
+
+    def test_validate_stays_a_structural_check(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = m.main(["--validate", "--scenarios", os.path.join(self.d, "absent.json")])
+        self.assertEqual(code, 3)
+        self.assertIn("INVALID:", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = m.main(["--validate", "--scenarios", MANIFEST])
+        self.assertEqual(code, 0)
+        self.assertIn("no run, no network or platform claim", out.getvalue())
+
+
 # ------------------------------------------------ R-1 and O-2
 
 ACCEPTANCE_METRICS = ("cap_req_sends", "cap_req_sends_size_only", "pacing_violations",
