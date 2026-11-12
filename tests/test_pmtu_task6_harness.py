@@ -12,10 +12,13 @@ detects a mutated trace and accepts the exact restoration.
 
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
 import os
+import random
+import re
 import shutil
 import struct
 import subprocess
@@ -952,14 +955,59 @@ def candidate_repo(base, source_dir, skip=()):
 
 def bound_meta(mod, repo, sha, tree, scenarios):
     """Run metadata as a real run records it: the verified identity and the
-    export audit's harness record for the same bytes."""
+    export audit's harness record for the same bytes. The hashes are taken
+    here, from the running files' bytes and from the candidate's blobs read
+    with Git, not by the harness under test."""
     here = os.path.dirname(os.path.abspath(mod.__file__))
-    ident, errors = mod.verify_identity(here, scenarios, repo, sha)
-    assert not errors, errors
+    pairs = [(n, os.path.join(here, n), "tests/pmtu/" + n) for n in IDENTITY_NAMES[:4]]
+    pairs.append(("manifest", os.path.abspath(scenarios), "tests/pmtu/task6_scenarios.json"))
+    files = {}
+    for name, running, rel in pairs:
+        with open(running, "rb") as f:
+            mine = hashlib.sha256(f.read()).hexdigest()
+        blob = subprocess.run(["git", "-C", repo, "cat-file", "blob", "%s:%s" % (sha, rel)],
+                              capture_output=True, check=True).stdout
+        theirs = hashlib.sha256(blob).hexdigest()
+        assert mine == theirs, "%s: the fixture candidate does not hold the running bytes" % name
+        files[name] = {"running_path": running, "running_sha256": mine,
+                       "candidate_path": rel, "candidate_sha256": theirs}
+    ident = {"candidate": sha, "files": files, "verified": True}
     harness = {n: {"running_sha256": f["running_sha256"], "candidate_sha256": f["candidate_sha256"]}
                for n, f in ident["files"].items() if n != "manifest"}
     return {"candidate": sha, "candidate_tree": tree, "platform": "linux",
             "identity": ident, "harness": harness}
+
+
+SYNTHETIC = "synthetic diagnostic record; not a live observation or a qualification run"
+DECLARED_CELLS = {"deferred_task7": "DEFERRED_TASK7", "unqualified": "UNQUALIFIED"}
+
+
+def clean_source():
+    """A recorded Rust source run: one selected test, passed, exit 0."""
+    return {"obs": [], "passed": 1, "failed": 0, "selected": 1, "summaries": 1, "exit": 0,
+            "timed_out": False}
+
+
+def full_record(meta, replace=(), sources=None):
+    """A complete DIAGNOSTIC results record bound by `meta`: exactly one
+    entry for every cell of the committed manifest, classified as the
+    manifest classifies it, every measured cell PASS, every declared cell
+    with its declared status and every Rust source a clean run. Synthetic
+    and labeled so in its metadata and in every reason: a control for the
+    offline evaluator, never a matrix result. `replace` puts really
+    evaluated records in place of their cells; `sources` overrides runs."""
+    man = manifest()
+    results = [{"row": r["id"], "subcase": s["id"], "method": s["method"],
+                "surface": s["surface"], "platform": s["platform"], "policy": s["policy"],
+                "mandatory": s["mandatory"], "source": copy.deepcopy(s["source"]),
+                "status": DECLARED_CELLS.get(s["source"]["kind"], "PASS"), "reason": SYNTHETIC}
+               for r, s in m.cells(man)]
+    at = {(x["row"], x["subcase"]): i for i, x in enumerate(results)}
+    for rec in replace:
+        results[at[(rec["row"], rec["subcase"])]] = rec
+    runs = {s["source"]["test"]: clean_source() for _, s in m.cells(man) if "test" in s["source"]}
+    runs.update(sources or {})
+    return {"meta": dict(meta, label=SYNTHETIC), "results": results, "sources": runs}
 
 
 def load_runner(running_dir, tag):
@@ -1025,7 +1073,8 @@ class QualificationIdentity(unittest.TestCase):
         repo, sha, _ = candidate_repo(self.d, self.source)
         for n in IDENTITY_NAMES[:4]:
             path = os.path.join(self.running, n)
-            original = open(path, "rb").read()
+            with open(path, "rb") as f:
+                original = f.read()
             with open(path, "ab") as f:
                 f.write(b"\n# a harmless local change\n")
             mod = load_runner(self.running, "chg" + n.replace(".", "_"))
@@ -1064,7 +1113,8 @@ class QualificationIdentity(unittest.TestCase):
                                                          tag="ev-eq"))[0], "reached")
         # A changed manifest selected from another path, the neighbouring one
         # untouched: refused.
-        man = json.load(open(other))
+        with open(other) as f:
+            man = json.load(f)
         man["rows"][0]["subcases"].pop()
         with open(other, "w") as f:
             json.dump(man, f, indent=1)
@@ -1081,20 +1131,22 @@ class QualificationIdentity(unittest.TestCase):
                             (["--repo", repo] if repo else []))
         return code, out.getvalue()
 
-    def recorded(self, meta, results=None):
+    def recorded(self, meta):
+        """Evidence holding a complete diagnostic record bound by `meta`."""
         ev = os.path.join(self.d, "ev-%d" % len(os.listdir(self.d)))
         os.makedirs(ev)
         rec = evaluate_one(manifest(), "T6-01", "ipv4-shared-1420", run_with([GOOD_01]))
         with open(os.path.join(ev, "results.json"), "w") as f:
-            json.dump({"meta": meta, "results": results or [rec], "sources": {}}, f)
+            json.dump(full_record(meta, replace=[rec]), f)
         return ev
 
     def test_offline_evaluation_needs_a_bound_identity(self):
         repo, sha, tree = candidate_repo(self.d, self.source)
         good = bound_meta(m, repo, sha, tree, MANIFEST)
-        # The correctly bound record evaluates (whatever its cells say).
+        # The correctly bound, complete record evaluates and qualifies.
         code, out = self.evaluate(m, self.recorded(good), sha, repo)
         self.assertNotIn("identity:", out)
+        self.assertEqual(code, 0, out)
         # The coordinator's case: one recorded running hash disagrees.
         bad = copy.deepcopy(good)
         bad["harness"]["task6_matrix.py"]["running_sha256"] = "0" * 64
@@ -1124,7 +1176,8 @@ class QualificationIdentity(unittest.TestCase):
         repo, sha, tree = candidate_repo(self.d, self.source)
         good = bound_meta(m, repo, sha, tree, MANIFEST)
         other = os.path.join(self.d, "foreign.json")
-        man = json.load(open(MANIFEST))
+        with open(MANIFEST) as f:
+            man = json.load(f)
         man["rows"][0]["subcases"][0]["metrics"]["checks"] = man["rows"][0]["subcases"][0]["metrics"]["checks"][:1]
         with open(other, "w") as f:
             json.dump(man, f, indent=1)
@@ -1146,9 +1199,10 @@ PASS_LINE = "initial Linux scope: **PASS**"
 class BoundDiagnostics(unittest.TestCase):
     """Shared fixtures: a throwaway candidate repository holding the tested
     harness bytes, run metadata bound to it as a real run records it, and a
-    DIAGNOSTIC result record (synthetic observations, not a qualification
-    run) that the evaluator judges PASS/0 when its identity is valid, so a
-    bad identity is the only reason for any refusal."""
+    complete DIAGNOSTIC result record (one synthetic entry for every cell of
+    the manifest, not a qualification run) that the evaluator judges PASS/0
+    when its identity is valid, so a bad identity is the only reason for any
+    refusal."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1166,7 +1220,7 @@ class BoundDiagnostics(unittest.TestCase):
                   "failed": 1 if source_failed else 0, "exit": 101 if source_failed else 0,
                   "selected": 1, "summaries": 1, "timed_out": False}
         rec = evaluate_one(man, "T6-01", "ipv4-shared-1420", {"cargo": {"task6_mtu_matrix": record}})
-        return {"meta": meta, "results": [rec], "sources": {"task6_mtu_matrix": record}}
+        return full_record(meta, replace=[rec], sources={"task6_mtu_matrix": record})
 
     def evidence(self, data=None, raw=None):
         """A new evidence directory holding results.json (`data` as JSON,
@@ -1448,6 +1502,301 @@ class UnavailableQualificationInput(BoundDiagnostics):
             code = m.main(["--validate", "--scenarios", MANIFEST])
         self.assertEqual(code, 0)
         self.assertIn("no run, no network or platform claim", out.getvalue())
+
+
+# ------------------------------------------------ C8-R1
+
+NO_VERDICT = "INCOMPLETE: not a qualification evaluation of this candidate"
+
+
+class CompleteRecord(BoundDiagnostics):
+    """Shared helpers over the complete diagnostic record: the cells the
+    cases below mutate, and the two outcomes they assert."""
+
+    def setUp(self):
+        super().setUp()
+        self.man = manifest()
+        self.keys = [(r["id"], s["id"]) for r, s in m.cells(self.man)]
+        subs = {(r["id"], s["id"]): s for r, s in m.cells(self.man)}
+        measured = [k for k in self.keys if subs[k]["source"]["kind"] not in DECLARED_CELLS]
+        # The coordinator's target: the first mandatory T6-13 cell.
+        self.target = next(k for k in self.keys if k[0] == "T6-13" and subs[k]["mandatory"])
+        # A mandatory Linux cell whose Rust source no other cell names, so
+        # that only its own record binds that source to the verdict.
+        users = {}
+        for k in self.keys:
+            if "test" in subs[k]["source"]:
+                users.setdefault(subs[k]["source"]["test"], []).append(k)
+        self.solo_test, self.solo = next(
+            (t, u[0]) for t, u in sorted(users.items())
+            if len(u) == 1 and subs[u[0]]["mandatory"] and subs[u[0]]["platform"] == "linux")
+        self.other_test = next(t for t in sorted(users) if t != self.solo_test)
+        self.optional = next(k for k in measured if not subs[k]["mandatory"])
+        self.windows = next(k for k in self.keys if subs[k]["platform"] == "windows")
+        self.deferred = next(k for k in self.keys
+                             if subs[k]["source"]["kind"] == "deferred_task7")
+        self.lab = next(k for k in measured if subs[k]["mandatory"] and k != self.target
+                        and subs[k]["source"]["kind"] == "lab")
+        self.subs = subs
+
+    def record(self, fail=None, source_failed=None):
+        """The complete record; optionally one cell recorded FAIL and one
+        Rust source recorded as a failed run."""
+        data = full_record(self.good)
+        if fail:
+            self.cell(data, fail).update(status="FAIL", reason=SYNTHETIC + ": a failed cell")
+        if source_failed:
+            data["sources"][source_failed].update(passed=0, failed=1, exit=101)
+        return data
+
+    @staticmethod
+    def cell(data, key):
+        return next(x for x in data["results"] if (x["row"], x["subcase"]) == key)
+
+    @staticmethod
+    def without(data, keys):
+        data["results"] = [x for x in data["results"] if (x["row"], x["subcase"]) not in keys]
+        return data
+
+    def judged(self, data, code, verdict):
+        """The record is complete and valid: it reaches the verdict, with
+        this native exit and this overall line."""
+        got, out = self.evaluate(self.evidence(data))
+        self.assertEqual(got, code, out)
+        self.assertNotIn("INCOMPLETE: results:", out)
+        self.assertIn("initial Linux scope: **%s**" % verdict, out)
+        self.assertEqual(PASS_LINE in out, code == 0)
+        return out
+
+    def invalid(self, data, *why):
+        """The record is refused before any verdict or summary: exit 3, each
+        reason named, no qualification PASS."""
+        code, out = self.evaluate(self.evidence(data))
+        self.assertEqual(code, 3, out)
+        self.assertNotIn(PASS_LINE, out)
+        self.assertNotIn("# DPLPMTUD Task 6 matrix", out, "no summary of an invalid record")
+        self.assertIn("INCOMPLETE: results:", out)
+        self.assertIn(NO_VERDICT, out)
+        for reason in why:
+            self.assertIn(reason, out)
+        return out
+
+
+class RecordedInventory(CompleteRecord):
+    """C8-R1: an offline qualification verdict is derived only from a record
+    holding exactly one usable result for every cell of the selected,
+    candidate-bound manifest, classified as that manifest classifies it.
+    Identity, not list position or length, reconciles the two."""
+
+    def test_the_complete_record_qualifies_in_any_order(self):
+        data = self.record()
+        self.assertEqual(len(data["results"]), 256)
+        self.assertEqual(sum(1 for x in data["results"]
+                             if x["mandatory"] and x["platform"] == "linux"), 240)
+        self.assertIn("synthetic", data["meta"]["label"])
+        out = self.judged(data, 0, "PASS")
+        # Every cell, with the platform and deferred ones, stays in the
+        # summary, and no other platform gains a claim from Linux.
+        for key in self.keys:
+            self.assertIn("| %s/%s | " % key, out)
+        self.assertIn("| %s/%s | deferred | no | DEFERRED_TASK7 |" % self.deferred, out)
+        self.assertIn("| %s/%s | platform | no | UNQUALIFIED |" % self.windows, out)
+        rows = re.findall(r"^\| T6-\d\d \| PASS \| UNQUALIFIED \| UNQUALIFIED \|", out, re.M)
+        self.assertEqual(len(rows), 18)
+        shuffled = self.record()
+        random.Random(6).shuffle(shuffled["results"])
+        self.assertNotEqual([x["subcase"] for x in shuffled["results"]],
+                            [x["subcase"] for x in data["results"]])
+        self.judged(shuffled, 0, "PASS")
+        backwards = self.record()
+        backwards["results"].reverse()
+        self.judged(backwards, 0, "PASS")
+
+    def test_proven_failures_of_a_complete_record_stay_failures(self):
+        self.judged(self.record(fail=self.target), 1, "FAIL")
+        self.judged(self.record(source_failed=self.solo_test), 1, "FAIL")
+        shuffled = self.record(fail=self.target)
+        random.Random(7).shuffle(shuffled["results"])
+        self.judged(shuffled, 1, "FAIL")
+
+    def test_a_missing_result_never_qualifies(self):
+        name = "%s/%s" % self.target
+        # The failed mandatory cell deleted: 255 records that all say PASS.
+        self.invalid(self.without(self.record(fail=self.target), {self.target}),
+                     "%s: no recorded result for this manifest cell" % name)
+        # A whole mandatory row gone.
+        row = [k for k in self.keys if k[0] == "T6-13"]
+        self.assertEqual(len(row), 34)
+        out = self.invalid(self.without(self.record(), set(row)))
+        for key in row:
+            self.assertIn("%s/%s: no recorded result" % key, out)
+        self.assertIn("each of the 256 cells", out)
+        # The full inventory is required, not only what the verdict counts.
+        for key in (self.optional, self.windows, self.deferred):
+            self.invalid(self.without(self.record(), {key}),
+                         "%s/%s: no recorded result" % key)
+        # Nothing at all, and one valid cell with its source.
+        empty = self.record()
+        empty["results"] = []
+        self.assertEqual(self.invalid(empty).count(": no recorded result"), 256)
+        one = self.record()
+        one["results"] = [self.cell(one, self.solo)]
+        one["sources"] = {self.solo_test: clean_source()}
+        self.assertEqual(self.invalid(one).count(": no recorded result"), 255)
+
+    def test_a_repeated_or_unknown_result_never_qualifies(self):
+        first, last = self.keys[0], self.keys[-1]
+        # One more record than cells.
+        extra = self.record()
+        extra["results"].append(copy.deepcopy(extra["results"][0]))
+        self.invalid(extra, "%s/%s: 2 recorded results (results[0], results[256])" % first)
+        # The count unchanged: a duplicate in another cell's place.
+        same = self.record()
+        same["results"][-1] = copy.deepcopy(same["results"][0])
+        self.invalid(same, "%s/%s: 2 recorded results" % first,
+                     "%s/%s: no recorded result" % last)
+        # Two records of one cell that disagree, in either order: neither
+        # the first nor the last is chosen.
+        at = self.keys.index(self.target)
+        for order in (("FAIL", "PASS"), ("PASS", "FAIL")):
+            twice = self.record()
+            twin = copy.deepcopy(twice["results"][at])
+            twice["results"][at]["status"], twin["status"] = order
+            twice["results"].insert(at + 1, twin)
+            self.invalid(twice, "%s/%s: 2 recorded results" % self.target)
+        # An identity the manifest does not hold, at the same count and as
+        # an extra record.
+        unknown = self.record()
+        unknown["results"][-1]["subcase"] = "not-in-manifest"
+        self.invalid(unknown, 'results[255]: "%s"/"not-in-manifest" is not a cell of the '
+                     "selected manifest" % last[0], "%s/%s: no recorded result" % last)
+        unknown = self.record()
+        unknown["results"].append(dict(copy.deepcopy(unknown["results"][0]), row="T6-19"))
+        self.invalid(unknown, 'results[256]: "T6-19"/')
+
+    def test_the_classification_is_the_manifests(self):
+        name = "%s/%s" % self.target
+
+        def changed(field, value, key=None, fail=True):
+            data = self.record(fail=self.target if fail else None)
+            self.cell(data, key or self.target)[field] = value
+            return data
+        # A failed mandatory cell cannot leave the verdict's scope.
+        self.invalid(changed("mandatory", False),
+                     "%s (results[%d]): mandatory is false, the manifest says true"
+                     % (name, self.keys.index(self.target)))
+        for value in (0, 1, "true", None, [True]):
+            self.invalid(changed("mandatory", value), name, "not a boolean")
+        self.invalid(changed("mandatory", 1, fail=False), "mandatory is the number 1, not a boolean")
+        self.invalid(changed("mandatory", True, key=self.optional, fail=False),
+                     "mandatory is true, the manifest says false")
+        for value in ("windows", "macos"):
+            self.invalid(changed("platform", value),
+                         name, 'platform is "%s", the manifest says "linux"' % value)
+        self.invalid(changed("platform", None), "platform is null, not a string")
+        self.invalid(changed("platform", ["linux"]), "platform is a list, not a string")
+        self.invalid(changed("platform", "linux", key=self.windows, fail=False),
+                     'platform is "linux", the manifest says "windows"')
+        # The other manifest-defined fields the summary presents.
+        for field, known in (("method", m.METHODS), ("surface", m.SURFACES),
+                             ("policy", m.POLICIES)):
+            want = self.subs[self.target][field]
+            other = next(v for v in sorted(known) if v != want)
+            self.invalid(changed(field, other, fail=False), name,
+                         '%s is "%s", the manifest says "%s"' % (field, other, want))
+            self.invalid(changed(field, 5, fail=False), "%s is the number 5, not a string" % field)
+
+    def test_the_source_reference_is_the_manifests(self):
+        name = "%s/%s" % self.solo
+
+        def edited(edit):
+            # The solo cell says PASS; its own source run failed.
+            data = self.record(source_failed=self.solo_test)
+            edit(self.cell(data, self.solo))
+            return data
+        self.judged(edited(lambda x: None), 1, "FAIL")
+        self.invalid(edited(lambda x: x["source"].update(test=self.other_test)), name,
+                     'source.test is "%s", the manifest says "%s"'
+                     % (self.other_test, self.solo_test))
+        self.invalid(edited(lambda x: x["source"].pop("test")),
+                     "source.test is absent, the manifest says")
+        self.invalid(edited(lambda x: x.update(source={})), "source.kind is absent")
+        self.invalid(edited(lambda x: x.pop("source")), "source is absent, not a record")
+        for value, why in ((None, "source is null"), ([self.solo_test], "source is a list"),
+                           (self.solo_test, "source is the string")):
+            self.invalid(edited(lambda x: x.update(source=value)), why)
+        extra = self.record()
+        self.cell(extra, self.solo)["source"]["extra"] = "native"
+        self.invalid(extra, 'source.extra is "native", the manifest says absent')
+        # A source run the record does not hold stays missing evidence: the
+        # cell's PASS does not stand in for it, and nothing is supplied.
+        gone = self.record()
+        del gone["sources"][self.solo_test]
+        out = self.judged(gone, 3, "INCOMPLETE")
+        self.assertIn("INCOMPLETE: sources: no run is recorded for %s, the source of "
+                      "mandatory cell %s" % (self.solo_test, name), out)
+        for run in ({"missing": "mock build failed"}, {}):
+            unrun = self.record()
+            unrun["sources"][self.solo_test] = run
+            self.judged(unrun, 3, "INCOMPLETE")
+
+    def test_the_status_and_reason_are_usable(self):
+        name = "%s/%s" % self.target
+
+        def changed(field, value, key=None):
+            data = self.record()
+            self.cell(data, key or self.target)[field] = value
+            return data
+        for value in ("OK", "pass", None, 1, True, ["PASS"]):
+            self.invalid(changed("status", value), name, "status is", "not one of PASS, FAIL")
+        # A measured cell is never declared, a declared one never measured:
+        # an unqualified host cannot be recorded as passing.
+        for value in ("DEFERRED_TASK7", "UNQUALIFIED"):
+            self.invalid(changed("status", value), "status %s is not one a" % value)
+        self.invalid(changed("status", "PASS", key=self.windows),
+                     "%s/%s" % self.windows, "status PASS is not one a unqualified cell can have")
+        self.invalid(changed("status", "PASS", key=self.deferred),
+                     "status PASS is not one a deferred_task7 cell can have")
+        for value in (None, "", "  ", 7, ["because"]):
+            self.invalid(changed("reason", value), name, "reason is", "not a stated reason")
+        for platform, why in ((["linux"], "meta.platform is a list"),
+                              ("plan9", "meta.platform is the string")):
+            data = self.record()
+            data["meta"]["platform"] = platform
+            self.invalid(data, why)
+
+    def test_a_partial_selection_stays_incomplete(self):
+        # As the runner records it: every cell, the unselected INCOMPLETE,
+        # and only the sources that ran.
+        def partial(ctx):
+            selected = m.select(self.man, ["T6-01/ipv4-shared-1420"])
+            return {"meta": dict(self.good, label=SYNTHETIC, selection=["T6-01/ipv4-shared-1420"]),
+                    "results": m.evaluate(self.man, ctx, selected), "sources": ctx["cargo"]}
+        data = partial(run_with([GOOD_01]))
+        self.assertEqual(len(data["results"]), 256)
+        self.assertEqual(sum(1 for x in data["results"] if x["status"] == "INCOMPLETE"), 255)
+        out = self.judged(data, 3, "INCOMPLETE")
+        self.assertIn("not selected in this run", out)
+        # Its proven failure stays a failure, as the run itself returned.
+        self.judged(partial(run_with([dict(GOOD_01, confirmed_u=2000)])), 1, "FAIL")
+
+    def test_an_incomplete_observation_does_not_hide_a_proven_failure(self):
+        # A mandatory lab cell whose capture was incomplete, as the cell
+        # evaluator records it.
+        row = next(r for r, s in m.cells(self.man) if (r["id"], s["id"]) == self.lab)
+        sub = self.subs[self.lab]
+        ctx = {"lab": {"%s/%s" % (sub["source"]["scenario"], sub["source"]["obs_subcase"]):
+                       {"incomplete": "capture incomplete: " + SYNTHETIC}}}
+        incomplete = m.evaluate_cell(row, sub, ctx, {})
+        self.assertEqual(incomplete["status"], "INCOMPLETE")
+
+        def record(**kw):
+            data = self.record(**kw)
+            data["results"][self.keys.index(self.lab)] = copy.deepcopy(incomplete)
+            return data
+        self.judged(record(), 3, "INCOMPLETE")
+        self.judged(record(fail=self.target), 1, "FAIL")
+        self.judged(record(source_failed=self.solo_test), 1, "FAIL")
 
 
 # ------------------------------------------------ R-1 and O-2
@@ -1748,14 +2097,22 @@ class FailClosed(unittest.TestCase):
             meta = bound_meta(m, repo, sha, tree, MANIFEST)
             ev = os.path.join(d, "ev")
             os.makedirs(ev)
+            # A complete record, so that the failed source is the only
+            # thing that keeps it from qualifying.
             with open(os.path.join(ev, "results.json"), "w") as f:
-                json.dump({"meta": meta, "results": [rec],
-                           "sources": {"task6_mtu_matrix": self.run_record(
-                               [GOOD_01], passed=0, failed=1, exit_code=101)}}, f)
+                json.dump(full_record(meta, replace=[rec], sources={
+                    "task6_mtu_matrix": self.run_record(
+                        [GOOD_01], passed=0, failed=1, exit_code=101)}), f)
             with contextlib.redirect_stdout(io.StringIO()):
                 code = m.main(["--evaluate", "--scenarios", MANIFEST, "--evidence-dir", ev,
                                "--candidate", sha, "--repo", repo])
+            with open(os.path.join(ev, "results.json"), "w") as f:
+                json.dump(full_record(meta, replace=[rec]), f)
+            with contextlib.redirect_stdout(io.StringIO()):
+                control = m.main(["--evaluate", "--scenarios", MANIFEST, "--evidence-dir", ev,
+                                  "--candidate", sha, "--repo", repo])
         self.assertEqual(code, 1)
+        self.assertEqual(control, 0, "the same record with a clean source qualifies")
 
     def test_libtest_summary_parsing_is_strict(self):
         r = m.parse_test_output("running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored")

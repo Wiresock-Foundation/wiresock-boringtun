@@ -1127,13 +1127,143 @@ def _kind(value, absent="absent", present=True):
     return "a %s" % type(value).__name__
 
 
+def _shown(value, present=True):
+    """A recorded or manifest value as JSON, shortened, for a refusal reason."""
+    if not present:
+        return "absent"
+    text = json.dumps(value, sort_keys=True)
+    return text if len(text) <= 120 else text[:117] + "..."
+
+
+def _same_json(a, b):
+    """Whether two JSON values are equal; 1 is never true, nor 1.0 an integer."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same_json(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+# The status a cell that is declared, not measured, is recorded with; no
+# measured cell can carry either. Any cell left out of a selection is
+# INCOMPLETE.
+DECLARED_STATUS = {"deferred_task7": "DEFERRED_TASK7", "unqualified": "UNQUALIFIED"}
+
+
+def _cell_record_errors(rec, sub):
+    """Why one recorded result does not carry the classification the
+    manifest gives its cell `sub`, or a status and a reason the verdict and
+    the summary can use."""
+    errors = []
+    for field in ("method", "surface", "platform", "policy"):
+        got = rec.get(field)
+        if not isinstance(got, str):
+            errors.append("%s is %s, not a string" % (field, _kind(got, "absent", field in rec)))
+        elif got != sub[field]:
+            errors.append("%s is %s, the manifest says %s"
+                          % (field, _shown(got), _shown(sub[field])))
+    got = rec.get("mandatory")
+    if not isinstance(got, bool):
+        errors.append("mandatory is %s, not a boolean"
+                      % _kind(got, "absent", "mandatory" in rec))
+    elif got != sub["mandatory"]:
+        errors.append("mandatory is %s, the manifest says %s"
+                      % (_shown(got), _shown(sub["mandatory"])))
+    # The manifest names the source a cell is bound to; a record that names
+    # another, or none, cannot move or hide what its source showed.
+    got, want = rec.get("source"), sub["source"]
+    if not isinstance(got, dict):
+        errors.append("source is %s, not a record" % _kind(got, "absent", "source" in rec))
+    else:
+        for k in sorted(set(got) | set(want)):
+            if k not in got or k not in want or not _same_json(got[k], want[k]):
+                errors.append("source.%s is %s, the manifest says %s"
+                              % (k, _shown(got.get(k), k in got), _shown(want.get(k), k in want)))
+    status, kind = rec.get("status"), want["kind"]
+    if not isinstance(status, str) or status not in STATUSES:
+        errors.append("status is %s, not one of %s"
+                      % (_kind(status, "absent", "status" in rec), ", ".join(STATUSES)))
+    elif (status not in (DECLARED_STATUS[kind], "INCOMPLETE") if kind in DECLARED_STATUS
+          else status in DECLARED_STATUS.values()):
+        errors.append("status %s is not one a %s cell can have" % (status, kind))
+    reason = rec.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        errors.append("reason is %s, not a stated reason"
+                      % _kind(reason, "absent", "reason" in rec))
+    return errors
+
+
+def recorded_result_errors(manifest, old):
+    """Why a finished run's record is not exactly one usable result for
+    every cell of the selected manifest; empty if it is.
+
+    The manifest, already validated and bound to the candidate, is the
+    authority: it gives the set of (row, subcase) identities and each
+    cell's method, surface, platform, policy, mandatory flag and source.
+    The record's order is free. A missing, repeated or unknown identity, a
+    classification that differs and an unusable status or reason are each
+    named. Nothing is deduplicated, chosen first or last, coerced or filled
+    in, and what the recorded observations themselves say is not judged
+    here."""
+    errors = []
+    platform = old["meta"].get("platform", "linux")
+    if not isinstance(platform, str) or platform not in PLATFORMS:
+        errors.append("meta.platform is %s, not one of %s"
+                      % (_kind(platform), ", ".join(sorted(PLATFORMS))))
+    expected = {(r["id"], s["id"]): s for r, s in cells(manifest)}
+    found = {}
+    for i, rec in enumerate(old["results"]):
+        where = "results[%d]" % i
+        if not isinstance(rec, dict):
+            errors.append("%s is %s, not a result record" % (where, _kind(rec)))
+            continue
+        untyped = [f for f in ("row", "subcase") if not isinstance(rec.get(f), str)]
+        for f in untyped:
+            errors.append("%s: %s is %s, not a string"
+                          % (where, f, _kind(rec.get(f), "absent", f in rec)))
+        if untyped:
+            continue
+        key = (rec["row"], rec["subcase"])
+        if key not in expected:
+            errors.append("%s: %s/%s is not a cell of the selected manifest"
+                          % (where, _shown(key[0]), _shown(key[1])))
+            continue
+        found.setdefault(key, []).append(i)
+        errors += ["%s/%s (%s): %s" % (key[0], key[1], where, e)
+                   for e in _cell_record_errors(rec, expected[key])]
+    for key in expected:
+        at = found.get(key, [])
+        if not at:
+            errors.append("%s/%s: no recorded result for this manifest cell" % key)
+        elif len(at) > 1:
+            errors.append("%s/%s: %d recorded results (%s) for one manifest cell"
+                          % (key[0], key[1], len(at), ", ".join("results[%d]" % i for i in at)))
+    return errors
+
+
+def unrecorded_sources(manifest, sources, platform):
+    """{test: first cell} for each Rust source of a mandatory `platform`
+    cell that the record holds no run for."""
+    absent = {}
+    for r, s in cells(manifest):
+        name = s["source"].get("test")
+        if name is not None and s["mandatory"] and s["platform"] == platform \
+                and name not in sources:
+            absent.setdefault(name, "%s/%s" % (r["id"], s["id"]))
+    return absent
+
+
 def evaluate_only(args):
     """Re-evaluate a finished run's recorded observations (no new runs).
 
     Qualification re-evaluation: the running evaluator and the selected
     manifest must be the candidate's committed bytes (read from --repo), and
     the run must have recorded a verified identity of those same bytes, its
-    candidate and candidate tree; otherwise exit 3 with the reason."""
+    candidate and candidate tree. The record must then hold exactly one
+    usable result for every cell of that manifest, classified as the
+    manifest classifies it. Otherwise exit 3 with the reason."""
     manifest, unreadable = read_selected_manifest(args.scenarios)
     if unreadable:
         print("INCOMPLETE:", unreadable)
@@ -1173,8 +1303,22 @@ def evaluate_only(args):
             print("INCOMPLETE: identity:", e)
         print("INCOMPLETE: not a qualification evaluation of this candidate")
         return 3
-    overall, code = verdict(old["results"], old["meta"].get("platform", "linux"),
-                            old.get("sources", {}))
+    # The recorded inventory and classification, against the manifest, before
+    # any verdict or summary is derived from them.
+    problems = recorded_result_errors(manifest, old)
+    if problems:
+        for e in problems:
+            print("INCOMPLETE: results:", e)
+        print("INCOMPLETE: the record is not exactly one usable result for each of the "
+              "%d cells of the selected manifest" % sum(1 for _ in cells(manifest)))
+        print("INCOMPLETE: not a qualification evaluation of this candidate")
+        return 3
+    platform, sources = old["meta"].get("platform", "linux"), old.get("sources", {})
+    overall, code = verdict(old["results"], platform, sources)
+    if overall == "INCOMPLETE":
+        for name, where in sorted(unrecorded_sources(manifest, sources, platform).items()):
+            print("INCOMPLETE: sources: no run is recorded for %s, the source of mandatory "
+                  "cell %s" % (name, where))
     print(summary_markdown(old["meta"], manifest, old["results"], overall))
     return code
 
