@@ -805,6 +805,46 @@ def run_python_unittests(src, module, log):
     return {"exit": code, "ran": int(m.group(1)) if m else 0, "log": log}
 
 
+# The files a qualification run executes or is judged by, and where the
+# candidate holds them. The manifest is the file actually passed as
+# --scenarios, compared with the candidate's committed manifest.
+IDENTITY_FILES = ("task6_matrix.py", "task6_lab.py", "task6_pcap.py", "task6_matrix.sh")
+CANDIDATE_MANIFEST = "tests/pmtu/task6_scenarios.json"
+
+
+def candidate_blob(repo, candidate, rel):
+    """The committed bytes of `rel` in commit `candidate`, or None."""
+    p = subprocess.run(git(repo, "cat-file", "blob", "%s:%s" % (candidate, rel)),
+                       capture_output=True)
+    return p.stdout if p.returncode == 0 else None
+
+
+def verify_identity(here, scenarios, repo, candidate):
+    """(identity, errors): each running harness file in `here` and the
+    selected manifest `scenarios`, against the candidate's committed bytes
+    read from `repo`. Any missing or unequal identity is an error; equal
+    bytes at another path are fine."""
+    ident = {"candidate": candidate, "files": {}}
+    errors = []
+    pairs = [(n, os.path.join(here, n), "tests/pmtu/" + n) for n in IDENTITY_FILES]
+    pairs.append(("manifest", os.path.abspath(scenarios), CANDIDATE_MANIFEST))
+    for name, running, rel in pairs:
+        mine = sha256_file(running) if os.path.isfile(running) else None
+        blob = candidate_blob(repo, candidate, rel)
+        theirs = hashlib.sha256(blob).hexdigest() if blob is not None else None
+        ident["files"][name] = {"running_path": running, "running_sha256": mine,
+                                "candidate_path": rel, "candidate_sha256": theirs}
+        if mine is None:
+            errors.append("%s: running file %s is missing" % (name, running))
+        elif theirs is None:
+            errors.append("%s: %s is absent from candidate %s" % (name, rel, candidate))
+        elif mine != theirs:
+            errors.append("%s: %s (sha256 %s) differs from the candidate's %s (sha256 %s)"
+                          % (name, running, mine, rel, theirs))
+    ident["verified"] = not errors
+    return ident, errors
+
+
 def harness_identity(here, src):
     ident = {}
     for name in ("task6_matrix.py", "task6_lab.py", "task6_pcap.py", "task6_matrix.sh",
@@ -844,9 +884,22 @@ def run(args):
     if not re.match(r"^[0-9a-f]{40}$", args.candidate or ""):
         print("INVALID: --candidate must be a full commit SHA")
         return 3
+    # Identity preflight, before any export, build or lab scenario: the
+    # running harness and the selected manifest must be the candidate's.
+    identity, id_errors = verify_identity(here, args.scenarios, args.repo, args.candidate)
+    if id_errors:
+        with open(os.path.join(ev, "run-meta.json"), "w") as f:
+            json.dump({"harness_version": HARNESS_VERSION, "candidate": args.candidate,
+                       "identity": identity, "refused": id_errors}, f, indent=1)
+        for e in id_errors:
+            print("INCOMPLETE: identity:", e)
+        print("INCOMPLETE: the running harness or manifest is not the candidate's; "
+              "nothing was built or run")
+        return 3
     meta = {
         "harness_version": HARNESS_VERSION,
         "candidate": args.candidate,
+        "identity": identity,
         "base": args.base,
         "platform": args.platform,
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -951,8 +1004,46 @@ def run(args):
     return code
 
 
+def recorded_identity_errors(meta, live):
+    """Why a finished run's recorded identity does not bind it to the
+    candidate bytes in `live` (from `verify_identity`); empty if it does."""
+    errors = []
+    rec = meta.get("identity")
+    if not isinstance(rec, dict) or not rec.get("verified") or \
+            not isinstance(rec.get("files"), dict):
+        errors.append("the run recorded no verified harness/manifest identity")
+        rec = {"files": {}}
+    if rec.get("candidate", meta.get("candidate")) != live["candidate"]:
+        errors.append("the recorded identity is for candidate %s" % rec.get("candidate"))
+    for name, cur in live["files"].items():
+        want = cur["candidate_sha256"]
+        got = rec["files"].get(name, {})
+        if got and (got.get("running_sha256") != want or got.get("candidate_sha256") != want):
+            errors.append("%s: the run recorded running %s / candidate %s, the candidate holds %s"
+                          % (name, got.get("running_sha256"), got.get("candidate_sha256"), want))
+        elif not got and rec["files"]:
+            errors.append("%s: the run recorded no identity" % name)
+    # The export audit's own record of the same code files must agree as
+    # well (its manifest entry hashes the file beside the runner, not the
+    # one selected; the identity record above binds the selected one).
+    for name, h in (meta.get("harness") or {}).items():
+        if name not in IDENTITY_FILES:
+            continue
+        want = live["files"].get(name, {}).get("candidate_sha256")
+        if want and (h.get("running_sha256") != want or h.get("candidate_sha256") != want):
+            errors.append("%s: the run's harness record shows running %s / candidate %s, the "
+                          "candidate holds %s" % (name, h.get("running_sha256"),
+                                                  h.get("candidate_sha256"), want))
+    return errors
+
+
 def evaluate_only(args):
-    """Re-evaluate a finished run's recorded observations (no new runs)."""
+    """Re-evaluate a finished run's recorded observations (no new runs).
+
+    Qualification re-evaluation: the running evaluator and the selected
+    manifest must be the candidate's committed bytes (read from --repo), and
+    the run must have recorded a verified identity of those same bytes, its
+    candidate and candidate tree; otherwise exit 3 with the reason."""
     manifest = load(args.scenarios)
     errors = validate(manifest)
     if errors:
@@ -963,6 +1054,19 @@ def evaluate_only(args):
         old = json.load(f)
     if old["meta"].get("candidate") != args.candidate:
         print("INVALID: foreign evidence (candidate %s)" % old["meta"].get("candidate"))
+        return 3
+    here = os.path.dirname(os.path.abspath(__file__))
+    live, id_errors = verify_identity(here, args.scenarios, args.repo, args.candidate)
+    id_errors += recorded_identity_errors(old["meta"], live)
+    tree = subprocess.run(git(args.repo, "rev-parse", args.candidate + "^{tree}"),
+                          capture_output=True, text=True).stdout.strip()
+    if not tree or old["meta"].get("candidate_tree") != tree:
+        id_errors.append("the run's candidate tree %s is not the candidate's %s"
+                         % (old["meta"].get("candidate_tree"), tree or "(unknown)"))
+    if id_errors:
+        for e in id_errors:
+            print("INCOMPLETE: identity:", e)
+        print("INCOMPLETE: not a qualification evaluation of this candidate")
         return 3
     overall, code = verdict(old["results"], old["meta"].get("platform", "linux"),
                             old.get("sources", {}))
@@ -1011,6 +1115,9 @@ def main(argv=None):
             print("INVALID: --%s is required" % need.replace("_", "-"))
             return 3
     if args.evaluate:
+        if not args.repo:
+            print("INVALID: --evaluate needs --repo to verify the candidate's bytes")
+            return 3
         return evaluate_only(args)
     if not args.repo or not (args.all or args.only):
         print("INVALID: --run needs --repo and --all or --only")

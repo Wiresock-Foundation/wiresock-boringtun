@@ -923,6 +923,223 @@ class CaptureIntegrity(unittest.TestCase):
         self.assertEqual(len(task6_pcap.packets(self.paths[0], full=True)), 1)
 
 
+# ------------------------------------------------ qualification identity
+
+IDENTITY_NAMES = ("task6_matrix.py", "task6_lab.py", "task6_pcap.py", "task6_matrix.sh",
+                  "task6_scenarios.json")
+
+
+def candidate_repo(base, source_dir, skip=()):
+    """A throwaway Git repository whose one commit holds the harness files
+    of `source_dir` under tests/pmtu (byte for byte, minus `skip`):
+    (repo, full sha, tree)."""
+    repo = os.path.join(base, "repo")
+    os.makedirs(os.path.join(repo, "tests", "pmtu"))
+    for n in IDENTITY_NAMES:
+        if n not in skip:
+            shutil.copyfile(os.path.join(source_dir, n), os.path.join(repo, "tests", "pmtu", n))
+    g = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+         "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    subprocess.run(g + ["add", "-A"], check=True)
+    subprocess.run(g + ["commit", "-q", "-m", "candidate"], check=True)
+    sha = subprocess.run(g + ["rev-parse", "HEAD"], capture_output=True, text=True,
+                         check=True).stdout.strip()
+    tree = subprocess.run(g + ["rev-parse", "HEAD^{tree}"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+    return repo, sha, tree
+
+
+def bound_meta(mod, repo, sha, tree, scenarios):
+    """Run metadata as a real run records it: the verified identity and the
+    export audit's harness record for the same bytes."""
+    here = os.path.dirname(os.path.abspath(mod.__file__))
+    ident, errors = mod.verify_identity(here, scenarios, repo, sha)
+    assert not errors, errors
+    harness = {n: {"running_sha256": f["running_sha256"], "candidate_sha256": f["candidate_sha256"]}
+               for n, f in ident["files"].items() if n != "manifest"}
+    return {"candidate": sha, "candidate_tree": tree, "platform": "linux",
+            "identity": ident, "harness": harness}
+
+
+def load_runner(running_dir, tag):
+    """The runner module as loaded from `running_dir` (its `here`)."""
+    spec = importlib.util.spec_from_file_location("t6_runner_" + tag,
+                                                  os.path.join(running_dir, "task6_matrix.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class Reached(Exception):
+    """A run went past the identity preflight to its next boundary."""
+
+
+class QualificationIdentity(unittest.TestCase):
+    """O-5: a qualification run, and a qualification re-evaluation, accept
+    only the candidate's own harness and selected manifest bytes. Refusal
+    happens before any export, build or lab scenario."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        self.source = os.path.dirname(m.__file__)
+        self.running = os.path.join(self.d, "running")
+        os.makedirs(self.running)
+        for n in IDENTITY_NAMES:
+            shutil.copyfile(os.path.join(self.source, n), os.path.join(self.running, n))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_args(self, sha, repo, scenarios=None, tag="ev"):
+        return SimpleNamespace(scenarios=scenarios or os.path.join(self.running, "task6_scenarios.json"),
+                               only=None, evidence_dir=os.path.join(self.d, tag),
+                               candidate=sha, base="8e4d0e82c29fde5d21d8bfa55abbb5e424b6d012",
+                               platform="linux", work_dir=os.path.join(self.d, tag + "-work"),
+                               repo=repo)
+
+    def attempt(self, mod, args):
+        """(return code or 'reached', refusal reasons). Every later boundary
+        -- export, build, lab -- is a sentinel."""
+        with mock.patch.object(mod, "export_candidate", side_effect=Reached) as export, \
+                mock.patch.object(mod, "build_tests", side_effect=Reached) as build, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                code = mod.run(args)
+            except Reached:
+                return "reached", out.getvalue()
+        self.assertFalse(export.called or build.called)
+        self.assertFalse(os.path.exists(args.work_dir), "nothing was exported")
+        with open(os.path.join(args.evidence_dir, "run-meta.json")) as f:
+            meta = json.load(f)
+        self.assertFalse(meta["identity"]["verified"])
+        return code, " ".join(meta["refused"])
+
+    def test_matching_identities_pass_the_preflight(self):
+        repo, sha, _ = candidate_repo(self.d, self.source)
+        mod = load_runner(self.running, "ok")
+        self.assertEqual(self.attempt(mod, self.run_args(sha, repo))[0], "reached")
+
+    def test_each_changed_running_file_is_refused_before_export(self):
+        repo, sha, _ = candidate_repo(self.d, self.source)
+        for n in IDENTITY_NAMES[:4]:
+            path = os.path.join(self.running, n)
+            original = open(path, "rb").read()
+            with open(path, "ab") as f:
+                f.write(b"\n# a harmless local change\n")
+            mod = load_runner(self.running, "chg" + n.replace(".", "_"))
+            code, why = self.attempt(mod, self.run_args(sha, repo, tag="ev-" + n))
+            self.assertEqual(code, 3, n)
+            self.assertIn(n, why)
+            with open(path, "wb") as f:
+                f.write(original)
+
+    def test_each_missing_running_file_is_refused_before_export(self):
+        repo, sha, _ = candidate_repo(self.d, self.source)
+        for n in IDENTITY_NAMES[1:4]:  # the runner itself must exist to run
+            path = os.path.join(self.running, n)
+            os.rename(path, path + ".away")
+            mod = load_runner(self.running, "miss" + n.replace(".", "_"))
+            code, why = self.attempt(mod, self.run_args(sha, repo, tag="ev-m-" + n))
+            self.assertEqual(code, 3, n)
+            self.assertIn("missing", why)
+            os.rename(path + ".away", path)
+
+    def test_a_file_absent_from_the_candidate_is_refused(self):
+        repo, sha, _ = candidate_repo(self.d, self.source, skip=("task6_pcap.py",))
+        mod = load_runner(self.running, "absent")
+        code, why = self.attempt(mod, self.run_args(sha, repo))
+        self.assertEqual(code, 3)
+        self.assertIn("absent from candidate", why)
+
+    def test_the_selected_manifest_is_the_one_checked(self):
+        repo, sha, _ = candidate_repo(self.d, self.source)
+        mod = load_runner(self.running, "manifest")
+        other = os.path.join(self.d, "elsewhere", "my-scenarios.json")
+        os.makedirs(os.path.dirname(other))
+        # Equal bytes at another path and name: accepted.
+        shutil.copyfile(os.path.join(self.source, "task6_scenarios.json"), other)
+        self.assertEqual(self.attempt(mod, self.run_args(sha, repo, scenarios=other,
+                                                         tag="ev-eq"))[0], "reached")
+        # A changed manifest selected from another path, the neighbouring one
+        # untouched: refused.
+        man = json.load(open(other))
+        man["rows"][0]["subcases"].pop()
+        with open(other, "w") as f:
+            json.dump(man, f, indent=1)
+        code, why = self.attempt(mod, self.run_args(sha, repo, scenarios=other, tag="ev-ne"))
+        self.assertEqual(code, 3)
+        self.assertIn("manifest", why)
+
+    def evaluate(self, mod, ev, sha, repo, scenarios=None, extra=()):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = mod.main(["--evaluate", "--scenarios",
+                             scenarios or os.path.join(os.path.dirname(mod.__file__),
+                                                       "task6_scenarios.json"),
+                             "--evidence-dir", ev, "--candidate", sha] + list(extra) +
+                            (["--repo", repo] if repo else []))
+        return code, out.getvalue()
+
+    def recorded(self, meta, results=None):
+        ev = os.path.join(self.d, "ev-%d" % len(os.listdir(self.d)))
+        os.makedirs(ev)
+        rec = evaluate_one(manifest(), "T6-01", "ipv4-shared-1420", run_with([GOOD_01]))
+        with open(os.path.join(ev, "results.json"), "w") as f:
+            json.dump({"meta": meta, "results": results or [rec], "sources": {}}, f)
+        return ev
+
+    def test_offline_evaluation_needs_a_bound_identity(self):
+        repo, sha, tree = candidate_repo(self.d, self.source)
+        good = bound_meta(m, repo, sha, tree, MANIFEST)
+        # The correctly bound record evaluates (whatever its cells say).
+        code, out = self.evaluate(m, self.recorded(good), sha, repo)
+        self.assertNotIn("identity:", out)
+        # The coordinator's case: one recorded running hash disagrees.
+        bad = copy.deepcopy(good)
+        bad["harness"]["task6_matrix.py"]["running_sha256"] = "0" * 64
+        code, out = self.evaluate(m, self.recorded(bad), sha, repo)
+        self.assertEqual(code, 3)
+        self.assertNotIn("initial Linux scope: **PASS**", out)
+        self.assertIn("task6_matrix.py", out)
+        bad = copy.deepcopy(good)
+        bad["identity"]["files"]["task6_lab.py"]["running_sha256"] = "1" * 64
+        self.assertEqual(self.evaluate(m, self.recorded(bad), sha, repo)[0], 3)
+        # Unbound: no identity, or one never verified.
+        for drop in ("identity", "verified"):
+            bad = copy.deepcopy(good)
+            if drop == "identity":
+                del bad["identity"]
+            else:
+                bad["identity"]["verified"] = False
+            code, out = self.evaluate(m, self.recorded(bad), sha, repo)
+            self.assertEqual(code, 3, drop)
+            self.assertIn("no verified", out)
+        # Another tree, and no --repo at all.
+        bad = dict(good, candidate_tree="f" * 40)
+        self.assertEqual(self.evaluate(m, self.recorded(bad), sha, repo)[0], 3)
+        self.assertEqual(self.evaluate(m, self.recorded(good), sha, None)[0], 3)
+
+    def test_offline_evaluation_refuses_a_foreign_manifest_or_evaluator(self):
+        repo, sha, tree = candidate_repo(self.d, self.source)
+        good = bound_meta(m, repo, sha, tree, MANIFEST)
+        other = os.path.join(self.d, "foreign.json")
+        man = json.load(open(MANIFEST))
+        man["rows"][0]["subcases"][0]["metrics"]["checks"] = man["rows"][0]["subcases"][0]["metrics"]["checks"][:1]
+        with open(other, "w") as f:
+            json.dump(man, f, indent=1)
+        code, out = self.evaluate(m, self.recorded(good), sha, repo, scenarios=other)
+        self.assertEqual(code, 3)
+        self.assertIn("manifest", out)
+        # A changed evaluator (the running copy) cannot re-qualify either.
+        with open(os.path.join(self.running, "task6_matrix.py"), "ab") as f:
+            f.write(b"\n# changed\n")
+        mod = load_runner(self.running, "eval")
+        code, out = self.evaluate(mod, self.recorded(good), sha, repo, scenarios=MANIFEST)
+        self.assertEqual(code, 3)
+        self.assertIn("task6_matrix.py", out)
+
+
 # ------------------------------------------------ R-1 and O-2
 
 ACCEPTANCE_METRICS = ("cap_req_sends", "cap_req_sends_size_only", "pacing_violations",
@@ -1213,15 +1430,21 @@ class FailClosed(unittest.TestCase):
         self.assertEqual(m.verdict([rec], "linux", sources), ("FAIL", 1))
 
     def test_evaluate_cli_rechecks_recorded_sources(self):
+        # A recorded failed source still fails a re-evaluation that is
+        # correctly bound to the candidate's bytes (see QualificationIdentity).
         rec, _ = self.judge(self.run_record([GOOD_01]))
         with tempfile.TemporaryDirectory() as d:
-            with open(os.path.join(d, "results.json"), "w") as f:
-                json.dump({"meta": {"candidate": "0" * 40, "platform": "linux"}, "results": [rec],
+            repo, sha, tree = candidate_repo(d, os.path.dirname(m.__file__))
+            meta = bound_meta(m, repo, sha, tree, MANIFEST)
+            ev = os.path.join(d, "ev")
+            os.makedirs(ev)
+            with open(os.path.join(ev, "results.json"), "w") as f:
+                json.dump({"meta": meta, "results": [rec],
                            "sources": {"task6_mtu_matrix": self.run_record(
                                [GOOD_01], passed=0, failed=1, exit_code=101)}}, f)
             with contextlib.redirect_stdout(io.StringIO()):
-                code = m.main(["--evaluate", "--scenarios", MANIFEST, "--evidence-dir", d,
-                               "--candidate", "0" * 40])
+                code = m.main(["--evaluate", "--scenarios", MANIFEST, "--evidence-dir", ev,
+                               "--candidate", sha, "--repo", repo])
         self.assertEqual(code, 1)
 
     def test_libtest_summary_parsing_is_strict(self):
