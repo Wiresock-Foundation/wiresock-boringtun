@@ -7806,6 +7806,11 @@
       ],
       "checks": [
        {
+        "metric": "cap_req_sends",
+        "op": "==",
+        "value": 3
+       },
+       {
         "metric": "probe_sends",
         "op": "==",
         "value": 0
@@ -7871,6 +7876,11 @@
        "classification"
       ],
       "checks": [
+       {
+        "metric": "cap_req_sends",
+        "op": "==",
+        "value": 3
+       },
        {
         "metric": "probe_sends",
         "op": "==",
@@ -8400,6 +8410,11 @@
       ],
       "checks": [
        {
+        "metric": "cap_req_sends",
+        "op": "==",
+        "value": 3
+       },
+       {
         "metric": "probe_sends",
         "op": "==",
         "value": 0
@@ -8465,6 +8480,11 @@
        "classification"
       ],
       "checks": [
+       {
+        "metric": "cap_req_sends",
+        "op": "==",
+        "value": 3
+       },
        {
         "metric": "probe_sends",
         "op": "==",

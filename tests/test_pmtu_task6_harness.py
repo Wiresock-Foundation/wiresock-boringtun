@@ -1035,6 +1035,58 @@ class IncompleteCaptureCounts(unittest.TestCase):
         self.assertNotIn("cap_req_sends_size_only", obs)
 
 
+class RequiredAttempts(unittest.TestCase):
+    """O-2: each external-legacy required cell observes the completed
+    initial capability cycle and requires exactly three requests."""
+
+    CELLS = ["real-%s-required-%s" % (o, ci)
+             for o in ("boringtun-ea0f5f8", "amneziawg-go-v3.1.20260828")
+             for ci in ("candidate-initiates", "oracle-initiates")]
+    BASE = {"capability": "unconfirmed", "a_to_b_delivered": 0, "b_to_a_delivered": 0,
+            "sent_each": 12, "state": "error", "tier": "none", "confirmed_u": "none",
+            "probe_sends": 0, "pacing_violations": 0, "classification": "determined",
+            "classification_state": "determined"}
+
+    def judge(self, cell, obs):
+        r, sub = cell_of(cell)
+        src = sub["source"]
+        rec = m.evaluate_cell(r, sub, {"lab": {"%s/%s" % (src["scenario"], src["obs_subcase"]): obs}},
+                              {})
+        return rec["status"], m.verdict([rec], "linux", {})[1]
+
+    def test_exactly_three_requests_in_every_required_cell(self):
+        self.assertEqual(len(self.CELLS), 4)
+        for cell in self.CELLS:
+            sub = cell_of(cell)[1]
+            checks = {(c["metric"], c["op"], c.get("value")) for c in sub["metrics"]["checks"]}
+            self.assertIn(("cap_req_sends", "==", 3), checks, cell)
+            for n, want in ((3, ("PASS", 0)), (4, ("FAIL", 1)), (6, ("FAIL", 1)),
+                            (0, ("FAIL", 1))):
+                self.assertEqual(self.judge(cell, dict(self.BASE, cap_req_sends=n)), want,
+                                 (cell, n))
+            for state in ("ambiguous", "capture_incomplete"):
+                obs = {k: v for k, v in self.BASE.items()
+                       if k not in ("probe_sends", "pacing_violations", "classification")}
+                obs["classification_state"] = state
+                self.assertEqual(self.judge(cell, obs), ("INCOMPLETE", 3), (cell, state))
+            # Restoration.
+            self.assertEqual(self.judge(cell, dict(self.BASE, cap_req_sends=3)), ("PASS", 0))
+
+    def test_blocking_probe_and_pacing_checks_remain(self):
+        for cell in self.CELLS:
+            for bad in ({"probe_sends": 1}, {"a_to_b_delivered": 1}, {"b_to_a_delivered": 1},
+                        {"pacing_violations": 1}):
+                obs = dict(self.BASE, cap_req_sends=3, **bad)
+                self.assertEqual(self.judge(cell, obs)[0], "FAIL", (cell, bad))
+
+
+def cell_of(sub_id):
+    for r, s in m.cells(manifest()):
+        if s["id"] == sub_id and r["id"] == "T6-13":
+            return r, s
+    raise KeyError(sub_id)
+
+
 class NestedSuites(unittest.TestCase):
     """T6-H4: nested suites run on ext4 work storage; evidence is copied."""
 
