@@ -6,8 +6,8 @@
     python3 tests/pmtu/task6_matrix.py --validate --scenarios tests/pmtu/task6_scenarios.json
     python3 tests/pmtu/task6_matrix.py --run --candidate FULL_SHA --base BASE_SHA \
         --repo REPO --scenarios FILE --evidence-dir ABS_DIR --platform linux --all
-    python3 tests/pmtu/task6_matrix.py --evaluate --scenarios FILE --evidence-dir ABS_DIR \
-        --candidate FULL_SHA
+    python3 tests/pmtu/task6_matrix.py --evaluate --candidate FULL_SHA --repo REPO \
+        --scenarios FILE --evidence-dir ABS_DIR
 
 The manifest declares intent: rows, subcases, where each observation comes
 from and which metrics it must carry, and the bounds they are held to. It
@@ -1150,6 +1150,9 @@ def _same_json(a, b):
 # measured cell can carry either. Any cell left out of a selection is
 # INCOMPLETE.
 DECLARED_STATUS = {"deferred_task7": "DEFERRED_TASK7", "unqualified": "UNQUALIFIED"}
+# The fields of a recorded Rust source run that `source_outcome` reads.
+SOURCE_TEXTS = ("foreign", "missing")
+SOURCE_COUNTS = ("passed", "failed", "selected", "exit")
 
 
 def _cell_record_errors(rec, sub):
@@ -1195,6 +1198,35 @@ def _cell_record_errors(rec, sub):
     return errors
 
 
+def source_record_errors(manifest, old):
+    """Why the recorded Rust source runs cannot be read by `source_outcome`.
+
+    Only shape and types are judged. A source the manifest names and the
+    record lacks is not an error here: it stays missing evidence, which the
+    verdict counts as INCOMPLETE. Nothing is supplied in its place."""
+    sources = old.get("sources")
+    if not isinstance(sources, dict):
+        return ["sources is %s, not a mapping of Rust test names to their run records"
+                % _kind(sources, "absent", "sources" in old)]
+    errors = []
+    for name in sorted({s["source"]["test"] for _, s in cells(manifest) if "test" in s["source"]}):
+        if name not in sources:
+            continue
+        run, where = sources[name], "sources[%s]" % name
+        if not isinstance(run, dict):
+            errors.append("%s is %s, not a run record" % (where, _kind(run)))
+            continue
+        for field in SOURCE_TEXTS:
+            if run.get(field) is not None and not isinstance(run[field], str):
+                errors.append("%s: %s is %s, not a string" % (where, field, _kind(run[field])))
+        if "timed_out" in run and not isinstance(run["timed_out"], bool):
+            errors.append("%s: timed_out is %s, not a boolean" % (where, _kind(run["timed_out"])))
+        for field in SOURCE_COUNTS:
+            if run.get(field) is not None and type(run[field]) is not int:
+                errors.append("%s: %s is %s, not an integer" % (where, field, _kind(run[field])))
+    return errors
+
+
 def recorded_result_errors(manifest, old):
     """Why a finished run's record is not exactly one usable result for
     every cell of the selected manifest; empty if it is.
@@ -1203,10 +1235,10 @@ def recorded_result_errors(manifest, old):
     authority: it gives the set of (row, subcase) identities and each
     cell's method, surface, platform, policy, mandatory flag and source.
     The record's order is free. A missing, repeated or unknown identity, a
-    classification that differs and an unusable status or reason are each
-    named. Nothing is deduplicated, chosen first or last, coerced or filled
-    in, and what the recorded observations themselves say is not judged
-    here."""
+    classification that differs, an unusable status or reason and a
+    malformed source record are each named. Nothing is deduplicated, chosen
+    first or last, coerced or filled in, and what the recorded observations
+    themselves say is not judged here."""
     errors = []
     platform = old["meta"].get("platform", "linux")
     if not isinstance(platform, str) or platform not in PLATFORMS:
@@ -1240,7 +1272,7 @@ def recorded_result_errors(manifest, old):
         elif len(at) > 1:
             errors.append("%s/%s: %d recorded results (%s) for one manifest cell"
                           % (key[0], key[1], len(at), ", ".join("results[%d]" % i for i in at)))
-    return errors
+    return errors + source_record_errors(manifest, old)
 
 
 def unrecorded_sources(manifest, sources, platform):
@@ -1253,6 +1285,18 @@ def unrecorded_sources(manifest, sources, platform):
                 and name not in sources:
             absent.setdefault(name, "%s/%s" % (r["id"], s["id"]))
     return absent
+
+
+def candidate_tree(repo, candidate):
+    """(tree, None) of commit `candidate` in `repo`, the tree empty when
+    Git does not know the commit; (None, why) when Git cannot be launched."""
+    try:
+        p = subprocess.run(git(repo, "rev-parse", candidate + "^{tree}"),
+                           capture_output=True, text=True)
+    except OSError as e:
+        return None, "git cannot be launched to read candidate %s from %s: %s" % (
+            candidate, repo, e)
+    return p.stdout.strip(), None
 
 
 def evaluate_only(args):
@@ -1290,11 +1334,16 @@ def evaluate_only(args):
     if old["meta"].get("candidate") != args.candidate:
         print("INVALID: foreign evidence (candidate %s)" % old["meta"].get("candidate"))
         return 3
+    # Without a Git that can be launched nothing of the candidate can be
+    # read; say so once instead of failing each lookup that follows.
+    tree, no_git = candidate_tree(args.repo, args.candidate)
+    if no_git:
+        print("INCOMPLETE: identity:", no_git)
+        print("INCOMPLETE: not a qualification evaluation of this candidate")
+        return 3
     here = os.path.dirname(os.path.abspath(__file__))
     live, id_errors = verify_identity(here, args.scenarios, args.repo, args.candidate)
     id_errors += recorded_identity_errors(old["meta"], live)
-    tree = subprocess.run(git(args.repo, "rev-parse", args.candidate + "^{tree}"),
-                          capture_output=True, text=True).stdout.strip()
     if not tree or old["meta"].get("candidate_tree") != tree:
         id_errors.append("the run's candidate tree %s is not the candidate's %s"
                          % (old["meta"].get("candidate_tree"), tree or "(unknown)"))
@@ -1313,7 +1362,7 @@ def evaluate_only(args):
               "%d cells of the selected manifest" % sum(1 for _ in cells(manifest)))
         print("INCOMPLETE: not a qualification evaluation of this candidate")
         return 3
-    platform, sources = old["meta"].get("platform", "linux"), old.get("sources", {})
+    platform, sources = old["meta"].get("platform", "linux"), old["sources"]
     overall, code = verdict(old["results"], platform, sources)
     if overall == "INCOMPLETE":
         for name, where in sorted(unrecorded_sources(manifest, sources, platform).items()):

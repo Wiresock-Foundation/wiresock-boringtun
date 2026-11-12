@@ -1503,8 +1503,44 @@ class UnavailableQualificationInput(BoundDiagnostics):
         self.assertEqual(code, 0)
         self.assertIn("no run, no network or platform claim", out.getvalue())
 
+    def test_git_that_cannot_be_launched_is_incomplete(self):
+        # C8-R2: no Git to read the candidate with is a missing identity
+        # prerequisite, named once, for the run preflight and the offline
+        # evaluation alike. The complete record would otherwise qualify.
+        ev = self.evidence(self.results(self.good))
+        self.assertEqual(self.evaluate(ev)[0], 0)
+        real, launches = subprocess.run, []
 
-# ------------------------------------------------ C8-R1
+        def no_git(cmd, *args, **kwargs):
+            if cmd[0] == "git":
+                launches.append(cmd)
+                raise FileNotFoundError(2, "No such file or directory", "git")
+            return real(cmd, *args, **kwargs)
+        with mock.patch.object(m.subprocess, "run", side_effect=no_git):
+            code, out = self.evaluate(ev)
+            evaluated = len(launches)
+            ran, run_out, exported, built = self.run_main(MANIFEST, tag="no-git")
+        self.assertEqual(code, 3, out)
+        self.assertIn("INCOMPLETE: identity: git cannot be launched", out)
+        self.assertIn("INCOMPLETE: not a qualification evaluation of this candidate", out)
+        self.assertNotIn(PASS_LINE, out)
+        self.assertEqual(evaluated, 1, "a failed launch is not followed by further lookups")
+        self.assertEqual(ran, 3, run_out)
+        self.assertFalse(exported or built)
+        self.assertIn("INCOMPLETE: identity:", run_out)
+        # A repository Git can be launched on but cannot read stays the
+        # ordinary identity refusal.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = m.main(["--evaluate", "--candidate", self.sha, "--scenarios", MANIFEST,
+                           "--repo", os.path.join(self.d, "no-such-repository"),
+                           "--evidence-dir", ev])
+        self.assertEqual(code, 3)
+        self.assertIn("is absent from candidate", out.getvalue())
+        self.assertIn("candidate tree", out.getvalue())
+        self.assertNotIn("git cannot be launched", out.getvalue())
+
+
+# ------------------------------------------------ C8-R1 and C8-R2
 
 NO_VERDICT = "INCOMPLETE: not a qualification evaluation of this candidate"
 
@@ -1797,6 +1833,92 @@ class RecordedInventory(CompleteRecord):
         self.judged(record(), 3, "INCOMPLETE")
         self.judged(record(fail=self.target), 1, "FAIL")
         self.judged(record(source_failed=self.solo_test), 1, "FAIL")
+
+
+class MalformedRecordedInput(CompleteRecord):
+    """C8-R2: a recorded result or source run of the wrong shape or type is
+    INCOMPLETE/3 with the item and field named, before the verdict and the
+    summary read it. Nothing is coerced, and an unexpected error is not
+    turned into a refusal."""
+
+    def test_a_result_that_is_not_a_record_is_incomplete(self):
+        only = self.record()
+        only["results"] = [1]
+        self.invalid(only, "results[0] is the number 1, not a result record")
+        for value, why in ((1, "the number 1"), (None, "null"), (["T6-01"], "a list"),
+                           ("T6-01", "the string"), (True, "the boolean true")):
+            data = self.record()
+            data["results"][5] = value
+            self.invalid(data, "results[5] is %s" % why, "not a result record",
+                         "%s/%s: no recorded result" % self.keys[5])
+
+    def test_a_missing_or_untyped_field_is_incomplete(self):
+        for field in ("row", "subcase", "method", "surface", "platform", "policy", "mandatory",
+                      "source", "status", "reason"):
+            data = self.record()
+            del data["results"][0][field]
+            self.invalid(data, "%s is absent" % field)
+        for field, value, why in (("row", ["T6-01"], "a list"), ("subcase", {}, "an empty mapping"),
+                                  ("row", 601, "the number 601"), ("subcase", None, "null")):
+            data = self.record()
+            data["results"][0][field] = value
+            self.invalid(data, "results[0]: %s is %s, not a string" % (field, why),
+                         "%s/%s: no recorded result" % self.keys[0])
+
+    def test_a_malformed_sources_container_is_incomplete(self):
+        for value, why in (([], "an empty list"), (None, "null"), ("sources", "the string"),
+                           (0, "the number 0"), ([clean_source()], "a list")):
+            data = self.record()
+            data["sources"] = value
+            self.invalid(data, "sources is %s" % why, "not a mapping of Rust test names")
+        data = self.record()
+        del data["sources"]
+        self.invalid(data, "sources is absent, not a mapping")
+
+    def test_a_malformed_source_run_is_incomplete(self):
+        where = "sources[%s]" % self.solo_test
+        for value, why in ((None, "null"), ([1], "a list"), ("ok", "the string"), (1, "the number 1")):
+            data = self.record()
+            data["sources"][self.solo_test] = value
+            self.invalid(data, "%s is %s" % (where, why), "not a run record")
+        for field, value, why in (
+                ("passed", "1", "not an integer"), ("failed", "0", "not an integer"),
+                ("failed", True, "not an integer"), ("passed", True, "not an integer"),
+                ("passed", 1.5, "not an integer"), ("exit", "0", "not an integer"),
+                ("selected", "1", "not an integer"), ("selected", [1], "not an integer"),
+                ("timed_out", "no", "not a boolean"), ("timed_out", 0, "not a boolean"),
+                ("missing", 5, "not a string"), ("foreign", ["x"], "not a string")):
+            data = self.record()
+            data["sources"][self.solo_test][field] = value
+            self.invalid(data, "%s: %s is" % (where, field), why)
+        # A well-formed failed run is a proven failure, not a refusal; the
+        # shapes a real run records for an unfinished source stay readable.
+        self.judged(self.record(source_failed=self.solo_test), 1, "FAIL")
+        for run in (dict(clean_source(), passed=None, failed=None, selected=None),
+                    dict(clean_source(), exit=124, timed_out=True)):
+            data = self.record()
+            data["sources"][self.solo_test] = run
+            self.judged(data, 3, "INCOMPLETE")
+
+    def test_unexpected_errors_are_not_swallowed(self):
+        ev = self.evidence(self.record())
+        self.assertEqual(self.evaluate(ev)[0], 0)
+        # `cells` is how the inventory validation reads the manifest; the
+        # others are the evaluation it precedes.
+        for name in ("cells", "verdict", "source_outcome", "summary_markdown"):
+            with mock.patch.object(m, name, side_effect=RuntimeError("injected")):
+                with self.assertRaises(RuntimeError, msg=name):
+                    self.evaluate(ev)
+
+    def test_the_usage_example_names_the_repository(self):
+        usage = m.__doc__.split("The manifest declares intent")[0]
+        self.assertIn("--repo", usage[usage.index("--evaluate"):])
+        # The example without it is refused, not evaluated.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = m.main(["--evaluate", "--candidate", self.sha, "--scenarios", MANIFEST,
+                           "--evidence-dir", self.evidence(self.record())])
+        self.assertEqual(code, 3)
+        self.assertIn("--evaluate needs --repo", out.getvalue())
 
 
 # ------------------------------------------------ R-1 and O-2
