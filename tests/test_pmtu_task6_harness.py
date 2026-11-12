@@ -12,13 +12,17 @@ detects a mutated trace and accepts the exact restoration.
 
 import contextlib
 import copy
+import importlib.util
 import io
 import json
 import os
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -917,6 +921,118 @@ class CaptureIntegrity(unittest.TestCase):
         small = inner_ip(40, "10.0.0.9", 1)
         write_pcap(self.paths[0], [(1.0, eth + small + bytes(6))], link=1)
         self.assertEqual(len(task6_pcap.packets(self.paths[0], full=True)), 1)
+
+
+# ------------------------------------------------ R-1 and O-2
+
+ACCEPTANCE_METRICS = ("cap_req_sends", "cap_req_sends_size_only", "pacing_violations",
+                      "request_gaps_ms", "probe_sends", "a_inner_icmp", "u160_carrying_inner",
+                      "u160_candidates", "u160_twins_at_b", "u160_assignments",
+                      "u160_carrier_times", "classification")
+
+
+class IncompleteCaptureCounts(unittest.TestCase):
+    """R-1: an incomplete capture supplies no capture-derived count at all --
+    not the size-only one either -- so both the ordinary and the closed-port
+    cell are INCOMPLETE (exit 3), not a fabricated FAIL. Only non-capture
+    observations (UAPI status, receivers) are added; no capture-derived
+    value such as a_inner_icmp is injected."""
+
+    A = "10.77.0.1"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.paths = [os.path.join(self.tmp.name, n) for n in ("ra.pcap", "a-inner.pcap",
+                                                               "b-inner.pcap")]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def judge(self, cell, extra):
+        obs = task6_lab.legacy_capture_obs(*self.paths, self.A, float("inf"))
+        obs.update(extra)
+        rec = evaluate_one(manifest(), "T6-13", "real-" + cell[len("legacy-"):],
+                           {"lab": {"legacy_oracle/" + cell: obs}})
+        return rec["status"], m.verdict([rec], "linux", {}), obs
+
+    @staticmethod
+    def req(ts):
+        return (ts, ipv4_udp(160, 51820, 51821))
+
+    def closed(self):
+        icmp = inner_ip(120, self.A, 31)
+        return ([self.req(t) for t in (0.0, 0.0512, 16.1135, 32.1137)],
+                [(0.05105, icmp)], [(0.05136, icmp)])
+
+    def ordinary(self, n=3):
+        return ([self.req(t) for t in (0.0, 16.0, 32.0, 48.0)[:n]], [], [])
+
+    def write(self, outer, a, b, ra=None):
+        write_pcap(self.paths[0], outer, **(ra or {}))
+        write_pcap(self.paths[1], a)
+        write_pcap(self.paths[2], b)
+
+    def damages(self, base):
+        """The three original damaged fixtures, applied to `base`."""
+        def last_byte():
+            self.write(*base)
+            with open(self.paths[0], "r+b") as f:
+                f.truncate(os.path.getsize(self.paths[0]) - 1)
+
+        def last_record():
+            outer, a, b = base
+            self.write(outer[:-1], a, b, ra={"captured": len(outer)})
+
+        def zero_tunnel():
+            self.write(*base)
+            open(self.paths[1], "wb").close()
+        return (("last payload byte missing", last_byte),
+                ("whole last record missing, report unchanged", last_record),
+                ("zero-byte A-tunnel capture", zero_tunnel))
+
+    def check_incomplete(self, cell, extra, base, valid):
+        for name, damage in self.damages(base):
+            damage()
+            status, (overall, code), obs = self.judge(cell, extra)
+            self.assertEqual((status, overall, code), ("INCOMPLETE", "INCOMPLETE", 3), (name, obs))
+            present = [k for k in ACCEPTANCE_METRICS if k in obs]
+            self.assertEqual(present, [], (name, present))
+            self.assertEqual(obs["classification_state"], "capture_incomplete")
+            self.assertTrue(obs["classification_why"], name)
+            self.assertIn("untrusted_diagnostics", obs)
+            self.write(*base)
+            self.assertEqual(self.judge(cell, extra)[0], valid, name)
+
+    def test_closed_port_cell_is_incomplete_not_failed(self):
+        cell = "legacy-boringtun-ea0f5f8-preferred-oracle-initiates-closed-port"
+        extra = {"capability": "unconfirmed"}
+        self.write(*self.closed())
+        status, (overall, code), obs = self.judge(cell, extra)
+        self.assertEqual((status, code), ("PASS", 0), obs)
+        self.check_incomplete(cell, extra, self.closed(), "PASS")
+
+    def test_ordinary_cell_is_incomplete_and_valid_controls_hold(self):
+        cell = "legacy-boringtun-ea0f5f8-preferred-oracle-initiates"
+        extra = {"capability": "unconfirmed", "a_to_b_delivered": 12, "b_to_a_delivered": 12,
+                 "sent_each": 12, "state": "error", "tier": "none", "confirmed_u": "none"}
+        self.check_incomplete(cell, extra, self.ordinary(3), "PASS")
+        self.check_incomplete(cell, extra, self.ordinary(4), "FAIL")
+        # Header-only tunnel captures with zero reports: valid, zero observed.
+        self.write(*self.ordinary(3))
+        status, _, obs = self.judge(cell, extra)
+        self.assertEqual((status, obs["u160_candidates"], obs["cap_req_sends_size_only"]),
+                         ("PASS", 0, 3))
+
+    def test_a_proven_failure_stays_a_failure_with_an_incomplete_capture(self):
+        cell = "legacy-boringtun-ea0f5f8-preferred-oracle-initiates"
+        # B -> A delivery (a receiver's own log) proves the failure.
+        extra = {"capability": "unconfirmed", "a_to_b_delivered": 12, "b_to_a_delivered": 5,
+                 "sent_each": 12, "state": "error", "tier": "none", "confirmed_u": "none"}
+        self.write(*self.ordinary(3))
+        open(self.paths[1], "wb").close()
+        status, (_, code), obs = self.judge(cell, extra)
+        self.assertEqual((status, code), ("FAIL", 1), obs)
+        self.assertNotIn("cap_req_sends_size_only", obs)
 
 
 class NestedSuites(unittest.TestCase):

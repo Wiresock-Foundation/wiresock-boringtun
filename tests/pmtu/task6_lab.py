@@ -464,7 +464,10 @@ def legacy_capture_obs(ra_path, a_inner_path, b_inner_path, a_addr, t_outcome):
                 capture_complete(b_inner_path, full=True)]
     data_us = {APP_LEN + 8 + 20 + 32 + q for q in range(16)}
     if not all(ok for ok, _ in captures):
-        obs = legacy_request_obs([], [], [], a_addr, (), captures)
+        # No capture-derived count of any kind -- not even the size-only
+        # one: missing evidence is not an observed zero.
+        obs = {"classification_state": "capture_incomplete",
+               "classification_why": [why for ok, why in captures if not ok]}
         prefix = task6_pcap.live_packets(ra_path)
         obs["untrusted_diagnostics"] = {
             "note": "readable prefix of an incomplete capture; not evidence",
@@ -579,13 +582,12 @@ def legacy_request_obs(outer, a_inner, b_inner, a_addr, probes, captures):
     are reported only from complete captures and a determined resolution;
     otherwise they are absent -- with `classification`, set only when
     determined -- so the cell is INCOMPLETE unless another observed check
-    proves a failure. `classification_state` always says which case it was."""
-    obs = {"cap_req_sends_size_only": len(outer)}
+    proves a failure. `classification_state` always says which case it was.
+    The size-only count, too, exists only for complete captures."""
     problems = [why for ok, why in captures if not ok]
     if problems:
-        obs["classification_state"] = "capture_incomplete"
-        obs["classification_why"] = problems
-        return obs
+        return {"classification_state": "capture_incomplete", "classification_why": problems}
+    obs = {"cap_req_sends_size_only": len(outer)}
     r = resolve_u160(outer, a_inner, b_inner, a_addr, probes)
     obs["classification_state"] = r["classification"]
     for k in ("candidates", "twins_at_b", "assignments", "why", "carrier_times"):
