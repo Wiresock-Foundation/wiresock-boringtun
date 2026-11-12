@@ -810,6 +810,11 @@ def run_python_unittests(src, module, log):
 # --scenarios, compared with the candidate's committed manifest.
 IDENTITY_FILES = ("task6_matrix.py", "task6_lab.py", "task6_pcap.py", "task6_matrix.sh")
 CANDIDATE_MANIFEST = "tests/pmtu/task6_scenarios.json"
+# Every entry a qualification identity record must hold, and the hashes
+# each entry must carry.
+IDENTITY_ENTRIES = IDENTITY_FILES + ("manifest",)
+IDENTITY_HASHES = ("running_sha256", "candidate_sha256")
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 
 
 def candidate_blob(repo, candidate, rel):
@@ -1008,33 +1013,91 @@ def recorded_identity_errors(meta, live):
     """Why a finished run's recorded identity does not bind it to the
     candidate bytes in `live` (from `verify_identity`); empty if it does."""
     errors = []
+    # The canonical record must stand on its own: a mapping, `verified`
+    # exactly the JSON boolean true, its own candidate, and all five
+    # entries, each a mapping whose two hashes equal the candidate blob's
+    # hash retrieved now. Nothing else may fill a gap in it.
     rec = meta.get("identity")
-    if not isinstance(rec, dict) or not rec.get("verified") or \
-            not isinstance(rec.get("files"), dict):
-        errors.append("the run recorded no verified harness/manifest identity")
-        rec = {"files": {}}
-    if rec.get("candidate", meta.get("candidate")) != live["candidate"]:
-        errors.append("the recorded identity is for candidate %s" % rec.get("candidate"))
-    for name, cur in live["files"].items():
-        want = cur["candidate_sha256"]
-        got = rec["files"].get(name, {})
-        if got and (got.get("running_sha256") != want or got.get("candidate_sha256") != want):
-            errors.append("%s: the run recorded running %s / candidate %s, the candidate holds %s"
-                          % (name, got.get("running_sha256"), got.get("candidate_sha256"), want))
-        elif not got and rec["files"]:
-            errors.append("%s: the run recorded no identity" % name)
-    # The export audit's own record of the same code files must agree as
-    # well (its manifest entry hashes the file beside the runner, not the
-    # one selected; the identity record above binds the selected one).
-    for name, h in (meta.get("harness") or {}).items():
-        if name not in IDENTITY_FILES:
-            continue
+    files = {}
+    if not isinstance(rec, dict):
+        errors.append("the run recorded no verified identity mapping (identity is %s)"
+                      % _kind(rec, "absent", "identity" in meta))
+    else:
+        if rec.get("verified") is not True:
+            errors.append("the run recorded no verified identity: identity.verified is %s, "
+                          "not the boolean true"
+                          % _kind(rec.get("verified"), "absent", "verified" in rec))
+        if rec.get("candidate") != live["candidate"]:
+            errors.append("the recorded identity is for candidate %s, not %s"
+                          % (_kind(rec.get("candidate"), "absent", "candidate" in rec),
+                             live["candidate"]))
+        if isinstance(rec.get("files"), dict):
+            files = rec["files"]
+        else:
+            errors.append("identity.files is %s, not a mapping of the five identity entries"
+                          % _kind(rec.get("files"), "absent", "files" in rec))
+    for name in IDENTITY_ENTRIES:
         want = live["files"].get(name, {}).get("candidate_sha256")
-        if want and (h.get("running_sha256") != want or h.get("candidate_sha256") != want):
-            errors.append("%s: the run's harness record shows running %s / candidate %s, the "
-                          "candidate holds %s" % (name, h.get("running_sha256"),
-                                                  h.get("candidate_sha256"), want))
+        if name not in files:
+            errors.append("%s: the run recorded no identity entry" % name)
+            continue
+        got = files[name]
+        if not isinstance(got, dict):
+            errors.append("%s: the recorded identity entry is %s, not a mapping"
+                          % (name, _kind(got)))
+            continue
+        for field in IDENTITY_HASHES:
+            value = got.get(field)
+            if field not in got or not isinstance(value, str) or not SHA256_HEX.match(value):
+                errors.append("%s: the recorded %s is %s, not a sha256"
+                              % (name, field, _kind(value, "absent", field in got)))
+            elif value != want:
+                errors.append("%s: the run recorded %s %s, the candidate holds %s"
+                              % (name, field, value, want or "(no blob)"))
+    # The export audit's own record of the same code files, if the run kept
+    # one, must agree as well; it never replaces the canonical record (its
+    # manifest entry hashes the file beside the runner, not the one
+    # selected). Its absence is not an error and rescues nothing.
+    if "harness" in meta:
+        harness = meta["harness"]
+        if not isinstance(harness, dict):
+            errors.append("the run's harness record is %s, not a mapping" % _kind(harness))
+            harness = {}
+        for name in IDENTITY_FILES:
+            if name not in harness:
+                continue
+            h = harness[name]
+            want = live["files"].get(name, {}).get("candidate_sha256")
+            if not isinstance(h, dict):
+                errors.append("%s: the run's harness record entry is %s, not a mapping"
+                              % (name, _kind(h)))
+                continue
+            for field in IDENTITY_HASHES:
+                if h.get(field) != want:
+                    errors.append("%s: the run's harness record shows %s %s, the candidate "
+                                  "holds %s" % (name, field,
+                                                _kind(h.get(field), "absent", field in h),
+                                                want or "(no blob)"))
     return errors
+
+
+def _kind(value, absent="absent", present=True):
+    """A short description of a recorded value for a refusal reason."""
+    if not present:
+        return absent
+    if value is None:
+        return "null"
+    if isinstance(value, str):
+        return "the string %s" % json.dumps(value[:80])
+    if isinstance(value, bool):
+        return "the boolean %s" % ("true" if value else "false")
+    if isinstance(value, (int, float)):
+        return "the number %s" % value
+    if isinstance(value, dict):
+        return "a mapping" if value else "an empty mapping"
+    if isinstance(value, list):
+        return "a list" if value else "an empty list"
+    return "a %s" % type(value).__name__
 
 
 def evaluate_only(args):

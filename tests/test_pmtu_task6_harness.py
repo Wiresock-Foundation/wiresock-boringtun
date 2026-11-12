@@ -1140,6 +1140,182 @@ class QualificationIdentity(unittest.TestCase):
         self.assertIn("task6_matrix.py", out)
 
 
+PASS_LINE = "initial Linux scope: **PASS**"
+
+
+class BoundDiagnostics(unittest.TestCase):
+    """Shared fixtures: a throwaway candidate repository holding the tested
+    harness bytes, run metadata bound to it as a real run records it, and a
+    DIAGNOSTIC result record (synthetic observations, not a qualification
+    run) that the evaluator judges PASS/0 when its identity is valid, so a
+    bad identity is the only reason for any refusal."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        self.repo, self.sha, self.tree = candidate_repo(self.d, os.path.dirname(m.__file__))
+        self.good = bound_meta(m, self.repo, self.sha, self.tree, MANIFEST)
+        self.n = 0
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def results(self, meta, source_failed=False):
+        man = manifest()
+        record = {"obs": [GOOD_01], "passed": 0 if source_failed else 1,
+                  "failed": 1 if source_failed else 0, "exit": 101 if source_failed else 0,
+                  "selected": 1, "summaries": 1, "timed_out": False}
+        rec = evaluate_one(man, "T6-01", "ipv4-shared-1420", {"cargo": {"task6_mtu_matrix": record}})
+        return {"meta": meta, "results": [rec], "sources": {"task6_mtu_matrix": record}}
+
+    def evidence(self, data=None, raw=None):
+        """A new evidence directory holding results.json (`data` as JSON,
+        or `raw` bytes as they are)."""
+        self.n += 1
+        ev = os.path.join(self.d, "ev-%d" % self.n)
+        os.makedirs(ev)
+        with open(os.path.join(ev, "results.json"), "wb") as f:
+            f.write(raw if raw is not None else json.dumps(data).encode())
+        return ev
+
+    def evaluate(self, ev, scenarios=MANIFEST, mod=None):
+        """(native exit, stdout) of `--evaluate` through main(); a traceback
+        fails the test."""
+        mod = mod or m
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = mod.main(["--evaluate", "--candidate", self.sha, "--repo", self.repo,
+                             "--scenarios", scenarios, "--evidence-dir", ev])
+        return code, out.getvalue()
+
+    def refused(self, meta, why=None):
+        """Evaluate `meta` with the passing diagnostic results: exit 3, the
+        reason, no qualification PASS."""
+        code, out = self.evaluate(self.evidence(self.results(meta)))
+        self.assertEqual(code, 3, out)
+        self.assertNotIn(PASS_LINE, out)
+        self.assertIn("INCOMPLETE: not a qualification evaluation of this candidate", out)
+        if why:
+            self.assertIn(why, out)
+        return out
+
+
+class RecordedIdentityStructure(BoundDiagnostics):
+    """C54-R1: only a complete canonical identity record qualifies -- a
+    mapping, `verified` the boolean true, its own candidate and all five
+    entries, each holding both hashes equal to the candidate blob's hash.
+    The auxiliary harness record never fills a gap in it."""
+
+    def test_a_bound_record_keeps_its_verdict(self):
+        code, out = self.evaluate(self.evidence(self.results(self.good)))
+        self.assertEqual(code, 0, out)
+        self.assertIn(PASS_LINE, out)
+        self.assertNotIn("identity:", out)
+        # A proven source failure in a correctly bound record stays FAIL/1.
+        code, out = self.evaluate(self.evidence(self.results(self.good, source_failed=True)))
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("identity:", out)
+        # The canonical record stands on its own without the harness record.
+        alone = copy.deepcopy(self.good)
+        del alone["harness"]
+        self.assertEqual(self.evaluate(self.evidence(self.results(alone)))[0], 0)
+
+    def test_an_empty_or_absent_file_map_never_qualifies(self):
+        for keep_harness in (True, False):
+            bad = copy.deepcopy(self.good)
+            bad["identity"]["files"] = {}
+            if not keep_harness:
+                del bad["harness"]
+            out = self.refused(bad, "manifest: the run recorded no identity entry")
+            for name in m.IDENTITY_ENTRIES:
+                self.assertIn("%s: the run recorded no identity entry" % name, out)
+        for files in (None, [], ["manifest"], "files", 0):
+            bad = copy.deepcopy(self.good)
+            bad["identity"]["files"] = files
+            self.refused(bad, "identity.files is")
+        bad = copy.deepcopy(self.good)
+        del bad["identity"]["files"]
+        self.refused(bad, "identity.files is absent")
+        for ident in (None, [], "identity", 1, True):
+            bad = copy.deepcopy(self.good)
+            bad["identity"] = ident
+            self.refused(bad, "no verified identity mapping")
+        bad = copy.deepcopy(self.good)
+        del bad["identity"]
+        self.refused(bad, "identity is absent")
+
+    def test_each_canonical_entry_is_required(self):
+        for name in m.IDENTITY_ENTRIES:
+            for keep_harness in (True, False):
+                bad = copy.deepcopy(self.good)
+                del bad["identity"]["files"][name]
+                if not keep_harness:
+                    del bad["harness"]
+                self.refused(bad, "%s: the run recorded no identity entry" % name)
+
+    def test_malformed_or_unequal_entries_never_qualify(self):
+        want = {n: f["candidate_sha256"] for n, f in self.good["identity"]["files"].items()}
+        for name in m.IDENTITY_ENTRIES:
+            cases = [(None, "is null"), ({}, "not a sha256"), ([], "is an empty list"),
+                     (["invalid"], "is a list"), ("entry", "is the string"), (7, "is the number")]
+            for field in m.IDENTITY_HASHES:
+                values = [(None, "is null, not a sha256"), ("", "is the string \"\"")]
+                if name in ("manifest", "task6_lab.py"):  # every value shape, on two entries
+                    values += [(want[name].upper(), "not a sha256"), (5, "is the number"),
+                               ([want[name]], "is a list"), ("0" * 64, "the run recorded")]
+                for value, why in values:
+                    entry = copy.deepcopy(self.good["identity"]["files"][name])
+                    entry[field] = value
+                    cases.append((entry, why))
+                entry = copy.deepcopy(self.good["identity"]["files"][name])
+                del entry[field]
+                cases.append((entry, "%s is absent" % field))
+            for entry, why in cases:
+                bad = copy.deepcopy(self.good)
+                bad["identity"]["files"][name] = entry
+                self.refused(bad, why)
+
+    def test_only_the_boolean_true_is_verified(self):
+        for value in (False, None, 0, 1, "false", "true", "", [], {}, [True]):
+            bad = copy.deepcopy(self.good)
+            bad["identity"]["verified"] = value
+            self.refused(bad, "identity.verified is")
+        bad = copy.deepcopy(self.good)
+        del bad["identity"]["verified"]
+        self.refused(bad, "identity.verified is absent")
+
+    def test_the_canonical_candidate_is_required_and_checked(self):
+        # No fallback to the run's own candidate field.
+        bad = copy.deepcopy(self.good)
+        del bad["identity"]["candidate"]
+        self.refused(bad, "the recorded identity is for candidate absent")
+        for other in ("f" * 40, None, 1):
+            bad = copy.deepcopy(self.good)
+            bad["identity"]["candidate"] = other
+            self.refused(bad, "the recorded identity is for candidate")
+        # Wrong tree and a declared mismatch still refuse.
+        self.refused(dict(copy.deepcopy(self.good), candidate_tree="e" * 40), "candidate tree")
+        bad = copy.deepcopy(self.good)
+        bad["identity"]["files"]["manifest"]["candidate_sha256"] = "1" * 64
+        self.refused(bad, "manifest: the run recorded candidate_sha256")
+
+    def test_a_present_harness_record_is_checked_without_throwing(self):
+        for harness, why in ((None, "harness record is null"), ([], "harness record is an empty list"),
+                             ("h", "harness record is the string")):
+            bad = copy.deepcopy(self.good)
+            bad["harness"] = harness
+            self.refused(bad, why)
+        for entry, why in ((None, "entry is null"), (["x"], "entry is a list"),
+                           ({"running_sha256": None}, "shows running_sha256 null"),
+                           ({}, "shows running_sha256 absent")):
+            bad = copy.deepcopy(self.good)
+            bad["harness"]["task6_lab.py"] = entry
+            self.refused(bad, why)
+        # An empty harness map neither rescues nor breaks a complete record.
+        ok = copy.deepcopy(self.good)
+        ok["harness"] = {}
+        self.assertEqual(self.evaluate(self.evidence(self.results(ok)))[0], 0)
+
+
 # ------------------------------------------------ R-1 and O-2
 
 ACCEPTANCE_METRICS = ("cap_req_sends", "cap_req_sends_size_only", "pacing_violations",
