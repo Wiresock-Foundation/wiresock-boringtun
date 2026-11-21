@@ -30,6 +30,7 @@
 //! ```
 
 mod controller;
+pub mod hints;
 pub(crate) mod inner;
 #[cfg(feature = "ffi-bindings")]
 pub(crate) mod owner;
