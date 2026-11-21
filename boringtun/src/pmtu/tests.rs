@@ -8706,3 +8706,137 @@ fn secondary_branch_r_discards_request_response_failures_before_e_search() {
         assert_eq!(c.status().upper, None);
     }
 }
+
+#[test]
+fn coordinator_70_local_bound_during_readiness() {
+    for tier in [Tier::R, Tier::I] {
+        for (maximum, reason) in [
+            (u(400), Reason::BootstrapProfileTooLarge),
+            (
+                if tier == Tier::R { u(207) } else { u(95) },
+                Reason::SecondaryUnsupportedProfile,
+            ),
+        ] {
+            for ownership in ["queued", "blocked", "sent"] {
+                let (mut c, ready) = select_secondary(tier, None);
+                let target = TargetId {
+                    id: 11,
+                    generation: c.status().secondary_generation,
+                };
+                let reply = secondary_receipt(
+                    tier,
+                    ready,
+                    100005,
+                    target,
+                    SecondaryPurpose::Readiness,
+                    ready.target,
+                );
+                match ownership {
+                    "blocked" => {
+                        assert_eq!(serialize(&mut c, ready, 100000).error, None);
+                        assert_eq!(event(&mut c, 100005, reply).probe, None);
+                        assert!(c.test_early());
+                        assert_eq!(
+                            secondary_local_failure(
+                                &mut c,
+                                ready,
+                                100006,
+                                LocalFailure::WouldBlock
+                            ),
+                            Actions::default()
+                        );
+                        assert!(c.test_early());
+                    }
+                    "sent" => {
+                        full_sent(&mut c, ready, 100000);
+                        assert_eq!(c.test_pending(), Some((ready, Some(100000), Some(116000))));
+                    }
+                    _ => assert_eq!(c.test_pending(), Some((ready, None, None))),
+                }
+                let before = c.status();
+                let outage = c.test_outage();
+                let initiations = c.test_initiations();
+                assert_eq!(before.accepted_attempts, u8::from(ownership == "sent"));
+                let a = event(
+                    &mut c,
+                    100010,
+                    Event::LocalBound {
+                        binding: ready.binding,
+                        maximum,
+                    },
+                );
+                let after = c.status();
+                println!(
+                    "-- coordinator bound {tier:?}/{ownership}: U={} bound={} result={:?} pending={} notice={:?}",
+                    ready.target.get(), maximum.get(), after.state, after.pending_count, a.cancellation
+                );
+                assert_eq!(a.error, None);
+                // This retires the controller identity. The owner emits kind 6
+                // only for a matching Ready/Blocked output.
+                assert_eq!(
+                    a.cancellation,
+                    Some(Cancellation {
+                        handle: ready.handle,
+                        reason: Reason::LocalBound
+                    })
+                );
+                assert_eq!(a.probe, None);
+                assert_eq!(a.status, Some(after));
+                assert_eq!(a.budget, Some(BudgetChange { operational: None }));
+                assert_eq!(
+                    (after.state, after.tier, after.reason),
+                    (State::Error, Tier::None, reason)
+                );
+                assert_eq!(after.secondary, SecondaryOutcome::Unreachable);
+                assert_eq!((after.operational, after.confirmed), (None, None));
+                assert_eq!(
+                    (after.activation_deadline, after.readiness_deadline),
+                    (None, None)
+                );
+                assert_eq!((after.pending_count, after.accepted_attempts), (0, 0));
+                assert_eq!(after.network_timeouts, before.network_timeouts);
+                assert_eq!(after.candidate_failures, before.candidate_failures);
+                assert_eq!(after.retry_deadline, before.retry_deadline);
+                assert_eq!(c.test_outage(), outage);
+                assert_eq!(c.test_initiations(), initiations);
+                assert_eq!(c.next_deadline(), None);
+                assert_eq!(c.test_pending(), None);
+                assert!(!c.test_early());
+
+                // Within the former acceptance windows, both the old completion
+                // and the old matching receipt have lost their evidence identity.
+                assert_eq!(sent_at(&mut c, ready, 100011, 100004), Actions::default());
+                let stale = secondary_receipt(
+                    tier,
+                    ready,
+                    100012,
+                    target,
+                    SecondaryPurpose::Readiness,
+                    ready.target,
+                );
+                assert_eq!(event(&mut c, 100012, stale), Actions::default());
+                assert_eq!(event(&mut c, 116001, Event::Tick), Actions::default());
+                assert_eq!(c.status(), after);
+            }
+        }
+
+        let (mut c, ready) = select_secondary(tier, None);
+        full_sent(&mut c, ready, 100000);
+        let a = event(
+            &mut c,
+            100010,
+            Event::LocalBound {
+                binding: ready.binding,
+                maximum: u(1000),
+            },
+        );
+        assert_eq!(a.cancellation, None);
+        assert_eq!(a.probe, None);
+        assert_eq!(c.test_pending(), Some((ready, Some(100000), Some(116000))));
+        secondary_reply(&mut c, ready, 100012);
+        assert_eq!(
+            (c.status().state, c.status().secondary),
+            (State::Base, SecondaryOutcome::Ready)
+        );
+    }
+}

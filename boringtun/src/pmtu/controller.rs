@@ -870,6 +870,15 @@ impl Controller {
             _ => {}
         }
         if self.unsupportable() {
+            if self.state == State::Readiness {
+                // A readiness datagram can still fit even though the eventual
+                // Base cannot. Retire its identity before making discovery unavailable.
+                self.cancel(Reason::LocalBound, a);
+                self.secondary = SecondaryOutcome::Unreachable;
+                self.demand = None;
+                self.active = false;
+                self.failed_cycle = true;
+            }
             self.state = State::Error;
             self.tier = Tier::None;
             self.operational = None;
