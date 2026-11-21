@@ -8932,3 +8932,87 @@ fn coordinator_70_pull_with_unsent_candidate() {
         }
     }
 }
+
+#[test]
+fn coordinator_70_retired_epoch_cap_after_slow_reply() {
+    fn accepted_base(tier: Tier, replied_at: u64) -> (Controller, ProbeRequest, TargetId) {
+        let (mut c, ready) = select_secondary(tier, None);
+        full_sent(&mut c, ready, 100000);
+        let base = secondary_reply(&mut c, ready, replied_at).probe.unwrap();
+        assert_eq!(c.status().srtt_ms, Some(replied_at - 100000));
+        assert_eq!(base.target, u(1200));
+        full_sent(&mut c, base, replied_at);
+        let target = TargetId {
+            id: 11,
+            generation: c.status().secondary_generation,
+        };
+        (c, base, target)
+    }
+
+    for (tier, changed_at, network, expiry) in [
+        (Tier::I, 108001, 132000, 124001),
+        (Tier::R, 101001, 117000, 117000),
+    ] {
+        let (mut c, base, old_target) = accepted_base(tier, changed_at - 1);
+        assert_eq!(
+            c.test_pending(),
+            Some((base, Some(changed_at - 1), Some(network)))
+        );
+        let updated = SecondaryConfig {
+            credential: (tier == Tier::R).then_some(8),
+            ..secondary_config(tier, 12)
+        };
+        let update = update_secondary(&mut c, changed_at, Some(updated), [3; 16]);
+        assert_eq!(update.error, None);
+        assert_eq!(
+            update.cancellation,
+            Some(Cancellation {
+                handle: base.handle,
+                reason: Reason::TargetChanged
+            })
+        );
+        let epoch = c
+            .retained_secondary_epoch()
+            .expect("old epoch remains claimable");
+        println!(
+            "-- coordinator retired {tier:?}: network={network} retained={} expected={expiry}",
+            epoch.expires.0
+        );
+        assert_eq!(
+            (epoch.binding, epoch.target, epoch.expires),
+            (base.binding, old_target, MonotonicMillis(expiry))
+        );
+        let timely = secondary_receipt(
+            tier,
+            base,
+            changed_at + 1,
+            old_target,
+            SecondaryPurpose::Probe,
+            base.target,
+        );
+        assert_eq!(event(&mut c, changed_at + 1, timely).probe, None);
+        assert_eq!(c.status().confirmed, None);
+        assert!(!c.test_early());
+
+        event(&mut c, expiry - 1, Event::Tick);
+        assert_eq!(c.retained_secondary_epoch(), Some(epoch));
+        event(&mut c, expiry, Event::Tick);
+        assert_eq!(c.retained_secondary_epoch(), None);
+    }
+
+    let (mut c, base, target) = accepted_base(Tier::I, 108000);
+    assert_eq!(c.test_pending(), Some((base, Some(108000), Some(132000))));
+    update_secondary(&mut c, 108001, None, [3; 16]);
+    assert_eq!(c.retained_secondary_epoch(), None);
+    let late = secondary_receipt(
+        Tier::I,
+        base,
+        108002,
+        target,
+        SecondaryPurpose::Probe,
+        base.target,
+    );
+    event(&mut c, 108002, late);
+    assert_eq!(c.status().confirmed, None);
+    assert_eq!(c.retained_secondary_epoch(), None);
+}

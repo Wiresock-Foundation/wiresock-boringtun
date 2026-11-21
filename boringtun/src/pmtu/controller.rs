@@ -6,6 +6,8 @@ use super::*;
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
 
+const STARTUP_TIMEOUT_MS: u64 = 16_000;
+
 #[derive(Clone, Copy, Debug)]
 enum Evidence {
     Ack(VerifiedAck),
@@ -1141,7 +1143,9 @@ impl Controller {
                 .zip(self.secondary_target())
                 .and_then(|(deadline, target)| {
                     let now = self.now?;
-                    let expires = deadline.min(now.saturating_add(self.timeout()?));
+                    // If the fixed cap exceeds monotonic time's range, the actual
+                    // network deadline is the representable earlier endpoint.
+                    let expires = deadline.min(now.saturating_add(STARTUP_TIMEOUT_MS));
                     (now < expires).then_some(RetiredSecondaryEpoch {
                         binding: self.binding,
                         target,
@@ -1157,8 +1161,9 @@ impl Controller {
         }
     }
     fn timeout(&self) -> Option<u64> {
-        self.srtt
-            .map_or(Some(16000), |r| r.checked_mul(3).map(|v| v.max(16000)))
+        self.srtt.map_or(Some(STARTUP_TIMEOUT_MS), |r| {
+            r.checked_mul(3).map(|v| v.max(STARTUP_TIMEOUT_MS))
+        })
     }
     fn pace(&self) -> u64 {
         self.srtt.unwrap_or(0).max(1000)
@@ -1597,7 +1602,10 @@ impl Controller {
         p.blocked = false;
         if secondary_tier(self.tier) {
             self.last_initiation = Some(accepted);
-            self.secondary_epoch_deadline = Some(deadline);
+            self.secondary_epoch_deadline = Some(
+                self.secondary_epoch_deadline
+                    .map_or(deadline, |latest| latest.max(deadline)),
+            );
         }
         let early = p.early.take();
         self.pending = Some(p);
