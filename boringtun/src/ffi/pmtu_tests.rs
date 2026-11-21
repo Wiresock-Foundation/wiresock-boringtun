@@ -6386,3 +6386,75 @@ fn pmtu_ffi_v1_records_unchanged_by_7_0() {
         assert_eq!(hex(result_bytes), "60000000010000000000000000000000000000000300000000000000000000000a000000000000000000000000000000640000000000000001000000000000000000000000000000000000000000000048410800000000000000000001000000");
     }
 }
+
+#[test]
+fn pmtu_ffi_v1_cannot_express_secondary() {
+    let (ka, kb) = (keys(), keys());
+    let tunnel = plain_tunnel(&ka, &kb, 7);
+    let p = path(10, 100, 1472);
+    for policy in [0, 1, 2] {
+        for tier in [2, 3] {
+            let requested = wgp_config_v1 {
+                reserved: [tier, 0],
+                ..config(policy)
+            };
+            let (ret, ctx) = create(tunnel, &requested, &p, 1000);
+            assert_eq!(ret, WGP_E_UNSUPPORTED);
+            assert!(ctx.is_null());
+            assert!(!attached(tunnel));
+        }
+    }
+    unsafe {
+        tunnel_free(tunnel);
+    }
+}
+
+#[test]
+fn pmtu_ffi_sent_retirement_rejects_timely_receipt_without_kind_six() {
+    for retire in [false, true] {
+        let mut net = Net::new(1, 1);
+        net.handshake_by_hand();
+        let data = net.data_sent(B, 100);
+        assert_eq!(net.read(A, &data).0, 0);
+        let (cap, request) = net.take_len(A, 160).expect("CAP_REQ");
+        assert_eq!(net.sent(A, &cap, request.len()), 0);
+        assert_eq!(net.read(B, &request).0, 1);
+        let (cap_ack, bytes) = net.take_len(B, 136).expect("CAP_ACK");
+        assert_eq!(net.sent(B, &cap_ack, bytes.len()), 0);
+        assert_eq!(net.read(A, &bytes).0, 1);
+        let (probe, bytes) = (0..40)
+            .find_map(|_| {
+                net.advance(100);
+                net.take(A)
+            })
+            .expect("live Base output");
+        assert!(is_probe(&probe));
+        assert_eq!(net.sent(A, &probe, bytes.len()), 0);
+        assert_eq!(net.read(B, &bytes).0, 1);
+        let (ack, bytes) = net.take_len(B, 136).expect("PROBE_ACK");
+        assert_eq!(net.sent(B, &ack, bytes.len()), 0);
+        let live_time = net.t().get();
+        if retire {
+            let patch = update(1, 1280, 0, 0, 101);
+            assert_eq!(
+                unsafe { wireguard_pmtu_update_v1(net.a.ctx, &patch, net.t()) },
+                0
+            );
+            net.a.path.profile_generation = wgp_u64::new(101);
+            assert_eq!(net.sent_at(A, &probe, probe.output_len, live_time), -7);
+            assert_eq!(
+                unsafe { seams::owner(net.a.ctx, |owner| owner.pending_cancellations()) },
+                0
+            );
+        }
+        assert_eq!(net.read(A, &bytes).0, 1);
+        assert_eq!(net.confirmed(A), !retire);
+        let (_, result, _) = net.poll(A);
+        assert_ne!(result.kind, 6);
+        assert!(!net
+            .a
+            .canceled
+            .iter()
+            .any(|&(handle, _)| handle == probe.handle.get()));
+    }
+}

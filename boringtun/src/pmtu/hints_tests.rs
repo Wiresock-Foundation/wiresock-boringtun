@@ -718,3 +718,23 @@ fn hint_eval_order_single_reason() {
         assert_eq!(state.observation(MonotonicMillis(NOW)), None);
     }
 }
+
+#[test]
+fn hint_rejection_never_reaches_controller() {
+    use crate::pmtu::{Actions, Config, Controller, Policy};
+    let mut controller = Controller::new(
+        Config {
+            policy: Policy::Preferred,
+            ..Config::default()
+        },
+        [1; 16],
+    )
+    .unwrap();
+    let before = controller.status();
+    let (outcome, actions) = controller.ingest_hint(MonotonicMillis(NOW), flow(), report(&[0; 64]));
+    reject(outcome.unwrap(), NonmatchingQuote);
+    assert_eq!(actions, Actions::default());
+    assert_eq!(controller.status(), before);
+    assert_eq!(controller.hint_counters().applied(), 0);
+    assert_eq!(controller.hint_counters().ignored(NonmatchingQuote), 1);
+}

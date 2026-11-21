@@ -1201,7 +1201,12 @@ fn peer_states_are_independent() {
 }
 #[test]
 fn actions_and_pending_are_bounded() {
-    assert!(std::mem::size_of::<Controller>() < 2048);
+    let controller_size = std::mem::size_of::<Controller>();
+    assert!(
+        controller_size < 2048,
+        "controller occupies {} bytes",
+        controller_size
+    );
     let (mut c, p) = capable();
     serialize(&mut c, p, 1000);
     for at in 1001..2000 {
@@ -4698,6 +4703,10 @@ fn tier_controller(config: Config, jitter: u64) -> Controller {
 }
 
 fn first_jitter_nonce(jitter: u64) -> [u8; 16] {
+    jitter_nonce_at(jitter, 1)
+}
+
+fn jitter_nonce_at(jitter: u64, draw: usize) -> [u8; 16] {
     (1u64..)
         .map(|n| {
             let mut nonce = [0; 16];
@@ -4706,7 +4715,10 @@ fn first_jitter_nonce(jitter: u64) -> [u8; 16] {
         })
         .find(|nonce| {
             let mut c = Controller::new(Config::default(), *nonce).unwrap();
-            super::controller::test_uniform(&mut c, 3000) == jitter
+            (0..draw)
+                .map(|_| super::controller::test_uniform(&mut c, 3000))
+                .last()
+                == Some(jitter)
         })
         .unwrap()
 }
@@ -4990,4 +5002,3623 @@ fn required_mode_rejects_secondary() {
 #[test]
 fn test_only_tiers_is_i_and_r() {
     assert_eq!(super::controller::TEST_ONLY_TIERS.0, &[Tier::I, Tier::R]);
+}
+
+fn hint_endpoint() -> std::net::SocketAddr {
+    "192.0.2.1:51820".parse().unwrap()
+}
+
+fn hint_flow(c: &Controller) -> super::hints::HintFlow {
+    let config = c.test_config();
+    super::hints::HintFlow {
+        active: true,
+        hints_enabled: true,
+        shared_socket: false,
+        family: config.family,
+        ip_headers: config.actual_ip_headers,
+        path: c.status().binding.path,
+        socket: 1,
+        endpoint: Some(hint_endpoint()),
+        operational: c.status().operational,
+        floor: config.floor,
+        window_ms: 16000,
+    }
+}
+
+fn hint_input(mtu: u32, quote: &[u8], at: u64) -> super::hints::HintReport<'_> {
+    super::hints::HintReport {
+        socket: 1,
+        destination: hint_endpoint(),
+        message_too_large: true,
+        origin: super::hints::HintOrigin::Icmp,
+        icmp_type: 3,
+        icmp_code: 4,
+        mtu: Some(mtu),
+        received_at: MonotonicMillis(at),
+        quote,
+    }
+}
+
+fn report_hint(
+    c: &mut Controller,
+    n: u64,
+    mtu: u32,
+    quote: &[u8],
+) -> (Option<super::hints::HintOutcome>, Actions) {
+    c.ingest_hint(MonotonicMillis(n), hint_flow(c), hint_input(mtu, quote, n))
+}
+
+fn hint_grade(out: Option<super::hints::HintOutcome>, value: u32) -> super::hints::HintGrade {
+    let Some(super::hints::HintOutcome::Validated(h)) = out else {
+        panic!("{:?}", out)
+    };
+    assert_eq!(h.value(), u(value));
+    h.grade()
+}
+
+fn check_matched(
+    out: Option<super::hints::HintOutcome>,
+    value: u32,
+    handle: SendHandle,
+) -> super::hints::MatchedHint {
+    let super::hints::HintGrade::Matched(m) = hint_grade(out, value) else {
+        panic!("expected a unique match")
+    };
+    assert_eq!(m.handle, handle);
+    m
+}
+
+fn check_short(out: Option<super::hints::HintOutcome>, value: u32) {
+    assert_eq!(
+        hint_grade(out, value),
+        super::hints::HintGrade::FlowOnly(super::hints::IdentityLimit::Short)
+    );
+}
+
+fn ring_packet(
+    c: &mut Controller,
+    p: Option<ProbeRequest>,
+    at: u64,
+    identity: u8,
+    w: u16,
+) -> Vec<u8> {
+    use super::hints::{SentClass, SentDatagram};
+    let (size, handle, class, binding) = match p {
+        Some(p) => (p.target, p.handle, SentClass::Initiated, p.binding),
+        None => (
+            c.status().operational.unwrap(),
+            SendHandle(1000 + u64::from(identity)),
+            SentClass::Ordinary,
+            c.status().binding,
+        ),
+    };
+    let mut bytes = vec![0; size.get() as usize];
+    let start = usize::from(w);
+    bytes[..start].fill(b'P');
+    bytes[start..start + 16].fill(0x4);
+    bytes[start + 16..start + 32].fill(identity);
+    assert!(c.record_hint_sent(
+        SentDatagram {
+            transport_data: true,
+            accepted_bytes: size.get(),
+            payload: &bytes,
+            class,
+            handle,
+            binding,
+            prefix_len: w,
+            socket: 1,
+            endpoint: hint_endpoint(),
+            sent_at: MonotonicMillis(at),
+        },
+        hint_flow(c)
+    ));
+    bytes
+}
+
+fn offered_base(cfg: Config, start: u64, jitter: u64, sample: u64) -> (Controller, ProbeRequest) {
+    let nonce = first_jitter_nonce(jitter);
+    let mut c = Controller::new(cfg, nonce).unwrap();
+    let cap = start_with_nonce(&mut c, start, nonce);
+    full_sent(&mut c, cap, start);
+    let at = start + sample;
+    event(
+        &mut c,
+        at,
+        Event::Capability(CapabilityConfirmed::new(rec(cap, at), [2; 16], 1, u(1472))),
+    );
+    let base = event(&mut c, start + 1000, Event::Tick)
+        .probe
+        .expect("paced Base");
+    assert_eq!(base.target, u(1200));
+    (c, base)
+}
+
+fn he6_candidate() -> (Controller, ProbeRequest, Vec<u8>) {
+    let cfg = Config {
+        policy: Policy::Preferred,
+        ..Config::default()
+    };
+    assert!(matches!(
+        Controller::new(
+            Config {
+                initial: u(1400),
+                ..cfg
+            },
+            [1; 16]
+        ),
+        Err(ConfigError::InvalidProfile)
+    ));
+    let (mut c, base) = offered_base(cfg, 188950, 0, 50);
+    full_sent(&mut c, base, 189950);
+    let (pending, accepted, net) = c.test_pending().unwrap();
+    assert_eq!((pending, accepted, net), (base, Some(189950), Some(205950)));
+    assert_eq!(
+        c.status().activation_deadline,
+        Some(MonotonicMillis(332950))
+    );
+    let mut wrong_id = rec(base, 190000);
+    wrong_id.id.sequence += 1;
+    for (receipt, observed) in [(rec(base, 190000), u(1400)), (wrong_id, u(1200))] {
+        let a = event(
+            &mut c,
+            190000,
+            Event::Ack(VerifiedAck::new(receipt, observed, [2; 16])),
+        );
+        assert!(a.probe.is_none());
+        let s = c.status();
+        assert_eq!(
+            (
+                s.state,
+                s.confirmed,
+                s.confirmation_due,
+                s.evidence_expiry,
+                s.readiness_deadline
+            ),
+            (State::Base, None, None, None, None)
+        );
+        assert_eq!(c.test_pending().unwrap().0, base);
+    }
+    ack(&mut c, base, 190000);
+    let s = c.status();
+    assert_eq!((s.confirmed, s.operational), (Some(u(1200)), Some(u(1200))));
+    assert_eq!(c.test_lease(), Some((190000, 220000, 268000, false)));
+    assert_eq!(s.readiness_deadline, Some(MonotonicMillis(206000)));
+    let candidate = event(&mut c, 199000, Event::RealTraffic { accepted: true })
+        .probe
+        .expect("actual upward candidate");
+    assert_eq!(candidate.target, u(1472));
+    assert_eq!(candidate.binding, base.binding);
+    assert_eq!(c.status().idle_deadline, Some(MonotonicMillis(229000)));
+    full_sent(&mut c, candidate, 199000);
+    let packet = ring_packet(&mut c, Some(candidate), 199000, 3, 0);
+    assert_eq!(
+        c.test_pending(),
+        Some((candidate, Some(199000), Some(215000)))
+    );
+    (c, candidate, packet)
+}
+
+#[test]
+fn hint_due_pull_with_sent_candidate() {
+    let (mut c, candidate, _) = he6_candidate();
+    let original_initiations = c.test_initiations();
+    for (at, mtu, raw) in [(200000, 1100, 1072), (200100, 1128, 1100)] {
+        let (out, a) = report_hint(&mut c, at, mtu, &[]);
+        check_short(out, raw);
+        assert_eq!(a.error, None);
+        assert_eq!(
+            a.probe, None,
+            "occupied candidate forbids concurrent confirmation"
+        );
+        assert_eq!(a.cancellation, None);
+        assert_eq!(
+            c.test_lease(),
+            Some((190000, 200000, 268000, true)),
+            "an accepted upward candidate does not suppress the first due pull"
+        );
+        assert_eq!(
+            c.test_pending(),
+            Some((candidate, Some(199000), Some(215000)))
+        );
+        assert_eq!(c.test_initiations(), original_initiations);
+        let s = c.status();
+        assert_eq!(
+            (s.confirmed, s.operational, s.raise_deadline),
+            (Some(u(1200)), Some(u(1200)), None)
+        );
+        assert_eq!(s.os_hint.unwrap().value, u(raw));
+        assert_eq!(s.os_hint.unwrap().age_ms, 0);
+        assert_eq!(s.search_bound, None);
+    }
+    assert_eq!(c.hint_counters().applied(), 2);
+    assert_eq!(
+        c.hint_counters()
+            .identity(super::hints::IdentityLimit::Short),
+        2
+    );
+    ack(&mut c, candidate, 200101);
+    assert_eq!(c.status().confirmed, Some(u(1472)));
+}
+
+fn he28_base(n: u64, mandatory: u32) -> (Controller, ProbeRequest, Vec<u8>) {
+    let cfg = Config {
+        policy: Policy::Preferred,
+        mandatory_control: u(mandatory),
+        bootstrap: u(600),
+        ..Config::default()
+    };
+    let (mut c, base) = offered_base(cfg, n - 2000, 0, 40);
+    full_sent(&mut c, base, n - 1000);
+    let packet = ring_packet(&mut c, Some(base), n - 1000, 8, 0);
+    assert_eq!(
+        c.test_pending(),
+        Some((base, Some(n - 1000), Some(n + 15000)))
+    );
+    assert_eq!(c.status().reason, Reason::Config);
+    assert_eq!(
+        c.status().activation_deadline,
+        Some(MonotonicMillis(n + 142000))
+    );
+    assert_eq!(c.status().accepted_attempts, 1);
+    (c, base, packet)
+}
+
+fn check_he28_classifier(c: &Controller, expected_applied: u64) {
+    assert_eq!(c.hint_counters().applied(), expected_applied);
+    assert_eq!(c.hint_counters().ignored_total(), 0);
+    assert!(c.test_ring_slot(0).unwrap().1);
+    assert_eq!(c.status().network_timeouts, 0);
+    assert_eq!(c.status().retry_deadline, None);
+}
+
+#[test]
+fn hint_bound_expiry_exact_max() {
+    let n = u64::MAX - 600000;
+    let (mut c, base, packet) = he28_base(n, 600);
+    let (out, a) = report_hint(&mut c, n, 1128, &packet[..64]);
+    let entry = check_matched(out, 1100, base.handle);
+    assert_eq!((entry.sent_at.0, n - entry.sent_at.0), (n - 1000, 1000));
+    assert_eq!((a.error, a.cancellation, a.probe), (None, None, None));
+    assert_eq!(c.test_search_bound(), Some((1100, 1096, u64::MAX)));
+    assert_eq!(
+        c.test_pending(),
+        Some((base, Some(n - 1000), Some(n + 15000)))
+    );
+    assert_eq!(c.status().reason, Reason::Config);
+    assert_eq!(c.status().state, State::Base);
+    assert_eq!(c.test_recovery_cap(), u(1200));
+    assert_eq!(c.status().operational, Some(u(1200)));
+    check_he28_classifier(&c, 1);
+}
+
+fn overflow_case(old_raw: Option<u32>) -> (Controller, ProbeRequest, u64) {
+    let n = u64::MAX - 599999;
+    let (mut c, base, packet) = he28_base(n, 600);
+    if let Some(raw) = old_raw {
+        let entry = ring_packet(&mut c, None, n - 3, 9, 0);
+        let (out, a) = report_hint(&mut c, n - 2, raw + 28, &entry[..64]);
+        check_matched(out, raw, SendHandle(1009));
+        assert_eq!(a.error, None);
+        assert_eq!(c.test_search_bound(), Some((raw, raw & !7, u64::MAX - 1)));
+    }
+    let (out, a) = report_hint(&mut c, n, 1128, &packet[..64]);
+    check_matched(out, 1100, base.handle);
+    assert_eq!(a.error, Some(EventError::TimeOverflow));
+    assert_eq!(a.probe, None);
+    assert_eq!(
+        a.cancellation,
+        Some(Cancellation {
+            handle: base.handle,
+            reason: Reason::NoReturnEvidence
+        })
+    );
+    assert_eq!(a.budget, Some(BudgetChange { operational: None }));
+    let s = a.status.unwrap();
+    assert_eq!(s, c.status());
+    assert_eq!(
+        (s.state, s.tier, s.reason),
+        (State::Error, Tier::E, Reason::Config)
+    );
+    assert_eq!(
+        (
+            s.operational,
+            s.confirmed,
+            s.activation_deadline,
+            s.evidence_expiry,
+            s.idle_deadline
+        ),
+        (None, None, None, None, None)
+    );
+    assert_eq!(s.os_hint.unwrap().value, u(1100));
+    assert_eq!(s.os_hint.unwrap().age_ms, 0);
+    assert_eq!(c.test_recovery_cap(), u(1200));
+    assert_eq!(c.test_pending(), None);
+    assert_eq!(
+        c.test_search_bound(),
+        old_raw.map(|raw| (raw, raw & !7, u64::MAX - 1))
+    );
+    check_he28_classifier(&c, 1 + u64::from(old_raw.is_some()));
+    (c, base, n)
+}
+
+#[test]
+fn hint_bound_expiry_overflow_keeps_classification() {
+    let (mut c, retired, n) = overflow_case(None);
+    assert_eq!(
+        event(&mut c, n - 1, Event::Tick).error,
+        Some(EventError::TimeRegression)
+    );
+    assert!(ack(&mut c, retired, n + 1).probe.is_none());
+    assert_eq!(c.status().confirmed, None);
+    assert_eq!(c.status().pending_count, 0);
+    let (mut control, still_live, _) = he28_base(n, 600);
+    ack(&mut control, still_live, n + 1);
+    assert_eq!(
+        control.status().confirmed,
+        Some(u(1200)),
+        "the retired receipt was timely and otherwise eligible"
+    );
+}
+
+#[test]
+fn hint_overflow_keeps_old_triple() {
+    overflow_case(Some(1101));
+}
+
+#[test]
+fn hint_nontightening_skips_unused_addition() {
+    let n = u64::MAX - 599999;
+    let (mut c, base, packet) = he28_base(n, 600);
+    let prior = ring_packet(&mut c, None, n - 3, 4, 0);
+    check_matched(
+        report_hint(&mut c, n - 2, 1127, &prior[..64]).0,
+        1099,
+        SendHandle(1004),
+    );
+    let (out, a) = report_hint(&mut c, n, 1128, &packet[..64]);
+    check_matched(out, 1100, base.handle);
+    assert_eq!((a.error, a.cancellation, a.probe), (None, None, None));
+    assert_eq!(c.test_search_bound(), Some((1099, 1096, u64::MAX - 1)));
+    assert_eq!(c.test_pending().unwrap().0, base);
+    check_he28_classifier(&c, 2);
+}
+
+#[test]
+fn hint_x1_after_admitted_overflow() {
+    for old in [None, Some(1101)] {
+        let (mut c, _, n) = overflow_case(old);
+        let before = c.test_initiations();
+        let (out, a) = report_hint(&mut c, n, 1100, &[]);
+        check_short(out, 1072);
+        assert_eq!(
+            (a.error, a.cancellation, a.probe, a.budget),
+            (None, None, None, None)
+        );
+        let s = c.status();
+        assert_eq!(s.os_hint.unwrap().value, u(1072));
+        assert_eq!(s.os_hint.unwrap().age_ms, 0);
+        assert_eq!(
+            (s.state, s.tier, s.reason),
+            (State::Error, Tier::E, Reason::Config)
+        );
+        assert_eq!(
+            (s.operational, s.confirmed, s.retry_deadline),
+            (None, None, None)
+        );
+        assert_eq!(
+            c.test_search_bound(),
+            old.map(|raw| (raw, raw & !7, u64::MAX - 1))
+        );
+        assert_eq!(c.test_initiations(), before);
+        assert_eq!(c.test_pending(), None);
+        assert_eq!(c.test_recovery_cap(), u(1200));
+        check_he28_classifier(&c, 2 + u64::from(old.is_some()));
+        assert_eq!(
+            c.hint_counters()
+                .identity(super::hints::IdentityLimit::Short),
+            1
+        );
+        assert_eq!(c.hint_counters().below_min(), 0);
+        check_short(report_hint(&mut c, n, 575, &[]).0, 547);
+        assert_eq!(c.hint_counters().below_min(), 1);
+        assert_eq!(c.status().retry_deadline, None);
+    }
+}
+
+#[test]
+fn hint_base_floor_successor_mandatory_gate() {
+    for (mandatory, accelerates) in [(600, false), (548, true)] {
+        let (mut c, base, packet) = he28_base(200000, mandatory);
+        let (out, a) = report_hint(&mut c, 200000, 1128, &packet[..64]);
+        check_matched(out, 1100, base.handle);
+        check_he28_classifier(&c, 1);
+        assert_eq!(c.test_search_bound(), Some((1100, 1096, 800000)));
+        assert_eq!(
+            c.status().activation_deadline,
+            Some(MonotonicMillis(342000))
+        );
+        if accelerates {
+            assert_eq!(
+                a.cancellation,
+                Some(Cancellation {
+                    handle: base.handle,
+                    reason: Reason::OsHint
+                })
+            );
+            let floor = a.probe.expect("legal successor at the paced slot");
+            assert_eq!(floor.target, u(548));
+            assert_eq!(c.test_recovery_cap(), u(548));
+            assert_eq!(c.status().accepted_attempts, 0);
+            assert_eq!(c.test_pending(), Some((floor, None, None)));
+        } else {
+            assert_eq!(a.cancellation, None);
+            assert_eq!(a.probe, None);
+            assert_eq!(c.test_pending(), Some((base, Some(199000), Some(215000))));
+            assert_eq!(c.test_recovery_cap(), u(1200));
+            assert_eq!(c.status().accepted_attempts, 1);
+            let timeout = event(&mut c, 215000, Event::Tick);
+            assert_eq!(timeout.probe.unwrap().target, u(1200));
+            assert_eq!(c.status().network_timeouts, 1);
+        }
+    }
+}
+
+fn secondary_target(c: &Controller) -> TargetId {
+    TargetId {
+        id: c.test_config().secondary.unwrap().target,
+        generation: c.status().secondary_generation,
+    }
+}
+
+fn receipt_for(
+    tier: Tier,
+    receipt: Receipt,
+    purpose: SecondaryPurpose,
+    mapped: UdpPayloadBytes,
+    target: TargetId,
+) -> Event {
+    match tier {
+        Tier::I => Event::EchoReply(VerifiedEchoReply::new(receipt, mapped, purpose, target)),
+        Tier::R => Event::ResponderReply(VerifiedResponderReply::new(
+            receipt, mapped, purpose, target,
+        )),
+        _ => unreachable!(),
+    }
+}
+
+fn evidence_table(tier: Tier, scope: Scope) {
+    let (mut c, p) = select_secondary(tier, None);
+    full_sent(&mut c, p, 100010);
+    let target = secondary_target(&c);
+    let other = if tier == Tier::I { Tier::R } else { Tier::I };
+    for e in [
+        receipt_for(
+            other,
+            rec(p, 100050),
+            SecondaryPurpose::Readiness,
+            p.target,
+            target,
+        ),
+        Event::Ack(VerifiedAck::new(rec(p, 100050), p.target, [2; 16])),
+        Event::Capability(CapabilityConfirmed::new(
+            rec(p, 100050),
+            [2; 16],
+            1,
+            u(1472),
+        )),
+    ] {
+        let before = c.status().evidence_wrong_tier;
+        event(&mut c, 100050, e);
+        assert_eq!(c.status().evidence_wrong_tier, before + 1);
+        assert_eq!(c.test_pending().unwrap().0, p);
+        assert_eq!((c.status().confirmed, c.status().observed), (None, None));
+        assert_eq!(c.status().state, State::Readiness);
+    }
+    let r = rec(p, 100050);
+    let mismatches = [
+        (
+            Receipt {
+                id: ProbeId {
+                    sequence: r.id.sequence + 1,
+                    ..r.id
+                },
+                ..r
+            },
+            SecondaryPurpose::Readiness,
+            p.target,
+            target,
+        ),
+        (
+            Receipt {
+                binding: Binding {
+                    evidence: r.binding.evidence - 1,
+                    ..r.binding
+                },
+                ..r
+            },
+            SecondaryPurpose::Readiness,
+            p.target,
+            target,
+        ),
+        (
+            Receipt {
+                handle: SendHandle(r.handle.0 + 1),
+                ..r
+            },
+            SecondaryPurpose::Readiness,
+            p.target,
+            target,
+        ),
+        (
+            r,
+            SecondaryPurpose::Readiness,
+            p.target,
+            TargetId {
+                generation: target.generation + 1,
+                ..target
+            },
+        ),
+        (
+            r,
+            SecondaryPurpose::Readiness,
+            p.target,
+            TargetId { id: 99, ..target },
+        ),
+        (
+            r,
+            SecondaryPurpose::Readiness,
+            u(p.target.get() + 8),
+            target,
+        ),
+        (r, SecondaryPurpose::Probe, p.target, target),
+    ];
+    for (receipt, purpose, size, target) in mismatches {
+        event(
+            &mut c,
+            100050,
+            receipt_for(tier, receipt, purpose, size, target),
+        );
+        assert_eq!(c.test_pending().unwrap().0, p);
+        assert_eq!(c.status().state, State::Readiness);
+    }
+    secondary_reply(&mut c, p, 100050);
+    assert_eq!(c.status().state, State::Base);
+    assert_eq!(c.status().confirmed, None);
+    let base = event(&mut c, 101010, Event::Tick).probe.unwrap();
+    full_sent(&mut c, base, 101015);
+    event(
+        &mut c,
+        101060,
+        receipt_for(
+            tier,
+            rec(base, 101060),
+            SecondaryPurpose::Readiness,
+            base.target,
+            target,
+        ),
+    );
+    assert_eq!(c.status().confirmed, None);
+    secondary_reply(&mut c, base, 101060);
+    assert_eq!(c.status().scope, scope);
+    assert_eq!(c.status().confirmed, Some(u(1200)));
+    assert_eq!(c.status().observed, None);
+}
+
+#[test]
+fn secondary_evidence_table_i() {
+    evidence_table(Tier::I, Scope::EchoTunnelPlusPath);
+}
+#[test]
+fn secondary_evidence_table_r() {
+    evidence_table(Tier::R, Scope::ResponderTunnelPlusPath);
+}
+
+#[test]
+fn e_evidence_cannot_populate_secondary_status() {
+    let (mut c, base) = secondary_base(Tier::R);
+    full_sent(&mut c, base, 101015);
+    ack(&mut c, base, 101060);
+    assert_eq!(
+        (
+            c.status().confirmed,
+            c.status().observed,
+            c.status().evidence_wrong_tier
+        ),
+        (None, None, 1)
+    );
+    assert_eq!(c.test_pending().unwrap().0, base);
+}
+
+#[test]
+fn secondary_evidence_cannot_populate_e_status() {
+    let (mut c, base) = capable();
+    full_sent(&mut c, base, 1000);
+    for tier in [Tier::I, Tier::R] {
+        let input = secondary_receipt(
+            tier,
+            base,
+            1040,
+            TargetId {
+                id: 11,
+                generation: 1,
+            },
+            SecondaryPurpose::Probe,
+            base.target,
+        );
+        event(&mut c, 1040, input);
+        assert_eq!(c.status().observed, None);
+        assert_eq!(c.test_pending().unwrap().0, base);
+    }
+    assert_eq!(c.status().evidence_wrong_tier, 2);
+    ack(&mut c, base, 1040);
+    assert_eq!(c.status().observed, Some(u(1200)));
+}
+
+#[test]
+fn readiness_reply_never_confirms() {
+    for tier in [Tier::I, Tier::R] {
+        let (mut c, p) = select_secondary(tier, None);
+        full_sent(&mut c, p, 100010);
+        secondary_reply(&mut c, p, 100050);
+        assert_eq!(
+            (
+                c.status().state,
+                c.status().confirmed,
+                c.status().evidence_expiry
+            ),
+            (State::Base, None, None)
+        );
+    }
+}
+
+#[test]
+fn purpose_mismatch_ignored() {
+    for tier in [Tier::I, Tier::R] {
+        let (mut c, p) = secondary_base(tier);
+        full_sent(&mut c, p, 101015);
+        let wrong = secondary_receipt(
+            tier,
+            p,
+            101060,
+            secondary_target(&c),
+            SecondaryPurpose::Readiness,
+            p.target,
+        );
+        let before = c.status();
+        assert_eq!(event(&mut c, 101060, wrong), Actions::default());
+        assert_eq!(c.status(), before);
+        assert_eq!(c.test_pending().unwrap().0, p);
+    }
+}
+
+#[test]
+fn observed_absent_for_secondary_tier() {
+    for tier in [Tier::I, Tier::R] {
+        let (mut c, p) = secondary_base(tier);
+        full_sent(&mut c, p, 101015);
+        secondary_reply(&mut c, p, 101060);
+        assert_eq!(c.status().observed, None);
+        assert_eq!(c.status().confirmed, Some(p.target));
+    }
+}
+
+fn early_secondary(tier: Tier) -> (Controller, ProbeRequest) {
+    let (mut c, p) = secondary_base(tier);
+    let before = c.status();
+    secondary_reply(&mut c, p, 101010);
+    assert_eq!(c.status(), before);
+    assert!(!c.test_early());
+    serialize(&mut c, p, 101010);
+    secondary_reply(&mut c, p, 101012);
+    assert!(c.test_early());
+    assert_eq!(c.status().confirmed, None);
+    (c, p)
+}
+
+fn sent_at(c: &mut Controller, p: ProbeRequest, now: u64, accepted_at: u64) -> Actions {
+    event(
+        c,
+        now,
+        Event::Sent {
+            binding: p.binding,
+            handle: p.handle,
+            bytes: p.target.get(),
+            accepted_at: MonotonicMillis(accepted_at),
+        },
+    )
+}
+
+#[test]
+fn secondary_tr3a_early_reply_applies_after_sent() {
+    for tier in [Tier::I, Tier::R] {
+        let (mut c, p) = early_secondary(tier);
+        sent_at(&mut c, p, 101020, 101011);
+        assert_eq!(c.test_pending(), None);
+        assert_eq!(c.status().confirmed, Some(u(1200)));
+        assert_eq!(c.test_lease().unwrap().0, 101012);
+    }
+}
+
+#[test]
+fn secondary_tr3b_early_reply_before_acceptance_discarded() {
+    for tier in [Tier::I, Tier::R] {
+        let (mut c, p) = early_secondary(tier);
+        secondary_reply(&mut c, p, 101014); // The later valid reply cannot replace the early slot.
+        sent_at(&mut c, p, 101020, 101013);
+        assert!(!c.test_early());
+        assert_eq!(c.test_pending(), Some((p, Some(101013), Some(117013))));
+        assert_eq!(c.status().confirmed, None);
+        secondary_reply(&mut c, p, 101021);
+        assert_eq!(c.status().confirmed, Some(u(1200)));
+    }
+}
+
+#[test]
+fn secondary_tr3c_late_sent_is_stale() {
+    for tier in [Tier::I, Tier::R] {
+        let (mut c, p) = early_secondary(tier);
+        let expiration = event(&mut c, 117010, Event::Tick);
+        let next = expiration.probe.unwrap();
+        assert_eq!(expiration.cancellation.unwrap().handle, p.handle);
+        assert_ne!(next.handle, p.handle);
+        assert!(!c.test_early());
+        let late = sent_at(&mut c, p, 117020, 101011);
+        assert!(late.is_empty());
+        assert_eq!(c.status().accepted_attempts, 0);
+        assert_eq!(c.status().network_timeouts, 3);
+        assert_eq!(c.test_pending().unwrap().0, next);
+    }
+}
+
+fn secondary_local_failure(
+    c: &mut Controller,
+    p: ProbeRequest,
+    at: u64,
+    failure: LocalFailure,
+) -> Actions {
+    event(
+        c,
+        at,
+        Event::LocalFailure {
+            binding: p.binding,
+            handle: p.handle,
+            failure,
+        },
+    )
+}
+
+#[test]
+fn secondary_tr3d_refused_clears_early_slot() {
+    for tier in [Tier::I, Tier::R] {
+        let (mut c, p) = early_secondary(tier);
+        let a = secondary_local_failure(&mut c, p, 101020, LocalFailure::Refused);
+        assert_eq!(
+            a.cancellation,
+            Some(Cancellation {
+                handle: p.handle,
+                reason: Reason::ConfirmationDeferred
+            })
+        );
+        assert!(!c.test_early());
+        assert_eq!(c.test_pending(), None);
+        assert_eq!(
+            (c.status().accepted_attempts, c.status().network_timeouts),
+            (0, 3)
+        );
+    }
+}
+
+#[test]
+fn secondary_reply_at_deadline_expired() {
+    for tier in [Tier::I, Tier::R] {
+        let (mut c, p) = secondary_base(tier);
+        full_sent(&mut c, p, 101015);
+        let a = secondary_reply(&mut c, p, 117015);
+        assert_eq!(a.cancellation.unwrap().handle, p.handle);
+        assert_ne!(a.probe.unwrap().handle, p.handle);
+        assert_eq!(
+            (c.status().confirmed, c.status().network_timeouts),
+            (None, 4)
+        );
+    }
+}
+
+#[test]
+fn secondary_wouldblock_keeps_early_slot() {
+    for tier in [Tier::I, Tier::R] {
+        let (mut c, p) = early_secondary(tier);
+        let a = secondary_local_failure(&mut c, p, 101015, LocalFailure::WouldBlock);
+        assert!(a.probe.is_none() && a.cancellation.is_none());
+        assert!(c.test_early());
+        assert_eq!(c.test_pending(), Some((p, None, None)));
+        event(
+            &mut c,
+            101020,
+            Event::Writable {
+                binding: p.binding,
+                handle: p.handle,
+            },
+        );
+        sent_at(&mut c, p, 101020, 101012);
+        assert_eq!(c.status().confirmed, Some(u(1200)));
+    }
+}
+
+#[test]
+fn secondary_unknown_outcome_not_attempt() {
+    for tier in [Tier::I, Tier::R] {
+        let (mut c, p) = early_secondary(tier);
+        let a = secondary_local_failure(&mut c, p, 101020, LocalFailure::OutcomeUnknown);
+        assert_eq!(
+            a.cancellation,
+            Some(Cancellation {
+                handle: p.handle,
+                reason: Reason::SendOutcomeUnknown
+            })
+        );
+        assert!(!c.test_early());
+        assert_eq!(
+            (c.status().accepted_attempts, c.status().network_timeouts),
+            (0, 3)
+        );
+        assert_eq!(c.test_pending(), None);
+    }
+}
+
+#[test]
+fn secondary_tr4_wrong_tier_ignored() {
+    let (mut c, p) = secondary_base(Tier::I);
+    full_sent(&mut c, p, 101015);
+    let wrong = secondary_receipt(
+        Tier::R,
+        p,
+        101060,
+        secondary_target(&c),
+        SecondaryPurpose::Probe,
+        p.target,
+    );
+    event(&mut c, 101060, wrong);
+    let mut old = rec(p, 101060);
+    old.binding.evidence -= 1;
+    event(
+        &mut c,
+        101060,
+        Event::Ack(VerifiedAck::new(old, p.target, [2; 16])),
+    );
+    assert_eq!(
+        (c.status().evidence_wrong_tier, c.status().confirmed),
+        (2, None)
+    );
+    assert_eq!(c.test_pending(), Some((p, Some(101015), Some(117015))));
+}
+
+fn assert_branch_r(
+    c: &mut Controller,
+    at: u64,
+    pending: Option<ProbeRequest>,
+    deadline: u64,
+) -> Actions {
+    let before = c.status();
+    let a = session(c, at, 2);
+    assert_eq!(a.cancellation.map(|c| c.handle), pending.map(|p| p.handle));
+    let s = c.status();
+    assert_eq!(
+        (s.tier, s.state, s.secondary, s.confirmed, s.reason),
+        (
+            Tier::E,
+            State::Capability,
+            SecondaryOutcome::None,
+            None,
+            Reason::SessionChanged
+        )
+    );
+    assert_eq!(s.activation_deadline, Some(MonotonicMillis(deadline)));
+    assert_eq!(s.binding.evidence, before.binding.evidence + 1);
+    assert_eq!(s.network_timeouts, before.network_timeouts);
+    assert!(s.operational <= before.operational);
+    assert!(!c.test_early());
+    a
+}
+
+#[test]
+fn secondary_tr5_rekey_during_readiness_branch_r() {
+    for tier in [Tier::I, Tier::R] {
+        let (mut c, p) = select_secondary(tier, None);
+        full_sent(&mut c, p, 100010);
+        assert!(assert_branch_r(&mut c, 100030, Some(p), 244000)
+            .probe
+            .is_none());
+        let e = event(&mut c, 101010, Event::Tick).probe.unwrap();
+        assert_eq!(e.kind, RequestKind::Capability);
+        let selected = silent_attempts(&mut c, e, 101010).probe.unwrap();
+        assert_eq!(selected.kind, RequestKind::SecondaryReadiness);
+        assert_eq!(c.status().tier, tier);
+        assert_eq!(
+            c.status().activation_deadline,
+            Some(MonotonicMillis(293010))
+        );
+    }
+}
+
+fn secondary_search(tier: Tier) -> Controller {
+    let (mut c, p) = secondary_base(tier);
+    full_sent(&mut c, p, 101015);
+    secondary_reply(&mut c, p, 101060);
+    c
+}
+
+#[test]
+fn secondary_tr6_rekey_during_search_branch_r() {
+    for tier in [Tier::I, Tier::R] {
+        let mut c = secondary_search(tier);
+        let up = event(&mut c, 110000, Event::RealTraffic { accepted: true })
+            .probe
+            .unwrap();
+        full_sent(&mut c, up, 110000);
+        assert_eq!(up.target, u(1472));
+        assert_eq!(c.status().evidence_expiry, Some(MonotonicMillis(180260)));
+        assert_branch_r(&mut c, 110100, Some(up), 254100);
+        assert_eq!(c.status().historical, Some(u(1200)));
+        assert_eq!(c.status().operational, Some(u(1200)));
+        let cap = event(&mut c, 111000, Event::Tick).probe.unwrap();
+        assert_eq!(cap.kind, RequestKind::Capability);
+    }
+}
+
+#[test]
+fn secondary_tr7_rekey_during_confirmation_branch_r() {
+    for tier in [Tier::I, Tier::R] {
+        let mut c = secondary_search(tier);
+        let candidate = event(&mut c, 110000, Event::RealTraffic { accepted: true })
+            .probe
+            .unwrap();
+        full_sent(&mut c, candidate, 110000);
+        secondary_reply(&mut c, candidate, 110040);
+        for at in [115000, 135000] {
+            event(&mut c, at, Event::RealTraffic { accepted: true });
+        }
+        assert_eq!(c.status().state, State::Complete);
+        let due = c.status().confirmation_due.unwrap().0;
+        let p = event(&mut c, due, Event::Tick)
+            .probe
+            .expect("maintained confirmation");
+        assert_eq!(p.target, u(1472));
+        full_sent(&mut c, p, due);
+        assert_branch_r(&mut c, due + 1, Some(p), due + 144001);
+        assert_eq!(c.status().historical, Some(u(1472)));
+        assert_eq!(c.status().operational, Some(u(1200)));
+    }
+}
+
+#[test]
+fn secondary_config_refused_when_ready_above_floor() {
+    let cfg = Config {
+        capability_request: u(616),
+        mandatory_control: u(616),
+        bootstrap: u(800),
+        ..secondary_profile(Tier::I)
+    };
+    assert!(matches!(
+        Controller::new_for_tier_tests(cfg, [1; 16], super::controller::TEST_ONLY_TIERS),
+        Err(ConfigError::UnsupportedAdapter)
+    ));
+    let small_bootstrap = Config {
+        bootstrap: u(200),
+        ..secondary_profile(Tier::R)
+    };
+    assert!(matches!(
+        Controller::new_for_tier_tests(
+            small_bootstrap,
+            [1; 16],
+            super::controller::TEST_ONLY_TIERS
+        ),
+        Err(ConfigError::UnsupportedAdapter)
+    ));
+}
+
+#[test]
+fn secondary_hard_cap_below_ready_unavailable() {
+    let (mut c, pending) = select_secondary(Tier::R, None);
+    let a = event(
+        &mut c,
+        100010,
+        Event::LocalBound {
+            binding: pending.binding,
+            maximum: u(200),
+        },
+    );
+    assert_eq!(a.cancellation.unwrap().handle, pending.handle);
+    assert_eq!(
+        (
+            c.status().state,
+            c.status().reason,
+            c.status().operational,
+            c.status().retry_deadline
+        ),
+        (
+            State::Error,
+            Reason::SecondaryUnsupportedProfile,
+            None,
+            None
+        )
+    );
+    assert!(event(&mut c, 120000, Event::Tick).probe.is_none());
+}
+
+#[test]
+fn secondary_per_call_refusal_not_attempt() {
+    let (mut c, mut pending) = select_secondary(Tier::R, Some(u(1100)));
+    for at in [100000, 101000, 102000] {
+        assert_eq!(pending.kind, RequestKind::SecondaryReadiness);
+        let refused = secondary_local_failure(&mut c, pending, at, LocalFailure::Refused);
+        assert_eq!(refused.cancellation.unwrap().handle, pending.handle);
+        assert!(refused.probe.is_none());
+        assert_eq!(c.status().accepted_attempts, 0);
+        assert_eq!(c.status().network_timeouts, 3);
+        pending = event(&mut c, at + 1000, Event::Tick).probe.unwrap();
+    }
+    assert!(event(&mut c, 244000, Event::Tick).probe.is_none());
+    assert_eq!(
+        (c.status().tier, c.status().operational, c.status().reason),
+        (Tier::L, Some(u(1100)), Reason::ActivationExpired)
+    );
+}
+
+fn update_secondary(
+    c: &mut Controller,
+    at: u64,
+    secondary: Option<SecondaryConfig>,
+    nonce: [u8; 16],
+) -> Actions {
+    let mut config = c.test_config();
+    config.secondary = secondary;
+    event(
+        c,
+        at,
+        Event::SecondaryChanged {
+            config,
+            epoch_nonce: nonce,
+        },
+    )
+}
+
+fn check_update(
+    c: &Controller,
+    before: Status,
+    a: Actions,
+    reason: Reason,
+    old: Option<ProbeRequest>,
+) {
+    let s = c.status();
+    assert_eq!(a.error, None);
+    assert_eq!(
+        a.cancellation,
+        old.map(|p| Cancellation {
+            handle: p.handle,
+            reason
+        })
+    );
+    assert_eq!(
+        (s.tier, s.state, s.reason, s.secondary),
+        (Tier::E, State::Capability, reason, SecondaryOutcome::None)
+    );
+    assert_eq!(s.binding.evidence, before.binding.evidence + 1);
+    assert_eq!(s.secondary_generation, before.secondary_generation + 1);
+    assert_eq!(
+        (s.binding.path, s.binding.profile, s.binding.session),
+        (
+            before.binding.path,
+            before.binding.profile,
+            before.binding.session
+        )
+    );
+    assert_eq!(s.network_timeouts, before.network_timeouts);
+    assert_eq!(s.confirmed, None);
+    assert!(!c.test_early());
+    if let Some(op) = before.operational {
+        assert!(s.operational.map_or(true, |current| current <= op));
+    }
+    if let Some(p) = a.probe {
+        assert_eq!(p.kind, RequestKind::Capability);
+    }
+}
+
+fn e_base_for_updates(config: Config, start: u64, receive_max: u32) -> (Controller, ProbeRequest) {
+    let mut c = tier_controller(config, 0);
+    let cap = start_with_nonce(&mut c, start, [1; 16]);
+    full_sent(&mut c, cap, start);
+    let t = start + 40;
+    event(
+        &mut c,
+        t,
+        Event::Capability(CapabilityConfirmed::new(
+            rec(cap, t),
+            [2; 16],
+            1,
+            u(receive_max),
+        )),
+    );
+    let base = event(&mut c, start + 1000, Event::Tick).probe.unwrap();
+    full_sent(&mut c, base, start + 1000);
+    ack(&mut c, base, start + 1040);
+    let next = event(&mut c, start + 2000, Event::RealTraffic { accepted: true })
+        .probe
+        .unwrap();
+    (c, next)
+}
+
+#[test]
+fn secondary_update_su1_e_active_enable_restarts_e_without_readiness() {
+    let (mut c, candidate) = e_base_for_updates(
+        Config {
+            policy: Policy::Preferred,
+            ..Config::default()
+        },
+        47500,
+        1472,
+    );
+    full_sent(&mut c, candidate, 49500);
+    let before = c.status();
+    let a = update_secondary(&mut c, 50000, Some(secondary_config(Tier::I, 11)), [3; 16]);
+    check_update(&c, before, a, Reason::TargetChanged, Some(candidate));
+    assert_eq!(c.status().historical, before.confirmed);
+    assert!(ack(&mut c, candidate, 50001).probe.is_none());
+    assert_eq!(c.status().confirmed, None);
+    assert_eq!(
+        event(&mut c, 50500, Event::Tick).probe.unwrap().kind,
+        RequestKind::Capability
+    );
+}
+
+#[test]
+fn secondary_update_su2_e_active_inactive_credential_change_no_readiness() {
+    for (new_target, reason) in [(11, Reason::CredentialChanged), (12, Reason::TargetChanged)] {
+        let (mut c, candidate) = e_base_for_updates(secondary_profile(Tier::R), 54000, 1400);
+        full_sent(&mut c, candidate, 56000);
+        ack(&mut c, candidate, 56040);
+        assert!(event(&mut c, 57000, Event::Tick).probe.is_none());
+        assert_eq!(
+            (c.status().state, c.status().confirmed),
+            (State::Complete, Some(u(1400)))
+        );
+        let before = c.status();
+        let updated = SecondaryConfig {
+            credential: Some(8),
+            ..secondary_config(Tier::R, new_target)
+        };
+        let a = update_secondary(&mut c, 60000, Some(updated), [3; 16]);
+        check_update(&c, before, a, reason, None);
+        assert_eq!(c.test_config().secondary, Some(updated)); // mask3_reason_23_once
+        assert_eq!(c.status().operational, Some(u(1200)));
+    }
+}
+
+fn su3_update(tier: Tier) -> (Controller, ProbeRequest) {
+    let (mut c, old) = secondary_base(tier);
+    full_sent(&mut c, old, 101015);
+    let old_target = secondary_target(&c);
+    let before = c.status();
+    let updated = SecondaryConfig {
+        credential: (tier == Tier::R).then_some(8),
+        ..secondary_config(tier, 12)
+    };
+    let a = update_secondary(&mut c, 101030, Some(updated), [3; 16]);
+    check_update(&c, before, a, Reason::TargetChanged, Some(old));
+    assert_eq!(
+        c.status().activation_deadline,
+        Some(MonotonicMillis(244000))
+    );
+    let e = c.retained_secondary_epoch().unwrap();
+    assert_eq!(
+        (e.target, e.binding, e.expires),
+        (old_target, old.binding, MonotonicMillis(117015))
+    );
+    assert_eq!(sent_at(&mut c, old, 101031, 101015), Actions::default());
+    let timely = secondary_receipt(
+        tier,
+        old,
+        101040,
+        old_target,
+        SecondaryPurpose::Probe,
+        old.target,
+    );
+    assert!(event(&mut c, 101040, timely).probe.is_none());
+    assert_eq!(c.status().confirmed, None);
+    let (mut control, control_old) = secondary_base(tier);
+    full_sent(&mut control, control_old, 101015);
+    secondary_reply(&mut control, control_old, 101040);
+    assert_eq!(control.status().confirmed, Some(old.target));
+    let cap = event(&mut c, 102015, Event::Tick).probe.unwrap();
+    assert_eq!(cap.kind, RequestKind::Capability);
+    (c, cap)
+}
+
+#[test]
+fn secondary_update_su3_selected_pending_canceled_e_restart() {
+    let (mut c, cap) = su3_update(Tier::I);
+    assert!(c.retained_secondary_epoch().is_some());
+    full_sent(&mut c, cap, 102015);
+    assert!(event(&mut c, 117014, Event::Tick).probe.is_none());
+    assert!(c.retained_secondary_epoch().is_some());
+    event(&mut c, 117015, Event::Tick);
+    assert!(c.retained_secondary_epoch().is_none());
+}
+
+#[test]
+fn secondary_update_su3_reselection_readiness_new_target_after_e_failure() {
+    let (mut c, cap) = su3_update(Tier::I);
+    let ready = silent_attempts(&mut c, cap, 102015).probe.unwrap();
+    assert_eq!(
+        (ready.kind, ready.target),
+        (RequestKind::SecondaryReadiness, u(96))
+    );
+    assert_eq!(
+        c.status().activation_deadline,
+        Some(MonotonicMillis(294015))
+    );
+    full_sent(&mut c, ready, 150020);
+    let new_target = secondary_target(&c);
+    let old = TargetId {
+        id: 11,
+        generation: new_target.generation - 1,
+    };
+    event(
+        &mut c,
+        150060,
+        secondary_receipt(
+            Tier::I,
+            ready,
+            150060,
+            old,
+            SecondaryPurpose::Readiness,
+            ready.target,
+        ),
+    );
+    assert_eq!(c.status().state, State::Readiness);
+    event(
+        &mut c,
+        150060,
+        secondary_receipt(
+            Tier::I,
+            ready,
+            150060,
+            new_target,
+            SecondaryPurpose::Readiness,
+            ready.target,
+        ),
+    );
+    assert_eq!(c.status().state, State::Base);
+}
+
+#[test]
+fn secondary_update_su3r_target_and_credential_one_transition() {
+    let (mut c, cap) = su3_update(Tier::R);
+    assert_eq!(c.test_config().secondary.unwrap().credential, Some(8));
+    let ready = silent_attempts(&mut c, cap, 102015).probe.unwrap();
+    assert_eq!(
+        (ready.kind, ready.target),
+        (RequestKind::SecondaryReadiness, u(208))
+    );
+}
+
+#[test]
+fn secondary_update_su4_disable_selected_removes_claim_then_r3_fallback() {
+    let mut c = secondary_search(Tier::I);
+    let p = event(&mut c, 120000, Event::RealTraffic { accepted: true })
+        .probe
+        .unwrap();
+    full_sent(&mut c, p, 120000);
+    let before = c.status();
+    let a = update_secondary(&mut c, 120500, None, [3; 16]);
+    check_update(&c, before, a, Reason::Config, Some(p));
+    assert!(c.test_config().secondary.is_none() && c.retained_secondary_epoch().is_none());
+    let e = event(&mut c, 121000, Event::Tick).probe.unwrap();
+    silent_attempts(&mut c, e, 121000);
+    assert_eq!(
+        (c.status().state, c.status().operational, c.status().reason),
+        (State::Error, None, Reason::CapabilityUnconfirmed)
+    );
+}
+
+#[test]
+fn secondary_update_su5_disable_unselected_no_readiness() {
+    let (mut c, p) = e_base_for_updates(secondary_profile(Tier::I), 57000, 1472);
+    serialize(&mut c, p, 59000);
+    let before = c.status();
+    let a = update_secondary(&mut c, 59500, None, [3; 16]);
+    check_update(&c, before, a, Reason::Config, Some(p));
+    assert_eq!(c.test_config().secondary, None);
+    assert_eq!(c.retained_secondary_epoch(), None);
+    assert_eq!(
+        event(&mut c, 60000, Event::Tick).probe.unwrap().kind,
+        RequestKind::Capability
+    );
+}
+
+#[test]
+fn secondary_update_su6_rejected_no_mutation_no_clock() {
+    let (mut c, p) = early_secondary(Tier::I);
+    let current = c.test_config();
+    let changed = Config {
+        secondary: Some(secondary_config(Tier::I, 12)),
+        ..current
+    };
+    let before = c.status();
+    for (at, config, nonce, error) in [
+        (
+            101020,
+            changed,
+            p.id.epoch_nonce,
+            EventError::InvalidBinding,
+        ),
+        (101011, changed, [3; 16], EventError::TimeRegression),
+        (
+            101030,
+            Config {
+                fallback: Some(u(1000)),
+                ..changed
+            },
+            [3; 16],
+            EventError::InvalidConfig(ConfigError::InvalidProfile),
+        ),
+    ] {
+        let result = event(
+            &mut c,
+            at,
+            Event::SecondaryChanged {
+                config,
+                epoch_nonce: nonce,
+            },
+        );
+        assert_eq!(
+            result,
+            Actions {
+                error: Some(error),
+                ..Actions::default()
+            }
+        );
+        assert_eq!(c.status(), before);
+        assert!(c.test_early());
+        assert_eq!(c.test_pending().unwrap().0, p);
+    }
+    assert_eq!(event(&mut c, 101012, Event::Tick).error, None);
+    sent_at(&mut c, p, 101020, 101012);
+    assert_eq!(c.status().confirmed, Some(u(1200)));
+}
+
+#[test]
+fn secondary_update_su7_error_state_respects_retry_anchor() {
+    let (mut c, mut p) = select_secondary(Tier::I, None);
+    for at in [100010, 116020, 132030] {
+        full_sent(&mut c, p, at);
+        let a = event(&mut c, at + 16000, Event::Tick);
+        if let Some(next) = a.probe {
+            p = next;
+        }
+    }
+    let before = c.status();
+    assert_eq!(
+        (before.state, before.retry_deadline),
+        (State::Error, Some(MonotonicMillis(164030)))
+    );
+    let a = update_secondary(&mut c, 150000, Some(secondary_config(Tier::I, 12)), [3; 16]);
+    check_update(&c, before, a, Reason::TargetChanged, None);
+    assert_eq!(c.status().operational, Some(u(1200)));
+    assert_eq!(
+        c.status().activation_deadline,
+        Some(MonotonicMillis(308030))
+    );
+    assert!(event(&mut c, 164029, Event::Tick).probe.is_none());
+    assert_eq!(
+        event(&mut c, 164030, Event::Tick).probe.unwrap().kind,
+        RequestKind::Capability
+    );
+}
+
+#[test]
+fn secondary_update_su8_disabled_policy_inert() {
+    let mut c = tier_controller(
+        Config {
+            policy: Policy::Disabled,
+            ..secondary_profile(Tier::I)
+        },
+        0,
+    );
+    let before = c.status();
+    let updated = Some(secondary_config(Tier::I, 12));
+    assert_eq!(
+        update_secondary(&mut c, 1000, updated, [3; 16]),
+        Actions::default()
+    );
+    assert_eq!(c.test_config().secondary, updated);
+    assert_eq!(c.status().binding.evidence, before.binding.evidence + 1);
+    assert_eq!(
+        c.status().secondary_generation,
+        before.secondary_generation + 1
+    );
+    assert_eq!(
+        (c.status().state, c.next_deadline()),
+        (State::Disabled, None)
+    );
+}
+
+#[test]
+fn policy_disabled_secondary_inert_after_stage() {
+    for tier in [Tier::I, Tier::R] {
+        let mut c = tier_controller(
+            Config {
+                policy: Policy::Disabled,
+                ..secondary_profile(tier)
+            },
+            0,
+        );
+        assert_eq!(session(&mut c, 0, 1).probe, None);
+        assert_eq!(
+            event(&mut c, 1000, Event::RealTraffic { accepted: true }),
+            Actions::default()
+        );
+        assert_eq!(event(&mut c, 2000, Event::Tick), Actions::default());
+        assert_eq!(
+            (
+                c.status().state,
+                c.status().idle_deadline,
+                c.next_deadline()
+            ),
+            (State::Disabled, None, None)
+        );
+    }
+}
+
+#[test]
+fn policy_required_secondary_refused() {
+    for tier in [Tier::I, Tier::R] {
+        assert!(matches!(
+            Controller::new_for_tier_tests(
+                Config {
+                    policy: Policy::Required,
+                    ..secondary_profile(tier)
+                },
+                [1; 16],
+                super::controller::TEST_ONLY_TIERS
+            ),
+            Err(ConfigError::UnsupportedAdapter)
+        ));
+    }
+}
+
+#[test]
+fn secondary_changed_on_required_refused() {
+    let mut c = tier_controller(config(), 0);
+    let initial = c.status();
+    for tier in [Tier::I, Tier::R] {
+        let a = update_secondary(&mut c, 500, Some(secondary_config(tier, 11)), [3; 16]);
+        assert_eq!(
+            a,
+            Actions {
+                error: Some(EventError::InvalidConfig(ConfigError::UnsupportedAdapter)),
+                ..Actions::default()
+            }
+        );
+        assert_eq!(c.status(), initial);
+    }
+    assert!(session(&mut c, 0, 1).probe.is_some());
+}
+
+#[test]
+fn secondary_update_generation_exhausted_before_entry() {
+    for counter in ["secondary", "evidence"] {
+        let (mut c, pending) = early_secondary(Tier::I);
+        super::controller::set_test_counter(&mut c, counter, u64::MAX);
+        let before = c.status();
+        let a = update_secondary(&mut c, 101020, Some(secondary_config(Tier::I, 12)), [3; 16]);
+        assert_eq!(
+            a,
+            Actions {
+                error: Some(EventError::Exhausted),
+                ..Actions::default()
+            }
+        );
+        assert_eq!(c.status(), before);
+        assert_eq!(c.test_pending().unwrap().0, pending);
+        assert!(c.test_early());
+        assert_eq!(event(&mut c, 101012, Event::Tick).error, None);
+    }
+    let cfg = Config {
+        policy: Policy::Preferred,
+        ..Config::default()
+    };
+    let (mut c, _) = e_base_for_updates(cfg, 0, 1472);
+    super::controller::set_test_counter(&mut c, "evidence", u64::MAX - 1);
+    assert_eq!(session(&mut c, 2500, 2).error, None);
+    assert_eq!(c.status().binding.evidence, u64::MAX);
+    assert_eq!(
+        update_secondary(&mut c, 2501, Some(secondary_config(Tier::I, 11)), [3; 16]).error,
+        Some(EventError::Exhausted)
+    );
+    assert_eq!(event(&mut c, 2500, Event::Tick).error, None);
+}
+
+fn e_failed_for_updates(fallback: Option<UdpPayloadBytes>) -> Controller {
+    let mut c = tier_controller(
+        Config {
+            policy: Policy::Preferred,
+            fallback,
+            ..Config::default()
+        },
+        0,
+    );
+    let p = start_with_nonce(&mut c, 152000, [1; 16]);
+    silent_attempts(&mut c, p, 152000);
+    c
+}
+
+#[test]
+fn secondary_update_demand_overflow_after_commit() {
+    for delta in [0, 1] {
+        let mut c = e_failed_for_updates(Some(u(1300)));
+        let n = u64::MAX - 144000 + delta;
+        let before = c.status();
+        let a = update_secondary(&mut c, n, Some(secondary_config(Tier::I, 11)), [3; 16]);
+        let s = c.status();
+        assert_eq!(s.binding.evidence, before.binding.evidence + 1);
+        assert_eq!(s.secondary_generation, before.secondary_generation + 1);
+        assert_eq!(
+            c.test_config().secondary,
+            Some(secondary_config(Tier::I, 11))
+        );
+        assert_eq!(s.reason, Reason::TargetChanged);
+        assert_eq!(s.retry_deadline, before.retry_deadline);
+        if delta == 0 {
+            assert_eq!(s.activation_deadline, Some(MonotonicMillis(u64::MAX)));
+            assert_eq!(a.error, None);
+            assert_eq!(a.probe.unwrap().kind, RequestKind::Capability);
+        } else {
+            assert_eq!(
+                (s.state, s.operational, s.activation_deadline),
+                (State::Error, None, None)
+            );
+            assert_eq!(c.test_recovery_cap(), u(1200));
+            assert_eq!(a.error, Some(EventError::TimeOverflow));
+            assert!(a.probe.is_none() && a.cancellation.is_none());
+        }
+    }
+}
+
+#[test]
+fn secondary_update_policy_error_is_applied() {
+    let mut c = e_failed_for_updates(Some(u(1300)));
+    let binding = c.status().binding;
+    event(
+        &mut c,
+        200000,
+        Event::LocalBound {
+            binding,
+            maximum: u(500),
+        },
+    );
+    let before = c.status();
+    let a = update_secondary(&mut c, 201000, Some(secondary_config(Tier::I, 11)), [3; 16]);
+    let s = c.status();
+    assert_eq!(a.error, None);
+    assert_eq!(
+        (s.state, s.tier, s.reason, s.operational),
+        (
+            State::Error,
+            Tier::E,
+            Reason::BootstrapProfileTooLarge,
+            None
+        )
+    );
+    assert_eq!(s.binding.evidence, before.binding.evidence + 1);
+    assert_eq!(s.secondary_generation, before.secondary_generation + 1);
+    assert_eq!(c.test_recovery_cap(), u(500));
+    assert_eq!(
+        c.test_config().secondary,
+        Some(secondary_config(Tier::I, 11))
+    );
+}
+
+fn complete_1400(policy: Policy, upward_at: Option<u64>) -> (Controller, Option<ProbeRequest>) {
+    let nonce = jitter_nonce_at(0, 2);
+    let cfg = Config {
+        policy,
+        configured_max: if upward_at.is_some() {
+            u(1472)
+        } else {
+            u(1400)
+        },
+        ..Config::default()
+    };
+    let mut c = Controller::new(cfg, nonce).unwrap();
+    let cap = start_with_nonce(&mut c, 187000, nonce);
+    full_sent(&mut c, cap, 187000);
+    event(
+        &mut c,
+        187040,
+        Event::Capability(CapabilityConfirmed::new(
+            rec(cap, 187040),
+            [2; 16],
+            1,
+            u(1472),
+        )),
+    );
+    let base = event(&mut c, 188000, Event::Tick).probe.unwrap();
+    full_sent(&mut c, base, 188000);
+    ack(&mut c, base, 188040);
+    if upward_at.is_some() {
+        // Supplied prior search target in the paper prestate. All accepts from here
+        // are real offers, full sends and matched receipts in the current binding.
+        c.test_seed_candidate(u(1400));
+    }
+    let candidate = event(&mut c, 189950, Event::RealTraffic { accepted: true })
+        .probe
+        .unwrap();
+    assert_eq!(candidate.target, u(1400));
+    full_sent(&mut c, candidate, 189950);
+    ack(&mut c, candidate, 190000);
+    assert_eq!(c.test_lease(), Some((190000, 220000, 268000, false)));
+    assert_eq!(
+        (c.status().confirmed, c.status().operational),
+        (Some(u(1400)), Some(u(1400)))
+    );
+    let next = if let Some(at) = upward_at {
+        let next = event(&mut c, at, Event::RealTraffic { accepted: true })
+            .probe
+            .unwrap();
+        assert_eq!(next.target, u(1472));
+        full_sent(&mut c, next, at);
+        Some(next)
+    } else {
+        assert!(event(&mut c, 190950, Event::Tick).probe.is_none());
+        assert_eq!(c.status().state, State::Complete);
+        // The traces assume a previously established raise anchor.
+        c.test_set_raise(Some(760000));
+        None
+    };
+    (c, next)
+}
+
+fn he1_input(policy: Policy) -> (Controller, Vec<u8>, Vec<u8>) {
+    let (mut c, _) = complete_1400(policy, None);
+    let older = ring_packet(&mut c, None, 199900, 6, 0);
+    let latest = ring_packet(&mut c, None, 199950, 7, 0);
+    (c, older, latest)
+}
+
+fn he1() -> (Controller, ProbeRequest, Vec<u8>) {
+    let (mut c, older, latest) = he1_input(Policy::Preferred);
+    let (out, a) = report_hint(&mut c, 200000, 1300, &latest[..64]);
+    let entry = check_matched(out, 1272, SendHandle(1007));
+    assert_eq!(entry.sent_at, MonotonicMillis(199950));
+    assert!(c.test_ring_slot(2).unwrap().1);
+    assert!(!c.test_ring_slot(1).unwrap().1);
+    let s = c.status();
+    assert_eq!(
+        (s.state, s.confirmed, s.operational, s.historical),
+        (State::Base, None, Some(u(1200)), Some(u(1400)))
+    );
+    assert_eq!(s.reason, Reason::OsHint);
+    assert_eq!(s.network_timeouts, 0);
+    assert_eq!(c.test_search_bound(), Some((1272, 1272, 800000)));
+    assert_eq!(c.test_lease(), Some((190000, 220000, 268000, false)));
+    assert_eq!(s.raise_deadline, Some(MonotonicMillis(760000)));
+    assert_eq!(a.cancellation, None);
+    let base = a.probe.unwrap();
+    assert_eq!((base.kind, base.target), (RequestKind::Probe, u(1200)));
+    (c, base, older)
+}
+
+#[test]
+fn os_hint_he1() {
+    he1();
+}
+
+fn he2() -> (Controller, ProbeRequest, Vec<u8>) {
+    let (mut c, candidate) = complete_1400(Policy::Preferred, Some(199000));
+    let retired = candidate.unwrap();
+    let data = ring_packet(&mut c, Some(retired), 199000, 9, 0);
+    let prior = c.status();
+    let (out, a) = report_hint(&mut c, 200000, 1468, &data[..64]);
+    let entry = check_matched(out, 1440, retired.handle);
+    assert_eq!(entry.sent_at, MonotonicMillis(199000));
+    assert!(c.test_ring_slot(0).unwrap().1);
+    assert_eq!(
+        a.cancellation,
+        Some(Cancellation {
+            handle: retired.handle,
+            reason: Reason::OsHint
+        })
+    );
+    assert_eq!(c.test_search_bound(), Some((1440, 1440, 800000)));
+    let s = c.status();
+    assert_eq!(
+        (
+            s.confirmed,
+            s.operational,
+            s.confirmation_due,
+            s.evidence_expiry,
+            s.raise_deadline
+        ),
+        (
+            prior.confirmed,
+            prior.operational,
+            prior.confirmation_due,
+            prior.evidence_expiry,
+            prior.raise_deadline
+        )
+    );
+    assert_eq!(s.network_timeouts, prior.network_timeouts);
+    let replacement = a.probe.unwrap();
+    assert_ne!(replacement.handle, retired.handle);
+    assert_eq!(replacement.target, u(1440));
+    ack(&mut c, retired, 200000);
+    assert_eq!(c.status().confirmed, Some(u(1400)));
+    (c, replacement, data)
+}
+
+#[test]
+fn os_hint_he2() {
+    he2();
+}
+
+#[test]
+fn os_hint_he2b() {
+    let (mut c, replacement, _) = he2();
+    full_sent(&mut c, replacement, 200000);
+    ack(&mut c, replacement, 200050);
+    assert_eq!(c.test_search_bound(), Some((1440, 1440, 800000)));
+    assert_eq!(c.status().hint_contradicted, 0);
+    assert_eq!(c.status().state, State::Complete);
+    assert_eq!(c.status().confirmed, Some(u(1440)));
+    let rd = c.status().raise_deadline.unwrap().0;
+    assert!((800050..=860050).contains(&rd));
+    assert!(event(&mut c, 201000, Event::Tick).probe.is_none());
+}
+
+#[test]
+fn os_hint_he3() {
+    let (mut c, candidate) = complete_1400(Policy::Preferred, Some(199000));
+    let old = candidate.unwrap();
+    let data = ring_packet(&mut c, Some(old), 199000, 8, 0);
+    let (out, a) = report_hint(&mut c, 200000, 1300, &data[..64]);
+    check_matched(out, 1272, old.handle);
+    assert_eq!(
+        a.cancellation,
+        Some(Cancellation {
+            handle: old.handle,
+            reason: Reason::OsHint
+        })
+    );
+    assert_eq!(a.probe.unwrap().target, u(1200));
+    assert_eq!(c.test_search_bound(), Some((1272, 1272, 800000)));
+    assert_eq!(
+        (
+            c.status().confirmed,
+            c.status().operational,
+            c.status().historical
+        ),
+        (None, Some(u(1200)), Some(u(1400)))
+    );
+    assert_eq!(c.test_lease(), Some((190000, 220000, 268000, false)));
+}
+
+#[test]
+fn os_hint_he4() {
+    let (mut c, _, packet) = he1_input(Policy::Preferred);
+    let (out, a) = report_hint(&mut c, 200000, 520, &packet[..64]);
+    check_matched(out, 492, SendHandle(1007));
+    assert!(a.cancellation.is_none() && a.probe.is_none());
+    assert_eq!(c.hint_counters().below_min(), 1);
+    assert!(c.test_ring_slot(2).unwrap().1);
+    assert_eq!(
+        (c.status().confirmed, c.status().operational),
+        (Some(u(1400)), Some(u(1400)))
+    );
+    assert_eq!(c.test_search_bound(), None);
+    assert_eq!(c.test_lease(), Some((190000, 220000, 268000, false)));
+}
+
+fn he5(mtu: u32) -> (Controller, ProbeRequest) {
+    let (mut c, old, packet) = he28_base(200000, 548);
+    let (out, a) = report_hint(&mut c, 200000, mtu, &packet[..64]);
+    check_matched(out, mtu - 28, old.handle);
+    assert!(c.test_ring_slot(0).unwrap().1);
+    assert_eq!(
+        a.cancellation,
+        Some(Cancellation {
+            handle: old.handle,
+            reason: Reason::OsHint
+        })
+    );
+    assert_eq!(
+        c.status().activation_deadline,
+        Some(MonotonicMillis(342000))
+    );
+    assert_eq!(
+        (c.status().network_timeouts, c.status().accepted_attempts),
+        (0, 0)
+    );
+    assert_eq!(c.status().retry_deadline, None);
+    let floor = a.probe.unwrap();
+    assert_eq!(floor.target, u(548));
+    assert_eq!(
+        (c.status().operational, c.test_recovery_cap()),
+        (Some(u(548)), u(548))
+    );
+    (c, floor)
+}
+
+#[test]
+fn os_hint_he5() {
+    let (c, _) = he5(1100);
+    assert_eq!(c.test_search_bound(), Some((1072, 1072, 800000)));
+}
+
+fn he6_paced() -> (Controller, u64) {
+    let (mut c, _) = complete_1400(Policy::Preferred, None);
+    // Isolate the pacing gate while preserving the maintained lease and its RD.
+    c.test_delay_pace(199500);
+    let initiations = c.test_initiations();
+    let (out, a) = report_hint(&mut c, 200000, 1300, &[]);
+    check_short(out, 1272);
+    assert_eq!((a.probe, a.cancellation), (None, None));
+    assert_eq!(c.test_pending(), None);
+    assert_eq!(c.test_lease(), Some((190000, 200000, 268000, true)));
+    assert_eq!(c.test_initiations(), initiations);
+    assert_eq!(c.status().raise_deadline, Some(MonotonicMillis(760000)));
+    (c, initiations)
+}
+
+#[test]
+fn os_hint_he6() {
+    he6_paced();
+}
+
+#[test]
+fn os_hint_he7() {
+    let (mut c, _, packet) = he1_input(Policy::Preferred);
+    c.test_delay_pace(199500);
+    let a = report_hint(&mut c, 200000, 1300, &packet[..64]).1;
+    assert!(a.probe.is_none());
+    let base = event(&mut c, 200500, Event::Tick).probe.unwrap();
+    full_sent(&mut c, base, 200500);
+    let data = ring_packet(&mut c, Some(base), 200500, 8, 0);
+    let (out, a) = report_hint(&mut c, 201000, 1220, &data[..64]);
+    check_matched(out, 1192, base.handle);
+    assert_eq!(c.test_search_bound(), Some((1192, 1192, 801000)));
+    assert_eq!(a.cancellation.unwrap().handle, base.handle);
+    assert!(a.probe.is_none());
+    assert!(event(&mut c, 201499, Event::Tick).probe.is_none());
+    assert_eq!(
+        event(&mut c, 201500, Event::Tick).probe.unwrap().target,
+        u(548)
+    );
+    assert_eq!(c.status().raise_deadline, Some(MonotonicMillis(760000)));
+}
+
+#[test]
+fn os_hint_he8() {
+    let (mut c, base, older) = he1();
+    full_sent(&mut c, base, 200500);
+    let data = ring_packet(&mut c, Some(base), 200500, 8, 0);
+    let (out, a) = report_hint(&mut c, 201000, 1380, &older[..64]);
+    check_matched(out, 1352, SendHandle(1006));
+    assert!(c.test_ring_slot(1).unwrap().1);
+    assert!(!c.test_ring_slot(0).unwrap().1);
+    assert!(!data.is_empty());
+    assert_eq!((a.probe, a.cancellation), (None, None));
+    assert_eq!(c.test_pending(), Some((base, Some(200500), Some(216500))));
+    assert_eq!(c.test_search_bound(), Some((1272, 1272, 800000)));
+}
+
+#[test]
+fn os_hint_he9() {
+    let (mut c, base, _) = he1();
+    let config = c.test_config();
+    let a = event(
+        &mut c,
+        200100,
+        Event::ProfileChanged {
+            profile: 2,
+            config,
+            epoch_nonce: [3; 16],
+        },
+    );
+    assert_eq!(a.cancellation.unwrap().handle, base.handle);
+    assert_eq!(c.status().binding.profile, 2);
+    assert_eq!(c.status().operational, Some(u(1200)));
+    assert_eq!(c.test_search_bound(), Some((1272, 1272, 800000)));
+    assert_eq!(c.status().os_hint.unwrap().age_ms, 100);
+    assert!(c.test_ring_slot(2).unwrap().1);
+}
+
+#[test]
+fn os_hint_he10() {
+    let (mut c, _, _) = he1();
+    c.clear_hint_observation();
+    assert_eq!(c.status().os_hint, None);
+    assert_eq!(c.status().operational, Some(u(1200)));
+    assert_eq!(c.test_search_bound(), Some((1272, 1272, 800000)));
+}
+
+#[test]
+fn os_hint_he11() {
+    let (mut c, _, _) = he1();
+    event(&mut c, 799999, Event::Tick);
+    assert_eq!(c.test_search_bound(), Some((1272, 1272, 800000)));
+    event(&mut c, 800000, Event::Tick);
+    assert_eq!(c.test_search_bound(), None);
+    assert_eq!(c.status().os_hint.unwrap().age_ms, 600000);
+    event(&mut c, 800001, Event::Tick);
+    assert_eq!(c.status().os_hint, None);
+    assert_eq!(c.status().hint_contradicted, 0);
+    assert_eq!(c.status().operational, Some(u(1200)));
+}
+
+#[test]
+fn os_hint_he12() {
+    let (mut c, _, _) = he1();
+    event(
+        &mut c,
+        200100,
+        Event::Activate {
+            epoch_nonce: [3; 16],
+        },
+    );
+    assert_eq!(
+        (c.status().state, c.status().operational),
+        (State::Capability, Some(u(1200)))
+    );
+    assert_eq!(c.test_search_bound(), Some((1272, 1272, 800000)));
+    assert_eq!(c.status().os_hint.unwrap().age_ms, 100);
+}
+
+fn capability_hint_fixture() -> (Controller, ProbeRequest, Vec<u8>, Vec<u8>) {
+    let mut c = Controller::new(
+        Config {
+            policy: Policy::Preferred,
+            ..Config::default()
+        },
+        [1; 16],
+    )
+    .unwrap();
+    start_with_nonce(&mut c, 156000, [1; 16]);
+    let p = event(&mut c, 199500, Event::Tick).probe.unwrap();
+    full_sent(&mut c, p, 199500);
+    assert_eq!(c.test_pending(), Some((p, Some(199500), Some(215500))));
+    assert_eq!(
+        c.status().activation_deadline,
+        Some(MonotonicMillis(300000))
+    );
+    let cap_data = ring_packet(&mut c, Some(p), 199500, 8, 0);
+    let ordinary = ring_packet(&mut c, None, 199800, 9, 0);
+    (c, p, cap_data, ordinary)
+}
+
+#[test]
+fn os_hint_he13() {
+    for (cap_quote, value, bound) in [(false, 1100, Some((1100, 1096, 800000))), (true, 122, None)]
+    {
+        let (mut c, p, cap_data, ordinary) = capability_hint_fixture();
+        let (quote, handle) = if cap_quote {
+            (&cap_data[..64], p.handle)
+        } else {
+            (&ordinary[..64], SendHandle(1009))
+        };
+        let (out, a) = report_hint(&mut c, 200000, value + 28, quote);
+        check_matched(out, value, handle);
+        assert_eq!((a.probe, a.cancellation), (None, None));
+        assert_eq!(c.test_pending(), Some((p, Some(199500), Some(215500))));
+        assert_eq!(c.test_search_bound(), bound);
+        assert_eq!(c.hint_counters().below_min(), u64::from(cap_quote));
+        assert_eq!(
+            (c.status().state, c.status().capability),
+            (State::Capability, CapabilityOutcome::Pending)
+        );
+        assert_eq!(
+            c.status().activation_deadline,
+            Some(MonotonicMillis(300000))
+        );
+    }
+}
+
+#[test]
+fn os_hint_he13c() {
+    let (mut c, cap, _, ordinary) = capability_hint_fixture();
+    check_matched(
+        report_hint(&mut c, 200000, 1128, &ordinary[..64]).0,
+        1100,
+        SendHandle(1009),
+    );
+    let a = event(
+        &mut c,
+        201000,
+        Event::Capability(CapabilityConfirmed::new(
+            rec(cap, 201000),
+            [2; 16],
+            1,
+            u(1472),
+        )),
+    );
+    let base = a.probe.unwrap();
+    full_sent(&mut c, base, 202000);
+    ack(&mut c, base, 202050);
+    assert_eq!(c.status().confirmed, Some(u(1200)));
+    assert_eq!(c.test_search_bound(), None);
+    assert_eq!(c.status().hint_contradicted, 1);
+}
+
+fn readiness_hint(tier: Tier, matched: bool) {
+    let mut c = tier_controller(secondary_profile(tier), 0);
+    let cap = start_with_nonce(&mut c, 151490, [1; 16]);
+    let ready = silent_attempts(&mut c, cap, 151490).probe.unwrap();
+    full_sent(&mut c, ready, 199500);
+    let ready_bytes = ring_packet(&mut c, Some(ready), 199500, 7, 0);
+    let ordinary = ring_packet(&mut c, None, 199800, 8, 0);
+    let (out, a) = report_hint(
+        &mut c,
+        200000,
+        1128,
+        if matched { &ordinary[..64] } else { &[] },
+    );
+    if matched {
+        check_matched(out, 1100, SendHandle(1008));
+    } else {
+        check_short(out, 1100);
+    }
+    assert!(ready_bytes.len() == ready.target.get() as usize);
+    assert_eq!(c.test_ring_slot(1).unwrap().1, matched);
+    assert!(!c.test_ring_slot(0).unwrap().1);
+    assert_eq!((a.probe, a.cancellation), (None, None));
+    assert_eq!(c.test_pending(), Some((ready, Some(199500), Some(215500))));
+    assert_eq!(
+        c.status().activation_deadline,
+        Some(MonotonicMillis(343490))
+    );
+    assert_eq!(c.status().state, State::Readiness);
+    assert_eq!(c.status().secondary, SecondaryOutcome::Pending);
+    assert_eq!(
+        c.test_search_bound(),
+        matched.then_some((1100, 1096, 800000))
+    );
+}
+
+#[test]
+fn os_hint_he14() {
+    readiness_hint(Tier::I, true);
+}
+#[test]
+fn os_hint_he14r() {
+    readiness_hint(Tier::R, true);
+}
+#[test]
+fn os_hint_he15() {
+    readiness_hint(Tier::I, false);
+}
+
+#[test]
+fn os_hint_he16() {
+    let (mut c, floor) = he5(1100);
+    full_sent(&mut c, floor, 200050);
+    let data = ring_packet(&mut c, Some(floor), 200050, 9, 0);
+    let (out, a) = report_hint(&mut c, 200100, 520, &data[..64]);
+    check_matched(out, 492, floor.handle);
+    assert_eq!((a.cancellation, a.probe), (None, None));
+    assert_eq!(c.test_pending(), Some((floor, Some(200050), Some(216050))));
+    assert_eq!(c.test_search_bound(), Some((1072, 1072, 800000)));
+    assert_eq!(c.hint_counters().below_min(), 1);
+    let (out, a) = report_hint(&mut c, 200101, 520, &data[..64]);
+    assert_rejected(out, super::hints::HintRejectionReason::Duplicate);
+    assert_eq!((a.cancellation, a.probe), (None, None));
+}
+
+#[test]
+fn os_hint_he17() {
+    let (mut c, floor) = he5(1100);
+    silent_attempts(&mut c, floor, 200150);
+    assert_eq!(c.status().state, State::Error);
+    assert_eq!(c.status().retry_deadline, Some(MonotonicMillis(264150)));
+    let before = c.status();
+    let (out, a) = report_hint(&mut c, 249000, 928, &[]);
+    check_short(out, 900);
+    assert_eq!((a.error, a.probe, a.cancellation), (None, None, None));
+    assert_eq!(c.status().retry_deadline, before.retry_deadline);
+    assert_eq!(c.status().reason, before.reason);
+    assert_eq!(c.status().operational, None);
+    assert_eq!(c.hint_counters().applied(), 2);
+}
+
+fn assert_rejected(
+    out: Option<super::hints::HintOutcome>,
+    reason: super::hints::HintRejectionReason,
+) {
+    assert_eq!(
+        out,
+        Some(super::hints::HintOutcome::Rejected(
+            super::hints::HintRejection { reason }
+        ))
+    );
+}
+
+#[test]
+fn os_hint_he18() {
+    let mut c = Controller::new(
+        Config {
+            policy: Policy::Preferred,
+            ..Config::default()
+        },
+        [1; 16],
+    )
+    .unwrap();
+    let flow = super::hints::HintFlow {
+        active: false,
+        ..hint_flow(&c)
+    };
+    let (out, a) = c.ingest_hint(MonotonicMillis(200000), flow, hint_input(1100, &[], 200000));
+    assert_rejected(out, super::hints::HintRejectionReason::Inactive);
+    assert_eq!(a, Actions::default());
+    assert_eq!(
+        c.hint_counters()
+            .ignored(super::hints::HintRejectionReason::Inactive),
+        1
+    );
+    assert_eq!(c.status().os_hint, None);
+}
+
+#[test]
+fn os_hint_he19() {
+    let (mut c, old) = complete_1400(Policy::Preferred, Some(195000));
+    let data = ring_packet(&mut c, old, 195000, 5, 0);
+    let a = session(&mut c, 196000, 2);
+    assert_eq!(a.cancellation.unwrap().handle, old.unwrap().handle);
+    let cap = a.probe.unwrap();
+    full_sent(&mut c, cap, 197000);
+    ring_packet(&mut c, Some(cap), 197000, 6, 0);
+    assert_eq!(c.test_ring_slot(0).unwrap().0.handle, cap.handle);
+    let (out, a) = report_hint(&mut c, 200000, 1476, &data[..64]);
+    assert_rejected(out, super::hints::HintRejectionReason::NonmatchingQuote);
+    assert_eq!(a, Actions::default());
+    assert_eq!(c.hint_counters().ignored_total(), 1);
+    assert_eq!(c.status().os_hint, None);
+    assert_eq!(c.test_search_bound(), None);
+    assert_eq!(c.test_pending(), Some((cap, Some(197000), Some(213000))));
+}
+
+#[test]
+fn os_hint_he20() {
+    let (mut c, _) = complete_1400(Policy::Preferred, None);
+    event(&mut c, 210000, Event::RealTraffic { accepted: true });
+    let confirm = event(&mut c, 220000, Event::Tick).probe.unwrap();
+    full_sent(&mut c, confirm, 220000);
+    let data = ring_packet(&mut c, Some(confirm), 220000, 6, 0);
+    let (out, a) = report_hint(&mut c, 220100, 1300, &data[..64]);
+    check_matched(out, 1272, confirm.handle);
+    assert_eq!(a.cancellation.unwrap().handle, confirm.handle);
+    assert_eq!(a.probe, None);
+    assert_eq!(c.test_search_bound(), Some((1272, 1272, 820100)));
+    assert_eq!(c.test_lease(), Some((190000, 220000, 268000, false)));
+    assert_eq!(
+        (c.status().operational, c.status().confirmed),
+        (Some(u(1200)), None)
+    );
+    assert_eq!(
+        event(&mut c, 221000, Event::Tick).probe.unwrap().target,
+        u(1200)
+    );
+}
+
+#[test]
+fn os_hint_he21() {
+    let (mut c, count) = he6_paced();
+    let (out, a) = report_hint(&mut c, 200100, 1328, &[]);
+    check_short(out, 1300);
+    assert_eq!((a.probe, a.cancellation), (None, None));
+    assert_eq!(c.test_initiations(), count);
+    assert_eq!(c.test_lease(), Some((190000, 200000, 268000, true)));
+    assert_eq!(c.status().raise_deadline, Some(MonotonicMillis(760000)));
+    assert_eq!(
+        event(&mut c, 200500, Event::Tick).probe.unwrap().target,
+        u(1400)
+    );
+}
+
+fn he22(with_first_report: bool) -> (Controller, ProbeRequest, Vec<u8>) {
+    let (mut c, candidate) = complete_1400(Policy::Preferred, Some(195000));
+    let candidate = candidate.unwrap();
+    let data = ring_packet(&mut c, Some(candidate), 195000, 8, 0);
+    let a = event(
+        &mut c,
+        196000,
+        Event::LocalBound {
+            binding: candidate.binding,
+            maximum: u(1300),
+        },
+    );
+    assert_eq!(a.cancellation.unwrap().handle, candidate.handle);
+    let base = a.probe.unwrap();
+    assert_eq!(base.target, u(1200));
+    serialize(&mut c, base, 196100);
+    secondary_local_failure(&mut c, base, 196100, LocalFailure::WouldBlock);
+    if with_first_report {
+        let (out, a) = report_hint(&mut c, 196500, 1476, &data[..64]);
+        check_matched(out, 1448, candidate.handle);
+        assert_eq!(c.test_search_bound(), Some((1448, 1448, 796500)));
+        assert!(c.test_ring_slot(0).unwrap().1);
+        assert_eq!(c.test_pending(), Some((base, None, None)));
+        assert_eq!((a.cancellation, a.probe), (None, None));
+        assert_eq!(c.status().accepted_attempts, 0);
+    }
+    (c, base, data)
+}
+
+#[test]
+fn os_hint_he22a() {
+    he22(true);
+}
+
+fn he22_overwrite(with_first_report: bool) {
+    let (mut c, base, old) = he22(with_first_report);
+    event(
+        &mut c,
+        196600,
+        Event::Writable {
+            binding: base.binding,
+            handle: base.handle,
+        },
+    );
+    send(&mut c, base, 196600);
+    ring_packet(&mut c, Some(base), 196600, 9, 0);
+    let bound = c.test_search_bound();
+    let (out, a) = report_hint(&mut c, 197000, 1476, &old[..64]);
+    assert_rejected(out, super::hints::HintRejectionReason::NonmatchingQuote);
+    assert_eq!((a.probe, a.cancellation), (None, None));
+    assert_eq!(c.hint_counters().applied(), u64::from(with_first_report));
+    assert_eq!(c.hint_counters().ignored_total(), 1);
+    assert_eq!(c.test_search_bound(), bound);
+    assert_eq!(c.test_pending(), Some((base, Some(196600), Some(212600))));
+}
+
+#[test]
+fn os_hint_he22b() {
+    he22_overwrite(true);
+}
+#[test]
+fn os_hint_he22c() {
+    he22_overwrite(false);
+}
+
+#[test]
+fn os_hint_he23b() {
+    let (mut c, next, data) = he2();
+    serialize(&mut c, next, 200050);
+    let (out, a) = report_hint(&mut c, 200100, 1468, &data[..64]);
+    assert_rejected(out, super::hints::HintRejectionReason::Duplicate);
+    assert_eq!((a.probe, a.cancellation), (None, None));
+    assert_eq!(c.test_pending(), Some((next, None, None)));
+    assert_eq!(c.test_search_bound(), Some((1440, 1440, 800000)));
+    assert_eq!(c.status().os_hint.unwrap().age_ms, 100);
+    assert_eq!(c.hint_counters().applied(), 1);
+}
+
+#[test]
+fn os_hint_he23c() {
+    let (mut c, next, old) = he2();
+    full_sent(&mut c, next, 201000);
+    ring_packet(&mut c, Some(next), 201000, 7, 0);
+    let (out, a) = report_hint(&mut c, 201500, 1468, &old[..64]);
+    assert_rejected(out, super::hints::HintRejectionReason::NonmatchingQuote);
+    assert_eq!((a.probe, a.cancellation), (None, None));
+    assert_eq!(c.test_pending(), Some((next, Some(201000), Some(217000))));
+    assert_eq!(c.hint_counters().applied(), 1);
+    assert_eq!(c.hint_counters().ignored_total(), 1);
+}
+
+#[test]
+fn os_hint_he25() {
+    let (c, _) = he5(576);
+    assert_eq!(c.test_search_bound(), Some((548, 544, 800000)));
+}
+
+#[test]
+fn os_hint_he25b() {
+    let (mut c, floor) = he5(576);
+    full_sent(&mut c, floor, 200000);
+    ack(&mut c, floor, 200050);
+    assert_eq!(c.status().confirmed, Some(u(548)));
+    assert_eq!(c.test_search_bound(), Some((548, 544, 800000)));
+    assert_eq!(c.status().hint_contradicted, 0);
+    assert_eq!(c.status().state, State::Complete);
+    assert!(event(&mut c, 201000, Event::Tick).probe.is_none());
+}
+
+#[test]
+fn os_hint_he26() {
+    let (mut c, base, packet) = he28_base(200000, 548);
+    let (out, a) = report_hint(&mut c, 200000, 575, &packet[..64]);
+    check_matched(out, 547, base.handle);
+    assert_eq!((a.cancellation, a.probe), (None, None));
+    assert_eq!(c.hint_counters().below_min(), 1);
+    assert_eq!(c.test_pending(), Some((base, Some(199000), Some(215000))));
+    assert_eq!(c.test_search_bound(), None);
+}
+
+#[test]
+fn os_hint_he27() {
+    let config = Config {
+        policy: Policy::Preferred,
+        capability_request: u(224),
+        mandatory_control: u(224),
+        ..Config::default()
+    };
+    let (mut c, base) = offered_base(config, 198000, 0, 40);
+    full_sent(&mut c, base, 199000);
+    let data = ring_packet(&mut c, Some(base), 199000, 8, 64);
+    let (out, a) = report_hint(&mut c, 200000, 576, &data[..64]);
+    assert_eq!(
+        hint_grade(out, 548),
+        super::hints::HintGrade::FlowOnly(super::hints::IdentityLimit::Insufficient)
+    );
+    assert_eq!((a.probe, a.cancellation), (None, None));
+    assert_eq!(c.test_pending(), Some((base, Some(199000), Some(215000))));
+    assert_eq!(c.test_search_bound(), None);
+    assert!(!c.test_ring_slot(0).unwrap().1);
+}
+
+fn l_hint_fixture(fallback: Option<UdpPayloadBytes>, mandatory: u32) -> (Controller, Vec<u8>) {
+    let cfg = Config {
+        policy: Policy::Preferred,
+        fallback,
+        mandatory_control: u(mandatory),
+        bootstrap: u(mandatory.max(548)),
+        ..Config::default()
+    };
+    let mut c = tier_controller(cfg, 1200);
+    let cap = start_with_nonce(&mut c, 152000, [1; 16]);
+    if fallback.is_none() {
+        event(
+            &mut c,
+            152000,
+            Event::LocalBound {
+                binding: cap.binding,
+                maximum: u(1472),
+            },
+        );
+    }
+    let mut attempt = cap;
+    for at in [152000, 168000, 184000] {
+        full_sent(&mut c, attempt, at);
+        if at < 184000 {
+            attempt = event(&mut c, at + 16000, Event::Tick).probe.unwrap();
+        }
+    }
+    let data = ring_packet(&mut c, None, 199800, 10, 0);
+    event(&mut c, 200000, Event::Tick);
+    assert_eq!(
+        (c.status().state, c.status().tier, c.status().operational),
+        (State::LocalFallback, Tier::L, Some(u(1200)))
+    );
+    assert_eq!(c.status().retry_deadline, Some(MonotonicMillis(216000)));
+    (c, data)
+}
+
+fn l1(
+    fallback: Option<UdpPayloadBytes>,
+    mandatory: u32,
+    mtu: u32,
+    expected: Option<u32>,
+) -> Controller {
+    let (mut c, data) = l_hint_fixture(fallback, mandatory);
+    let s = c.status();
+    let (out, a) = report_hint(&mut c, 200000, mtu, &data[..64]);
+    check_matched(out, mtu - 28, SendHandle(1010));
+    assert_eq!((a.error, a.probe, a.cancellation), (None, None, None));
+    assert!(c.test_ring_slot(1).unwrap().1);
+    assert_eq!(c.status().l_hint_cap, Some(u((mtu - 28 & !7).max(548))));
+    assert_eq!(c.status().operational, expected.map(u));
+    assert_eq!(c.test_recovery_cap(), expected.map_or(u(548), u));
+    if expected.is_some() {
+        assert_ne!(c.status().operational_provenance.0 & Provenance::OS_HINT, 0);
+    } else {
+        assert_eq!(c.status().state, State::Error);
+    }
+    assert_eq!(c.status().retry_deadline, s.retry_deadline);
+    assert_eq!(c.status().network_timeouts, s.network_timeouts);
+    assert_eq!(c.test_search_bound(), None);
+    c
+}
+
+#[test]
+fn os_hint_hel() {
+    l1(Some(u(1300)), 160, 1128, Some(1096));
+}
+
+#[test]
+fn os_hint_helb() {
+    // L2 is reachable with identity-limited evidence under the approved L1 policy.
+    let (mut c, _) = l_hint_fixture(Some(u(1300)), 160);
+    let (out, a) = report_hint(&mut c, 200000, 1128, &[]);
+    check_short(out, 1100);
+    assert_eq!((a.probe, a.cancellation), (None, None));
+    assert_eq!(c.status().operational, Some(u(1200)));
+    assert_eq!(c.status().l_hint_cap, None);
+    assert_eq!(c.test_search_bound(), None);
+}
+
+#[test]
+fn l1_synchronizes_recovery_cap() {
+    l1(Some(u(1300)), 160, 1128, Some(1096));
+}
+#[test]
+fn l1_below_mandatory_control_is_error() {
+    l1(Some(u(1300)), 600, 576, None);
+}
+
+fn ct2(fallback: Option<UdpPayloadBytes>) -> Controller {
+    let mut c = l1(fallback, 160, 1128, Some(1096));
+    let before = c.status();
+    let a = update_secondary(&mut c, 201000, Some(secondary_config(Tier::I, 11)), [3; 16]);
+    check_update(&c, before, a, Reason::TargetChanged, None);
+    assert_eq!(
+        (
+            c.status().operational,
+            c.test_recovery_cap(),
+            c.status().l_hint_cap
+        ),
+        (Some(u(1096)), u(1096), Some(u(1096)))
+    );
+    assert!(a.probe.is_none());
+    assert_eq!(c.status().retry_deadline, Some(MonotonicMillis(216000)));
+    c
+}
+
+fn ct3_fresh_e(fallback: Option<UdpPayloadBytes>) -> Controller {
+    let mut c = ct2(fallback);
+    let cap = event(&mut c, 216000, Event::Tick).probe.unwrap();
+    full_sent(&mut c, cap, 216000);
+    event(
+        &mut c,
+        216040,
+        Event::Capability(CapabilityConfirmed::new(
+            rec(cap, 216040),
+            [2; 16],
+            1,
+            u(1200),
+        )),
+    );
+    let base = event(&mut c, 217000, Event::Tick).probe.unwrap();
+    assert_eq!(base.target, u(1096));
+    full_sent(&mut c, base, 217000);
+    ack(&mut c, base, 217040);
+    assert_eq!(c.status().readiness_deadline, Some(MonotonicMillis(233040)));
+    assert_eq!(c.test_lease(), Some((217040, 248240, 296240, false)));
+    assert!(event(&mut c, 217100, Event::RealTraffic { accepted: true })
+        .probe
+        .is_none());
+    let p = event(&mut c, 218000, Event::Tick).probe.unwrap();
+    assert_eq!(p.target, u(1200));
+    full_sent(&mut c, p, 218000);
+    assert_eq!(c.test_pending(), Some((p, Some(218000), Some(234000))));
+    ack(&mut c, p, 218040);
+    let s = c.status();
+    assert_eq!(
+        (s.confirmed, s.operational, s.historical, s.hard_max),
+        (Some(u(1200)), Some(u(1200)), Some(u(1200)), u(1200))
+    );
+    assert_eq!(c.test_recovery_cap(), u(1200));
+    assert_eq!(s.l_hint_cap, Some(u(1096)));
+    c
+}
+
+fn ct3_disable_reentry(fallback: Option<UdpPayloadBytes>) -> Controller {
+    let mut c = ct3_fresh_e(fallback);
+    let before = c.status();
+    let a = update_secondary(&mut c, 218100, None, [4; 16]);
+    check_update(&c, before, a, Reason::Config, None);
+    assert_eq!(c.status().hard_max, u(1472));
+    assert_eq!(c.status().operational, Some(u(1200)));
+    assert_eq!(c.test_recovery_cap(), u(1200));
+    assert_eq!(c.status().local_bound, None);
+    let cap = event(&mut c, 219000, Event::Tick).probe.unwrap();
+    silent_attempts(&mut c, cap, 219000);
+    assert_eq!(c.status().retry_deadline, Some(MonotonicMillis(283000)));
+    c
+}
+
+fn ct3_repeat_carry() -> Controller {
+    let mut c = ct2(Some(u(1300)));
+    let before = c.status();
+    let a = update_secondary(&mut c, 202000, Some(secondary_config(Tier::I, 12)), [4; 16]);
+    check_update(&c, before, a, Reason::TargetChanged, None);
+    assert_eq!(
+        (c.status().operational, c.test_recovery_cap()),
+        (Some(u(1096)), u(1096))
+    );
+    let cap = event(&mut c, 216000, Event::Tick).probe.unwrap();
+    let ready = silent_attempts(&mut c, cap, 216000).probe.unwrap();
+    assert_eq!(c.status().tier, Tier::I);
+    assert_eq!(
+        c.status().activation_deadline,
+        Some(MonotonicMillis(408000))
+    );
+    assert_eq!(ready.local_deadline, MonotonicMillis(280000));
+    silent_attempts(&mut c, ready, 264000);
+    assert_eq!(
+        (
+            c.status().tier,
+            c.status().operational,
+            c.test_recovery_cap()
+        ),
+        (Tier::L, Some(u(1096)), u(1096))
+    );
+    c
+}
+
+#[test]
+fn l_entry_respects_l_hint_cap() {
+    ct3_repeat_carry();
+    let c = ct3_disable_reentry(Some(u(1300)));
+    assert_eq!(
+        (
+            c.status().tier,
+            c.status().operational,
+            c.test_recovery_cap()
+        ),
+        (Tier::L, Some(u(1096)), u(1096))
+    );
+    no_report_enters_l_fallback();
+}
+
+#[test]
+fn l_hint_cap_never_bounds_e_evidence() {
+    ct3_fresh_e(Some(u(1300)));
+}
+
+#[test]
+fn no_report_enters_l_fallback() {
+    let c = ct3_disable_reentry(None);
+    assert_eq!(
+        (
+            c.status().state,
+            c.status().operational,
+            c.test_recovery_cap()
+        ),
+        (State::Error, None, u(1200))
+    );
+    assert_eq!(c.status().l_hint_cap, Some(u(1096)));
+}
+
+#[test]
+fn v1_hinted_equals_local_bound() {
+    let (mut c, _, _, ordinary) = capability_hint_fixture();
+    let b = c.status().binding;
+    event(
+        &mut c,
+        199900,
+        Event::LocalBound {
+            binding: b,
+            maximum: u(1300),
+        },
+    );
+    check_matched(
+        report_hint(&mut c, 200000, 1128, &ordinary[..64]).0,
+        1100,
+        SendHandle(1009),
+    );
+    assert_eq!(c.status().local_bound, Some(u(1300)));
+    assert_eq!(c.status().hinted, Some(u(1300)));
+    assert_eq!(c.status().os_hint.unwrap().value, u(1100));
+}
+
+#[test]
+fn secondary_update_carries_reduced_cap_task7_states() {
+    ct3_repeat_carry(); // CT-2, CT-3, CT-3b
+    let c = ct3_disable_reentry(Some(u(1300))); // CT-3c -> CT-3d
+    assert_eq!(
+        (c.status().operational, c.test_recovery_cap()),
+        (Some(u(1096)), u(1096))
+    );
+    let mut c = ct3_repeat_carry();
+    let before = c.status();
+    let a = update_secondary(&mut c, 313000, None, [5; 16]); // CT-4
+    check_update(&c, before, a, Reason::Config, None);
+    assert_eq!(
+        (c.status().operational, c.test_recovery_cap()),
+        (Some(u(1096)), u(1096))
+    );
+    for (limit, op, reason) in [
+        (1000, Some(u(1000)), Reason::TargetChanged),
+        (500, None, Reason::BootstrapProfileTooLarge),
+    ] {
+        let mut c = l1(Some(u(1300)), 160, 1128, Some(1096));
+        let binding = c.status().binding;
+        event(
+            &mut c,
+            200100,
+            Event::LocalBound {
+                binding,
+                maximum: u(limit),
+            },
+        );
+        let a = update_secondary(&mut c, 201000, Some(secondary_config(Tier::I, 11)), [3; 16]);
+        assert_eq!(a.error, None);
+        assert_eq!(
+            (
+                c.status().operational,
+                c.test_recovery_cap(),
+                c.status().reason
+            ),
+            (op, u(limit), reason)
+        );
+        assert_eq!(c.status().tier, Tier::E);
+    }
+    // CT-6b: exhaust actual Base and Floor cycles, then restart at the retained 548.
+    let mut c = exhausted_floor_after_delivery(true);
+    let before = c.status();
+    let a = update_secondary(
+        &mut c,
+        before.retry_deadline.unwrap().0 - 1,
+        Some(secondary_config(Tier::I, 11)),
+        [3; 16],
+    );
+    check_update(&c, before, a, Reason::TargetChanged, None);
+    assert_eq!(
+        (c.status().operational, c.test_recovery_cap()),
+        (Some(u(548)), u(548))
+    );
+}
+
+#[test]
+fn secondary_update_never_raises_operational() {
+    for (fallback, reduced) in [(None, false), (Some(u(1300)), false), (Some(u(1300)), true)] {
+        let mut c = if reduced {
+            l1(fallback, 160, 1128, Some(1096))
+        } else {
+            e_failed_for_updates(fallback)
+        };
+        let retained = c.test_recovery_cap();
+        let before = c.status();
+        let a = update_secondary(&mut c, 201000, Some(secondary_config(Tier::I, 11)), [3; 16]);
+        check_update(&c, before, a, Reason::TargetChanged, None);
+        assert!(c.status().operational.unwrap() <= before.operational.unwrap_or(retained));
+    }
+    secondary_update_su1_e_active_enable_restarts_e_without_readiness();
+    secondary_update_su3_selected_pending_canceled_e_restart();
+    secondary_update_su4_disable_selected_removes_claim_then_r3_fallback();
+    secondary_update_su5_disable_unselected_no_readiness();
+    secondary_update_su7_error_state_respects_retry_anchor();
+    secondary_update_su8_disabled_policy_inert();
+}
+
+#[test]
+fn secondary_update_matches_cec3ec3_change_for_e_fields() {
+    fn ready_for_update(case: u32) -> Controller {
+        match case {
+            0 => {
+                let (mut c, p) = e_base_for_updates(
+                    Config {
+                        policy: Policy::Preferred,
+                        ..Config::default()
+                    },
+                    150000,
+                    1400,
+                );
+                full_sent(&mut c, p, 152000);
+                ack(&mut c, p, 152040);
+                event(&mut c, 153000, Event::Tick);
+                c
+            }
+            1 => e_failed_for_updates(None),
+            2..=4 => {
+                let mut c = e_failed_for_updates(Some(u(1300)));
+                if case >= 3 {
+                    let binding = c.status().binding;
+                    event(
+                        &mut c,
+                        200000,
+                        Event::LocalBound {
+                            binding,
+                            maximum: u(if case == 3 { 1000 } else { 500 }),
+                        },
+                    );
+                }
+                c
+            }
+            5 => exhausted_floor_after_delivery(false),
+            _ => unreachable!(),
+        }
+    }
+    for case in 0..6 {
+        let mut baseline = ready_for_update(case);
+        let mut secondary = ready_for_update(case);
+        let config = baseline.test_config();
+        let at = if case == 5 {
+            baseline.status().retry_deadline.unwrap().0 - 1
+        } else {
+            201000
+        };
+        let profile_action = event(
+            &mut baseline,
+            at,
+            Event::ProfileChanged {
+                profile: 2,
+                config,
+                epoch_nonce: [3; 16],
+            },
+        );
+        let secondary_action = update_secondary(
+            &mut secondary,
+            at,
+            Some(secondary_config(Tier::I, 11)),
+            [3; 16],
+        );
+        assert_eq!((profile_action.error, secondary_action.error), (None, None));
+        assert_eq!(
+            baseline.test_e_fields(),
+            secondary.test_e_fields(),
+            "case {}",
+            case
+        );
+    }
+}
+
+#[test]
+fn inv_rc_holds_after_every_transition() {
+    let check = |c: &Controller| {
+        let s = c.status();
+        if let Some(op) = s.operational {
+            assert!(c.test_recovery_cap() <= op, "{:?}", s);
+        }
+    };
+    for c in [
+        ct2(Some(u(1300))),
+        ct3_fresh_e(Some(u(1300))),
+        ct3_repeat_carry(),
+        ct3_disable_reentry(Some(u(1300))),
+        ct3_disable_reentry(None),
+        he5(1100).0,
+        he1().0,
+        he2().0,
+        l1(Some(u(1300)), 600, 576, None),
+        overflow_case(None).0,
+        secondary_search(Tier::I),
+        secondary_search(Tier::R),
+    ] {
+        check(&c);
+    }
+}
+
+fn get_rr_bound(tier: Tier) -> Controller {
+    let mut c = secondary_search(tier);
+    let p = event(&mut c, 102015, Event::RealTraffic { accepted: true })
+        .probe
+        .unwrap();
+    assert_eq!(p.target, u(1472));
+    full_sent(&mut c, p, 102015);
+    let p = event(&mut c, 118015, Event::Tick).probe.unwrap();
+    full_sent(&mut c, p, 118015);
+    event(&mut c, 130000, Event::RealTraffic { accepted: true });
+    let maintenance = event(&mut c, 134015, Event::Tick).probe.unwrap();
+    assert_eq!(maintenance.target, u(1200));
+    full_sent(&mut c, maintenance, 134015);
+    secondary_reply(&mut c, maintenance, 134055);
+    let p = event(&mut c, 135015, Event::Tick).probe.unwrap();
+    assert_eq!(p.target, u(1472));
+    full_sent(&mut c, p, 135015);
+    let lower = event(&mut c, 151015, Event::Tick).probe.unwrap();
+    assert_eq!(lower.target, u(1200));
+    assert_eq!(c.status().rr_upper, None);
+    full_sent(&mut c, lower, 151015);
+    secondary_reply(&mut c, lower, 151055);
+    assert_eq!(c.status().reason, Reason::RequestResponseFailure);
+    assert_eq!(c.status().rr_upper, Some(u(1471)));
+    assert_eq!(
+        c.status().rr_upper_provenance,
+        Provenance(Provenance::REQUEST_RESPONSE)
+    );
+    assert_eq!(c.status().upper, None);
+    assert_eq!(
+        c.status().upper_provenance.0 & Provenance::FAILED_CANDIDATE,
+        0
+    );
+    c
+}
+
+#[test]
+fn echo_failure_is_not_forward_upper_bound() {
+    get_rr_bound(Tier::I);
+}
+
+#[test]
+fn rr_upper_steers_search_without_forward_upper() {
+    for tier in [Tier::I, Tier::R] {
+        let mut c = get_rr_bound(tier);
+        let p = event(&mut c, 152015, Event::Tick).probe.unwrap();
+        assert_eq!(p.target, u(1328));
+        assert_eq!(p.kind, RequestKind::SecondaryProbe);
+        assert_eq!(c.status().upper, None);
+    }
+}
+
+#[test]
+fn rr_upper_cleared_by_raise_and_path() {
+    let mut raise = get_rr_bound(Tier::I);
+    raise.test_set_raise(Some(152015)); // Isolate the raise lifecyle from another search round.
+    let p = event(&mut raise, 152015, Event::Tick).probe.unwrap();
+    assert_eq!(p.target, u(1472));
+    assert_eq!(raise.status().rr_upper, None);
+    let mut path = get_rr_bound(Tier::R);
+    let config = path.test_config();
+    event(
+        &mut path,
+        151100,
+        Event::PathChanged {
+            path: 2,
+            config,
+            epoch_nonce: [3; 16],
+        },
+    );
+    assert_eq!(path.status().rr_upper, None);
+    assert_eq!(path.status().binding.path, 2);
+}
+
+fn hint_raise_nonce(jitter: u64) -> [u8; 16] {
+    (1u64..)
+        .map(|n| {
+            let mut nonce = [0; 16];
+            nonce[..8].copy_from_slice(&n.to_le_bytes());
+            nonce
+        })
+        .find(|nonce| {
+            let mut c = Controller::new(Config::default(), *nonce).unwrap();
+            super::controller::test_uniform(&mut c, 3000);
+            super::controller::test_uniform(&mut c, 60000) == jitter
+        })
+        .unwrap()
+}
+
+#[test]
+fn hint_completion_raise_overflow_keeps_old_triple() {
+    let n = u64::MAX - 600000;
+    for (jitter, old) in [(0, false), (1, false), (1, true)] {
+        let nonce = hint_raise_nonce(jitter);
+        let mut c = Controller::new(
+            Config {
+                policy: Policy::Preferred,
+                ..Config::default()
+            },
+            nonce,
+        )
+        .unwrap();
+        let start = n - 11000;
+        let cap = start_with_nonce(&mut c, start, nonce);
+        full_sent(&mut c, cap, start);
+        event(
+            &mut c,
+            start + 40,
+            Event::Capability(CapabilityConfirmed::new(
+                rec(cap, start + 40),
+                [2; 16],
+                1,
+                u(1472),
+            )),
+        );
+        let base = event(&mut c, start + 1000, Event::Tick).probe.unwrap();
+        full_sent(&mut c, base, start + 1000);
+        ack(&mut c, base, start + 1040);
+        let up = event(&mut c, n - 1000, Event::RealTraffic { accepted: true })
+            .probe
+            .unwrap();
+        assert_eq!(up.target, u(1472));
+        full_sent(&mut c, up, n - 1000);
+        let data = ring_packet(&mut c, Some(up), n - 1000, 8, 0);
+        if old {
+            c.test_seed_hint_bound(1440, 1440, u64::MAX - 1);
+        }
+        let (out, a) = report_hint(&mut c, n, 1231, &data[..64]);
+        check_matched(out, 1203, up.handle);
+        assert!(c.test_ring_slot(0).unwrap().1);
+        assert_eq!(c.hint_counters().applied(), 1);
+        assert_eq!(a.probe, None);
+        if jitter == 0 {
+            assert_eq!(a.error, None);
+            assert_eq!(a.cancellation.unwrap().reason, Reason::OsHint);
+            assert_eq!(c.status().state, State::Complete);
+            assert_eq!(c.test_search_bound(), Some((1203, 1200, u64::MAX)));
+            assert_eq!(c.status().raise_deadline, Some(MonotonicMillis(u64::MAX)));
+        } else {
+            assert_eq!(a.error, Some(EventError::TimeOverflow));
+            assert_eq!(a.cancellation.unwrap().reason, Reason::NoReturnEvidence);
+            assert_eq!(c.status().state, State::Error);
+            assert_eq!(c.status().raise_deadline, None);
+            assert_eq!(
+                c.test_search_bound(),
+                old.then_some((1440, 1440, u64::MAX - 1))
+            );
+            assert_eq!(super::controller::test_uniform(&mut c, 60000), jitter);
+        }
+    }
+}
+
+#[test]
+fn hint_time_overflow_pending_unsent_barrier() {
+    let n = u64::MAX - 599999;
+    let (mut c, old, bytes) = he28_base(n - 1000, 600);
+    let a = event(
+        &mut c,
+        n - 500,
+        Event::LocalBound {
+            binding: old.binding,
+            maximum: u(1300),
+        },
+    );
+    assert_eq!(a.cancellation.unwrap().handle, old.handle);
+    let ready = a.probe.unwrap();
+    assert_ne!(ready.handle, old.handle);
+    serialize(&mut c, ready, n - 500);
+    secondary_local_failure(&mut c, ready, n - 500, LocalFailure::WouldBlock);
+    let (out, a) = report_hint(&mut c, n, 1128, &bytes[..64]);
+    check_matched(out, 1100, old.handle);
+    assert_eq!(
+        a.cancellation,
+        Some(Cancellation {
+            handle: ready.handle,
+            reason: Reason::NoReturnEvidence
+        })
+    );
+    assert_eq!(a.error, Some(EventError::TimeOverflow));
+    assert_eq!(c.test_pending(), None);
+    assert!(a.probe.is_none());
+}
+
+#[test]
+fn hint_time_overflow_preserves_entry_notices() {
+    let n = u64::MAX - 599999;
+    let (mut c, old) = offered_base(
+        Config {
+            policy: Policy::Preferred,
+            ..Config::default()
+        },
+        n - 17000,
+        0,
+        40,
+    );
+    let packet = ring_packet(&mut c, None, n - 10, 9, 0);
+    assert_eq!(old.local_deadline, MonotonicMillis(n));
+    let (out, a) = report_hint(&mut c, n, 1128, &packet[..64]);
+    check_matched(out, 1100, SendHandle(1009));
+    assert_eq!(a.error, Some(EventError::TimeOverflow));
+    assert_eq!(
+        a.cancellation,
+        Some(Cancellation {
+            handle: old.handle,
+            reason: Reason::ConfirmationDeferred
+        })
+    );
+    assert_eq!(c.status().reason, Reason::ConfirmationDeferred);
+    assert_eq!(c.hint_counters().applied(), 1);
+    assert_eq!(c.status().network_timeouts, 0);
+}
+
+#[test]
+fn hint_ring_and_observation_elapsed_time_limits() {
+    os_hint_he11();
+    let n = u64::MAX - 599999;
+    let (mut c, _, data) = he28_base(n, 600);
+    c.test_unanchor_demand();
+    let previous = c.hint_counters();
+    let (out, a) = report_hint(&mut c, u64::MAX - 1, 1128, &data[..64]);
+    assert_eq!(a.error, Some(EventError::TimeOverflow));
+    assert_eq!(out, None, "fresh entry overflow precedes the classifier");
+    assert_eq!(c.hint_counters(), previous);
+    assert_eq!(c.status().os_hint, None);
+}
+
+fn shaped_capability_report() {
+    let cfg = Config {
+        policy: Policy::Preferred,
+        mandatory_control: u(760),
+        bootstrap: u(760),
+        capability_request: u(760),
+        ..Config::default()
+    };
+    let mut c = Controller::new(cfg, [1; 16]).unwrap();
+    let cap = start_with_nonce(&mut c, 199000, [1; 16]);
+    full_sent(&mut c, cap, 199000);
+    let data = ring_packet(&mut c, Some(cap), 199000, 6, 600);
+    let (out, a) = report_hint(&mut c, 200000, 700, &data[..632]);
+    check_matched(out, 672, cap.handle);
+    assert_eq!((a.probe, a.cancellation), (None, None));
+    assert_eq!(c.test_pending(), Some((cap, Some(199000), Some(215000))));
+    assert_eq!(
+        (c.status().capability, c.status().operational),
+        (CapabilityOutcome::Pending, Some(u(1200)))
+    );
+    assert_eq!(c.test_search_bound(), Some((672, 672, 800000)));
+}
+
+#[test]
+fn hint_row_c1_matched_cap_req() {
+    shaped_capability_report();
+}
+
+#[test]
+fn hint_row_c2_capability_flow_only() {
+    let (mut c, cap, _, _) = capability_hint_fixture();
+    let before = c.status();
+    let (out, a) = report_hint(&mut c, 200000, 1128, &[]);
+    check_short(out, 1100);
+    assert_eq!((a.probe, a.cancellation), (None, None));
+    assert_eq!(c.test_pending(), Some((cap, Some(199500), Some(215500))));
+    assert_eq!(c.status().activation_deadline, before.activation_deadline);
+    assert_eq!(c.status().capability, before.capability);
+    assert_eq!(c.test_search_bound(), None);
+}
+
+#[test]
+fn hint_b1_partition_at_or_above_base_not_smaller() {
+    for mtu in [1228, 1229] {
+        let (mut c, p, data) = he28_base(200000, 548);
+        let (out, a) = report_hint(&mut c, 200000, mtu, &data[..64]);
+        assert_rejected(out, super::hints::HintRejectionReason::NotSmaller);
+        assert_eq!(a, Actions::default());
+        assert_eq!(c.test_pending().unwrap().0, p);
+        assert!(!c.test_ring_slot(0).unwrap().1);
+    }
+}
+
+#[test]
+fn hint_f1_partition_equal_floor_not_smaller() {
+    let (mut c, floor) = he5(1100);
+    full_sent(&mut c, floor, 200050);
+    let data = ring_packet(&mut c, Some(floor), 200050, 9, 0);
+    let (out, a) = report_hint(&mut c, 200100, 576, &data[..64]);
+    assert_rejected(out, super::hints::HintRejectionReason::NotSmaller);
+    assert_eq!(c.test_pending(), Some((floor, Some(200050), Some(216050))));
+    assert_eq!((a.probe, a.cancellation), (None, None));
+    assert!(!c.test_ring_slot(0).unwrap().1);
+}
+
+#[test]
+fn hint_ipv6_cannot_reach_b1_f1() {
+    let cfg = Config {
+        policy: Policy::Preferred,
+        family: Family::Ipv6,
+        actual_ip_headers: 40,
+        initial: u(1232),
+        floor: u(1232),
+        bootstrap: u(1232),
+        ..Config::default()
+    };
+    let mut c = Controller::new(cfg, [1; 16]).unwrap();
+    let p = start_with_nonce(&mut c, 198000, [1; 16]);
+    full_sent(&mut c, p, 198000);
+    event(
+        &mut c,
+        198040,
+        Event::Capability(CapabilityConfirmed::new(
+            rec(p, 198040),
+            [2; 16],
+            1,
+            u(1452),
+        )),
+    );
+    let base = event(&mut c, 199000, Event::Tick).probe.unwrap();
+    assert_eq!(base.target, u(1232));
+    full_sent(&mut c, base, 199000);
+    let data = ring_packet(&mut c, Some(base), 199000, 5, 0);
+    let report = super::hints::HintReport {
+        origin: super::hints::HintOrigin::Icmp6,
+        icmp_type: 2,
+        icmp_code: 0,
+        ..hint_input(1280, &data[..64], 200000)
+    };
+    let (out, a) = c.ingest_hint(MonotonicMillis(200000), hint_flow(&c), report);
+    assert_rejected(out, super::hints::HintRejectionReason::UnqualifiedFamily);
+    assert_eq!(a, Actions::default());
+    assert_eq!(c.test_pending(), Some((base, Some(199000), Some(215000))));
+    assert!(!c.test_ring_slot(0).unwrap().1);
+}
+
+#[test]
+fn hint_row_f2_other_entry() {
+    let (mut c, base, data) = he28_base(200000, 548);
+    let ordinary = ring_packet(&mut c, None, 199950, 6, 0);
+    let floor = report_hint(&mut c, 200000, 1100, &data[..64])
+        .1
+        .probe
+        .unwrap();
+    assert_ne!(floor.handle, base.handle);
+    let (out, a) = report_hint(&mut c, 200050, 1028, &ordinary[..64]);
+    check_matched(out, 1000, SendHandle(1006));
+    assert_eq!(c.test_pending(), Some((floor, None, None)));
+    assert_eq!(c.test_search_bound(), Some((1000, 1000, 800050)));
+    assert_eq!((a.probe, a.cancellation), (None, None));
+    assert_eq!(c.status().network_timeouts, 0);
+}
+
+fn classify_flow_for_row(c: &Controller, at: u64, mtu: u32, limit: u32) -> ValidatedHint {
+    // A synthetic classifier-side cap isolates rows where a live op equal to C
+    // or Floor would normally reject this value before reaching the row.
+    let flow = super::hints::HintFlow {
+        operational: Some(u(limit)),
+        ..hint_flow(c)
+    };
+    let mut state = super::hints::HintState::default();
+    let out = state.ingest(MonotonicMillis(at), flow, hint_input(mtu, &[], at));
+    let super::hints::HintOutcome::Validated(hint) = out else {
+        panic!("{:?}", out)
+    };
+    check_short(Some(out), mtu - 28);
+    hint
+}
+
+#[test]
+fn hint_row_f3_floor_flow_only() {
+    let (mut c, floor) = he5(1100);
+    let hint = classify_flow_for_row(&c, 200000, 600, 1200);
+    let before = c.status();
+    let a = event(&mut c, 200000, Event::Hint(hint));
+    assert!(a.probe.is_none() && a.cancellation.is_none());
+    assert_eq!(c.status(), before);
+    assert_eq!(c.test_pending().unwrap().0, floor);
+}
+
+#[test]
+fn hint_row_s4_flow_only_not_lower() {
+    let (mut c, _) = complete_1400(Policy::Preferred, None);
+    let hint = classify_flow_for_row(&c, 200000, 1428, 1472);
+    let a = event(&mut c, 200000, Event::Hint(hint));
+    assert!(a.probe.is_none() && a.cancellation.is_none());
+    assert_eq!(c.test_lease(), Some((190000, 220000, 268000, false)));
+    assert_eq!(c.status().confirmed, Some(u(1400)));
+    assert_eq!(c.test_search_bound(), None);
+}
+
+#[test]
+fn hint_due_pull_repeat_and_pending_controls() {
+    os_hint_he21();
+
+    // Already due with the issuance gate held cannot mark the lease as pulled.
+    let (mut due, _) = complete_1400(Policy::Preferred, None);
+    event(&mut due, 210000, Event::RealTraffic { accepted: true });
+    due.test_delay_pace(219500);
+    let (out, a) = report_hint(&mut due, 220000, 1300, &[]);
+    check_short(out, 1272);
+    assert_eq!(a.probe, None);
+    assert_eq!(due.test_lease(), Some((190000, 220000, 268000, false)));
+
+    // Normal due slot, then independently exercise the synthetic future-due guard
+    // while retaining that same pending confirmation identity.
+    for future in [false, true] {
+        let (mut c, _) = complete_1400(Policy::Preferred, None);
+        event(&mut c, 210000, Event::RealTraffic { accepted: true });
+        let p = event(&mut c, 220000, Event::Tick).probe.unwrap();
+        assert_eq!(p.target, u(1400));
+        full_sent(&mut c, p, 220000);
+        let expected = if future { 220200 } else { 220000 };
+        if future {
+            c.test_set_due(expected);
+        }
+        let (out, a) = report_hint(&mut c, 220100, 1300, &[]);
+        check_short(out, 1272);
+        assert_eq!((a.probe, a.cancellation), (None, None));
+        assert_eq!(c.test_lease(), Some((190000, expected, 268000, false)));
+        assert_eq!(c.test_pending(), Some((p, Some(220000), Some(236000))));
+        assert_eq!(c.status().raise_deadline, Some(MonotonicMillis(760000)));
+    }
+}
+
+#[test]
+fn hint_due_pull_does_not_renew_lease() {
+    let (mut c, _) = he6_paced();
+    for at in [215000, 235000, 255000] {
+        // Hold issuance through the original deadline so recovery cannot be
+        // mistaken for renewed delivery evidence.
+        c.test_delay_pace(267500);
+        assert!(event(&mut c, at, Event::RealTraffic { accepted: true })
+            .probe
+            .is_none());
+    }
+    event(&mut c, 267999, Event::Tick);
+    assert_eq!(c.status().confirmed, Some(u(1400)));
+    event(&mut c, 268000, Event::Tick);
+    assert_eq!(
+        (c.status().confirmed, c.status().evidence_expiry),
+        (None, None)
+    );
+    assert_eq!(c.status().raise_deadline, Some(MonotonicMillis(760000)));
+}
+
+#[test]
+fn hint_never_bypasses_one_initiated_request() {
+    hint_due_pull_with_sent_candidate();
+    os_hint_he22a();
+}
+
+#[test]
+fn hint_never_refreshes_demand_or_activity() {
+    let (mut c, pending, _, quote) = capability_hint_fixture();
+    let s = c.status();
+    check_matched(
+        report_hint(&mut c, 200000, 1128, &quote[..64]).0,
+        1100,
+        SendHandle(1009),
+    );
+    assert_eq!(c.status().activation_deadline, s.activation_deadline);
+    assert_eq!(c.status().idle_deadline, s.idle_deadline);
+    assert_eq!(c.status().readiness_deadline, s.readiness_deadline);
+    assert_eq!(
+        c.test_pending(),
+        Some((pending, Some(199500), Some(215500)))
+    );
+    assert_eq!(c.status().accepted_attempts, s.accepted_attempts);
+}
+
+#[test]
+fn flow_only_never_numeric() {
+    let (mut c, _) = complete_1400(Policy::Preferred, None);
+    let s = c.status();
+    check_short(report_hint(&mut c, 200000, 1300, &[]).0, 1272);
+    assert_eq!(c.status().operational, s.operational);
+    assert_eq!(c.status().confirmed, s.confirmed);
+    assert_eq!(
+        (
+            c.status().upper,
+            c.status().search_bound,
+            c.status().l_hint_cap
+        ),
+        (None, None, None)
+    );
+}
+
+#[test]
+fn hint_row_m0_below_min_observation_only() {
+    os_hint_he4();
+    os_hint_he13();
+    os_hint_he16();
+    os_hint_he26();
+    let (mut l, data) = l_hint_fixture(Some(u(1300)), 160);
+    for q in [&data[..64], &[]] {
+        let (out, a) = report_hint(&mut l, 200000, 575, q);
+        hint_grade(out, 547);
+        assert_eq!((a.probe, a.cancellation, a.budget), (None, None, None));
+        assert_eq!(l.status().operational, Some(u(1200)));
+        assert_eq!(l.status().l_hint_cap, None);
+    }
+    assert_eq!(l.hint_counters().below_min(), 2);
+
+    for tier in [Tier::I, Tier::R] {
+        let (mut c, ready) = select_secondary(tier, None);
+        full_sent(&mut c, ready, 100010);
+        let data = ring_packet(&mut c, None, 100020, 12, 0);
+        for quote in [&data[..64], &[]] {
+            let (out, a) = report_hint(&mut c, 100050, 575, quote);
+            hint_grade(out, 547);
+            assert_eq!(c.status().state, State::Readiness);
+            assert_eq!(c.test_pending().unwrap().0, ready);
+            assert_eq!(c.status().search_bound, None);
+            assert!(a.probe.is_none() && a.cancellation.is_none());
+        }
+        assert_eq!(c.hint_counters().below_min(), 2);
+    }
+}
+
+#[test]
+fn os_hint_her_required_gate_matches_local_bound() {
+    let (mut os_hint, _, data) = he1_input(Policy::Required);
+    let (mut local, _, _) = he1_input(Policy::Required);
+    check_matched(
+        report_hint(&mut os_hint, 200000, 1300, &data[..64]).0,
+        1272,
+        SendHandle(1007),
+    );
+    let b = local.status().binding;
+    let a = event(
+        &mut local,
+        200000,
+        Event::LocalBound {
+            binding: b,
+            maximum: u(1272),
+        },
+    );
+    assert_eq!(a.probe.unwrap().target, u(1200));
+    assert_eq!(os_hint.test_pending().unwrap().0.target, u(1200));
+    for c in [&local, &os_hint] {
+        assert_eq!(c.status().tier, Tier::E);
+        assert_eq!(c.status().confirmed, None);
+        assert_eq!(c.status().operational, Some(u(1200)));
+        assert!(c.status().provisional);
+    }
+}
+
+fn he24(input_count: usize) -> (Controller, ProbeRequest) {
+    let cfg = Config {
+        policy: Policy::Preferred,
+        ..Config::default()
+    };
+    let (mut c, base) = offered_base(cfg, 295000, 0, 40);
+    full_sent(&mut c, base, 296000);
+    ack(&mut c, base, 296040);
+    let up = event(&mut c, 298000, Event::RealTraffic { accepted: true })
+        .probe
+        .unwrap();
+    full_sent(&mut c, up, 298000);
+    ack(&mut c, up, 298040);
+    assert_eq!(c.status().confirmed, Some(u(1472)));
+    // The periodic raise has just elapsed in the supplied prestate. Keep confirmed
+    // delivery and its actual lease; isolate its scheduler anchor.
+    let q1 = ring_packet(&mut c, None, 299700, 1, 0);
+    let q2 = ring_packet(&mut c, None, 299800, 2, 0);
+    let q3 = ring_packet(&mut c, None, 299900, 3, 0);
+    let cases = [
+        (300000, 1451, &q1, (1451, 1448, 900000)),
+        (300100, 1449, &q2, (1449, 1448, 900100)),
+        (300200, 1455, &q3, (1449, 1448, 900100)),
+    ];
+    let mut recovering = None;
+    for (index, (at, raw, bytes, triple)) in cases[..input_count].iter().enumerate() {
+        let (out, a) = report_hint(&mut c, *at, raw + 28, &bytes[..64]);
+        check_matched(out, *raw, SendHandle(1001 + index as u64));
+        assert!(c.test_ring_slot(index + 1).unwrap().1);
+        assert_eq!(c.test_search_bound(), Some(*triple));
+        assert_eq!(c.status().hint_contradicted, 0);
+        assert_eq!(c.status().operational, Some(u(1200)));
+        assert!(a.cancellation.is_none());
+        if index == 0 {
+            let p = a.probe.unwrap();
+            assert_eq!(p.target, u(1200));
+            recovering = Some(p);
+        } else {
+            assert_eq!(a.probe, None);
+            assert_eq!(c.test_pending().unwrap().0, recovering.unwrap());
+        }
+    }
+    (c, recovering.unwrap())
+}
+
+#[test]
+fn os_hint_he24a() {
+    he24(1);
+}
+#[test]
+fn os_hint_he24b() {
+    he24(2);
+}
+#[test]
+fn os_hint_he24c() {
+    he24(3);
+}
+#[test]
+fn os_hint_he24d() {
+    let (mut c, base) = he24(3);
+    full_sent(&mut c, base, 301960);
+    ack(&mut c, base, 302000);
+    assert_eq!(c.status().confirmed, Some(u(1200)));
+    let up = event(&mut c, 326000, Event::RealTraffic { accepted: true })
+        .probe
+        .unwrap();
+    assert_eq!(up.target, u(1448));
+    full_sent(&mut c, up, 329950);
+    ack(&mut c, up, 330000);
+    assert_eq!(c.status().confirmed, Some(u(1448)));
+    assert_eq!(c.test_search_bound(), Some((1449, 1448, 900100)));
+    assert_eq!(c.status().hint_contradicted, 0);
+    assert_eq!(c.status().state, State::Complete);
+    assert!(c.status().raise_deadline.is_some());
+}
+
+#[test]
+fn hint_contradiction_only_strictly_above_sb_raw() {
+    os_hint_he24d();
+    os_hint_he2b();
+    os_hint_he13c();
+    let config = Config {
+        policy: Policy::Preferred,
+        configured_max: u(1456),
+        ..Config::default()
+    };
+    let (mut c, base) = offered_base(config, 198000, 0, 40);
+    full_sent(&mut c, base, 199000);
+    ack(&mut c, base, 199040);
+    let next_grid = event(&mut c, 200000, Event::RealTraffic { accepted: true })
+        .probe
+        .unwrap();
+    assert_eq!(next_grid.target, u(1456));
+    full_sent(&mut c, next_grid, 200000);
+    // Isolate the raw ceiling guard on an otherwise eligible receipt.
+    c.test_seed_hint_bound(1449, 1448, 800000);
+    ack(&mut c, next_grid, 200040);
+    assert_eq!(c.status().confirmed, Some(u(1456)));
+    assert_eq!(c.test_search_bound(), None);
+    assert_eq!(c.status().hint_contradicted, 1);
+}
+
+#[test]
+fn hint_contradiction_clears_grid_raw_expiry_together() {
+    os_hint_he13c();
+}
+#[test]
+fn hint_h_complete_sets_rd_via_r3_completion() {
+    os_hint_he2b();
+    hint_completion_raise_overflow_keeps_old_triple();
+}
+
+#[test]
+fn hint_row_r0_rejected_counts_only() {
+    os_hint_he19();
+}
+
+#[test]
+fn hint_row_d1_inactive_rejected() {
+    os_hint_he18();
+}
+
+#[test]
+fn hint_row_x1_error_observation_only() {
+    os_hint_he17();
+    hint_x1_after_admitted_overflow();
+}
+
+#[test]
+fn hint_row_l1_l_cap_no_probe() {
+    let c = l1(Some(u(1300)), 160, 1128, Some(1096));
+    assert_eq!(c.test_retained_bound(), None);
+}
+
+#[test]
+fn hint_row_l2_l_observation_only() {
+    os_hint_helb();
+}
+
+#[test]
+fn hint_row_c1_capability_kept_bound_tightened() {
+    os_hint_he13();
+}
+
+#[test]
+fn hint_row_y1_readiness_no_base_i() {
+    readiness_hint(Tier::I, true);
+}
+
+#[test]
+fn hint_row_y1_readiness_no_base_r() {
+    readiness_hint(Tier::R, true);
+}
+
+#[test]
+fn hint_row_y2_readiness_flow_only() {
+    readiness_hint(Tier::I, false);
+    readiness_hint(Tier::R, false);
+}
+
+#[test]
+fn hint_row_b1_accelerated_failed_base_min_to_base() {
+    let (c, _) = he5(1100);
+    assert_eq!(super::controller::test_contradictions(&c), 0);
+    assert_eq!(c.test_outage(), 0);
+    assert_eq!(c.test_failed_base(), Some(u(1200)));
+}
+
+#[test]
+fn hint_b1_partition_below_min_is_m0() {
+    os_hint_he26();
+}
+
+#[test]
+fn hint_b1_partition_equal_floor_is_b1() {
+    os_hint_he25();
+}
+
+#[test]
+fn hint_b1_partition_above_floor_is_b1() {
+    os_hint_he5();
+}
+
+#[test]
+fn hint_f1_partition_below_min_is_m0() {
+    os_hint_he16();
+}
+
+#[test]
+fn hint_f1_unreachable_without_h_accel_f() {
+    os_hint_he16();
+    hint_f1_partition_equal_floor_not_smaller();
+}
+
+#[test]
+fn hint_row_b2_other_entry_tighten_only() {
+    os_hint_he22a();
+    os_hint_he8();
+}
+
+#[test]
+fn hint_row_b3_base_flow_only() {
+    os_hint_he27();
+}
+
+#[test]
+fn hint_row_s1_recover_to_base() {
+    he1();
+    os_hint_he3();
+    os_hint_he20();
+}
+
+#[test]
+fn hint_row_s2_bound_and_cancel_above() {
+    he2();
+}
+
+#[test]
+fn hint_row_s3_flow_only_pull_once() {
+    hint_due_pull_with_sent_candidate();
+    os_hint_he21();
+}
+
+#[test]
+fn hint_tighten_same_bucket_refreshes_raw_and_expiry() {
+    he24(2);
+}
+
+#[test]
+fn hint_tighten_not_lower_raw_no_change() {
+    he24(3);
+}
+
+#[test]
+fn hint_search_complete_when_grid_minus_c_below_8() {
+    os_hint_he2b();
+    os_hint_he25b();
+}
+
+#[test]
+fn secondary_update_never_selects_or_readies() {
+    secondary_update_never_raises_operational();
+    secondary_update_su2_e_active_inactive_credential_change_no_readiness();
+    secondary_update_su3r_target_and_credential_one_transition();
+    secondary_update_policy_error_is_applied();
+}
+
+fn exhausted_floor_after_delivery(with_hint: bool) -> Controller {
+    let cfg = Config {
+        policy: Policy::Preferred,
+        ..Config::default()
+    };
+    let (mut c, up) = e_base_for_updates(cfg, 185000, 1400);
+    full_sent(&mut c, up, 187000);
+    ack(&mut c, up, 187040);
+    assert_eq!(c.status().confirmed, Some(u(1400)));
+    if with_hint {
+        let data = ring_packet(&mut c, None, 199950, 7, 0);
+        let (out, _) = report_hint(&mut c, 200000, 1300, &data[..64]);
+        check_matched(out, 1272, SendHandle(1007));
+    } else {
+        let binding = c.status().binding;
+        event(
+            &mut c,
+            200000,
+            Event::LocalBound {
+                binding,
+                maximum: u(1392),
+            },
+        );
+    }
+    let t = c.status().evidence_expiry.unwrap().0;
+    let base = event(&mut c, t, Event::RealTraffic { accepted: true })
+        .probe
+        .unwrap();
+    assert_eq!(base.target, u(1200));
+    let floor = silent_attempts(&mut c, base, t).probe.unwrap();
+    assert_eq!(floor.target, u(548));
+    silent_attempts(&mut c, floor, t + 48000);
+    let s = c.status();
+    assert_eq!(
+        (
+            s.state,
+            s.operational,
+            c.test_recovery_cap(),
+            s.network_timeouts
+        ),
+        (State::Error, None, u(548), 6)
+    );
+    c
 }

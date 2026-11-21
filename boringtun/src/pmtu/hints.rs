@@ -246,7 +246,6 @@ impl HintState {
         }
     }
 
-    #[allow(dead_code)] // Used when a qualified adapter disables reports.
     pub(crate) fn clear_observation(&mut self) {
         self.observation = None;
     }
@@ -461,3 +460,10 @@ impl HintState {
 #[cfg(test)]
 #[path = "hints_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+impl HintState {
+    pub(super) fn test_slot(&self, slot: usize) -> Option<(MatchedHint, bool)> {
+        self.entries[slot].map(|e| (e.facts, e.consumed))
+    }
+}

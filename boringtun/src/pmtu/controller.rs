@@ -1,3 +1,7 @@
+use super::hints::{
+    HintCounters, HintFlow, HintGrade, HintOutcome, HintReport, HintState, MatchedHint, SentClass,
+    SentDatagram,
+};
 use super::*;
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
@@ -77,10 +81,18 @@ struct Comparator {
 }
 #[derive(Clone, Copy, Debug)]
 struct Lease {
+    hint_pull_used: bool,
     success: u64,
     due: u64,
     expiry: u64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SearchBound {
+    raw: UdpPayloadBytes,
+    grid: UdpPayloadBytes,
+    expiry: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Demand {
     deadline: Option<u64>,
@@ -112,6 +124,11 @@ pub struct Controller {
     secondary: SecondaryOutcome,
     evidence_wrong_tier: u64,
     rr_upper: Option<UdpPayloadBytes>,
+    // E-only owners never allocate correlation state.
+    hints: Option<Box<HintState>>,
+    search_bound: Option<SearchBound>,
+    l_hint_cap: Option<UdpPayloadBytes>,
+    hint_contradicted: u64,
     secondary_epoch_deadline: Option<u64>,
     retired_secondary_epoch: Option<RetiredSecondaryEpoch>,
     config: Config,
@@ -135,7 +152,7 @@ pub struct Controller {
     retained_bound: Option<UdpPayloadBytes>,
     hard_max: UdpPayloadBytes,
     peer_max: Option<UdpPayloadBytes>,
-    hinted: Option<UdpPayloadBytes>,
+    local_bound: Option<UdpPayloadBytes>,
     receiver_nonce: [u8; 16],
     // Capability/maintenance retry count is independent of size-specific base history.
     failures: u8,
@@ -279,6 +296,10 @@ impl Controller {
             secondary: SecondaryOutcome::None,
             evidence_wrong_tier: 0,
             rr_upper: None,
+            hints: None,
+            search_bound: None,
+            l_hint_cap: None,
+            hint_contradicted: 0,
             secondary_epoch_deadline: None,
             retired_secondary_epoch: None,
             config,
@@ -308,7 +329,7 @@ impl Controller {
             retained_bound: None,
             hard_max,
             peer_max: None,
-            hinted: None,
+            local_bound: None,
             receiver_nonce: [0; 16],
             failures: 0,
             base_failure: None,
@@ -379,6 +400,7 @@ impl Controller {
             Event::Disable => {
                 self.cancel(Reason::Disabled, &mut a);
                 self.config.policy = Policy::Disabled;
+                self.clear_hint_observation();
                 self.secondary = SecondaryOutcome::None;
                 self.secondary_epoch_deadline = None;
                 self.retired_secondary_epoch = None;
@@ -497,6 +519,7 @@ impl Controller {
                 Event::ResponderReply(reply) => {
                     self.evidence(Evidence::Responder(reply), now.0, &mut a)
                 }
+                Event::Hint(hint) => self.apply_hint(now.0, hint, &mut a),
                 Event::RealTraffic { accepted } => {
                     if accepted {
                         self.readiness = None;
@@ -528,6 +551,11 @@ impl Controller {
         }
         self.start_demand(now.0, &mut a);
         self.schedule(now.0, &mut a);
+        self.finish_event(before, a)
+    }
+
+    fn finish_event(&self, before: Status, mut a: Actions) -> Actions {
+        debug_assert!(self.operational.map_or(true, |op| self.recovery_cap <= op));
         let after = self.status();
         if before.operational != after.operational {
             a.budget = Some(BudgetChange {
@@ -539,13 +567,270 @@ impl Controller {
         }
         a
     }
+    /// Admit a value-only report under the controller clock. Future adapter callers
+    /// perform attachment and entry checks before supplying these facts.
+    #[allow(dead_code)]
+    pub(crate) fn ingest_hint(
+        &mut self,
+        now: MonotonicMillis,
+        flow: HintFlow,
+        report: HintReport<'_>,
+    ) -> (Option<HintOutcome>, Actions) {
+        let mut a = Actions::default();
+        if self.now.is_some_and(|last| now.0 < last) {
+            a.error = Some(EventError::TimeRegression);
+            return (None, a);
+        }
+        let before = self.status();
+        self.now = Some(now.0);
+        self.expire(now.0, &mut a);
+        self.start_demand(now.0, &mut a);
+        if a.error.is_some() {
+            return (None, self.finish_event(before, a));
+        }
+        let flow = self.hint_flow(flow);
+        let hints = self.hints.get_or_insert_with(Box::default);
+        let outcome = hints.ingest(now, flow, report);
+        if let HintOutcome::Validated(hint) = outcome {
+            self.apply_hint(now.0, hint, &mut a);
+            self.schedule(now.0, &mut a);
+        }
+        (Some(outcome), self.finish_event(before, a))
+    }
+
+    pub(crate) fn clear_hint_observation(&mut self) {
+        if let Some(hints) = self.hints.as_mut() {
+            hints.clear_observation();
+        }
+    }
+
+    fn hint_flow(&self, flow: HintFlow) -> HintFlow {
+        HintFlow {
+            active: flow.active && self.config.policy != Policy::Disabled,
+            path: self.binding.path,
+            family: self.config.family,
+            ip_headers: self.config.actual_ip_headers,
+            operational: self.operational,
+            floor: self.config.floor,
+            ..flow
+        }
+    }
+
+    /// Only a reported full transport-data Sent contributes correlation bytes.
+    #[allow(dead_code)]
+    pub(crate) fn record_hint_sent(&mut self, sent: SentDatagram<'_>, flow: HintFlow) -> bool {
+        let flow = self.hint_flow(flow);
+        if !flow.active || !flow.hints_enabled {
+            return false;
+        }
+        self.hints
+            .get_or_insert_with(Box::default)
+            .record_sent(sent, flow)
+    }
+
+    /// The classifier owns the counters, including successfully classified reports
+    /// whose controller transition subsequently fails.
+    pub fn hint_counters(&self) -> HintCounters {
+        self.hints
+            .as_deref()
+            .map_or_else(HintCounters::default, HintState::counters)
+    }
+
+    fn apply_hint(&mut self, now: u64, hint: ValidatedHint, a: &mut Actions) {
+        let raw = hint.value();
+        if raw < self.config.floor || matches!(self.state, State::Error | State::Disabled) {
+            return;
+        }
+        match (self.state, hint.grade()) {
+            (State::LocalFallback, HintGrade::Matched(_)) => self.cap_local_fallback(raw),
+            (State::LocalFallback, HintGrade::FlowOnly(_)) => {}
+            (_, HintGrade::FlowOnly(_)) => self.pull_confirmation(now, raw),
+            (_, HintGrade::Matched(entry)) => self.apply_matched_hint(now, raw, entry, a),
+        }
+    }
+
+    fn pull_confirmation(&mut self, now: u64, raw: UdpPayloadBytes) {
+        let below_confirmed = self.confirmed.is_some_and(|size| raw < size);
+        let confirmation_pending = self
+            .pending
+            .is_some_and(|p| matches!(p.purpose, Purpose::Confirmation | Purpose::Reconfirm));
+        if below_confirmed && !confirmation_pending {
+            if let Some(lease) = self
+                .lease
+                .as_mut()
+                .filter(|l| now < l.due && now < l.expiry && !l.hint_pull_used)
+            {
+                lease.due = now;
+                lease.hint_pull_used = true;
+            }
+        }
+    }
+
+    fn cap_local_fallback(&mut self, raw: UdpPayloadBytes) {
+        let cap = Self::hint_grid(raw).max(self.config.floor);
+        let cap = self.l_hint_cap.map_or(cap, |prior| prior.min(cap));
+        self.l_hint_cap = Some(cap);
+        if let Some(op) = self.operational.filter(|&op| op > cap) {
+            let limited = op.min(cap);
+            self.recovery_cap = self.recovery_cap.min(limited);
+            self.operational = Some(limited);
+            self.reason = Reason::OsHint;
+            if limited < self.config.mandatory_control {
+                self.select_fallback(Reason::OsHint);
+            }
+        }
+    }
+
+    fn hint_grid(raw: UdpPayloadBytes) -> UdpPayloadBytes {
+        UdpPayloadBytes::new(raw.get() & !7).expect("validated at or above the family floor")
+    }
+
+    fn prospective_hint_bound(
+        &self,
+        now: u64,
+        raw: UdpPayloadBytes,
+    ) -> Result<SearchBound, EventError> {
+        if let Some(bound) = self.search_bound.filter(|old| old.raw <= raw) {
+            return Ok(bound);
+        }
+        let expiry = now.checked_add(600000).ok_or(EventError::TimeOverflow)?;
+        Ok(SearchBound {
+            raw,
+            grid: Self::hint_grid(raw),
+            expiry,
+        })
+    }
+
+    fn apply_matched_hint(
+        &mut self,
+        now: u64,
+        raw: UdpPayloadBytes,
+        entry: MatchedHint,
+        a: &mut Actions,
+    ) {
+        let Ok(bound) = self.prospective_hint_bound(now, raw) else {
+            self.fail(EventError::TimeOverflow, a);
+            return;
+        };
+        if let Some(confirmed) = self
+            .confirmed
+            .filter(|_| matches!(self.state, State::Search | State::Complete))
+        {
+            if raw < confirmed {
+                self.search_bound = Some(bound);
+                self.recover(Reason::OsHint, a);
+                self.state = State::Base;
+            } else {
+                self.apply_search_hint(now, confirmed, bound, a);
+            }
+            return;
+        }
+        self.search_bound = Some(bound);
+        if matches!(self.state, State::Base | State::Recovery)
+            && self.can_try_floor()
+            && self.pending.is_some_and(|p| {
+                p.purpose == Purpose::Base
+                    && p.accepted_at == Some(entry.sent_at.0)
+                    && p.request.handle == entry.handle
+                    && p.request.binding == entry.binding
+                    && p.request.target == entry.size
+                    && raw < entry.size
+                    && entry.class == SentClass::Initiated
+            })
+        {
+            self.cancel(Reason::OsHint, a);
+            self.enter_floor(entry.size);
+            self.reason = Reason::OsHint;
+        }
+    }
+
+    fn apply_search_hint(
+        &mut self,
+        now: u64,
+        confirmed: UdpPayloadBytes,
+        bound: SearchBound,
+        a: &mut Actions,
+    ) {
+        let retire = self.pending.is_some_and(|pending| {
+            pending.purpose == Purpose::Candidate && pending.request.target > bound.grid
+        });
+        let complete = self.hint_completes_search(now, confirmed, bound.grid, retire);
+        let raise = if complete {
+            let mut rng = self.rng.clone();
+            let Some(deadline) = Self::raise_deadline(now, &mut rng) else {
+                self.fail(EventError::TimeOverflow, a);
+                return;
+            };
+            Some((deadline, rng))
+        } else {
+            None
+        };
+        self.search_bound = Some(bound);
+        if retire {
+            self.cancel(Reason::OsHint, a);
+        }
+        if self
+            .candidate
+            .is_some_and(|candidate| candidate.size > bound.grid)
+        {
+            self.candidate = None;
+        }
+        if let Some((deadline, rng)) = raise {
+            self.rng = rng;
+            self.complete_search(deadline);
+        }
+    }
+
+    fn hint_completes_search(
+        &self,
+        now: u64,
+        confirmed: UdpPayloadBytes,
+        grid: UdpPayloadBytes,
+        retire_pending: bool,
+    ) -> bool {
+        grid.get().saturating_sub(confirmed.get()) < 8
+            && self.raise.is_none()
+            && !self.suspended.is_some_and(|until| now < until)
+            && self.lease.is_some_and(|l| now < l.due && now < l.expiry)
+            && (retire_pending || self.pending.is_none())
+            && !self
+                .candidate
+                .is_some_and(|c| c.failures == 3 && c.size <= grid)
+    }
+
+    fn can_try_floor(&self) -> bool {
+        self.config.family == Family::Ipv4
+            && self.recovery_cap > self.config.floor
+            && self.config.floor >= self.config.mandatory_control
+    }
+
+    fn enter_floor(&mut self, failed: UdpPayloadBytes) {
+        // The failure is history only until matching lower evidence arrives.
+        self.failed_base = Some(self.failed_base.map_or(failed, |old| old.min(failed)));
+        self.base_failure = None;
+        self.recovery_cap = self.config.floor;
+        self.operational = Some(self.config.floor);
+        self.failures = 0;
+        self.state = State::Recovery;
+    }
+
+    fn raise_deadline(now: u64, rng: &mut ChaCha20Rng) -> Option<u64> {
+        now.checked_add(600000 + Self::draw_uniform(rng, 60000))
+    }
+
+    fn complete_search(&mut self, deadline: u64) {
+        self.state = State::Complete;
+        self.contradictions = 0;
+        self.raise = Some(deadline);
+    }
+
     /// A validated local bound is a configuration observation, never delivery evidence or a
     /// failed attempt. It tightens caps and cancels unfit work immediately, but does not
     /// confirm, raise a cap, charge a loss, move the outage retry or rewrite a terminal cause;
     /// only a bound that makes the profile itself unusable becomes a new fatal outcome.
     fn local_bound(&mut self, maximum: UdpPayloadBytes, a: &mut Actions) {
         let old_max = self.hard_max;
-        self.hinted = Some(maximum);
+        self.local_bound = Some(maximum);
         self.config.local_max = self.config.local_max.min(maximum);
         self.recompute_max();
         if self
@@ -703,10 +988,15 @@ impl Controller {
         self.config = config;
         self.secondary = SecondaryOutcome::None;
         self.peer_max = None;
-        self.hinted = None;
+        self.local_bound = None;
         self.hard_max = config.validate().unwrap();
         if let Change::Path(path) = change {
             self.binding.path = path;
+            if let Some(hints) = self.hints.as_mut() {
+                hints.path_changed(path);
+            }
+            self.search_bound = None;
+            self.l_hint_cap = None;
             self.rr_upper = None;
             self.recovery_cap = config.initial.min(self.hard_max);
             self.historical = None;
@@ -878,8 +1168,11 @@ impl Controller {
         self.reason = reason;
         self.confirmed = None;
         self.lease = None;
-        let bound = self.config.fallback.or(self.hinted);
-        let available = bound.map(|bound| self.recovery_cap.min(bound).min(self.hard_max));
+        let bound = self.config.fallback.or(self.local_bound);
+        let available = bound.map(|bound| {
+            let available = self.recovery_cap.min(bound).min(self.hard_max);
+            self.l_hint_cap.map_or(available, |cap| available.min(cap))
+        });
         if self.config.policy == Policy::Preferred
             && available.is_some_and(|bound| {
                 bound >= self.config.floor && bound >= self.config.mandatory_control
@@ -1041,6 +1334,9 @@ impl Controller {
         self.failures = 0;
     }
     fn expire(&mut self, now: u64, a: &mut Actions) {
+        if self.search_bound.is_some_and(|bound| now >= bound.expiry) {
+            self.search_bound = None;
+        }
         if self.state == State::Disabled || self.state == State::Error {
             return;
         }
@@ -1190,17 +1486,8 @@ impl Controller {
                 self.terminal_discovery(Reason::SecondaryUnreachable, a);
             }
             Purpose::Base => {
-                if self.config.family == Family::Ipv4
-                    && self.recovery_cap > self.config.floor
-                    && self.config.floor >= self.config.mandatory_control
-                {
-                    // The failure is history only until matching lower evidence arrives.
-                    self.failed_base = Some(self.failed_base.map_or(size, |old| old.min(size)));
-                    self.base_failure = None;
-                    self.recovery_cap = self.config.floor;
-                    self.operational = Some(self.config.floor);
-                    self.failures = 0;
-                    self.state = State::Recovery;
+                if self.can_try_floor() {
+                    self.enter_floor(size);
                 } else {
                     self.terminal_discovery(
                         if self.reason == Reason::ContradictorySizes {
@@ -1397,6 +1684,10 @@ impl Controller {
                         self.record_delivery_ceiling(ceiling);
                     }
                 }
+                if self.search_bound.is_some_and(|bound| mapped > bound.raw) {
+                    self.search_bound = None;
+                    self.hint_contradicted = self.hint_contradicted.saturating_add(1);
+                }
                 self.confirmed = Some(mapped);
                 self.historical = self.confirmed;
                 self.retained_bound = None;
@@ -1450,9 +1741,16 @@ impl Controller {
                         self.candidate = None;
                     }
                 }
+                if self
+                    .search_bound
+                    .is_some_and(|b| self.hint_completes_search(now, mapped, b.grid, false))
+                {
+                    self.finish_search(now, a);
+                }
             }
         }
     }
+
     fn record_delivery_ceiling(&mut self, ceiling: UdpPayloadBytes) {
         let bound = if secondary_tier(self.tier) {
             &mut self.rr_upper
@@ -1464,10 +1762,14 @@ impl Controller {
 
     // Rejection sampling avoids modulo bias; only injected entropy seeds this PRNG.
     fn uniform(&mut self, maximum: u64) -> u64 {
+        Self::draw_uniform(&mut self.rng, maximum)
+    }
+
+    fn draw_uniform(rng: &mut ChaCha20Rng, maximum: u64) -> u64 {
         let range = maximum + 1;
         let zone = u64::MAX - u64::MAX % range;
         loop {
-            let value = self.rng.next_u64();
+            let value = rng.next_u64();
             if value < zone {
                 return value % range;
             }
@@ -1485,6 +1787,7 @@ impl Controller {
             });
         if let Some((due, expiry)) = deadlines {
             self.lease = Some(Lease {
+                hint_pull_used: false,
                 success: now,
                 due,
                 expiry,
@@ -1521,6 +1824,9 @@ impl Controller {
             self.upper
         };
         let upper = delivery_ceiling.unwrap_or(self.hard_max).min(self.hard_max);
+        let upper = self
+            .search_bound
+            .map_or(upper, |bound| upper.min(bound.grid));
         if self.candidate.is_some_and(|c| c.size > upper) {
             // A tighter temporary or hard bound invalidates only the excluded target.
             self.candidate = None;
@@ -1538,18 +1844,11 @@ impl Controller {
             return Some((Purpose::Candidate, c.size));
         }
         if upper.get().saturating_sub(lower.get()) < 8 {
-            self.state = State::Complete;
-            self.contradictions = 0;
-            let delay = 600000 + self.uniform(60000);
-            if let Some(deadline) = now.checked_add(delay) {
-                self.raise = Some(deadline);
-            } else {
-                self.fail(EventError::TimeOverflow, a);
-            }
+            self.finish_search(now, a);
             return None;
         }
         let target = if delivery_ceiling.is_none() {
-            self.hard_max
+            upper
         } else {
             let gap = upper
                 .get()
@@ -1567,14 +1866,7 @@ impl Controller {
             UdpPayloadBytes::new(rounded.max(next_grid)).expect("nonzero bounded candidate")
         };
         if target <= lower {
-            self.state = State::Complete;
-            self.contradictions = 0;
-            let delay = 600000 + self.uniform(60000);
-            if let Some(deadline) = now.checked_add(delay) {
-                self.raise = Some(deadline);
-            } else {
-                self.fail(EventError::TimeOverflow, a);
-            }
+            self.finish_search(now, a);
             return None;
         }
         self.candidate = Some(Candidate {
@@ -1583,6 +1875,15 @@ impl Controller {
         });
         Some((Purpose::Candidate, target))
     }
+    fn finish_search(&mut self, now: u64, a: &mut Actions) {
+        self.contradictions = 0;
+        if let Some(deadline) = Self::raise_deadline(now, &mut self.rng) {
+            self.complete_search(deadline);
+        } else {
+            self.fail(EventError::TimeOverflow, a);
+        }
+    }
+
     fn schedule(&mut self, now: u64, a: &mut Actions) {
         if self.demand.is_none()
             && self.readiness.is_none()
@@ -1697,6 +1998,7 @@ impl Controller {
             self.idle,
             self.retry,
             self.suspended,
+            self.search_bound.map(|bound| bound.expiry),
         ]
         .iter()
         .flatten()
@@ -1785,6 +2087,9 @@ impl Controller {
             if op == self.hard_max {
                 provenance |= hard_sources;
             }
+            if self.tier == Tier::L && self.l_hint_cap == Some(op) {
+                provenance |= Provenance::OS_HINT;
+            }
             if self.confirmed.is_none() && self.retained_bound == Some(op) {
                 provenance |= Provenance::RETAINED_RECOVERY;
             }
@@ -1795,7 +2100,7 @@ impl Controller {
             scope: self.evidence_scope(),
             binding: self.binding,
             configured: self.config.configured_max,
-            hinted: self.hinted,
+            hinted: self.local_bound,
             operational: self.operational,
             confirmed: self.confirmed,
             observed: self.confirmed.filter(|_| self.tier == Tier::E),
@@ -1849,13 +2154,16 @@ impl Controller {
             } else {
                 0
             }),
-            local_bound: self.hinted,
-            os_hint: None,
-            search_bound: None,
-            search_bound_expiry: None,
-            l_hint_cap: None,
+            local_bound: self.local_bound,
+            os_hint: self
+                .hints
+                .as_deref()
+                .and_then(|h| h.observation(MonotonicMillis(self.now.unwrap_or(0)))),
+            search_bound: self.search_bound.map(|bound| bound.grid),
+            search_bound_expiry: self.search_bound.map(|bound| MonotonicMillis(bound.expiry)),
+            l_hint_cap: self.l_hint_cap,
             reverse_envelope_u: None,
-            hint_contradicted: 0,
+            hint_contradicted: self.hint_contradicted,
         }
     }
 }
@@ -1866,6 +2174,7 @@ pub(super) fn set_test_counter(c: &mut Controller, field: &str, value: u64) {
         "sequence" => c.sequence = value,
         "handle" => c.handle = value,
         "evidence" => c.binding.evidence = value,
+        "secondary" => c.secondary_generation = value,
         "srtt" => c.srtt = Some(value),
         _ => panic!("unknown test counter"),
     }
@@ -1887,4 +2196,87 @@ pub(super) fn set_test_upper(c: &mut Controller, upper: UdpPayloadBytes) {
 #[cfg(test)]
 pub(super) fn test_contradictions(c: &Controller) -> u8 {
     c.contradictions
+}
+
+#[cfg(test)]
+impl Controller {
+    pub(super) fn test_early(&self) -> bool {
+        self.pending.is_some_and(|p| p.early.is_some())
+    }
+    pub(super) fn test_seed_candidate(&mut self, size: UdpPayloadBytes) {
+        self.candidate = Some(Candidate { size, failures: 0 });
+    }
+    pub(super) fn test_retained_bound(&self) -> Option<UdpPayloadBytes> {
+        self.retained_bound
+    }
+    pub(super) fn test_failed_base(&self) -> Option<UdpPayloadBytes> {
+        self.failed_base
+    }
+    pub(super) fn test_outage(&self) -> u8 {
+        self.outage
+    }
+    pub(super) fn test_set_raise(&mut self, deadline: Option<u64>) {
+        self.raise = deadline;
+    }
+    pub(super) fn test_delay_pace(&mut self, last: u64) {
+        self.last_initiation = Some(last);
+    }
+    pub(super) fn test_set_due(&mut self, due: u64) {
+        self.lease.as_mut().unwrap().due = due;
+    }
+    pub(super) fn test_seed_hint_bound(&mut self, raw: u32, grid: u32, expiry: u64) {
+        self.search_bound = Some(SearchBound {
+            raw: UdpPayloadBytes::new(raw).unwrap(),
+            grid: UdpPayloadBytes::new(grid).unwrap(),
+            expiry,
+        });
+    }
+    pub(super) fn test_unanchor_demand(&mut self) {
+        self.demand.as_mut().unwrap().deadline = None;
+    }
+    pub(super) fn test_e_fields(&self) -> impl std::fmt::Debug + Eq {
+        (
+            (
+                self.state,
+                self.tier,
+                self.operational,
+                self.recovery_cap,
+                self.retained_bound,
+                self.confirmed,
+                self.historical,
+                self.hard_max,
+            ),
+            (
+                self.demand.map(|d| (d.timeout, d.deadline)),
+                self.failed_cycle,
+                self.capability,
+                self.receiver_nonce,
+                self.binding.evidence,
+            ),
+        )
+    }
+    pub(super) fn test_config(&self) -> Config {
+        self.config
+    }
+    pub(super) fn test_pending(&self) -> Option<(ProbeRequest, Option<u64>, Option<u64>)> {
+        self.pending
+            .map(|p| (p.request, p.accepted_at, p.network_deadline))
+    }
+    pub(super) fn test_lease(&self) -> Option<(u64, u64, u64, bool)> {
+        self.lease
+            .map(|l| (l.success, l.due, l.expiry, l.hint_pull_used))
+    }
+    pub(super) fn test_search_bound(&self) -> Option<(u32, u32, u64)> {
+        self.search_bound
+            .map(|b| (b.raw.get(), b.grid.get(), b.expiry))
+    }
+    pub(super) fn test_recovery_cap(&self) -> UdpPayloadBytes {
+        self.recovery_cap
+    }
+    pub(super) fn test_ring_slot(&self, slot: usize) -> Option<(hints::MatchedHint, bool)> {
+        self.hints.as_deref().and_then(|h| h.test_slot(slot))
+    }
+    pub(super) fn test_initiations(&self) -> u64 {
+        self.handle
+    }
 }
