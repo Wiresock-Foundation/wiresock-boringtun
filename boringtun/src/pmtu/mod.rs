@@ -29,6 +29,39 @@
 //! let forged = CapabilityConfirmed { receipt: todo!(), receiver_nonce: [1; 16], selected_version: 1, receive_max: todo!() };
 //! ```
 
+//! Each secondary and hint evidence type is importable in an ordinary build.
+//! ```
+//! use boringtun::pmtu::{ValidatedHint, VerifiedEchoReply, VerifiedResponderReply};
+//! let _: Option<ValidatedHint> = None;
+//! let _: Option<VerifiedEchoReply> = None;
+//! let _: Option<VerifiedResponderReply> = None;
+//! ```
+//!
+//! ```compile_fail
+//! use boringtun::pmtu::ValidatedHint;
+//! let _ = ValidatedHint { value: todo!(), grade: todo!(), received_at: todo!() };
+//! ```
+//! ```compile_fail
+//! use boringtun::pmtu::ValidatedHint;
+//! let _ = ValidatedHint::new(todo!(), todo!(), todo!());
+//! ```
+//! ```compile_fail
+//! use boringtun::pmtu::VerifiedEchoReply;
+//! let _ = VerifiedEchoReply { receipt: todo!(), mapped: todo!(), purpose: todo!(), target: todo!() };
+//! ```
+//! ```compile_fail
+//! use boringtun::pmtu::VerifiedEchoReply;
+//! let _ = VerifiedEchoReply::new(todo!(), todo!(), todo!(), todo!());
+//! ```
+//! ```compile_fail
+//! use boringtun::pmtu::VerifiedResponderReply;
+//! let _ = VerifiedResponderReply { receipt: todo!(), mapped: todo!(), purpose: todo!(), target: todo!() };
+//! ```
+//! ```compile_fail
+//! use boringtun::pmtu::VerifiedResponderReply;
+//! let _ = VerifiedResponderReply::new(todo!(), todo!(), todo!(), todo!());
+//! ```
+
 mod controller;
 pub mod hints;
 pub(crate) mod inner;
@@ -38,6 +71,7 @@ pub(crate) mod owner;
 pub(crate) mod shared;
 mod types;
 pub use controller::Controller;
+pub use hints::ValidatedHint;
 #[cfg(feature = "ffi-bindings")]
 pub use owner::{
     flags as event_flags, CallDisposition, CallLimits, CallOutcome, HostEvent, InnerFacts,

@@ -476,6 +476,10 @@ fn event_kind(e: Event) -> &'static str {
         Event::Activate { .. } => "activate",
         Event::LocalBound { .. } => "bound",
         Event::Disable => "disable",
+        Event::EchoReply(_) => "echo_reply",
+        Event::ResponderReply(_) => "responder_reply",
+        Event::Hint(_) => "hint",
+        Event::SecondaryChanged { .. } => "secondary_changed",
     }
 }
 #[test]
@@ -4668,4 +4672,322 @@ fn e_only_rekey_capability_behavior_unchanged() {
     assert_eq!(after.evidence_expiry, before.evidence_expiry);
     assert_eq!(after.activation_deadline, Some(MonotonicMillis(146000)));
     assert_eq!(after.readiness_deadline, None);
+}
+
+fn secondary_config(tier: Tier, target: u64) -> SecondaryConfig {
+    SecondaryConfig {
+        tier,
+        inner_family: Family::Ipv4,
+        scope: SecondaryScope::BeyondPeer,
+        target,
+        credential: (tier == Tier::R).then_some(7),
+    }
+}
+
+fn secondary_profile(tier: Tier) -> Config {
+    Config {
+        policy: Policy::Preferred,
+        secondary: Some(secondary_config(tier, 11)),
+        ..Config::default()
+    }
+}
+
+fn tier_controller(config: Config, jitter: u64) -> Controller {
+    let nonce = first_jitter_nonce(jitter);
+    Controller::new_for_tier_tests(config, nonce, super::controller::TEST_ONLY_TIERS).unwrap()
+}
+
+fn first_jitter_nonce(jitter: u64) -> [u8; 16] {
+    (1u64..)
+        .map(|n| {
+            let mut nonce = [0; 16];
+            nonce[..8].copy_from_slice(&n.to_le_bytes());
+            nonce
+        })
+        .find(|nonce| {
+            let mut c = Controller::new(Config::default(), *nonce).unwrap();
+            super::controller::test_uniform(&mut c, 3000) == jitter
+        })
+        .unwrap()
+}
+
+fn full_sent(c: &mut Controller, p: ProbeRequest, at: u64) {
+    assert_eq!(serialize(c, p, at).error, None);
+    assert_eq!(send(c, p, at).error, None);
+}
+
+fn start_with_nonce(c: &mut Controller, at: u64, nonce: [u8; 16]) -> ProbeRequest {
+    event(
+        c,
+        at,
+        Event::SessionChanged {
+            session: Some(1),
+            epoch_nonce: nonce,
+        },
+    )
+    .probe
+    .expect("capability offer")
+}
+
+fn silent_attempts(c: &mut Controller, p: ProbeRequest, at: u64) -> Actions {
+    let mut request = p;
+    for t in [at, at + 16000, at + 32000] {
+        full_sent(c, request, t);
+        if t != at + 32000 {
+            let next = event(c, t + 16000, Event::Tick)
+                .probe
+                .expect("next attempt");
+            assert_eq!((next.kind, next.target), (request.kind, request.target));
+            request = next;
+        }
+    }
+    event(c, at + 48000, Event::Tick)
+}
+
+fn select_secondary(tier: Tier, fallback: Option<UdpPayloadBytes>) -> (Controller, ProbeRequest) {
+    let mut c = tier_controller(
+        Config {
+            fallback,
+            ..secondary_profile(tier)
+        },
+        1200,
+    );
+    let cap = start_with_nonce(&mut c, 52000, [1; 16]);
+    let selected = silent_attempts(&mut c, cap, 52000);
+    assert_eq!(c.status().tier, tier);
+    assert_eq!(c.status().state, State::Readiness);
+    assert_eq!(c.status().secondary, SecondaryOutcome::Pending);
+    assert_eq!(
+        c.status().activation_deadline,
+        Some(MonotonicMillis(244000))
+    );
+    assert_eq!(c.status().network_timeouts, 3);
+    assert_eq!(c.status().retry_deadline, None);
+    let p = selected
+        .probe
+        .expect("readiness is scheduled in the current slot");
+    assert_eq!(p.kind, RequestKind::SecondaryReadiness);
+    assert_eq!(p.target, if tier == Tier::I { u(96) } else { u(208) });
+    assert_eq!(p.local_deadline, MonotonicMillis(116000));
+    assert_eq!(p.binding.evidence, cap.binding.evidence + 1);
+    (c, p)
+}
+
+fn secondary_receipt(
+    tier: Tier,
+    p: ProbeRequest,
+    at: u64,
+    target: TargetId,
+    purpose: SecondaryPurpose,
+    mapped: UdpPayloadBytes,
+) -> Event {
+    let receipt = rec(p, at);
+    match tier {
+        Tier::I => Event::EchoReply(VerifiedEchoReply::new(receipt, mapped, purpose, target)),
+        Tier::R => Event::ResponderReply(VerifiedResponderReply::new(
+            receipt, mapped, purpose, target,
+        )),
+        _ => panic!("not a secondary tier"),
+    }
+}
+
+fn secondary_reply(c: &mut Controller, p: ProbeRequest, at: u64) -> Actions {
+    let purpose = if p.kind == RequestKind::SecondaryReadiness {
+        SecondaryPurpose::Readiness
+    } else {
+        SecondaryPurpose::Probe
+    };
+    let tier = c.status().tier;
+    let target = TargetId {
+        id: 11,
+        generation: c.status().secondary_generation,
+    };
+    let e = secondary_receipt(tier, p, at, target, purpose, p.target);
+    event(c, at, e)
+}
+
+fn secondary_base(tier: Tier) -> (Controller, ProbeRequest) {
+    let (mut c, h1) = select_secondary(tier, None);
+    full_sent(&mut c, h1, 100010);
+    let reply = secondary_reply(&mut c, h1, 100050);
+    assert!(reply.probe.is_none());
+    let status = c.status();
+    assert_eq!(status.state, State::Base);
+    assert_eq!(status.secondary, SecondaryOutcome::Ready);
+    assert_eq!(status.srtt_ms, Some(40));
+    assert_eq!(status.operational, Some(u(1200)));
+    assert_eq!(status.confirmed, None);
+    assert_eq!(status.observed, None);
+    assert_eq!(status.pending_count, 0);
+    assert!(event(&mut c, 101009, Event::Tick).probe.is_none());
+    let h2 = event(&mut c, 101010, Event::Tick)
+        .probe
+        .expect("secondary Base");
+    assert_eq!(h2.kind, RequestKind::SecondaryProbe);
+    assert_eq!(h2.target, u(1200));
+    assert_eq!(h2.local_deadline, MonotonicMillis(117010));
+    assert_eq!(h2.handle.0, h1.handle.0 + 1);
+    (c, h2)
+}
+
+fn secondary_trace(tier: Tier, scope: Scope) {
+    let (mut c, p) = secondary_base(tier);
+    full_sent(&mut c, p, 101015);
+    assert_eq!(c.next_deadline(), Some(MonotonicMillis(117015)));
+    secondary_reply(&mut c, p, 101060);
+    let s = c.status();
+    assert_eq!((s.tier, s.state, s.scope), (tier, State::Search, scope));
+    assert_eq!(
+        (s.confirmed, s.operational, s.observed),
+        (Some(u(1200)), Some(u(1200)), None)
+    );
+    assert_ne!(
+        s.operational_provenance.0 & Provenance::SECONDARY_RECEIPT,
+        0
+    );
+    assert_eq!(s.confirmation_due, Some(MonotonicMillis(132260)));
+    assert_eq!(s.evidence_expiry, Some(MonotonicMillis(180260)));
+    assert_eq!(s.readiness_deadline, Some(MonotonicMillis(117060)));
+    assert_eq!(s.activation_deadline, None);
+}
+
+#[test]
+fn secondary_tr1_i_readiness_to_base() {
+    secondary_trace(Tier::I, Scope::EchoTunnelPlusPath);
+}
+
+#[test]
+fn secondary_tr1r_r_readiness_to_base() {
+    secondary_trace(Tier::R, Scope::ResponderTunnelPlusPath);
+}
+
+#[test]
+fn secondary_tr2_readiness_timeout_falls_back() {
+    for fallback in [None, Some(u(1100))] {
+        let (mut c, mut h) = select_secondary(Tier::I, fallback);
+        for at in [100010, 116020, 132030] {
+            full_sent(&mut c, h, at);
+            assert_eq!(c.next_deadline(), Some(MonotonicMillis(at + 16000)));
+            let a = event(&mut c, at + 16000, Event::Tick);
+            if at != 132030 {
+                h = a.probe.expect("retry readiness");
+                assert_eq!(h.kind, RequestKind::SecondaryReadiness);
+            } else {
+                assert!(a.probe.is_none());
+            }
+            assert_eq!(c.status().confirmed, None);
+        }
+        let s = c.status();
+        assert_eq!(s.reason, Reason::SecondaryUnreachable);
+        assert_eq!(s.secondary, SecondaryOutcome::Unreachable);
+        assert_eq!(s.operational, fallback);
+        assert_eq!(
+            s.tier,
+            if fallback.is_some() {
+                Tier::L
+            } else {
+                Tier::None
+            }
+        );
+        assert_eq!(s.retry_deadline, Some(MonotonicMillis(164030)));
+        assert_eq!(s.network_timeouts, 6);
+    }
+}
+
+#[test]
+fn secondary_size_domain_table() {
+    for (s4, tier, inner, raw, ready, ipv4, ipv6) in [
+        (0, Tier::I, Family::Ipv4, 92, 96, true, true),
+        (0, Tier::I, Family::Ipv6, 112, 112, true, true),
+        (0, Tier::R, Family::Ipv4, 204, 208, true, true),
+        (0, Tier::R, Family::Ipv6, 224, 224, true, true),
+        (64, Tier::I, Family::Ipv4, 156, 160, true, true),
+        (64, Tier::I, Family::Ipv6, 176, 176, true, true),
+        (64, Tier::R, Family::Ipv4, 268, 272, true, true),
+        (64, Tier::R, Family::Ipv6, 288, 288, true, true),
+        (1064, Tier::I, Family::Ipv4, 1156, 1160, false, true),
+        (1064, Tier::I, Family::Ipv6, 1176, 1176, false, true),
+        (1064, Tier::R, Family::Ipv4, 1268, 1272, false, false),
+        (1064, Tier::R, Family::Ipv6, 1288, 1288, false, false),
+    ] {
+        let cfg = SecondaryConfig {
+            inner_family: inner,
+            ..secondary_config(tier, 11)
+        };
+        assert_eq!(cfg.sizes(s4), Some((u(raw), u(ready))));
+        for (family, headers, floor, base, accepted) in [
+            (Family::Ipv4, 20, 548, 1200, ipv4),
+            (Family::Ipv6, 40, 1232, 1232, ipv6),
+        ] {
+            let cap_req = u(160 + s4);
+            let config = Config {
+                family,
+                actual_ip_headers: headers,
+                floor: u(floor),
+                initial: u(base),
+                bootstrap: u(floor),
+                capability_request: cap_req,
+                mandatory_control: cap_req,
+                secondary: Some(cfg),
+                ..secondary_profile(tier)
+            };
+            let result =
+                Controller::new_for_tier_tests(config, [1; 16], super::controller::TEST_ONLY_TIERS);
+            assert_eq!(
+                result.err(),
+                if accepted {
+                    None
+                } else {
+                    Some(ConfigError::UnsupportedAdapter)
+                },
+                "{:?} {:?} {:?} S4={}",
+                tier,
+                inner,
+                family,
+                s4
+            );
+        }
+    }
+}
+
+fn public_refuses(tier: Tier, policy: Policy) {
+    assert!(matches!(
+        Controller::new(
+            Config {
+                policy,
+                ..secondary_profile(tier)
+            },
+            [1; 16]
+        ),
+        Err(ConfigError::UnsupportedAdapter),
+    ));
+}
+
+#[test]
+fn public_constructor_refuses_i() {
+    public_refuses(Tier::I, Policy::Preferred);
+}
+
+#[test]
+fn public_constructor_refuses_r() {
+    public_refuses(Tier::R, Policy::Preferred);
+}
+
+#[test]
+fn public_constructor_refuses_disabled_secondary_before_stage() {
+    for tier in [Tier::I, Tier::R] {
+        public_refuses(tier, Policy::Disabled);
+    }
+}
+
+#[test]
+fn required_mode_rejects_secondary() {
+    for tier in [Tier::I, Tier::R] {
+        public_refuses(tier, Policy::Required);
+    }
+}
+
+#[test]
+fn test_only_tiers_is_i_and_r() {
+    assert_eq!(super::controller::TEST_ONLY_TIERS.0, &[Tier::I, Tier::R]);
 }

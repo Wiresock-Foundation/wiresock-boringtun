@@ -1013,6 +1013,7 @@ fn controller_config(
     Ok(Config {
         policy: settings.policy,
         tier: Tier::E,
+        secondary: None,
         family,
         peer,
         profile_id: 1,
@@ -2428,6 +2429,9 @@ impl PeerPmtu {
                 let kind = match kind {
                     RequestKind::Capability => Kind::CapReq,
                     RequestKind::Probe => Kind::Probe,
+                    RequestKind::SecondaryReadiness | RequestKind::SecondaryProbe => {
+                        unreachable!("the Device only attaches the primary adapter in this stage")
+                    }
                 };
                 self.emit(
                     peer,
@@ -3992,6 +3996,7 @@ fn state_name(s: State) -> &'static str {
     match s {
         State::Disabled => "disabled",
         State::Capability => "capability",
+        State::Readiness => "readiness",
         State::Base => "base",
         State::Search => "search",
         State::Complete => "complete",
@@ -4042,6 +4047,13 @@ pub(super) fn reason_name(r: Reason) -> &'static str {
         Reason::ContradictorySizes => "contradictory_sizes",
         Reason::ActivationExpired => "activation_expired",
         Reason::ReadinessHandoffExpired => "readiness_handoff_expired",
+        Reason::SecondaryUnreachable => "secondary_unreachable",
+        Reason::TargetChanged => "target_changed",
+        Reason::CredentialChanged => "credential_changed",
+        Reason::RequestResponseFailure => "request_response_failure",
+        Reason::OsHint => "os_hint",
+        Reason::TargetNotRouted => "target_not_routed",
+        Reason::SecondaryUnsupportedProfile => "secondary_unsupported_profile",
     }
 }
 
@@ -4088,6 +4100,10 @@ pub(super) fn write_status(peer: &mut Peer, now: MonotonicMillis, w: &mut impl i
             match s.scope {
                 crate::pmtu::Scope::None => "none",
                 crate::pmtu::Scope::EndpointForward => "endpoint_forward",
+                crate::pmtu::Scope::EchoTunnelHost => "echo_tunnel_host",
+                crate::pmtu::Scope::EchoTunnelPlusPath => "echo_tunnel_plus_path",
+                crate::pmtu::Scope::ResponderTunnelHost => "responder_tunnel_host",
+                crate::pmtu::Scope::ResponderTunnelPlusPath => "responder_tunnel_plus_path",
             }
         );
         // A stopped owner claims no capability, whatever its disabled

@@ -6,18 +6,40 @@ use rand_core::{RngCore, SeedableRng};
 enum Evidence {
     Ack(VerifiedAck),
     Capability(CapabilityConfirmed),
+    Echo(VerifiedEchoReply),
+    Responder(VerifiedResponderReply),
 }
 impl Evidence {
     fn receipt(self) -> Receipt {
         match self {
             Self::Ack(a) => a.receipt,
             Self::Capability(c) => c.receipt,
+            Self::Echo(e) => e.parts().0,
+            Self::Responder(r) => r.parts().0,
         }
+    }
+
+    fn tier(self) -> Tier {
+        match self {
+            Self::Capability(_) | Self::Ack(_) => Tier::E,
+            Self::Echo(_) => Tier::I,
+            Self::Responder(_) => Tier::R,
+        }
+    }
+
+    fn secondary(self) -> Option<(UdpPayloadBytes, SecondaryPurpose, TargetId)> {
+        let (_, mapped, purpose, target) = match self {
+            Self::Echo(reply) => reply.parts(),
+            Self::Responder(reply) => reply.parts(),
+            _ => return None,
+        };
+        Some((mapped, purpose, target))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Purpose {
     Capability,
+    SecondaryReadiness,
     Base,
     Candidate,
     Confirmation,
@@ -64,9 +86,34 @@ struct Demand {
     deadline: Option<u64>,
     timeout: u64,
 }
+#[derive(Clone, Copy)]
+enum Change {
+    Path(u64),
+    Profile(u64),
+    Secondary(Reason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RetiredSecondaryEpoch {
+    pub binding: Binding,
+    pub target: TargetId,
+    pub expires: MonotonicMillis,
+}
+
+fn secondary_tier(tier: Tier) -> bool {
+    matches!(tier, Tier::I | Tier::R)
+}
+
 /// One peer direction. Adapters provide truthful metadata and fresh restart entropy.
 /// No clocks, I/O, payload ownership or unbounded event history live here.
 pub struct Controller {
+    available_secondary: &'static [Tier],
+    secondary_generation: u64,
+    secondary: SecondaryOutcome,
+    evidence_wrong_tier: u64,
+    rr_upper: Option<UdpPayloadBytes>,
+    secondary_epoch_deadline: Option<u64>,
+    retired_secondary_epoch: Option<RetiredSecondaryEpoch>,
     config: Config,
     epoch_nonce: [u8; 16],
     binding: Binding,
@@ -112,6 +159,36 @@ pub struct Controller {
     suspended: Option<u64>,
 }
 impl Config {
+    fn secondary_ready(self) -> Option<UdpPayloadBytes> {
+        let s4 = self.capability_request.get().checked_sub(160)?;
+        self.secondary?.sizes(s4).map(|(_, ready)| ready)
+    }
+
+    fn validate_secondary(self, available: &[Tier]) -> Result<(), ConfigError> {
+        let Some(secondary) = self.secondary else {
+            return Ok(());
+        };
+        if self.policy == Policy::Required
+            || self.tier != Tier::E
+            || !available.contains(&secondary.tier)
+            || !self
+                .secondary_ready()
+                .is_some_and(|size| size <= self.floor && size <= self.bootstrap)
+        {
+            return Err(ConfigError::UnsupportedAdapter);
+        }
+        if secondary.target == 0
+            || match (secondary.tier, secondary.credential) {
+                (Tier::I, None) => false,
+                (Tier::R, Some(credential)) => credential == 0,
+                _ => true,
+            }
+        {
+            return Err(ConfigError::InvalidIdentity);
+        }
+        Ok(())
+    }
+
     fn validate(self) -> Result<UdpPayloadBytes, ConfigError> {
         if self.peer == 0 {
             return Err(ConfigError::InvalidIdentity);
@@ -159,8 +236,35 @@ impl Config {
             .min(self.outer_cap.udp_payload(self.actual_ip_headers)?))
     }
 }
+#[cfg(test)]
+pub(super) struct TestTiers(pub(super) &'static [Tier]);
+
+#[cfg(test)]
+pub(super) const TEST_ONLY_TIERS: TestTiers = TestTiers(&[Tier::I, Tier::R]);
+
 impl Controller {
     pub fn new(config: Config, epoch_nonce: [u8; 16]) -> Result<Self, ConfigError> {
+        Self::construct(config, epoch_nonce, &[])
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_tier_tests(
+        config: Config,
+        epoch_nonce: [u8; 16],
+        allowed: TestTiers,
+    ) -> Result<Self, ConfigError> {
+        assert!(config
+            .secondary
+            .map_or(true, |secondary| allowed.0.contains(&secondary.tier)));
+        Self::construct(config, epoch_nonce, allowed.0)
+    }
+
+    fn construct(
+        config: Config,
+        epoch_nonce: [u8; 16],
+        available_secondary: &'static [Tier],
+    ) -> Result<Self, ConfigError> {
+        config.validate_secondary(available_secondary)?;
         if epoch_nonce == [0; 16] {
             return Err(ConfigError::InvalidIdentity);
         }
@@ -170,6 +274,13 @@ impl Controller {
         seed[..16].copy_from_slice(&epoch_nonce);
         seed[16..].copy_from_slice(b"PMTU jitter v001");
         let mut c = Self {
+            available_secondary,
+            secondary_generation: u64::from(config.secondary.is_some()),
+            secondary: SecondaryOutcome::None,
+            evidence_wrong_tier: 0,
+            rr_upper: None,
+            secondary_epoch_deadline: None,
+            retired_secondary_epoch: None,
             config,
             epoch_nonce,
             binding: Binding {
@@ -268,6 +379,9 @@ impl Controller {
             Event::Disable => {
                 self.cancel(Reason::Disabled, &mut a);
                 self.config.policy = Policy::Disabled;
+                self.secondary = SecondaryOutcome::None;
+                self.secondary_epoch_deadline = None;
+                self.retired_secondary_epoch = None;
                 self.confirmed = None;
                 self.lease = None;
                 self.comparator = None;
@@ -284,7 +398,7 @@ impl Controller {
                 config,
                 epoch_nonce,
             } => {
-                self.change(config, epoch_nonce, Some(path), None, &mut a);
+                self.change(config, epoch_nonce, Change::Path(path), &mut a);
                 true
             }
             Event::ProfileChanged {
@@ -292,7 +406,18 @@ impl Controller {
                 config,
                 epoch_nonce,
             } => {
-                self.change(config, epoch_nonce, None, Some(profile), &mut a);
+                self.change(config, epoch_nonce, Change::Profile(profile), &mut a);
+                true
+            }
+            Event::SecondaryChanged {
+                config,
+                epoch_nonce,
+            } => {
+                let reason = self.secondary_update_reason(config);
+                self.change(config, epoch_nonce, Change::Secondary(reason), &mut a);
+                if self.config.policy == Policy::Disabled {
+                    return a;
+                }
                 true
             }
             Event::SessionChanged {
@@ -368,6 +493,10 @@ impl Controller {
                 }
                 Event::Capability(c) => self.evidence(Evidence::Capability(c), now.0, &mut a),
                 Event::Ack(ack) => self.evidence(Evidence::Ack(ack), now.0, &mut a),
+                Event::EchoReply(reply) => self.evidence(Evidence::Echo(reply), now.0, &mut a),
+                Event::ResponderReply(reply) => {
+                    self.evidence(Evidence::Responder(reply), now.0, &mut a)
+                }
                 Event::RealTraffic { accepted } => {
                     if accepted {
                         self.readiness = None;
@@ -425,9 +554,19 @@ impl Controller {
         {
             self.cancel(Reason::LocalBound, a);
         }
+        if secondary_tier(self.tier)
+            && self
+                .config
+                .secondary_ready()
+                .is_some_and(|ready| self.hard_max < ready)
+        {
+            self.secondary = SecondaryOutcome::Unreachable;
+            self.select_fallback(Reason::SecondaryUnsupportedProfile);
+            return;
+        }
         match self.state {
             State::Disabled => return,
-            State::Error | State::LocalFallback => {
+            State::Error | State::LocalFallback | State::Readiness => {
                 self.operational = self.operational.map(|v| v.min(self.hard_max));
             }
             _ if self.hard_max < old_max => {
@@ -437,7 +576,7 @@ impl Controller {
                 if handoff && self.idle.is_none() {
                     self.active = false;
                 }
-                if self.capability != CapabilityOutcome::Confirmed {
+                if self.tier == Tier::E && self.capability != CapabilityOutcome::Confirmed {
                     // The next work is still CAP_REQ with its accepted-attempt history.
                     self.state = State::Capability;
                     self.failures = failures;
@@ -460,6 +599,9 @@ impl Controller {
                 epoch_nonce,
             } => {
                 config.validate().map_err(EventError::InvalidConfig)?;
+                config
+                    .validate_secondary(self.available_secondary)
+                    .map_err(EventError::InvalidConfig)?;
                 if path <= self.binding.path || config.peer != self.config.peer {
                     return Err(EventError::InvalidBinding);
                 }
@@ -471,12 +613,44 @@ impl Controller {
                 epoch_nonce,
             } => {
                 config.validate().map_err(EventError::InvalidConfig)?;
+                config
+                    .validate_secondary(self.available_secondary)
+                    .map_err(EventError::InvalidConfig)?;
                 if profile <= self.binding.profile
                     || config.family != self.config.family
                     || config.actual_ip_headers != self.config.actual_ip_headers
                     || config.peer != self.config.peer
                 {
                     return Err(EventError::InvalidBinding);
+                }
+                Some(epoch_nonce)
+            }
+            Event::SecondaryChanged {
+                config,
+                epoch_nonce,
+            } => {
+                config
+                    .validate_secondary(self.available_secondary)
+                    .map_err(EventError::InvalidConfig)?;
+                if (Config {
+                    secondary: self.config.secondary,
+                    ..config
+                }) != self.config
+                    || (config.secondary.is_none() && self.config.secondary.is_none())
+                {
+                    return Err(EventError::InvalidConfig(ConfigError::InvalidProfile));
+                }
+                if let (Some(old), Some(new)) = (self.config.secondary, config.secondary) {
+                    if old.tier == Tier::R
+                        && new.tier == Tier::R
+                        && old.target != new.target
+                        && old.credential == new.credential
+                    {
+                        return Err(EventError::InvalidConfig(ConfigError::InvalidIdentity));
+                    }
+                }
+                if self.secondary_generation == u64::MAX || self.binding.evidence == u64::MAX {
+                    return Err(EventError::Exhausted);
                 }
                 Some(epoch_nonce)
             }
@@ -508,18 +682,11 @@ impl Controller {
         }
         self.recovery_cap = self.recovery_cap.min(self.hard_max);
     }
-    fn change(
-        &mut self,
-        config: Config,
-        nonce: [u8; 16],
-        path: Option<u64>,
-        profile: Option<u64>,
-        a: &mut Actions,
-    ) {
-        let reason = if path.is_some() {
-            Reason::PathChanged
-        } else {
-            Reason::ProfileChanged
+    fn change(&mut self, config: Config, nonce: [u8; 16], change: Change, a: &mut Actions) {
+        let reason = match change {
+            Change::Path(_) => Reason::PathChanged,
+            Change::Profile(_) => Reason::ProfileChanged,
+            Change::Secondary(reason) => reason,
         };
         self.cancel(reason, a);
         self.retained_bound = self.operational;
@@ -527,12 +694,20 @@ impl Controller {
         if !self.bump_epoch(nonce, a) {
             return;
         }
+        if let Change::Secondary(_) = change {
+            self.secondary_generation += 1; // Reserved by validate_event before admission.
+        }
+        if config.secondary.is_none() || matches!(change, Change::Path(_)) {
+            self.retired_secondary_epoch = None;
+        }
         self.config = config;
+        self.secondary = SecondaryOutcome::None;
         self.peer_max = None;
         self.hinted = None;
         self.hard_max = config.validate().unwrap();
-        if let Some(path) = path {
+        if let Change::Path(path) = change {
             self.binding.path = path;
+            self.rr_upper = None;
             self.recovery_cap = config.initial.min(self.hard_max);
             self.historical = None;
             self.retained_bound = None;
@@ -554,7 +729,7 @@ impl Controller {
         // failures; a same-path profile change keeps an already activated cooldown.
         self.comparator = None;
         self.contradictions = 0;
-        if let Some(profile) = profile {
+        if let Change::Profile(profile) = change {
             self.binding.profile = profile;
         }
         self.demand = Some(self.demand.unwrap_or(Demand {
@@ -576,11 +751,40 @@ impl Controller {
         self.active = true;
         self.apply_policy();
     }
+    fn secondary_update_reason(&self, config: Config) -> Reason {
+        match (self.config.secondary, config.secondary) {
+            (_, None) => Reason::Config,
+            (Some(old), Some(new))
+                if new.tier == Tier::R
+                    && (SecondaryConfig {
+                        credential: old.credential,
+                        ..new
+                    }) == old =>
+            {
+                Reason::CredentialChanged
+            }
+            (_, Some(_)) => Reason::TargetChanged,
+        }
+    }
+
+    fn secondary_target(&self) -> Option<TargetId> {
+        self.config.secondary.map(|c| TargetId {
+            id: c.target,
+            generation: self.secondary_generation,
+        })
+    }
+
+    #[allow(dead_code)] // The secondary adapters will own the wire discriminators.
+    pub(super) fn retained_secondary_epoch(&self) -> Option<RetiredSecondaryEpoch> {
+        self.retired_secondary_epoch
+            .filter(|epoch| self.now.is_some_and(|now| now < epoch.expires.0))
+    }
+
     fn session_changed(&mut self, session: Option<u64>, nonce: [u8; 16], a: &mut Actions) {
         self.cancel(Reason::SessionChanged, a);
         // An unused handoff ended its original demand. Rekey starts one fresh bounded
         // demand; subsequent rekeys during that demand retain its absolute deadline.
-        if self.failed_cycle || self.readiness.is_some() {
+        if self.failed_cycle || self.readiness.is_some() || secondary_tier(self.tier) {
             if self.failed_cycle && self.base_failure.is_some_and(|c| c.failures == 3) {
                 self.base_failure = None;
             }
@@ -600,6 +804,7 @@ impl Controller {
                 return;
             }
         }
+        self.secondary = SecondaryOutcome::None;
         self.binding.session = session.unwrap_or(0);
         self.last_session = self.last_session.max(self.binding.session);
         self.confirmed = None;
@@ -617,6 +822,19 @@ impl Controller {
     }
     fn bump_epoch(&mut self, nonce: [u8; 16], a: &mut Actions) -> bool {
         if let Some(g) = self.binding.evidence.checked_add(1) {
+            self.retired_secondary_epoch = self
+                .secondary_epoch_deadline
+                .take()
+                .zip(self.secondary_target())
+                .and_then(|(deadline, target)| {
+                    let now = self.now?;
+                    let expires = deadline.min(now.saturating_add(self.timeout()?));
+                    (now < expires).then_some(RetiredSecondaryEpoch {
+                        binding: self.binding,
+                        target,
+                        expires: MonotonicMillis(expires),
+                    })
+                });
             self.binding.evidence = g;
             self.epoch_nonce = nonce;
             true
@@ -681,6 +899,60 @@ impl Controller {
         self.readiness = None;
         self.failed_cycle = true;
     }
+    fn terminal_discovery(&mut self, reason: Reason, a: &mut Actions) {
+        let Some(secondary) = self.config.secondary.filter(|_| {
+            self.tier == Tier::E
+                && self.config.policy == Policy::Preferred
+                && matches!(
+                    reason,
+                    Reason::CapabilityUnconfirmed
+                        | Reason::UnsupportedVersion
+                        | Reason::ActivationExpired
+                )
+        }) else {
+            if secondary_tier(self.tier) {
+                self.secondary = SecondaryOutcome::Unreachable;
+            }
+            self.fallback(reason);
+            return;
+        };
+        if self
+            .config
+            .secondary_ready()
+            .is_some_and(|ready| self.hard_max < ready)
+        {
+            self.secondary = SecondaryOutcome::Unreachable;
+            self.select_fallback(Reason::SecondaryUnsupportedProfile);
+            return;
+        }
+        self.reason = reason;
+        if !self.bump_epoch(self.epoch_nonce, a) {
+            return;
+        }
+        self.cancel(reason, a);
+        self.confirmed = None;
+        self.lease = None;
+        self.readiness = None;
+        self.candidate = None;
+        self.comparator = None;
+        self.base_failure = None;
+        self.failed_base = None;
+        self.raise = None;
+        self.peer_max = None;
+        self.recompute_max();
+        self.operational = self.operational.map(|op| op.min(self.hard_max));
+        self.tier = secondary.tier;
+        self.state = State::Readiness;
+        self.secondary = SecondaryOutcome::Pending;
+        self.failed_cycle = false;
+        self.active = true;
+        self.failures = 0;
+        self.demand = Some(Demand {
+            deadline: None,
+            timeout: 16000,
+        });
+    }
+
     /// A terminal unsuccessful discovery cycle: its outcome, then exactly one outage step.
     fn fallback(&mut self, reason: Reason) {
         self.select_fallback(reason);
@@ -706,6 +978,7 @@ impl Controller {
         }
         self.capability = CapabilityOutcome::Pending;
         self.receiver_nonce = [0; 16];
+        self.secondary = SecondaryOutcome::None;
         self.state = State::Capability;
         self.tier = Tier::E;
         self.failed_cycle = false;
@@ -798,7 +1071,7 @@ impl Controller {
             .is_some_and(|d| now >= d)
         {
             self.cancel(Reason::ActivationExpired, a);
-            self.fallback(Reason::ActivationExpired);
+            self.terminal_discovery(Reason::ActivationExpired, a);
             return;
         }
         if self.readiness.is_some_and(|d| now >= d) {
@@ -861,6 +1134,7 @@ impl Controller {
         if self.raise.is_some_and(|d| now >= d) {
             self.raise = None;
             self.upper = None;
+            self.rr_upper = None;
             self.failed_base = None;
             self.candidate = None;
             if self.confirmed.is_some() {
@@ -901,7 +1175,7 @@ impl Controller {
         if failures < 3 {
             return;
         }
-        if purpose != Purpose::Capability
+        if !matches!(purpose, Purpose::Capability | Purpose::SecondaryReadiness)
             && self.take_contradiction(size, completed)
             && !self.note_contradiction(a)
         {
@@ -910,7 +1184,10 @@ impl Controller {
         match purpose {
             Purpose::Capability => {
                 self.capability = CapabilityOutcome::Unconfirmed;
-                self.fallback(Reason::CapabilityUnconfirmed);
+                self.terminal_discovery(Reason::CapabilityUnconfirmed, a);
+            }
+            Purpose::SecondaryReadiness => {
+                self.terminal_discovery(Reason::SecondaryUnreachable, a);
             }
             Purpose::Base => {
                 if self.config.family == Family::Ipv4
@@ -925,11 +1202,14 @@ impl Controller {
                     self.failures = 0;
                     self.state = State::Recovery;
                 } else {
-                    self.fallback(if self.reason == Reason::ContradictorySizes {
-                        Reason::ContradictorySizes
-                    } else {
-                        Reason::NoReturnEvidence
-                    });
+                    self.terminal_discovery(
+                        if self.reason == Reason::ContradictorySizes {
+                            Reason::ContradictorySizes
+                        } else {
+                            Reason::NoReturnEvidence
+                        },
+                        a,
+                    );
                     self.operational = None;
                     self.state = State::Error;
                     self.tier = Tier::None;
@@ -1002,12 +1282,24 @@ impl Controller {
         p.accepted_at = Some(accepted);
         p.network_deadline = Some(deadline);
         p.blocked = false;
+        if secondary_tier(self.tier) {
+            self.last_initiation = Some(accepted);
+            self.secondary_epoch_deadline = Some(deadline);
+        }
+        let early = p.early.take();
         self.pending = Some(p);
-        if let Some(early) = p.early {
+        if let Some(early) = early {
             self.evidence(early, now, a);
         }
     }
     fn evidence(&mut self, e: Evidence, now: u64, a: &mut Actions) {
+        if !matches!(self.tier, Tier::E | Tier::I | Tier::R) {
+            return;
+        }
+        if self.tier != e.tier() {
+            self.evidence_wrong_tier = self.evidence_wrong_tier.saturating_add(1);
+            return;
+        }
         let Some(mut p) = self.pending else { return };
         let r = e.receipt();
         if r.id != p.request.id
@@ -1034,6 +1326,19 @@ impl Controller {
                 return
             }
             _ => {}
+        }
+        if let Some((mapped, purpose, target)) = e.secondary() {
+            let expected = if p.purpose == Purpose::SecondaryReadiness {
+                SecondaryPurpose::Readiness
+            } else {
+                SecondaryPurpose::Probe
+            };
+            if purpose != expected
+                || Some(target) != self.secondary_target()
+                || mapped != p.request.target
+            {
+                return;
+            }
         }
         let Some(accepted) = p.accepted_at else {
             if p.serialized && p.early.is_none() {
@@ -1062,7 +1367,7 @@ impl Controller {
             Evidence::Capability(c) => {
                 if c.selected_version == 0 {
                     self.capability = CapabilityOutcome::UnsupportedVersion;
-                    self.fallback(Reason::UnsupportedVersion);
+                    self.terminal_discovery(Reason::UnsupportedVersion, a);
                     return;
                 }
                 self.receiver_nonce = c.receiver_nonce;
@@ -1073,22 +1378,30 @@ impl Controller {
                 self.state = State::Base;
                 self.apply_policy();
             }
-            Evidence::Ack(ack) => {
-                if self.base_failure.is_some_and(|c| c.size <= ack.observed) {
+            _ if p.purpose == Purpose::SecondaryReadiness => {
+                self.secondary = SecondaryOutcome::Ready;
+                self.state = State::Base;
+            }
+            receipt => {
+                let mapped = match receipt {
+                    Evidence::Ack(ack) => ack.observed,
+                    secondary => secondary.secondary().expect("secondary probe receipt").0,
+                };
+                if self.base_failure.is_some_and(|c| c.size <= mapped) {
                     self.base_failure = None;
                 }
                 if let Some(failed) = self.failed_base.take() {
-                    if ack.observed < failed {
+                    if mapped < failed {
                         let ceiling = UdpPayloadBytes::new(failed.get() - 1)
                             .expect("a larger failed size has a nonzero predecessor");
-                        self.upper = Some(self.upper.map_or(ceiling, |old| old.min(ceiling)));
+                        self.record_delivery_ceiling(ceiling);
                     }
                 }
-                self.confirmed = Some(ack.observed);
+                self.confirmed = Some(mapped);
                 self.historical = self.confirmed;
                 self.retained_bound = None;
                 self.operational = self.confirmed;
-                self.recovery_cap = ack.observed;
+                self.recovery_cap = mapped;
                 self.reason = Reason::None;
                 self.state = if self.raise.is_some() {
                     State::Complete
@@ -1101,10 +1414,10 @@ impl Controller {
                 let expiry = self.lease.expect("renewed lease").expiry;
                 if !self
                     .comparator
-                    .is_some_and(|c| now < c.expiry && ack.observed < c.size)
+                    .is_some_and(|c| now < c.expiry && mapped < c.size)
                 {
                     self.comparator = Some(Comparator {
-                        size: ack.observed,
+                        size: mapped,
                         expiry,
                     });
                 }
@@ -1128,21 +1441,27 @@ impl Controller {
                 if matches!(p.purpose, Purpose::Reconfirm | Purpose::Confirmation) {
                     if let Some(c) = self.candidate.filter(|c| c.failures == 3) {
                         // Inclusive search ceiling: the failed size itself is excluded.
-                        let ceiling = c
-                            .size
-                            .get()
-                            .checked_sub(1)
-                            .and_then(|u| UdpPayloadBytes::new(u).ok());
-                        self.upper = match (self.upper, ceiling) {
-                            (Some(old), Some(new)) => Some(old.min(new)),
-                            (old, new) => old.or(new),
-                        };
+                        if let Ok(ceiling) = UdpPayloadBytes::new(c.size.get().saturating_sub(1)) {
+                            self.record_delivery_ceiling(ceiling);
+                            if secondary_tier(self.tier) {
+                                self.reason = Reason::RequestResponseFailure;
+                            }
+                        }
                         self.candidate = None;
                     }
                 }
             }
         }
     }
+    fn record_delivery_ceiling(&mut self, ceiling: UdpPayloadBytes) {
+        let bound = if secondary_tier(self.tier) {
+            &mut self.rr_upper
+        } else {
+            &mut self.upper
+        };
+        *bound = Some(bound.map_or(ceiling, |old| old.min(ceiling)));
+    }
+
     // Rejection sampling avoids modulo bias; only injected entropy seeds this PRNG.
     fn uniform(&mut self, maximum: u64) -> u64 {
         let range = maximum + 1;
@@ -1177,7 +1496,13 @@ impl Controller {
         }
     }
     fn choose(&mut self, now: u64, a: &mut Actions) -> Option<(Purpose, UdpPayloadBytes)> {
-        if self.capability != CapabilityOutcome::Confirmed {
+        if self.state == State::Readiness {
+            return self
+                .config
+                .secondary_ready()
+                .map(|ready| (Purpose::SecondaryReadiness, ready));
+        }
+        if self.tier == Tier::E && self.capability != CapabilityOutcome::Confirmed {
             return Some((Purpose::Capability, self.config.capability_request));
         }
         let Some(lower) = self.confirmed else {
@@ -1190,7 +1515,12 @@ impl Controller {
             }
             return self.operational.map(|v| (Purpose::Base, v));
         };
-        let upper = self.upper.unwrap_or(self.hard_max).min(self.hard_max);
+        let delivery_ceiling = if secondary_tier(self.tier) {
+            self.rr_upper
+        } else {
+            self.upper
+        };
+        let upper = delivery_ceiling.unwrap_or(self.hard_max).min(self.hard_max);
         if self.candidate.is_some_and(|c| c.size > upper) {
             // A tighter temporary or hard bound invalidates only the excluded target.
             self.candidate = None;
@@ -1218,7 +1548,7 @@ impl Controller {
             }
             return None;
         }
-        let target = if self.upper.is_none() {
+        let target = if delivery_ceiling.is_none() {
             self.hard_max
         } else {
             let gap = upper
@@ -1303,10 +1633,11 @@ impl Controller {
         };
         self.sequence = sequence;
         self.handle = handle;
-        let kind = if purpose == Purpose::Capability {
-            RequestKind::Capability
-        } else {
-            RequestKind::Probe
+        let kind = match purpose {
+            Purpose::Capability => RequestKind::Capability,
+            Purpose::SecondaryReadiness => RequestKind::SecondaryReadiness,
+            _ if secondary_tier(self.tier) => RequestKind::SecondaryProbe,
+            _ => RequestKind::Probe,
         };
         let request = ProbeRequest {
             kind,
@@ -1397,6 +1728,20 @@ impl Controller {
         }
         sources
     }
+    fn evidence_scope(&self) -> Scope {
+        if self.confirmed.is_none() {
+            return Scope::None;
+        }
+        match (self.tier, self.config.secondary.map(|config| config.scope)) {
+            (Tier::E, _) => Scope::EndpointForward,
+            (Tier::I, Some(SecondaryScope::TunnelHost)) => Scope::EchoTunnelHost,
+            (Tier::I, _) => Scope::EchoTunnelPlusPath,
+            (Tier::R, Some(SecondaryScope::TunnelHost)) => Scope::ResponderTunnelHost,
+            (Tier::R, _) => Scope::ResponderTunnelPlusPath,
+            _ => Scope::None,
+        }
+    }
+
     /// Snapshot at the most recent event time. Supply Tick before reading at a later time.
     pub fn status(&self) -> Status {
         let hard_sources = self.hard_provenance();
@@ -1431,7 +1776,11 @@ impl Controller {
                 provenance |= Provenance::PEER_RECEIVE;
             }
             if self.confirmed == Some(op) {
-                provenance |= Provenance::MATCHED_PROBE;
+                provenance |= if secondary_tier(self.tier) {
+                    Provenance::SECONDARY_RECEIPT
+                } else {
+                    Provenance::MATCHED_PROBE
+                };
             }
             if op == self.hard_max {
                 provenance |= hard_sources;
@@ -1443,17 +1792,13 @@ impl Controller {
         Status {
             state: self.state,
             tier: self.tier,
-            scope: if self.confirmed.is_some() {
-                Scope::EndpointForward
-            } else {
-                Scope::None
-            },
+            scope: self.evidence_scope(),
             binding: self.binding,
             configured: self.config.configured_max,
             hinted: self.hinted,
             operational: self.operational,
             confirmed: self.confirmed,
-            observed: self.confirmed,
+            observed: self.confirmed.filter(|_| self.tier == Tier::E),
             historical: self.historical,
             hard_max: self.hard_max,
             lower: self.confirmed,
@@ -1495,6 +1840,22 @@ impl Controller {
             srtt_ms: self.srtt,
             effective_inner: None,
             inner_ipv6_available: None,
+            secondary: self.secondary,
+            secondary_generation: self.secondary_generation,
+            evidence_wrong_tier: self.evidence_wrong_tier,
+            rr_upper: self.rr_upper,
+            rr_upper_provenance: Provenance(if self.rr_upper.is_some() {
+                Provenance::REQUEST_RESPONSE
+            } else {
+                0
+            }),
+            local_bound: self.hinted,
+            os_hint: None,
+            search_bound: None,
+            search_bound_expiry: None,
+            l_hint_cap: None,
+            reverse_envelope_u: None,
+            hint_contradicted: 0,
         }
     }
 }

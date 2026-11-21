@@ -616,11 +616,25 @@ unsafe fn publish(result: *mut wgp_result_v1, o: &CallOutcome) {
         input_consumed: u32::from(o.input_consumed),
         next_deadline_ms: wgp_u64::new(o.next_deadline.map_or(0, |d| d.0)),
         event_flags: o.event_flags,
-        reason: o.reason as u32,
+        reason: reason_v1(o.reason),
     };
     let from = (&r as *const wgp_result_v1 as *const u8).add(HDR);
     let to = (result as *mut u8).add(HDR);
     ptr::copy_nonoverlapping(from, to, size_of::<wgp_result_v1>() - HDR);
+}
+
+fn reason_v1(reason: crate::pmtu::OwnerReason) -> u32 {
+    use crate::pmtu::OwnerReason::*;
+    match reason {
+        SecondaryUnreachable => NoReturnEvidence as u32,
+        TargetChanged => Config as u32,
+        CredentialChanged => Config as u32,
+        RequestResponseFailure => NoReturnEvidence as u32,
+        OsHint => LocalBound as u32,
+        TargetNotRouted => TransportNotQualified as u32,
+        SecondaryUnsupportedProfile => BootstrapProfileTooLarge as u32,
+        legacy => legacy as u32,
+    }
 }
 
 fn status_record(s: &OwnerStatus) -> wgp_status_v1 {
@@ -648,7 +662,7 @@ fn status_record(s: &OwnerStatus) -> wgp_status_v1 {
         hdr: wgp_hdr::default(),
         state: match s.state {
             State::Disabled => 0,
-            State::Capability => 1,
+            State::Capability | State::Readiness => 1,
             State::Base => 2,
             State::Search => 3,
             State::Complete => 4,
@@ -670,7 +684,7 @@ fn status_record(s: &OwnerStatus) -> wgp_status_v1 {
             CapabilityOutcome::UnsupportedVersion => 3,
             CapabilityOutcome::Unconfirmed => 4,
         },
-        reason: s.reason as u32,
+        reason: reason_v1(s.reason),
         path_generation: wgp_u64::new(s.path_generation),
         session_generation: wgp_u64::new(s.session_generation.unwrap_or(0)),
         profile_generation: wgp_u64::new(s.profile_generation),
@@ -692,11 +706,15 @@ fn status_record(s: &OwnerStatus) -> wgp_status_v1 {
         activation_deadline_ms: ms(s.activation_deadline),
         readiness_deadline_ms: ms(s.readiness_deadline),
         evidence_scope: match s.evidence_scope {
-            Scope::None => 0,
+            Scope::None
+            | Scope::EchoTunnelHost
+            | Scope::EchoTunnelPlusPath
+            | Scope::ResponderTunnelHost
+            | Scope::ResponderTunnelPlusPath => 0,
             Scope::EndpointForward => 1,
         },
-        upper_provenance: s.upper_provenance,
-        operational_provenance: s.operational_provenance,
+        upper_provenance: s.upper_provenance & 0xff,
+        operational_provenance: s.operational_provenance & 0xff,
         observed_u: s.observed_u.unwrap_or(0),
         outstanding_outputs: s.outstanding_outputs,
         inbound_base_seen: u32::from(s.inbound_base_seen),

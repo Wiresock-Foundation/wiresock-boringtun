@@ -128,11 +128,107 @@ impl InnerHandling {
         ipv6_unsupported: true,
     };
 }
+/// The operator's assertion about where a configured secondary target resides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecondaryScope {
+    TunnelHost,
+    #[default]
+    BeyondPeer,
+}
+
+/// Pure identity and sizing facts for a secondary target. The identity tokens
+/// refer to adapter-owned configuration and carry no addresses or credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecondaryConfig {
+    pub tier: Tier,
+    pub inner_family: Family,
+    pub scope: SecondaryScope,
+    pub target: u64,
+    pub credential: Option<u64>,
+}
+
+impl SecondaryConfig {
+    /// Raw codec minimum and the corresponding controller readiness size.
+    pub fn sizes(self, s4: u32) -> Option<(UdpPayloadBytes, UdpPayloadBytes)> {
+        let minimum: u32 = match (self.tier, self.inner_family) {
+            (Tier::I, Family::Ipv4) => 92,
+            (Tier::I, Family::Ipv6) => 112,
+            (Tier::R, Family::Ipv4) => 204,
+            (Tier::R, Family::Ipv6) => 224,
+            _ => return None,
+        };
+        let raw = minimum.checked_add(s4)?;
+        let ready = raw.checked_add(7)? & !7;
+        Some((
+            UdpPayloadBytes::new(raw).ok()?,
+            UdpPayloadBytes::new(ready).ok()?,
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecondaryOutcome {
+    #[default]
+    None,
+    Pending,
+    Ready,
+    Unreachable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecondaryPurpose {
+    Readiness,
+    Probe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetId {
+    pub id: u64,
+    pub generation: u64,
+}
+
+macro_rules! verified_secondary_reply {
+    ($name:ident) => {
+        /// A library-verified reply for this secondary tier.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct $name {
+            receipt: Receipt,
+            mapped: UdpPayloadBytes,
+            purpose: SecondaryPurpose,
+            target: TargetId,
+        }
+
+        impl $name {
+            #[allow(dead_code)] // Runtime construction starts with this tier's matcher.
+            pub(crate) fn new(
+                receipt: Receipt,
+                mapped: UdpPayloadBytes,
+                purpose: SecondaryPurpose,
+                target: TargetId,
+            ) -> Self {
+                Self {
+                    receipt,
+                    mapped,
+                    purpose,
+                    target,
+                }
+            }
+
+            pub(super) fn parts(self) -> (Receipt, UdpPayloadBytes, SecondaryPurpose, TargetId) {
+                (self.receipt, self.mapped, self.purpose, self.target)
+            }
+        }
+    };
+}
+verified_secondary_reply!(VerifiedEchoReply);
+verified_secondary_reply!(VerifiedResponderReply);
+
 /// Profile 1 bounds. All payload quantities have already been converted to U.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     pub policy: Policy,
     pub tier: Tier,
+    pub secondary: Option<SecondaryConfig>,
     pub family: Family,
     pub peer: u64,
     pub profile_id: u32,
@@ -162,6 +258,7 @@ impl Default for Config {
         Self {
             policy: Policy::Disabled,
             tier: Tier::E,
+            secondary: None,
             family: Family::Ipv4,
             peer: 1,
             profile_id: 1,
@@ -200,6 +297,7 @@ pub enum EventError {
     TimeOverflow,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum State {
     Disabled,
     Capability,
@@ -209,11 +307,17 @@ pub enum State {
     Recovery,
     Error,
     LocalFallback,
+    Readiness,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Scope {
     None,
     EndpointForward,
+    ResponderTunnelHost,
+    ResponderTunnelPlusPath,
+    EchoTunnelHost,
+    EchoTunnelPlusPath,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapabilityOutcome {
@@ -224,6 +328,7 @@ pub enum CapabilityOutcome {
     Unconfirmed,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reason {
     None,
     Config,
@@ -250,6 +355,13 @@ pub enum Reason {
     /// extra network failure is charged.
     ActivationExpired,
     ReadinessHandoffExpired,
+    SecondaryUnreachable,
+    TargetChanged,
+    CredentialChanged,
+    RequestResponseFailure,
+    OsHint,
+    TargetNotRouted,
+    SecondaryUnsupportedProfile,
 }
 /// Bitmask of the bounds which tie for the effective cap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -262,6 +374,9 @@ impl Provenance {
     pub const MATCHED_PROBE: u16 = 16;
     pub const FAILED_CANDIDATE: u16 = 32;
     pub const RETAINED_RECOVERY: u16 = 64;
+    pub const OS_HINT: u16 = 256;
+    pub const REQUEST_RESPONSE: u16 = 512;
+    pub const SECONDARY_RECEIPT: u16 = 1024;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Status {
@@ -301,11 +416,26 @@ pub struct Status {
     pub srtt_ms: Option<u64>,
     pub effective_inner: Option<InnerIpBytes>,
     pub inner_ipv6_available: Option<bool>,
+    pub secondary: SecondaryOutcome,
+    pub secondary_generation: u64,
+    pub evidence_wrong_tier: u64,
+    pub rr_upper: Option<UdpPayloadBytes>,
+    pub rr_upper_provenance: Provenance,
+    pub local_bound: Option<UdpPayloadBytes>,
+    pub os_hint: Option<super::hints::HintObservation>,
+    pub search_bound: Option<UdpPayloadBytes>,
+    pub search_bound_expiry: Option<MonotonicMillis>,
+    pub l_hint_cap: Option<UdpPayloadBytes>,
+    pub reverse_envelope_u: Option<UdpPayloadBytes>,
+    pub hint_contradicted: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RequestKind {
     Capability,
     Probe,
+    SecondaryReadiness,
+    SecondaryProbe,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ProbeRequest {
@@ -413,7 +543,7 @@ pub enum LocalFailure {
     Refused,
     OutcomeUnknown,
 }
-/// Closed host/evidence input vocabulary. Host metadata is never delivery evidence.
+/// Host and evidence input vocabulary. Host metadata is never delivery evidence.
 ///
 /// A negotiation restart requires a fresh nonzero cryptographically random epoch nonce
 /// from the owning adapter. The controller rejects the current nonce and never resets its
@@ -428,6 +558,7 @@ pub enum LocalFailure {
 /// not arbitrary control input. Only accepted real writes update application activity.
 /// `Debug` redacts every epoch and receiver nonce.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     PathChanged {
         path: u64,
@@ -468,6 +599,13 @@ pub enum Event {
         epoch_nonce: [u8; 16],
     },
     Ack(VerifiedAck),
+    EchoReply(VerifiedEchoReply),
+    ResponderReply(VerifiedResponderReply),
+    Hint(super::hints::ValidatedHint),
+    SecondaryChanged {
+        config: Config,
+        epoch_nonce: [u8; 16],
+    },
     LocalBound {
         binding: Binding,
         maximum: UdpPayloadBytes,
@@ -543,6 +681,14 @@ impl fmt::Debug for Event {
                 .field("epoch_nonce", &Redacted)
                 .finish(),
             Self::Ack(ack) => f.debug_tuple("Ack").field(ack).finish(),
+            Self::EchoReply(reply) => f.debug_tuple("EchoReply").field(reply).finish(),
+            Self::ResponderReply(reply) => f.debug_tuple("ResponderReply").field(reply).finish(),
+            Self::Hint(hint) => f.debug_tuple("Hint").field(hint).finish(),
+            Self::SecondaryChanged { config, .. } => f
+                .debug_struct("SecondaryChanged")
+                .field("config", config)
+                .field("epoch_nonce", &Redacted)
+                .finish(),
             Self::LocalBound { binding, maximum } => f
                 .debug_struct("LocalBound")
                 .field("binding", binding)

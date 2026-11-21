@@ -1790,6 +1790,9 @@ impl Tunn {
                 let ceiling = input.limits.control_u.min(ctx.config.local_max_u);
                 (header, CAP_REQ_LEN as u32, ceiling)
             }
+            RequestKind::SecondaryReadiness | RequestKind::SecondaryProbe => {
+                return Err(Refusal::InvalidRequest);
+            }
             RequestKind::Probe => {
                 let Some(o) = ctx.outbound.filter(|o| {
                     !o.tentative
@@ -2282,6 +2285,7 @@ fn ack(hook: &mut ReadHook<'_>, h: Header, session: u64, facts: &Authentic) -> D
         let kind = match r.kind {
             RequestKind::Capability => Kind::CapAck,
             RequestKind::Probe => Kind::ProbeAck,
+            RequestKind::SecondaryReadiness | RequestKind::SecondaryProbe => return false,
         };
         h.kind == kind
             && h.origin_nonce == r.id.epoch_nonce

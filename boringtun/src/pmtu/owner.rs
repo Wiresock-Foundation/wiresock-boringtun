@@ -155,6 +155,7 @@ pub enum OutputKind {
 /// The R3 status reason namespace, 0..=21, including the owner's own
 /// reasons the pure controller never produces (17, 18, 19).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OwnerReason {
     None = 0,
     Config = 1,
@@ -178,6 +179,13 @@ pub enum OwnerReason {
     OversizedInner = 19,
     ActivationExpired = 20,
     ReadinessHandoffExpired = 21,
+    SecondaryUnreachable = 22,
+    TargetChanged = 23,
+    CredentialChanged = 24,
+    RequestResponseFailure = 25,
+    OsHint = 26,
+    TargetNotRouted = 27,
+    SecondaryUnsupportedProfile = 28,
 }
 
 impl From<Reason> for OwnerReason {
@@ -202,6 +210,13 @@ impl From<Reason> for OwnerReason {
             Reason::ContradictorySizes => Self::ContradictorySizes,
             Reason::ActivationExpired => Self::ActivationExpired,
             Reason::ReadinessHandoffExpired => Self::ReadinessHandoffExpired,
+            Reason::SecondaryUnreachable => Self::SecondaryUnreachable,
+            Reason::TargetChanged => Self::TargetChanged,
+            Reason::CredentialChanged => Self::CredentialChanged,
+            Reason::RequestResponseFailure => Self::RequestResponseFailure,
+            Reason::OsHint => Self::OsHint,
+            Reason::TargetNotRouted => Self::TargetNotRouted,
+            Reason::SecondaryUnsupportedProfile => Self::SecondaryUnsupportedProfile,
         }
     }
 }
@@ -825,6 +840,7 @@ fn controller_config(
     Ok(Config {
         policy: s.policy,
         tier: Tier::E,
+        secondary: None,
         family: p.family,
         peer,
         profile_id: 1,
@@ -2740,6 +2756,9 @@ impl Owner {
                 let kind = match kind {
                     RequestKind::Capability => Kind::CapReq,
                     RequestKind::Probe => Kind::Probe,
+                    RequestKind::SecondaryReadiness | RequestKind::SecondaryProbe => {
+                        unreachable!("the v1 owner only attaches the primary adapter")
+                    }
                 };
                 let out = self.store(
                     tunnel,
