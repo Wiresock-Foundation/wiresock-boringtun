@@ -6090,21 +6090,129 @@ fn secondary_hard_cap_below_ready_unavailable() {
 
 #[test]
 fn secondary_per_call_refusal_not_attempt() {
-    let (mut c, mut pending) = select_secondary(Tier::R, Some(u(1100)));
-    for at in [100000, 101000, 102000] {
-        assert_eq!(pending.kind, RequestKind::SecondaryReadiness);
-        let refused = secondary_local_failure(&mut c, pending, at, LocalFailure::Refused);
-        assert_eq!(refused.cancellation.unwrap().handle, pending.handle);
-        assert!(refused.probe.is_none());
-        assert_eq!(c.status().accepted_attempts, 0);
-        assert_eq!(c.status().network_timeouts, 3);
-        pending = event(&mut c, at + 1000, Event::Tick).probe.unwrap();
+    // This fixture stands in for the future adapter's per-call control cap.
+    // WouldBlock keeps an existing request available for another call.
+    fn try_send(c: &mut Controller, p: ProbeRequest, ceiling: UdpPayloadBytes, at: u64) -> Actions {
+        assert_eq!(p.kind, RequestKind::SecondaryReadiness);
+        assert_eq!(p.target, u(208));
+        assert!(c.status().hard_max >= p.target);
+        if p.target > ceiling {
+            secondary_local_failure(c, p, at, LocalFailure::WouldBlock)
+        } else {
+            event(
+                c,
+                at,
+                Event::Writable {
+                    binding: p.binding,
+                    handle: p.handle,
+                },
+            );
+            assert_eq!(serialize(c, p, at).error, None);
+            send(c, p, at)
+        }
     }
-    assert!(event(&mut c, 244000, Event::Tick).probe.is_none());
+
+    fn check_deferrals(c: &mut Controller, pending: ProbeRequest, issued_at: u64) {
+        assert_eq!(pending.local_deadline, MonotonicMillis(issued_at + 16000));
+        let initiations = c.test_initiations();
+        for at in [issued_at, issued_at + 1000, issued_at + 15999] {
+            assert_eq!(event(c, at, Event::Tick), Actions::default());
+            let a = try_send(c, pending, u(207), at);
+            assert_eq!(
+                c.test_pending(),
+                Some((pending, None, None)),
+                "cap backpressure at {at} must keep the original handle and local deadline"
+            );
+            assert_eq!(a, Actions::default());
+            assert_eq!(c.next_deadline(), Some(pending.local_deadline));
+            let s = c.status();
+            assert_eq!(
+                (
+                    s.accepted_attempts,
+                    s.network_timeouts,
+                    s.candidate_failures
+                ),
+                (0, 3, 0)
+            );
+            assert_eq!(s.activation_deadline, Some(MonotonicMillis(244000)));
+            assert_eq!(s.retry_deadline, None);
+            assert_eq!(c.test_initiations(), initiations);
+            assert_eq!(c.test_outage(), 0);
+        }
+    }
+
+    let (mut c, pending) = select_secondary(Tier::R, Some(u(1100)));
+    check_deferrals(&mut c, pending, 100000);
+    let sent = try_send(&mut c, pending, u(208), 115999);
     assert_eq!(
-        (c.status().tier, c.status().operational, c.status().reason),
+        (sent.error, sent.cancellation, sent.probe),
+        (None, None, None)
+    );
+    assert_eq!(
+        c.test_pending(),
+        Some((pending, Some(115999), Some(131999))),
+        "the sufficient cap must send the same handle on the last eligible call"
+    );
+    println!(
+        "-- coordinator cap 207 deferred through 115999; cap 208 accepted the same handle {:?}",
+        pending.handle
+    );
+    assert_eq!(c.status().accepted_attempts, 1);
+    secondary_reply(&mut c, pending, 116009);
+    assert_eq!(
+        (c.status().state, c.status().secondary),
+        (State::Base, SecondaryOutcome::Ready)
+    );
+
+    let (mut c, mut pending) = select_secondary(Tier::R, Some(u(1100)));
+    let initiations = c.test_initiations();
+    for issued_at in (100000..244000).step_by(16000) {
+        check_deferrals(&mut c, pending, issued_at);
+        let expiry = pending.local_deadline.0;
+        let a = event(&mut c, expiry, Event::Tick);
+        let terminal = expiry == 244000;
+        let reason = if terminal {
+            Reason::ActivationExpired
+        } else {
+            Reason::ConfirmationDeferred
+        };
+        assert_eq!(
+            a.cancellation,
+            Some(Cancellation {
+                handle: pending.handle,
+                reason
+            })
+        );
+        assert_eq!(
+            (c.status().accepted_attempts, c.status().network_timeouts),
+            (0, 3)
+        );
+        assert_eq!(
+            sent_at(&mut c, pending, expiry, expiry - 1),
+            Actions::default()
+        );
+        if terminal {
+            assert_eq!(a.probe, None);
+            assert_eq!(c.test_pending(), None);
+        } else {
+            let replacement = a
+                .probe
+                .expect("only local expiry releases the next request");
+            assert_ne!(replacement.handle, pending.handle);
+            assert_eq!(replacement.local_deadline, MonotonicMillis(expiry + 16000));
+            pending = replacement;
+        }
+    }
+    let s = c.status();
+    assert_eq!(
+        (s.tier, s.operational, s.reason),
         (Tier::L, Some(u(1100)), Reason::ActivationExpired)
     );
+    assert_eq!(s.activation_deadline, None);
+    assert_eq!(s.retry_deadline, Some(MonotonicMillis(260000)));
+    assert_eq!(c.test_outage(), 1);
+    assert_eq!(c.test_initiations(), initiations + 8);
+    assert_eq!(event(&mut c, 244001, Event::Tick), Actions::default());
 }
 
 fn update_secondary(
