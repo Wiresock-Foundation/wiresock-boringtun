@@ -644,12 +644,12 @@ impl Controller {
         match (self.state, hint.grade()) {
             (State::LocalFallback, HintGrade::Matched(_)) => self.cap_local_fallback(raw),
             (State::LocalFallback, HintGrade::FlowOnly(_)) => {}
-            (_, HintGrade::FlowOnly(_)) => self.pull_confirmation(now, raw),
+            (_, HintGrade::FlowOnly(_)) => self.pull_confirmation(now, raw, a),
             (_, HintGrade::Matched(entry)) => self.apply_matched_hint(now, raw, entry, a),
         }
     }
 
-    fn pull_confirmation(&mut self, now: u64, raw: UdpPayloadBytes) {
+    fn pull_confirmation(&mut self, now: u64, raw: UdpPayloadBytes, a: &mut Actions) {
         let below_confirmed = self.confirmed.is_some_and(|size| raw < size);
         let confirmation_pending = self
             .pending
@@ -662,6 +662,7 @@ impl Controller {
             {
                 lease.due = now;
                 lease.hint_pull_used = true;
+                self.defer_upward_candidate(now, a);
             }
         }
     }
@@ -1356,6 +1357,17 @@ impl Controller {
         self.reason = reason;
         self.failures = 0;
     }
+    fn defer_upward_candidate(&mut self, now: u64, a: &mut Actions) {
+        let (Some(lease), Some(p)) = (self.lease, self.pending) else {
+            return;
+        };
+        if now >= lease.due
+            && p.purpose == Purpose::Candidate
+            && (p.accepted_at.is_none() || p.network_deadline.is_some_and(|d| d > lease.expiry))
+        {
+            self.cancel(Reason::ConfirmationDeferred, a);
+        }
+    }
     fn expire(&mut self, now: u64, a: &mut Actions) {
         if self.search_bound.is_some_and(|bound| now >= bound.expiry) {
             self.search_bound = None;
@@ -1420,16 +1432,7 @@ impl Controller {
             self.lease = None;
             return;
         }
-        if let Some(p) = self.pending {
-            if self.lease.is_some_and(|l| now >= l.due)
-                && p.purpose == Purpose::Candidate
-                && (p.accepted_at.is_none()
-                    || p.network_deadline
-                        .is_some_and(|d| d > self.lease.unwrap().expiry))
-            {
-                self.cancel(Reason::ConfirmationDeferred, a);
-            }
-        }
+        self.defer_upward_candidate(now, a);
         if let Some(p) = self.pending {
             if now >= p.network_deadline.unwrap_or(p.request.local_deadline.0) {
                 self.cancel(
@@ -2251,6 +2254,9 @@ impl Controller {
     }
     pub(super) fn test_set_due(&mut self, due: u64) {
         self.lease.as_mut().unwrap().due = due;
+    }
+    pub(super) fn test_set_lease_expiry(&mut self, expiry: u64) {
+        self.lease.as_mut().unwrap().expiry = expiry;
     }
     pub(super) fn test_seed_hint_bound(&mut self, raw: u32, grid: u32, expiry: u64) {
         self.search_bound = Some(SearchBound {

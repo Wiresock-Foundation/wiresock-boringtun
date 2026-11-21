@@ -5133,7 +5133,7 @@ fn offered_base(cfg: Config, start: u64, jitter: u64, sample: u64) -> (Controlle
     (c, base)
 }
 
-fn he6_candidate() -> (Controller, ProbeRequest, Vec<u8>) {
+fn he6_offered_candidate() -> (Controller, ProbeRequest) {
     let cfg = Config {
         policy: Policy::Preferred,
         ..Config::default()
@@ -5189,6 +5189,11 @@ fn he6_candidate() -> (Controller, ProbeRequest, Vec<u8>) {
     assert_eq!(candidate.target, u(1472));
     assert_eq!(candidate.binding, base.binding);
     assert_eq!(c.status().idle_deadline, Some(MonotonicMillis(229000)));
+    (c, candidate)
+}
+
+fn he6_candidate() -> (Controller, ProbeRequest, Vec<u8>) {
+    let (mut c, candidate) = he6_offered_candidate();
     full_sent(&mut c, candidate, 199000);
     let packet = ring_packet(&mut c, Some(candidate), 199000, 3, 0);
     assert_eq!(
@@ -8838,5 +8843,92 @@ fn coordinator_70_local_bound_during_readiness() {
             (c.status().state, c.status().secondary),
             (State::Base, SecondaryOutcome::Ready)
         );
+    }
+}
+
+#[test]
+fn coordinator_70_pull_with_unsent_candidate() {
+    for paced in [false, true] {
+        let (mut c, up) = he6_offered_candidate();
+        assert_eq!(serialize(&mut c, up, 199000).error, None);
+        assert_eq!(c.test_pending(), Some((up, None, None)));
+        if paced {
+            // Model an occupied initiation pacing window on the same lease.
+            c.test_delay_pace(199500);
+        }
+        let initiations = c.test_initiations();
+        let before = c.status();
+        let (out, a) = report_hint(&mut c, 200000, 1100, &[]);
+        check_short(out, 1072);
+        println!(
+            "-- coordinator S3 paced={paced}: retired={:?} probe={:?} wake={:?}",
+            a.cancellation,
+            a.probe.map(|p| p.target),
+            c.next_deadline()
+        );
+        assert_eq!(a.error, None);
+        assert_eq!(
+            a.cancellation,
+            Some(Cancellation {
+                handle: up.handle,
+                reason: Reason::ConfirmationDeferred
+            })
+        );
+        assert_eq!(c.test_lease(), Some((190000, 200000, 268000, true)));
+        let after = c.status();
+        assert_eq!(
+            (after.confirmed, after.operational, after.raise_deadline),
+            (Some(u(1200)), Some(u(1200)), None)
+        );
+        assert_eq!(
+            (after.network_timeouts, after.candidate_failures),
+            (before.network_timeouts, before.candidate_failures)
+        );
+        assert_eq!(c.hint_counters().applied(), 1);
+
+        let confirmation = if paced {
+            assert_eq!(a.probe, None);
+            assert_eq!(c.test_pending(), None);
+            assert_eq!(c.test_initiations(), initiations);
+            assert_eq!(c.next_deadline(), Some(MonotonicMillis(200500)));
+            assert_eq!(event(&mut c, 200000, Event::Tick), Actions::default());
+            let resumed = event(&mut c, 200500, Event::Tick);
+            assert_eq!(resumed.cancellation, None);
+            resumed.probe.expect("confirmation at the next pacing slot")
+        } else {
+            assert_eq!(c.next_deadline(), Some(MonotonicMillis(216000)));
+            assert_eq!(event(&mut c, 200000, Event::Tick), Actions::default());
+            a.probe.expect("confirmation on the hint call")
+        };
+        assert_eq!(confirmation.target, u(1200));
+        assert_eq!(confirmation.binding, up.binding);
+        assert_ne!(confirmation.handle, up.handle);
+        assert_eq!(c.test_pending(), Some((confirmation, None, None)));
+        assert_eq!(c.test_initiations(), initiations + 1);
+        assert_eq!(c.hint_counters().applied(), 1);
+    }
+
+    // The HE-6 Sent fixture already covers a deadline strictly inside the lease.
+    // Shorten just the lease in these controls to exercise the R3 edge predicate.
+    for (expiry, retire) in [(214999, true), (215000, false)] {
+        let (mut c, up, _) = he6_candidate();
+        c.test_set_due(201000);
+        c.test_set_lease_expiry(expiry);
+        let (out, a) = report_hint(&mut c, 200000, 1100, &[]);
+        check_short(out, 1072);
+        assert_eq!(c.test_lease(), Some((190000, 200000, expiry, true)));
+        if retire {
+            assert_eq!(
+                a.cancellation,
+                Some(Cancellation {
+                    handle: up.handle,
+                    reason: Reason::ConfirmationDeferred
+                })
+            );
+            assert_eq!(a.probe.unwrap().target, u(1200));
+        } else {
+            assert_eq!((a.probe, a.cancellation), (None, None));
+            assert_eq!(c.test_pending(), Some((up, Some(199000), Some(215000))));
+        }
     }
 }
