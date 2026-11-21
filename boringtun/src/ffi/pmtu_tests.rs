@@ -6354,3 +6354,35 @@ fn t6_f3_ffi_waiting_context_cannot_take_a_refill_ahead_of_older_ones() {
         );
     }
 }
+
+#[test]
+fn pmtu_ffi_v1_records_unchanged_by_7_0() {
+    let s = lone(1);
+    let now = wgp_u64::new(1000);
+    let mut status = status_rec();
+    let mut result = result();
+    let packet = ipv4(s.local, Ipv4Addr::new(10, 9, 0, 2), 100, true);
+    let mut output = [0; 2048];
+    unsafe {
+        assert_eq!(wireguard_pmtu_status_v1(s.ctx, now, &mut status), 0);
+        assert_eq!(
+            wireguard_pmtu_write_v1(
+                s.ctx,
+                packet.as_ptr(),
+                packet.len() as u32,
+                &inner(s.local),
+                &limits(0, 1472, 1472),
+                now,
+                output.as_mut_ptr(),
+                output.len() as u32,
+                &mut result,
+            ),
+            -3
+        );
+        let status_bytes = std::slice::from_raw_parts(ptr_u8(&status), size_of::<wgp_status_v1>());
+        let result_bytes = std::slice::from_raw_parts(ptr_u8(&result), size_of::<wgp_result_v1>());
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(status_bytes), "c0000000010000000000000000000000010000000100000001000000010000000a00000000000000000000000000000064000000000000000100000000000000b0040000c00500000000000000000000900400000000000000000000000000004841080000000000b1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000");
+        assert_eq!(hex(result_bytes), "60000000010000000000000000000000000000000300000000000000000000000a000000000000000000000000000000640000000000000001000000000000000000000000000000000000000000000048410800000000000000000001000000");
+    }
+}

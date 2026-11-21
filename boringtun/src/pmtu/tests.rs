@@ -4637,3 +4637,35 @@ fn t6_f1_no_or_blocked_writes_keep_handoff_recovery() {
         assert!(s.output.is_none(), "blocked={}", blocked);
     }
 }
+
+#[test]
+fn e_only_rekey_capability_behavior_unchanged() {
+    let (mut controller, base) = capable();
+    serialize(&mut controller, base, 1000);
+    send(&mut controller, base, 1000);
+    ack(&mut controller, base, 1040);
+    let before = controller.status();
+    assert_eq!(before.state, State::Search);
+    assert_eq!(before.confirmed, Some(u(1200)));
+    assert_eq!(before.activation_deadline, None);
+    assert!(before.readiness_deadline.is_some());
+
+    let actions = session(&mut controller, 2000, 2);
+    let cap = actions.probe.expect("rekey reopens E capability");
+    let after = controller.status();
+    assert_eq!(cap.kind, RequestKind::Capability);
+    assert_eq!(cap.target, u(160));
+    assert_eq!(cap.handle, SendHandle(base.handle.0 + 1));
+    assert_eq!(cap.binding.session, 2);
+    assert_eq!(cap.binding.evidence, base.binding.evidence + 1);
+    assert_eq!(after.tier, Tier::E);
+    assert_eq!(after.state, State::Capability);
+    assert_eq!(after.reason, Reason::SessionChanged);
+    assert_eq!(after.capability, CapabilityOutcome::Pending);
+    assert_eq!(after.confirmed, None);
+    assert_eq!(after.historical, Some(u(1200)));
+    assert_eq!(after.operational, Some(u(1200)));
+    assert_eq!(after.evidence_expiry, before.evidence_expiry);
+    assert_eq!(after.activation_deadline, Some(MonotonicMillis(146000)));
+    assert_eq!(after.readiness_deadline, None);
+}
