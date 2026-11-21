@@ -424,6 +424,7 @@ pub struct Status {
     pub local_bound: Option<UdpPayloadBytes>,
     pub os_hint: Option<super::hints::HintObservation>,
     pub search_bound: Option<UdpPayloadBytes>,
+    pub search_bound_provenance: Provenance,
     pub search_bound_expiry: Option<MonotonicMillis>,
     pub l_hint_cap: Option<UdpPayloadBytes>,
     pub reverse_envelope_u: Option<UdpPayloadBytes>,

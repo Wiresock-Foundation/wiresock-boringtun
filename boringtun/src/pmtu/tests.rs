@@ -5281,6 +5281,10 @@ fn hint_bound_expiry_exact_max() {
     assert_eq!((a.error, a.cancellation, a.probe), (None, None, None));
     assert_eq!(c.test_search_bound(), Some((1100, 1096, u64::MAX)));
     assert_eq!(
+        c.status().search_bound_provenance,
+        Provenance(Provenance::OS_HINT)
+    );
+    assert_eq!(
         c.test_pending(),
         Some((base, Some(n - 1000), Some(n + 15000)))
     );
@@ -5968,6 +5972,40 @@ fn secondary_tr6_rekey_during_search_branch_r() {
 #[test]
 fn secondary_tr7_rekey_during_confirmation_branch_r() {
     for tier in [Tier::I, Tier::R] {
+        let config = Config {
+            configured_max: u(1400),
+            ..secondary_profile(tier)
+        };
+        let nonce = jitter_nonce_at(0, 2);
+        let mut c =
+            Controller::new_for_tier_tests(config, nonce, super::controller::TEST_ONLY_TIERS)
+                .unwrap();
+        let e = start_with_nonce(&mut c, 52000, nonce);
+        let readiness = silent_attempts(&mut c, e, 52000).probe.unwrap();
+        full_sent(&mut c, readiness, 100010);
+        secondary_reply(&mut c, readiness, 100050);
+        let base = event(&mut c, 101010, Event::Tick).probe.unwrap();
+        full_sent(&mut c, base, 101015);
+        secondary_reply(&mut c, base, 101060);
+        let candidate = event(&mut c, 109960, Event::RealTraffic { accepted: true })
+            .probe
+            .unwrap();
+        assert_eq!(candidate.target, u(1400));
+        full_sent(&mut c, candidate, 109960);
+        secondary_reply(&mut c, candidate, 110000);
+        assert_eq!(c.status().confirmed, Some(u(1400)));
+        assert_eq!(c.test_lease(), Some((110000, 140000, 188000, false)));
+        event(&mut c, 111000, Event::Tick);
+        event(&mut c, 130000, Event::RealTraffic { accepted: true });
+        assert_eq!(c.status().state, State::Complete);
+        let a = assert_branch_r(&mut c, 139000, None, 283000);
+        assert_eq!(a.probe.unwrap().kind, RequestKind::Capability);
+        assert_eq!(c.status().historical, Some(u(1400)));
+        assert_eq!(c.status().operational, Some(u(1200)));
+    }
+
+    // A separate established confirmation is already Sent at rekey.
+    for tier in [Tier::I, Tier::R] {
         let mut c = secondary_search(tier);
         let candidate = event(&mut c, 110000, Event::RealTraffic { accepted: true })
             .probe
@@ -6123,7 +6161,7 @@ fn check_update(
     }
 }
 
-fn e_base_for_updates(config: Config, start: u64, receive_max: u32) -> (Controller, ProbeRequest) {
+fn e_ready_for_updates(config: Config, start: u64, receive_max: u32) -> Controller {
     let mut c = tier_controller(config, 0);
     let cap = start_with_nonce(&mut c, start, [1; 16]);
     full_sent(&mut c, cap, start);
@@ -6141,21 +6179,43 @@ fn e_base_for_updates(config: Config, start: u64, receive_max: u32) -> (Controll
     let base = event(&mut c, start + 1000, Event::Tick).probe.unwrap();
     full_sent(&mut c, base, start + 1000);
     ack(&mut c, base, start + 1040);
+    c
+}
+
+fn e_base_for_updates(config: Config, start: u64, receive_max: u32) -> (Controller, ProbeRequest) {
+    let mut c = e_ready_for_updates(config, start, receive_max);
     let next = event(&mut c, start + 2000, Event::RealTraffic { accepted: true })
         .probe
         .unwrap();
     (c, next)
 }
 
+fn e_upward_at_1400(config: Config, at: u64) -> (Controller, ProbeRequest) {
+    let mut c = e_ready_for_updates(config, at - 3000, 1472);
+    // Supplied prior search target; all downstream delivery uses real offers and receipts.
+    c.test_seed_candidate(u(1400));
+    let lower = event(&mut c, at - 1000, Event::RealTraffic { accepted: true })
+        .probe
+        .unwrap();
+    assert_eq!(lower.target, u(1400));
+    full_sent(&mut c, lower, at - 1000);
+    ack(&mut c, lower, at - 960);
+    let up = event(&mut c, at, Event::RealTraffic { accepted: true })
+        .probe
+        .unwrap();
+    assert_eq!(up.target, u(1472));
+    assert_eq!(c.status().confirmed, Some(u(1400)));
+    (c, up)
+}
+
 #[test]
 fn secondary_update_su1_e_active_enable_restarts_e_without_readiness() {
-    let (mut c, candidate) = e_base_for_updates(
+    let (mut c, candidate) = e_upward_at_1400(
         Config {
             policy: Policy::Preferred,
             ..Config::default()
         },
-        47500,
-        1472,
+        49500,
     );
     full_sent(&mut c, candidate, 49500);
     let before = c.status();
@@ -6304,11 +6364,13 @@ fn secondary_update_su3r_target_and_credential_one_transition() {
 #[test]
 fn secondary_update_su4_disable_selected_removes_claim_then_r3_fallback() {
     let mut c = secondary_search(Tier::I);
-    let p = event(&mut c, 120000, Event::RealTraffic { accepted: true })
+    let p = event(&mut c, 110000, Event::RealTraffic { accepted: true })
         .probe
         .unwrap();
+    assert_eq!(p.target, u(1472));
     full_sent(&mut c, p, 120000);
     let before = c.status();
+    assert_eq!(before.confirmed, Some(u(1200)));
     let a = update_secondary(&mut c, 120500, None, [3; 16]);
     check_update(&c, before, a, Reason::Config, Some(p));
     assert!(c.test_config().secondary.is_none() && c.retained_secondary_epoch().is_none());
@@ -6322,7 +6384,7 @@ fn secondary_update_su4_disable_selected_removes_claim_then_r3_fallback() {
 
 #[test]
 fn secondary_update_su5_disable_unselected_no_readiness() {
-    let (mut c, p) = e_base_for_updates(secondary_profile(Tier::I), 57000, 1472);
+    let (mut c, p) = e_upward_at_1400(secondary_profile(Tier::I), 59000);
     serialize(&mut c, p, 59000);
     let before = c.status();
     let a = update_secondary(&mut c, 59500, None, [3; 16]);
@@ -8621,4 +8683,26 @@ fn exhausted_floor_after_delivery(with_hint: bool) -> Controller {
         (State::Error, None, u(548), 6)
     );
     c
+}
+
+#[test]
+fn secondary_branch_r_discards_request_response_failures_before_e_search() {
+    for tier in [Tier::I, Tier::R] {
+        let mut c = secondary_search(tier);
+        let p = event(&mut c, 102015, Event::RealTraffic { accepted: true })
+            .probe
+            .unwrap();
+        full_sent(&mut c, p, 102015);
+        let retry = event(&mut c, 118015, Event::Tick).probe.unwrap();
+        assert_eq!(retry.target, u(1472));
+        full_sent(&mut c, retry, 118015);
+        assert_eq!(c.status().candidate_failures, 1);
+        assert_branch_r(&mut c, 118100, Some(retry), 262100);
+        assert_eq!(
+            c.status().candidate_failures,
+            0,
+            "the primary cannot inherit request/response losses"
+        );
+        assert_eq!(c.status().upper, None);
+    }
 }

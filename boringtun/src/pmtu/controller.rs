@@ -979,6 +979,7 @@ impl Controller {
         if !self.bump_epoch(nonce, a) {
             return;
         }
+        self.clear_secondary_search();
         if let Change::Secondary(_) = change {
             self.secondary_generation += 1; // Reserved by validate_event before admission.
         }
@@ -1070,8 +1071,20 @@ impl Controller {
             .filter(|epoch| self.now.is_some_and(|now| now < epoch.expires.0))
     }
 
+    fn clear_secondary_search(&mut self) {
+        if secondary_tier(self.tier) {
+            // Request/response losses and their comparator cannot become forward evidence.
+            self.candidate = None;
+            self.base_failure = None;
+            self.failed_base = None;
+            self.comparator = None;
+            self.contradictions = 0;
+        }
+    }
+
     fn session_changed(&mut self, session: Option<u64>, nonce: [u8; 16], a: &mut Actions) {
         self.cancel(Reason::SessionChanged, a);
+        self.clear_secondary_search();
         // An unused handoff ended its original demand. Rekey starts one fresh bounded
         // demand; subsequent rekeys during that demand retain its absolute deadline.
         if self.failed_cycle || self.readiness.is_some() || secondary_tier(self.tier) {
@@ -1269,6 +1282,7 @@ impl Controller {
         if !self.bump_epoch(nonce, a) {
             return;
         }
+        self.clear_secondary_search();
         self.capability = CapabilityOutcome::Pending;
         self.receiver_nonce = [0; 16];
         self.secondary = SecondaryOutcome::None;
@@ -2160,6 +2174,11 @@ impl Controller {
                 .as_deref()
                 .and_then(|h| h.observation(MonotonicMillis(self.now.unwrap_or(0)))),
             search_bound: self.search_bound.map(|bound| bound.grid),
+            search_bound_provenance: Provenance(if self.search_bound.is_some() {
+                Provenance::OS_HINT
+            } else {
+                0
+            }),
             search_bound_expiry: self.search_bound.map(|bound| MonotonicMillis(bound.expiry)),
             l_hint_cap: self.l_hint_cap,
             reverse_envelope_u: None,
