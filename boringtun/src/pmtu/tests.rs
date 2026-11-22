@@ -9124,3 +9124,124 @@ fn coordinator_70_retired_epoch_cap_after_slow_reply() {
     assert_eq!(c.status().confirmed, None);
     assert_eq!(c.retained_secondary_epoch(), None);
 }
+
+#[test]
+fn coordinator_epoch_lifetime_across_changes() {
+    use super::controller::RetiredSecondaryEpoch;
+
+    let mut observations = Vec::new();
+    for tier in [Tier::I, Tier::R] {
+        for reason in [Reason::PathChanged, Reason::ProfileChanged, Reason::Config] {
+            let (mut c, ready) = select_secondary(tier, None);
+            full_sent(&mut c, ready, 100000);
+            let base = secondary_reply(&mut c, ready, 108000).probe.unwrap();
+            assert_eq!(base.kind, RequestKind::SecondaryProbe);
+            full_sent(&mut c, base, 108000);
+            assert_eq!(c.test_pending(), Some((base, Some(108000), Some(132000))));
+            let old_target = secondary_target(&c);
+            let mut config = c.test_config();
+            let epoch_nonce = [3; 16];
+            let mut binding = base.binding;
+            binding.evidence += 1;
+            let change = match reason {
+                Reason::PathChanged => {
+                    binding.path += 1;
+                    Event::PathChanged {
+                        path: binding.path,
+                        config,
+                        epoch_nonce,
+                    }
+                }
+                Reason::ProfileChanged => {
+                    binding.profile += 1;
+                    Event::ProfileChanged {
+                        profile: binding.profile,
+                        config,
+                        epoch_nonce,
+                    }
+                }
+                Reason::Config => {
+                    config.secondary = None; // Mask 4 in the pure controller.
+                    Event::SecondaryChanged {
+                        config,
+                        epoch_nonce,
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let action = event(&mut c, 108001, change);
+            assert_eq!(action.error, None);
+            assert_eq!(action.probe, None);
+            assert_eq!(
+                action.cancellation,
+                Some(Cancellation {
+                    handle: base.handle,
+                    reason
+                })
+            );
+            assert_eq!(c.test_pending(), None);
+
+            let status = c.status();
+            assert_eq!(status.binding, binding);
+            assert_eq!(c.test_config().secondary, config.secondary);
+            assert_eq!((status.tier, status.state), (Tier::E, State::Capability));
+            assert_eq!(status.operational, Some(config.initial));
+            assert!(status.provisional);
+            assert_eq!(status.confirmed, None);
+            assert!(!c.test_early());
+
+            let immediate = c.retained_secondary_epoch();
+            let late = secondary_receipt(
+                tier,
+                base,
+                108002,
+                old_target,
+                SecondaryPurpose::Probe,
+                base.target,
+            );
+            let reply = event(&mut c, 108002, late);
+            assert_eq!(
+                (reply.error, reply.probe, reply.cancellation),
+                (None, None, None)
+            );
+            assert_eq!(c.status().confirmed, None);
+            assert!(!c.test_early());
+            assert_eq!(c.test_pending(), None);
+
+            let e_at = if reason == Reason::PathChanged {
+                109000
+            } else {
+                116000
+            };
+            let first = event(&mut c, e_at, Event::Tick).probe.unwrap();
+            assert_eq!(
+                (first.kind, first.id.epoch_nonce, first.binding),
+                (RequestKind::Capability, epoch_nonce, binding)
+            );
+            assert_ne!(first.handle, base.handle);
+
+            event(&mut c, 124000, Event::Tick);
+            let before = c.retained_secondary_epoch();
+            event(&mut c, 124001, Event::Tick);
+            let at = c.retained_secondary_epoch();
+            let expected = config.secondary.map(|_| RetiredSecondaryEpoch {
+                binding: base.binding,
+                target: old_target,
+                expires: MonotonicMillis(124001),
+            });
+            println!(
+                "tier={tier:?} change={reason:?} ready_sent=100000 base_sent=108000 network=132000 changed=108001 retired={:?} receipt_at=108002 confirmed=None early=false first_e_at={e_at} old_at_change={immediate:?} old_at_124000={before:?} old_at_124001={at:?}",
+                action.cancellation,
+            );
+            observations.push((
+                tier,
+                reason,
+                (immediate, before, at),
+                (expected, expected, None),
+            ));
+        }
+    }
+    for (tier, reason, observed, expected) in observations {
+        assert_eq!(observed, expected, "{tier:?} {reason:?}");
+    }
+}

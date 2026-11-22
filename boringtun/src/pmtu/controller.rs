@@ -995,7 +995,9 @@ impl Controller {
         if let Change::Secondary(_) = change {
             self.secondary_generation += 1; // Reserved by validate_event before admission.
         }
-        if config.secondary.is_none() || matches!(change, Change::Path(_)) {
+        // A path change invalidates delivery evidence but keeps the previous
+        // epoch claimable while a secondary remains configured.
+        if config.secondary.is_none() {
             self.retired_secondary_epoch = None;
         }
         self.config = config;
