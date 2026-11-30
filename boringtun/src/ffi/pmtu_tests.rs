@@ -6355,16 +6355,114 @@ fn t6_f3_ffi_waiting_context_cannot_take_a_refill_ahead_of_older_ones() {
     }
 }
 
+/// The frozen Task 6 capture of the two v1 records below (cec3ec3,
+/// `ffi-bindings,mock-instant`): 192 status bytes and 96 result bytes.
+const V1_GOLDEN_STATUS: &str = "c0000000010000000000000000000000010000000100000001000000010000000a00000000000000000000000000000064000000000000000100000000000000b0040000c00500000000000000000000900400000000000000000000000000004841080000000000b1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000";
+const V1_GOLDEN_RESULT: &str = "60000000010000000000000000000000000000000300000000000000000000000a000000000000000000000000000000640000000000000001000000000000000000000000000000000000000000000048410800000000000000000001000000";
+/// `next_deadline_ms` in each record: the only bytes that follow time.
+const V1_STATUS_DEADLINE: std::ops::Range<usize> = 96..104;
+const V1_RESULT_DEADLINE: std::ops::Range<usize> = 80..88;
+/// The fixture's fixed host time.
+const V1_HOST_NOW: u64 = 1000;
+/// Noise's own wait in this fixture, on its clock from the tunnel's start:
+/// with no session, its earliest service instant is the key material's
+/// absolute bound, 3 x 180 s. The owner advertises the host time plus that
+/// wait as Noise reports it at the sampling instant, rounded up to whole
+/// milliseconds (`noise_wake_at`), so the capture holds 1000 + 540000.
+const V1_NOISE_WAIT: std::time::Duration = std::time::Duration::from_millis(540_000);
+
+/// A record's whole little-endian `next_deadline_ms` field.
+fn deadline_field(bytes: &[u8], span: std::ops::Range<usize>) -> u64 {
+    let mut le = [0u8; 8];
+    le.copy_from_slice(&bytes[span]);
+    u64::from_le_bytes(le)
+}
+
+/// The owner's rounding: a remaining wait in whole milliseconds, upward.
+fn wait_ms(wait: std::time::Duration) -> u64 {
+    u64::try_from(wait.as_nanos().div_ceil(1_000_000)).expect("a finite wait")
+}
+
+/// The range of deadlines a correct owner can publish when Noise's clock
+/// advanced by at most `elapsed` between the tunnel's start and the sample:
+/// none elapsed gives the captured value, and the most elapsed the earliest.
+#[cfg_attr(feature = "mock-instant", allow(dead_code))]
+fn v1_deadline_bounds(elapsed: std::time::Duration) -> std::ops::RangeInclusive<u64> {
+    let earliest = V1_HOST_NOW + wait_ms(V1_NOISE_WAIT.saturating_sub(elapsed));
+    earliest..=V1_HOST_NOW + wait_ms(V1_NOISE_WAIT)
+}
+
+#[cfg_attr(feature = "mock-instant", allow(dead_code))]
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// A v1 record taken on the native clock: every byte outside `deadline`
+/// equals the capture, and the deadline field, decoded whole and
+/// little-endian, lies in [`v1_deadline_bounds`] for the observed `elapsed`.
+/// Returns the decoded deadline.
+#[cfg_attr(feature = "mock-instant", allow(dead_code))]
+fn check_native_v1_record(
+    name: &str,
+    actual: &[u8],
+    golden: &[u8],
+    deadline: std::ops::Range<usize>,
+    elapsed: std::time::Duration,
+) -> Result<u64, String> {
+    if actual.len() != golden.len() {
+        return Err(format!(
+            "{name}: {} bytes, captured {}",
+            actual.len(),
+            golden.len()
+        ));
+    }
+    for (i, (a, g)) in actual.iter().zip(golden).enumerate() {
+        if !deadline.contains(&i) && a != g {
+            return Err(format!(
+                "{name}: static byte {i} is {a:02x}, captured {g:02x}"
+            ));
+        }
+    }
+    let field = |b: &[u8]| deadline_field(b, deadline.clone());
+    let bounds = v1_deadline_bounds(elapsed);
+    if field(golden) != *bounds.end() {
+        return Err(format!(
+            "{name}: the capture holds {}, not {}",
+            field(golden),
+            bounds.end()
+        ));
+    }
+    let value = field(actual);
+    if !bounds.contains(&value) {
+        return Err(format!(
+            "{name}: deadline {value} outside {bounds:?} for {elapsed:?} of native time"
+        ));
+    }
+    Ok(value)
+}
+
 #[test]
 fn pmtu_ffi_v1_records_unchanged_by_7_0() {
+    // On the native clock, Noise keeps its own time while the host clock
+    // stays at 1000: the tunnel's start (inside `lone`) is no earlier than
+    // `start`, and each record's deadline was sampled no later than the
+    // return of the call that published it (possibly cached by an earlier
+    // call, which is earlier still).
+    #[cfg(not(feature = "mock-instant"))]
+    let start = crate::sleepyinstant::Instant::now();
     let s = lone(1);
-    let now = wgp_u64::new(1000);
+    let now = wgp_u64::new(V1_HOST_NOW);
     let mut status = status_rec();
     let mut result = result();
     let packet = ipv4(s.local, Ipv4Addr::new(10, 9, 0, 2), 100, true);
     let mut output = [0; 2048];
     unsafe {
         assert_eq!(wireguard_pmtu_status_v1(s.ctx, now, &mut status), 0);
+        #[cfg(not(feature = "mock-instant"))]
+        let status_elapsed = start.elapsed();
         assert_eq!(
             wireguard_pmtu_write_v1(
                 s.ctx,
@@ -6379,11 +6477,78 @@ fn pmtu_ffi_v1_records_unchanged_by_7_0() {
             ),
             -3
         );
+        #[cfg(not(feature = "mock-instant"))]
+        let result_elapsed = start.elapsed();
         let status_bytes = std::slice::from_raw_parts(ptr_u8(&status), size_of::<wgp_status_v1>());
         let result_bytes = std::slice::from_raw_parts(ptr_u8(&result), size_of::<wgp_result_v1>());
-        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        assert_eq!(hex(status_bytes), "c0000000010000000000000000000000010000000100000001000000010000000a00000000000000000000000000000064000000000000000100000000000000b0040000c00500000000000000000000900400000000000000000000000000004841080000000000b1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000");
-        assert_eq!(hex(result_bytes), "60000000010000000000000000000000000000000300000000000000000000000a000000000000000000000000000000640000000000000001000000000000000000000000000000000000000000000048410800000000000000000001000000");
+        // Under the mock clock no time passes: every byte is the capture.
+        #[cfg(feature = "mock-instant")]
+        {
+            let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            assert_eq!(hex(status_bytes), V1_GOLDEN_STATUS);
+            assert_eq!(hex(result_bytes), V1_GOLDEN_RESULT);
+            let captured = V1_HOST_NOW + wait_ms(V1_NOISE_WAIT);
+            assert_eq!(deadline_field(status_bytes, V1_STATUS_DEADLINE), captured);
+            assert_eq!(deadline_field(result_bytes, V1_RESULT_DEADLINE), captured);
+        }
+        #[cfg(not(feature = "mock-instant"))]
+        {
+            let (golden_status, golden_result) = (unhex(V1_GOLDEN_STATUS), unhex(V1_GOLDEN_RESULT));
+            let check_status = |bytes: &[u8]| {
+                check_native_v1_record(
+                    "status",
+                    bytes,
+                    &golden_status,
+                    V1_STATUS_DEADLINE,
+                    status_elapsed,
+                )
+            };
+            let check_result = |bytes: &[u8]| {
+                check_native_v1_record(
+                    "result",
+                    bytes,
+                    &golden_result,
+                    V1_RESULT_DEADLINE,
+                    result_elapsed,
+                )
+            };
+            let status_deadline = check_status(status_bytes).unwrap_or_else(|e| panic!("{}", e));
+            let result_deadline = check_result(result_bytes).unwrap_or_else(|e| panic!("{}", e));
+            println!(
+                "native v1 deadlines: status {status_deadline} in {:?} ({status_elapsed:?}), \
+                 result {result_deadline} in {:?} ({result_elapsed:?})",
+                v1_deadline_bounds(status_elapsed),
+                v1_deadline_bounds(result_elapsed),
+            );
+            // The checks are not vacuous on these very records: a changed
+            // static byte and a deadline just outside either bound fail.
+            type Check<'a> = &'a dyn Fn(&[u8]) -> Result<u64, String>;
+            let records: [(&[u8], Check, std::time::Duration, std::ops::Range<usize>); 2] = [
+                (
+                    status_bytes,
+                    &check_status,
+                    status_elapsed,
+                    V1_STATUS_DEADLINE,
+                ),
+                (
+                    result_bytes,
+                    &check_result,
+                    result_elapsed,
+                    V1_RESULT_DEADLINE,
+                ),
+            ];
+            for (bytes, check, elapsed, span) in records {
+                let bounds = v1_deadline_bounds(elapsed);
+                let mut flipped = bytes.to_vec();
+                flipped[span.start - 1] ^= 1;
+                assert!(check(&flipped).is_err(), "a static byte change passed");
+                for outside in [*bounds.start() - 1, *bounds.end() + 1] {
+                    let mut moved = bytes.to_vec();
+                    moved[span.clone()].copy_from_slice(&outside.to_le_bytes());
+                    assert!(check(&moved).is_err(), "deadline {} passed", outside);
+                }
+            }
+        }
     }
 }
 
