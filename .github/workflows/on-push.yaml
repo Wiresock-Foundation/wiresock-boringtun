@@ -36,6 +36,7 @@ jobs:
       - rustfmt
       - tests
       - integration-tests
+      - pmtu-mock-tests
       - test-windows
       - win7-msrv
       - jni-smoke
@@ -309,6 +310,29 @@ jobs:
         with:
           tool: cargo-hack
       - run: cargo hack test --each-feature
+
+  # The DPLPMTUD fake-time tests need `mock-instant` together with `device`
+  # or `ffi-bindings`. `cargo hack --each-feature` enables one feature at a
+  # time and `--ignored` gets only `device` through the CLI, so without this
+  # job those tests (the Task 6 Device scenarios among them) would never be
+  # compiled in CI.
+  pmtu-mock-tests:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            features: device,ffi-bindings,mock-instant
+          - os: macos-latest
+            features: ffi-bindings,mock-instant
+          - os: windows-latest
+            features: ffi-bindings,mock-instant
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master (2026-10-15)
+        with:
+          toolchain: stable
+      - run: cargo test --locked -p boringtun --lib --features ${{ matrix.features }}
 
   integration-tests:
     strategy:
