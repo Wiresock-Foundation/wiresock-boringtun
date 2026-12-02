@@ -4181,6 +4181,26 @@ fn growth(
         .collect()
 }
 
+/// The process's resources once they match `base`, or after a bounded
+/// settling time. A closed Device's threads and descriptors are released by
+/// teardown that can still be finishing when `close` returns (a thread is
+/// listed in `/proc/self/task` until it has fully exited), so one instant
+/// sample can show a transient extra; a real leak stays after the wait and
+/// still fails the caller's check.
+#[cfg(not(feature = "mock-instant"))]
+fn settled_resources(
+    base: &std::collections::BTreeMap<String, i64>,
+) -> std::collections::BTreeMap<String, i64> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let now = resources();
+        if growth(base, &now).is_empty() || std::time::Instant::now() >= deadline {
+            return now;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// One native-clock pair: A negotiates E with B on real time and delivers
 /// data, then everything is closed. Returns the time to confirmation.
 #[cfg(not(feature = "mock-instant"))]
@@ -4278,7 +4298,7 @@ fn task6_native_fixture_lifecycle() {
             let mut cycles = Vec::new();
             for tag in 1..=4u16 {
                 took.push(native_cycle(&process, tag).as_millis());
-                cycles.push(growth(&base, &resources()));
+                cycles.push(growth(&base, &settled_resources(&base)));
             }
             // A fixture error after the pair is built and used: the unwind
             // releases everything a normal close does. The shared process
@@ -4296,7 +4316,7 @@ fn task6_native_fixture_lifecycle() {
                 panic!("a deliberate fixture error");
             }));
             assert!(unwound.is_err());
-            let after = resources();
+            let after = settled_resources(&base);
             let unwind = growth(&base, &after);
             let event_queue = ["[eventpoll]", "[timerfd]", "[eventfd]", "[signalfd]"];
             let sum = |g: &std::collections::BTreeMap<String, i64>, keys: &[&str]| -> i64 {

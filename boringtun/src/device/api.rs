@@ -3181,6 +3181,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn pmtu_refused_section_changes_nothing_in_it() {
         let (device, _tun_peer, _api_peer) = socket_device();
+        // Owner identities come from the Device's process resources, which
+        // are process-wide by default: give this Device its own, so that the
+        // identity checks below see only its sections, not parallel tests.
+        device
+            .read()
+            .try_writeable(
+                |_| {},
+                |d| d.set_pmtu_process(Arc::new(crate::device::pmtu::ProcessPmtu::new())),
+            )
+            .unwrap();
         let peer = x25519::PublicKey::from(&x25519::StaticSecret::from([2; 32]));
         let other = x25519::PublicKey::from(&x25519::StaticSecret::from([3; 32]));
         let (k, o) = (encode_hex(peer.as_bytes()), encode_hex(other.as_bytes()));
