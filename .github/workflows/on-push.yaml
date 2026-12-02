@@ -311,19 +311,14 @@ jobs:
           tool: cargo-hack
       - run: cargo hack test --each-feature
 
-  # The DPLPMTUD fake-time tests need `mock-instant` together with `device`
-  # or `ffi-bindings`. `cargo hack --each-feature` enables one feature at a
-  # time and `--ignored` gets only `device` through the CLI, so without this
-  # job those tests (the Task 6 Device scenarios among them) would never be
-  # compiled in CI.
+  # The DPLPMTUD C API fake-time tests need `ffi-bindings` together with
+  # `mock-instant`. On Linux and macOS the `tests` job's
+  # `cargo hack test --each-feature` runs them in its `--all-features` step;
+  # Windows otherwise runs only the default features (`test-windows`).
   pmtu-mock-tests:
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
-            features: device,ffi-bindings,mock-instant
-          - os: macos-latest
-            features: ffi-bindings,mock-instant
           - os: windows-latest
             features: ffi-bindings,mock-instant
     runs-on: ${{ matrix.os }}
