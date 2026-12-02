@@ -59,7 +59,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::convert::TryFrom;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -3023,14 +3023,30 @@ pub(super) struct WritableWaits {
 struct WaitEntry {
     socket: PmtuSocket,
     fd: std::os::unix::io::RawFd,
-    /// The duplicate descriptor `fd` names, shared with the registration's
-    /// handler. A hang-up (a retired connected socket) cancels the handler
-    /// without running it, so the entry can outlive the handler until the
-    /// reaper removes it; holding the descriptor open until then keeps `fd`
-    /// from being reused, so the reaper's clear by `fd` can only reach this
-    /// registration, never an unrelated one that took the number.
-    _dup: Arc<Socket>,
+    /// Whether the registration on `fd` still exists. A hang-up (a retired
+    /// connected socket) makes the event loop cancel the handler without
+    /// running it, so the entry can outlive its registration, and `fd` may
+    /// then name an unrelated registration that reused the number; the
+    /// handler's [`WaitDup`] clears this before its descriptor closes, and
+    /// the reaper clears by `fd` only while it is set.
+    registered: Arc<AtomicBool>,
     waiters: HashMap<u64, std::sync::Weak<Mutex<Peer>>>,
+}
+
+/// A writable registration's duplicate descriptor, owned by its handler.
+/// Dropping it (the handler ran and closed, the event loop canceled it, or
+/// the registration was refused) first marks the registration gone, then
+/// closes the descriptor -- promptly, so a retired connected socket does not
+/// stay in the kernel's lookup through this duplicate.
+struct WaitDup {
+    _dup: Socket,
+    registered: Arc<AtomicBool>,
+}
+
+impl Drop for WaitDup {
+    fn drop(&mut self) {
+        self.registered.store(false, Ordering::Release);
+    }
 }
 
 impl WritableWaits {
@@ -3300,8 +3316,15 @@ impl super::Device {
         let sem = socket.sem();
         let mut waits = self.pmtu.waits.lock();
         if let Some(entry) = waits.entries.get_mut(&sem) {
-            entry.waiters.insert(owner, Arc::downgrade(peer));
-            return;
+            if entry.registered.load(Ordering::Acquire) {
+                entry.waiters.insert(owner, Arc::downgrade(peer));
+                return;
+            }
+            // Its registration was canceled without running (a hang-up):
+            // nothing would wake a waiter that joined it. Its descriptor is
+            // already closed, so the entry just goes, and a fresh
+            // registration replaces it.
+            waits.entries.remove(&sem);
         }
         let dup = match socket {
             _ if waits.entries.len() >= waits.cap(self.pmtu.owners.len()) => None,
@@ -3320,8 +3343,8 @@ impl super::Device {
             PmtuSocket::Connected { .. } => None,
         };
         let registered = dup.and_then(|dup| {
-            let dup = Arc::new(dup);
-            let fd = std::os::unix::io::AsRawFd::as_raw_fd(&*dup);
+            let fd = std::os::unix::io::AsRawFd::as_raw_fd(&dup);
+            let registered = Arc::new(AtomicBool::new(true));
             let mut waiters = HashMap::new();
             waiters.insert(owner, Arc::downgrade(peer));
             // Recorded before the registration: a readiness reported at once
@@ -3331,12 +3354,16 @@ impl super::Device {
                 WaitEntry {
                     socket,
                     fd,
-                    _dup: Arc::clone(&dup),
+                    registered: Arc::clone(&registered),
                     waiters,
                 },
             );
+            let owned = WaitDup {
+                _dup: dup,
+                registered,
+            };
             let handler: super::Handler = Box::new(move |d, t| {
-                let _owned = &dup;
+                let _owned = &owned;
                 d.pmtu_writable_ready(sem, t);
                 super::Action::Close
             });
@@ -3459,9 +3486,12 @@ impl super::Device {
         }
         for sem in dead {
             if let Some(entry) = waits.entries.remove(&sem) {
-                // Safety: under the Device write lock (`&mut self`), so no
-                // handler of this registration is running.
-                unsafe { self.queue.clear_event_by_fd(entry.fd) };
+                // A canceled registration's number may belong to another.
+                if entry.registered.load(Ordering::Acquire) {
+                    // Safety: under the Device write lock (`&mut self`), so
+                    // no handler of this registration is running.
+                    unsafe { self.queue.clear_event_by_fd(entry.fd) };
+                }
             }
         }
         waits.reap_wanted = false;

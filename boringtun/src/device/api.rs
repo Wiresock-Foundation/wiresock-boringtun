@@ -3553,12 +3553,12 @@ mod tests {
     /// A hang-up on a writable registration's duplicate (its connected
     /// socket was shut down by a roam or connection expiry) cancels the
     /// handler without running it, so the registry entry outlives it until
-    /// the reaper. The entry keeps the duplicate open: its descriptor number
-    /// cannot be reused meanwhile, and the reaper's clear by that number
-    /// leaves an unrelated registration made in between untouched.
+    /// the reaper. The duplicate still closes at once, and an unrelated
+    /// registration that reuses its descriptor number before the reap is
+    /// left untouched by it.
     #[test]
     #[cfg(all(target_os = "linux", feature = "mock-instant"))]
-    fn pmtu_canceled_writable_registration_keeps_its_descriptor() {
+    fn pmtu_canceled_writable_registration_spares_a_reused_number() {
         use crate::device::udp_diagnostics::{FaultRule, Op, Site, Step};
         use crate::device::Action;
         use std::os::unix::io::AsRawFd;
@@ -3607,22 +3607,24 @@ mod tests {
             socket
         };
         let fd = device.read().pmtu.waits.lock().fd(socket.sem()).unwrap();
+        let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_ne!(other.as_raw_fd(), fd);
         // What the event loop does on EPOLLHUP: cancel, without the handler.
         unsafe { device.read().queue.clear_event_by_fd(fd) };
         assert_eq!(device.read().queue.registered_count(), baseline);
         assert_eq!(device.read().pmtu.waits.lock().len(), 1, "entry survives");
-        assert_ne!(
+        assert_eq!(
             unsafe { libc::fcntl(fd, libc::F_GETFD) },
             -1,
-            "the entry keeps its descriptor open"
+            "the canceled duplicate closes at once"
         );
-        // An unrelated registration made before the reap cannot take the
-        // number, and the reap leaves it registered.
-        let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let other_fd = other.as_raw_fd();
-        assert_ne!(other_fd, fd, "descriptor number reused");
+        // An unrelated socket (opened before, so on another number) is moved
+        // onto exactly that number before the reap; its registration
+        // survives the reap.
+        assert_eq!(unsafe { libc::dup2(other.as_raw_fd(), fd) }, fd);
         let handler: crate::device::Handler = Box::new(|_, _| Action::Continue);
-        device.read().queue.new_event(other_fd, handler).unwrap();
+        device.read().queue.new_event(fd, handler).unwrap();
+        assert_eq!(device.read().queue.registered_count(), baseline + 1);
         assert_eq!(
             uapi_set(&device, &format!("public_key={k}\nremove=true\n\n")),
             0
@@ -3633,7 +3635,10 @@ mod tests {
             baseline + 1,
             "the unrelated registration survives the reap"
         );
-        unsafe { device.read().queue.clear_event_by_fd(other_fd) };
+        unsafe {
+            device.read().queue.clear_event_by_fd(fd);
+            libc::close(fd);
+        }
         drop(other);
     }
 
