@@ -35,14 +35,13 @@
 //! fixture tests at the end use one real clock for both and run in every
 //! Device build.
 //!
-//! Resources. Every Device leaks the timerfd and eventfd descriptors of its
-//! event queue when it is dropped (`EventPoll` closes only its epoll
-//! descriptor; see `task6_native_fixture_lifecycle`). That is accepted
-//! production code outside this test's scope, so each scenario runs its
-//! body in a child process of this test binary (`isolated`), under a
-//! watchdog: the child's descriptors die with it, the parent's descriptor
-//! table and the rest of a parallel suite are untouched, and a hang is a
-//! bounded, recorded failure instead of a stuck suite.
+//! Resources. Each scenario runs its body in a child process of this test
+//! binary (`isolated`), under a watchdog: whatever the child holds dies with
+//! it, the parent's descriptor table and the rest of a parallel suite are
+//! untouched, and a hang is a bounded, recorded failure instead of a stuck
+//! suite. (The event queue's own timer and notification descriptors are
+//! closed when a Device is dropped; `task6_native_fixture_lifecycle` checks
+//! that.)
 
 #![cfg_attr(not(feature = "mock-instant"), allow(dead_code))]
 

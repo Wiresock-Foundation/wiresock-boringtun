@@ -36,7 +36,9 @@ set -uo pipefail
 candidate=""
 evidence=""
 repo=""
-base=de27f03f8006a5825e40efdf8daa672f80252260
+# The old caller's header: master before DPLPMTUD (byte-identical to the
+# header at the Task 5 base de27f03f, which only the PR branch holds).
+base=ea0f5f85946ed69fcb0ad2f4dadfb46a672e1c0d
 only=()
 while [ $# -gt 0 ]; do
   case "$1" in
