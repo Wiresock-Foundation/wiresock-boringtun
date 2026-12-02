@@ -3023,6 +3023,13 @@ pub(super) struct WritableWaits {
 struct WaitEntry {
     socket: PmtuSocket,
     fd: std::os::unix::io::RawFd,
+    /// The duplicate descriptor `fd` names, shared with the registration's
+    /// handler. A hang-up (a retired connected socket) cancels the handler
+    /// without running it, so the entry can outlive the handler until the
+    /// reaper removes it; holding the descriptor open until then keeps `fd`
+    /// from being reused, so the reaper's clear by `fd` can only reach this
+    /// registration, never an unrelated one that took the number.
+    _dup: Arc<Socket>,
     waiters: HashMap<u64, std::sync::Weak<Mutex<Peer>>>,
 }
 
@@ -3046,6 +3053,11 @@ impl WritableWaits {
     #[cfg(test)]
     pub(super) fn waiters(&self, sem: u64) -> usize {
         self.entries.get(&sem).map_or(0, |e| e.waiters.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fd(&self, sem: u64) -> Option<std::os::unix::io::RawFd> {
+        self.entries.get(&sem).map(|e| e.fd)
     }
 }
 
@@ -3308,7 +3320,8 @@ impl super::Device {
             PmtuSocket::Connected { .. } => None,
         };
         let registered = dup.and_then(|dup| {
-            let fd = std::os::unix::io::AsRawFd::as_raw_fd(&dup);
+            let dup = Arc::new(dup);
+            let fd = std::os::unix::io::AsRawFd::as_raw_fd(&*dup);
             let mut waiters = HashMap::new();
             waiters.insert(owner, Arc::downgrade(peer));
             // Recorded before the registration: a readiness reported at once
@@ -3318,6 +3331,7 @@ impl super::Device {
                 WaitEntry {
                     socket,
                     fd,
+                    _dup: Arc::clone(&dup),
                     waiters,
                 },
             );

@@ -3540,6 +3540,93 @@ mod tests {
         }
     }
 
+    /// A hang-up on a writable registration's duplicate (its connected
+    /// socket was shut down by a roam or connection expiry) cancels the
+    /// handler without running it, so the registry entry outlives it until
+    /// the reaper. The entry keeps the duplicate open: its descriptor number
+    /// cannot be reused meanwhile, and the reaper's clear by that number
+    /// leaves an unrelated registration made in between untouched.
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "mock-instant"))]
+    fn pmtu_canceled_writable_registration_keeps_its_descriptor() {
+        use crate::device::udp_diagnostics::{FaultRule, Op, Site, Step};
+        use crate::device::Action;
+        use std::os::unix::io::AsRawFd;
+        let _diag = crate::device::udp_diagnostics::diag_lock();
+        let (device, _tun_peer, _api_peer) = socket_device();
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let key = x25519::PublicKey::from(&x25519::StaticSecret::from([2; 32]));
+        let k = encode_hex(key.as_bytes());
+        assert_eq!(
+            uapi_set(
+                &device,
+                &format!(
+                    "private_key={}\nlisten_port=0\npublic_key={k}\nendpoint={}\n\
+                     allowed_ip=10.0.0.2/32\npmtu_policy=endpoint_preferred\n\
+                     pmtu_activate=true\n\n",
+                    "01".repeat(32),
+                    sink.local_addr().unwrap()
+                )
+            ),
+            0,
+            "[SETUP]"
+        );
+        let baseline = device.read().queue.registered_count();
+        let socket = {
+            let d = device.read();
+            d.udp_diag.plan(vec![FaultRule {
+                op: Op::Send,
+                site: Some(Site::PmtuShared),
+                socket: None,
+                dest: None,
+                script: vec![Step::Fail(libc::EAGAIN)],
+            }]);
+            let mut t = thread_data(&d);
+            d.pmtu_service_round(&mut t);
+            let socket = d
+                .peers
+                .get(&key)
+                .unwrap()
+                .lock()
+                .pmtu
+                .as_ref()
+                .unwrap()
+                .pinned_socket()
+                .unwrap();
+            assert_eq!(d.queue.registered_count(), baseline + 1, "armed");
+            socket
+        };
+        let fd = device.read().pmtu.waits.lock().fd(socket.sem()).unwrap();
+        // What the event loop does on EPOLLHUP: cancel, without the handler.
+        unsafe { device.read().queue.clear_event_by_fd(fd) };
+        assert_eq!(device.read().queue.registered_count(), baseline);
+        assert_eq!(device.read().pmtu.waits.lock().len(), 1, "entry survives");
+        assert_ne!(
+            unsafe { libc::fcntl(fd, libc::F_GETFD) },
+            -1,
+            "the entry keeps its descriptor open"
+        );
+        // An unrelated registration made before the reap cannot take the
+        // number, and the reap leaves it registered.
+        let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let other_fd = other.as_raw_fd();
+        assert_ne!(other_fd, fd, "descriptor number reused");
+        let handler: crate::device::Handler = Box::new(|_, _| Action::Continue);
+        device.read().queue.new_event(other_fd, handler).unwrap();
+        assert_eq!(
+            uapi_set(&device, &format!("public_key={k}\nremove=true\n\n")),
+            0
+        );
+        assert_eq!(device.read().pmtu.waits.lock().len(), 0, "reaped");
+        assert_eq!(
+            device.read().queue.registered_count(),
+            baseline + 1,
+            "the unrelated registration survives the reap"
+        );
+        unsafe { device.read().queue.clear_event_by_fd(other_fd) };
+        drop(other);
+    }
+
     // Coordinator diagnostics of the 255b9a0 recheck, committed verbatim.
 
     #[test]
