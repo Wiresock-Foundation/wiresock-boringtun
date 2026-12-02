@@ -233,7 +233,11 @@ impl Config {
             }
             _ => return Err(ConfigError::InvalidProfile),
         };
-        if self.initial.get() != base || self.floor.get() != floor {
+        // The profile bounds the configured sizes: a smaller same-path
+        // recovery base may be carried in, but nothing raises the profile's
+        // base, the floor never descends below the profile's, and the base
+        // never falls below the floor.
+        if self.initial.get() > base || self.floor.get() < floor || self.floor > self.initial {
             return Err(ConfigError::InvalidProfile);
         }
         // A CAP_REQ is one of the mandatory datagrams: it can never be larger

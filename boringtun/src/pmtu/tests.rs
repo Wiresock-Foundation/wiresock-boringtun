@@ -9245,3 +9245,75 @@ fn coordinator_epoch_lifetime_across_changes() {
         assert_eq!(observed, expected, "{tier:?} {reason:?}");
     }
 }
+
+/// A configured same-path recovery base below the profile's, and a floor
+/// above the profile's, are accepted and drive the Base offer; nothing may
+/// raise the base, lower the floor, or put the floor above the base.
+#[test]
+fn configured_base_and_floor_within_the_profile() {
+    let cfg = Config {
+        policy: Policy::Preferred,
+        initial: u(1100),
+        floor: u(600),
+        bootstrap: u(600),
+        ..Config::default()
+    };
+    let nonce = first_jitter_nonce(0);
+    let mut c = Controller::new(cfg, nonce).unwrap();
+    let cap = start_with_nonce(&mut c, 188950, nonce);
+    full_sent(&mut c, cap, 188950);
+    event(
+        &mut c,
+        189000,
+        Event::Capability(CapabilityConfirmed::new(
+            rec(cap, 189000),
+            [2; 16],
+            1,
+            u(1472),
+        )),
+    );
+    let base = event(&mut c, 189950, Event::Tick)
+        .probe
+        .expect("paced Base");
+    assert_eq!(base.target, u(1100));
+    for (initial, floor) in [(1208, 548), (1200, 540), (700, 800)] {
+        assert_eq!(
+            Controller::new(
+                Config {
+                    initial: u(initial),
+                    floor: u(floor),
+                    bootstrap: u(floor),
+                    ..cfg
+                },
+                [1; 16]
+            )
+            .err(),
+            Some(ConfigError::InvalidProfile),
+            "initial {initial} floor {floor}"
+        );
+    }
+    let ipv6 = Config {
+        family: Family::Ipv6,
+        actual_ip_headers: 40,
+        initial: u(1232),
+        floor: u(1232),
+        bootstrap: u(1232),
+        ..cfg
+    };
+    assert!(Controller::new(ipv6, [1; 16]).is_ok());
+    for (initial, floor) in [(1200, 1232), (1232, 1200)] {
+        assert_eq!(
+            Controller::new(
+                Config {
+                    initial: u(initial),
+                    floor: u(floor),
+                    ..ipv6
+                },
+                [1; 16]
+            )
+            .err(),
+            Some(ConfigError::InvalidProfile),
+            "IPv6 initial {initial} floor {floor}"
+        );
+    }
+}

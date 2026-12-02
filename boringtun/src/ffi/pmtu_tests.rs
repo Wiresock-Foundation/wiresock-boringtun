@@ -6623,3 +6623,38 @@ fn pmtu_ffi_sent_retirement_rejects_timely_receipt_without_kind_six() {
             .any(|&(handle, _)| handle == probe.handle.get()));
     }
 }
+
+/// A same-path recovery `base_u` below the profile's base, and a `floor_u`
+/// above its floor, attach (`docs/DPLPMTUD_FFI.md`, Units and Replacement);
+/// values outside the profile are refused with -3 and attach nothing.
+#[test]
+fn pmtu_ffi_configured_base_and_floor_attach() {
+    let acct = Arc::new(Accounting::with_manual_clock(1_000));
+    install(&acct);
+    let (ka, kb) = (keys(), keys());
+    let p = path(10, 100, 1472);
+    for (base_u, floor_u, expect) in [
+        (1100, 600, 0),
+        (1100, 0, 0),
+        (0, 600, 0),
+        (1208, 0, -3),
+        (0, 540, -3),
+        (700, 800, -3),
+    ] {
+        let t = plain_tunnel(&ka, &kb, 7);
+        let cfg = wgp_config_v1 {
+            base_u,
+            floor_u,
+            ..config(1)
+        };
+        let (r, ctx) = create(t, &cfg, &p, 1_000);
+        assert_eq!(r, expect, "base_u {base_u} floor_u {floor_u}");
+        assert_eq!(attached(t), r == 0, "base_u {base_u} floor_u {floor_u}");
+        unsafe {
+            if r == 0 {
+                wireguard_pmtu_destroy_v1(ctx);
+            }
+            tunnel_free(t);
+        }
+    }
+}
