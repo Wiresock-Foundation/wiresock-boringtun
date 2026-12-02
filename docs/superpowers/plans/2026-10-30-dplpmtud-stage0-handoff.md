@@ -9,7 +9,7 @@ Goal and observable result: Preserve the independently reviewed and owner-approv
   provenance in the separate documentation commit. Implementation stays unstarted.
 Repository / workspace / branch / exact base SHA:
   Wiresock-Foundation/wiresock-boringtun.
-  C:/Users/vadim/.codex/worktrees/dplpmtud-stage0/wiresock-boringtun.
+  $CODEX_HOME/worktrees/dplpmtud-stage0/wiresock-boringtun.
   Managed detached worktree at 3f60a4269b402ff25415948c189acf8af130d7c8;
   source branch docs/dplpmtud-plan-2026-10-30, product ea0f5f85946ed69fcb0ad2f4dadfb46a672e1c0d.
   Approved-documentation head is the commit containing this handoff; recheck
@@ -72,7 +72,7 @@ Verification, exact commands (PowerShell; read-only):
   Current managed-worktree Git status/diff has a sandbox context failure.
   Do not interpret a failure as clean. The validated read-only fallback is:
   Set-Location -LiteralPath 'D:/projects/wiresock-boringtun'
-  python 'C:/Users/vadim/.codex/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_stage0_approval.py'
+  python '$CODEX_HOME/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_stage0_approval.py'
   It compares all base blobs and the full file inventory, validates docs and
   the release transition, and prints hashes plus exit status. Run subsequent
   relative-path commands from the intended worktree, not the primary checkout.

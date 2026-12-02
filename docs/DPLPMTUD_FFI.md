@@ -1,6 +1,6 @@
 # DPLPMTUD owning C API (opt-in)
 
-Status: implementation of DPLPMTUD plan Task 5 under the approved R3 contract (`docs/superpowers/specs/2026-10-30-dplpmtud-wire-contract.md`, sections 6-11). It is **additive, opt-in per tunnel and disabled unless a context is created with a preferred or required policy**. A tunnel without a context keeps every existing behavior. This is not a release approval or a platform-support statement: the measured scope is listed at the end.
+Status: implementation of DPLPMTUD plan Task 5 under the approved R3 contract (`docs/superpowers/specs/2026-10-30-dplpmtud-wire-contract.md`, sections 6-11). It is **additive, opt-in per tunnel and disabled unless a context is created with a preferred or required policy**. A tunnel without a context keeps every existing behavior. This is not a platform-support statement: the measured scope is listed at the end.
 
 The API lets an embedder that owns its own sockets and event loop run E discovery (authenticated in-tunnel capability negotiation and full-size probes, R3 section 4) with an existing `wireguard_tunnel`. The library owns authentication, evidence, matching, finite budgets and state. The host owns sockets, scheduling, the send of every returned datagram and every byte it was handed.
 

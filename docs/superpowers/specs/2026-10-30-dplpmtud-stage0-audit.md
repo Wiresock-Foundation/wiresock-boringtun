@@ -10,7 +10,7 @@ Initial checkout `D:/projects/wiresock-boringtun` was clean on `master` at `5adb
 
 GitHub documentation branch `docs/dplpmtud-plan-2026-10-30` resolves to `3f60a4269b402ff25415948c189acf8af130d7c8`. Connector comparison and local inspection show three documentation commits above the product baseline: original proposal, compatibility refinement `66d0d343860036eab50fdcc24fe45803c967bcec`, coordinator starter. Only four Markdown documents and `packaging/boringtun/release-intent.json` differ from the product baseline. The latest commit adds the starter and publication/review notes; it does not implement the proposal.
 
-An isolated managed worktree was created at `C:/Users/vadim/.codex/worktrees/dplpmtud-stage0/wiresock-boringtun`, detached at `3f60a4269b402ff25415948c189acf8af130d7c8`. The approved contract belongs there. Do not use the older local-master SHA as an implementation base. Recheck branch/HEAD/dirt before any later dispatch. Approval is recorded below; the commit containing this record is the separate approved-documentation commit, with that exact base as its parent.
+An isolated managed worktree was created at `$CODEX_HOME/worktrees/dplpmtud-stage0/wiresock-boringtun`, detached at `3f60a4269b402ff25415948c189acf8af130d7c8`. The approved contract belongs there. Do not use the older local-master SHA as an implementation base. Recheck branch/HEAD/dirt before any later dispatch. Approval is recorded below; the commit containing this record is the separate approved-documentation commit, with that exact base as its parent.
 
 One attempted `git fetch origin refs/heads/docs/dplpmtud-plan-2026-10-30` in the primary checkout stopped with exit 1: `cannot open '.git/FETCH_HEAD': Permission denied`. Status: **denied; not retried**. No automatic-approval rejection was returned. Read-only connector access continued; the external pull later made the target commit locally available. The managed worktree was created from those available objects, without retrying the denied fetch or bypassing its write restriction.
 
@@ -77,15 +77,15 @@ The same independent reviewer inspected R3 and its actual diff against R2 and re
 
 Initial draft snapshot checks passed on Windows with Python 3.14.3 and Git 2.55.0.windows.2: all 201 tracked blobs compared against exact base (only normalizing checkout text CRLF), full file inventory including untracked drafts, then-four-file scope, UTF-8, balanced fences, six relative links, whitespace and `boringtun_version.check_transition` with schema 1 / none / 0.8.0. Historical design and plan Git-blob hashes reproduce the published review record. The approval-only update adds status references in the design and plan, making six changed paths; the reviewed R3 payload remains byte-identical. A separate read-only Python struct/arithmetic check reproduced the five plaintext header fixtures and R3 proposed record totals, including path 56, rx 104, status 192 and update 48; this is neither a ciphertext test nor a compiler ABI check.
 
-Git status/diff from the managed worktree returned `must be run in a work tree`; explicit context also exposed `cannot come back to cwd: Permission denied`. Read-only metadata reports a valid non-bare worktree, but the exact sandbox/Git interaction is unresolved. No Git configuration was changed. Therefore no clean-worktree claim is derived from those commands. The full direct-file/base-blob audit is the verification source. Its read-only helper is `C:/Users/vadim/.codex/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_stage0.py`, invoked from `D:/projects/wiresock-boringtun`; the final JSON transcript is retained alongside it. The primary checkout's own status and diff check passed and stayed clean.
+Git status/diff from the managed worktree returned `must be run in a work tree`; explicit context also exposed `cannot come back to cwd: Permission denied`. Read-only metadata reports a valid non-bare worktree, but the exact sandbox/Git interaction is unresolved. No Git configuration was changed. Therefore no clean-worktree claim is derived from those commands. The full direct-file/base-blob audit is the verification source. Its read-only helper is `$CODEX_HOME/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_stage0.py`, invoked from `D:/projects/wiresock-boringtun`; the final JSON transcript is retained alongside it. The primary checkout's own status and diff check passed and stayed clean.
 
 Product tests, C/Rust ABI builds, encrypted golden vectors, OS socket qualification and privileged networking are not run for this documentation-only work. The approved isolated lab does not yet exist in this task. No unavailable platform is a pass.
 
 Reproducible final commands, run from `D:/projects/wiresock-boringtun`:
 
 ```powershell
-python 'C:/Users/vadim/.codex/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_stage0_approval.py'
-python 'C:/Users/vadim/.codex/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_contract_layout.py'
+python '$CODEX_HOME/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_stage0_approval.py'
+python '$CODEX_HOME/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_contract_layout.py'
 git status --short --branch
 git diff --check
 ```

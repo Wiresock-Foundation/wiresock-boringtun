@@ -1,6 +1,6 @@
 # DPLPMTUD qualification (plan Task 6)
 
-Status: the plan Task 6 integration, robustness and qualification matrix for the approved R3 contract (`docs/superpowers/specs/2026-10-30-dplpmtud-wire-contract.md`). **DPLPMTUD stays disabled by default.** Nothing here enables it, changes a default, or approves a release or rollout. The independent protocol/security review of this work and the owner's rollout decision are still **pending**. Each supported cell below is a measured observation for one exact source revision, kernel, socket profile and lab, not a general platform promise.
+Status: the plan Task 6 integration, robustness and qualification matrix for the approved R3 contract (`docs/superpowers/specs/2026-10-30-dplpmtud-wire-contract.md`). **DPLPMTUD stays disabled by default.** Nothing here enables it or changes a default: each deployment opts in per peer or per tunnel. Each supported cell below is a measured observation for one exact source revision, kernel, socket profile and lab, not a general platform promise.
 
 Operator documentation for each surface: [Linux Device](DPLPMTUD_DEVICE.md), [owning C API](DPLPMTUD_FFI.md), [inner-packet handling](DPLPMTUD_INNER.md).
 
@@ -27,7 +27,7 @@ The matrix exits 0 only when every mandatory initial-Linux cell passes. Its per-
 | Task 5 C-host conformance (`task5_ffi_conformance.sh`, retained in the matrix) | The C API over qualified UDP sockets, including one AWG S4 = 64 profile (row R20, IPv4, unconnected) | AWG qualification of the Linux CLI |
 | Legacy and interoperability suites | An unmodified older BoringTun and a pinned amneziawg-go v3.1.20260828, both with a plain profile, as legacy peers; the existing AWG, header-protection and AWG 3.1 interoperability scripts (DPLPMTUD disabled) | E over arbitrary AWG sockets or profiles |
 
-Windows and macOS host networking remain unqualified. The R and I tiers and OS/ICMP error-queue hint ingestion remain plan Task 7. Defaults, rollout and release permission are unchanged by any of this.
+Windows and macOS host networking remain unqualified. The R and I tiers and OS/ICMP error-queue hint ingestion remain plan Task 7. Defaults are unchanged by any of this.
 
 ## How the matrix runs
 
@@ -83,8 +83,7 @@ The first Task 6 run found the following. Three were repaired in bounded product
 - **T6-O2 (resources, Linux Device event queue), repaired.** The event queue's timerfd, eventfd and signalfd descriptors were never closed: not when their event was removed, not when a registration was refused after the descriptor was created, and not when the queue was dropped (7 descriptors per Device in the measured configuration, so a long-lived process creating and destroying Devices accumulated them). The queue now owns exactly the descriptors it creates and closes each once, after its epoll removal and outside the queue's lock; descriptors a caller registers (sockets, the TUN) remain the caller's. Repeated Device create/use/close cycles and an unwinding error now leave no descriptor of any kind behind. The macOS kqueue adapter was not examined.
 - The plan's quantitative bounds hold under its stated assumptions (no rekey, timely ticks, no deferral). Real-network runs report latency and deferral separately; 1000 peers cannot all be confirmed at 10 probes per second, and evidence then expires rather than being extended.
 
-## Review and rollout gates
+## Rollout
 
-- Independent protocol/security and implementation review of Task 6: pending.
-- Owner rollout/release decision: pending. No deployment has been enabled.
-- Release intent stays schema 1, minor, base 0.8.0, version 0.9.0 for the full DPLPMTUD stack; it grants no release permission.
+- DPLPMTUD ships disabled. A deployment enables it per peer (Device UAPI) or per tunnel (C API), and should first qualify it on its own platform, kernel and socket profile; the support table above lists what was measured here.
+- It is released as a minor version, 0.9.0.
