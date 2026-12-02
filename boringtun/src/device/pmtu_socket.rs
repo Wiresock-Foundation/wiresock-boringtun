@@ -398,9 +398,11 @@ mod tests {
         assert!(facts.if_mtu >= 1280, "{:?}", facts);
     }
 
-    /// The one privileged, namespace-only qualification smoke. It refuses to
-    /// run outside the harness, which sets the marker only inside its own
-    /// dedicated namespaces (`tests/pmtu/task4_socket_smoke.sh`).
+    /// The one privileged, namespace-only qualification smoke. Outside the
+    /// harness, which sets the marker only inside its own dedicated
+    /// namespaces (`tests/pmtu/task4_socket_smoke.sh`), it does nothing, so
+    /// `cargo test -- --ignored` stays green. It then prints no result line,
+    /// and the harness verifier requires one, so a skip never qualifies.
     #[test]
     #[ignore]
     fn pmtu_socket_namespace_smoke() {
@@ -428,13 +430,24 @@ pub(crate) mod smoke {
 
     /// Run one scenario named by the harness environment and print one JSON
     /// result line. Panics (test failure) on any unmet expectation.
+    /// Without the marker (an ordinary `--ignored` run) it returns at once
+    /// and touches no socket. A marker set to anything but the harness's
+    /// namespace tag is a misconfigured harness and fails.
     pub(crate) fn run() {
-        let marker = std::env::var(MARKER).unwrap_or_default();
+        let Some(marker) = std::env::var_os(MARKER) else {
+            println!(
+                "pmtu_socket_namespace_smoke: skipped, {} unset (not inside the harness's \
+                 network namespace; use tests/pmtu/task4_socket_smoke.sh)",
+                MARKER
+            );
+            return;
+        };
         assert!(
-            marker.starts_with("dplpmtud-task4-"),
+            marker.to_string_lossy().starts_with("dplpmtud-task4-"),
             "pmtu_socket_namespace_smoke runs only inside the harness's dedicated network \
-             namespace ({} unset); use tests/pmtu/task4_socket_smoke.sh",
-            MARKER
+             namespace ({} is {:?}); use tests/pmtu/task4_socket_smoke.sh",
+            MARKER,
+            marker
         );
         let mode = env("PMTU_SMOKE_MODE"); // shared | connected
         let remote: SocketAddr = env("PMTU_SMOKE_REMOTE").parse().expect("remote");
