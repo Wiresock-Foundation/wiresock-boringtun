@@ -1094,6 +1094,34 @@ fn pmtu_ffi_record_extensions_are_checked() {
     let mut y = x;
     y.candidate_path.reserved[1] = 1;
     assert_eq!(read(&y), -2, "nested reserved");
+    // An unknown qualification bit in the candidate path is an unknown field
+    // bit: -2, and no byte of the result record is written.
+    let mut y = x;
+    y.candidate_path.qualification_bits = 31 | 32;
+    let mut r = wgp_result_v1 {
+        kind: 0x5a5a_5a5a,
+        code: 0x5a5a_5a5a,
+        next_deadline_ms: wgp_u64::new(0x5a5a_5a5a_5a5a_5a5a),
+        reason: 0x5a5a_5a5a,
+        ..result()
+    };
+    let untouched = r;
+    let mut out = vec![0u8; 2048];
+    let rc = unsafe {
+        wireguard_pmtu_read_v1(
+            ctx,
+            datagram.as_ptr(),
+            148,
+            &y,
+            &open_limits(),
+            now,
+            out.as_mut_ptr(),
+            2048,
+            &mut r,
+        )
+    };
+    assert_eq!(rc, -2, "unknown candidate qualification bit");
+    assert_eq!(r, untouched, "a -2 read wrote the result record");
     let mut cfg = config(0);
     cfg.reserved[0] = 1;
     let mut out = ptr::null_mut();

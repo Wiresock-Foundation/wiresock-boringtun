@@ -48,7 +48,7 @@ use crate::noise::pmtu_control::{ControlEntropy, OsEntropy};
 use crate::noise::Tunn;
 use crate::pmtu::owner::{
     CallDisposition, CallLimits, CallOutcome, HostEvent, InnerFacts, Owner, OwnerConfig,
-    OwnerError, OwnerStatus, PathFacts, ProfileUpdate, RefusedCode, RxFacts,
+    OwnerError, OwnerStatus, PathFacts, ProfileUpdate, RefusedCode, RxFacts, QUAL_ALL,
 };
 use crate::pmtu::shared::Accounting;
 use crate::pmtu::{CapabilityOutcome, Family, MonotonicMillis, Policy, Scope, State, Tier};
@@ -439,6 +439,12 @@ fn config_of(c: &wgp_config_v1) -> Result<OwnerConfig, Ret> {
 
 fn path_of(p: &wgp_path_v1) -> Result<PathFacts, Ret> {
     reserved_zero(&p.reserved)?;
+    // An unknown qualification bit is an unknown field bit: -2 here, before
+    // any call can write a result (a candidate path inside `wgp_rx_v1`
+    // included), not a refusal from the owner.
+    if p.qualification_bits & !QUAL_ALL != 0 {
+        return Err(WGP_E_UNSUPPORTED);
+    }
     Ok(PathFacts {
         path_generation: p.path_generation.get(),
         profile_generation: p.profile_generation.get(),

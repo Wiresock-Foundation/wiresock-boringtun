@@ -97,7 +97,7 @@ pub const QUAL_NO_FRAGMENTATION: u32 = 2;
 pub const QUAL_CACHE_BYPASS: u32 = 4;
 pub const QUAL_ONE_DATAGRAM: u32 = 8;
 pub const QUAL_EXACT_RECEIVE: u32 = 16;
-const QUAL_ALL: u32 = 31;
+pub(crate) const QUAL_ALL: u32 = 31;
 
 /// R3 result event_flags.
 pub mod flags {
