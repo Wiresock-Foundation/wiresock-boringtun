@@ -6654,7 +6654,9 @@ fn pmtu_ffi_sent_retirement_rejects_timely_receipt_without_kind_six() {
 
 /// A same-path recovery `base_u` below the profile's base, and a `floor_u`
 /// above its floor, attach (`docs/DPLPMTUD_FFI.md`, Units and Replacement);
-/// values outside the profile are refused with -3 and attach nothing.
+/// values outside the profile are refused with -3, attach nothing and spend
+/// no attachment token. Configured IPv6 values follow a later path whose
+/// header bytes shrink the profile, and the controller keeps that path.
 #[test]
 fn pmtu_ffi_configured_base_and_floor_attach() {
     let acct = Arc::new(Accounting::with_manual_clock(1_000));
@@ -6668,6 +6670,7 @@ fn pmtu_ffi_configured_base_and_floor_attach() {
         (1208, 0, -3),
         (0, 540, -3),
         (700, 800, -3),
+        (0, 1300, -3),
     ] {
         let t = plain_tunnel(&ka, &kb, 7);
         let cfg = wgp_config_v1 {
@@ -6675,14 +6678,63 @@ fn pmtu_ffi_configured_base_and_floor_attach() {
             floor_u,
             ..config(1)
         };
+        acct.set_next_attachment(77);
         let (r, ctx) = create(t, &cfg, &p, 1_000);
         assert_eq!(r, expect, "base_u {base_u} floor_u {floor_u}");
         assert_eq!(attached(t), r == 0, "base_u {base_u} floor_u {floor_u}");
+        let ctx = if r == 0 {
+            // A raised local floor bounds what this side sends, never the
+            // inbound gate for the peer's base: that stays the family's.
+            assert_eq!(
+                unsafe { seams::owner(ctx, |o| o.codec_family_floor()) },
+                548,
+                "base_u {base_u} floor_u {floor_u}: inbound gate"
+            );
+            ctx
+        } else {
+            // A refused configuration spent no attachment token.
+            let (r, ctx) = create(t, &config(1), &p, 1_000);
+            assert_eq!(r, 0);
+            ctx
+        };
         unsafe {
-            if r == 0 {
-                wireguard_pmtu_destroy_v1(ctx);
-            }
+            assert_eq!(
+                seams::owner(ctx, |o| o.token()),
+                77,
+                "base_u {base_u} floor_u {floor_u}: token"
+            );
+            wireguard_pmtu_destroy_v1(ctx);
             tunnel_free(t);
         }
+    }
+    let t = plain_tunnel(&ka, &kb, 7);
+    let cfg = wgp_config_v1 {
+        family: 6,
+        base_u: 1232,
+        floor_u: 1232,
+        ..config(1)
+    };
+    let p6 = wgp_path_v1 {
+        family: 6,
+        ip_header_bytes: 40,
+        ..path(10, 100, 1472)
+    };
+    let (r, ctx) = create(t, &cfg, &p6, 1_000);
+    assert_eq!(r, 0);
+    let errors = unsafe { seams::owner(ctx, |o| o.controller_errors()) };
+    let wider = wgp_path_v1 {
+        family: 6,
+        ip_header_bytes: 48,
+        ..path(11, 100, 1472)
+    };
+    unsafe {
+        assert_eq!(wireguard_pmtu_path_v1(ctx, &wider, wgp_u64::new(1_001)), 0);
+        assert_eq!(
+            seams::owner(ctx, |o| o.controller_errors()),
+            errors,
+            "the controller refused the IPv6 path with 48 header bytes"
+        );
+        wireguard_pmtu_destroy_v1(ctx);
+        tunnel_free(t);
     }
 }

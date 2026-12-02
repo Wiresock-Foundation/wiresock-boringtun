@@ -772,8 +772,10 @@ impl Settings {
         let (initial, floor) =
             family_bases(c.family, path.ip_header_bytes).ok_or(OwnerError::InvalidBounds)?;
         // A smaller same-path recovery cap may be carried in; nothing may
-        // raise the profile's base, and the floor never descends.
-        if base_u.is_some_and(|b| b > initial) || floor_u.is_some_and(|f| f < floor) {
+        // raise the profile's base, and the floor never descends below the
+        // profile's or rises above its base.
+        if base_u.is_some_and(|b| b > initial) || floor_u.is_some_and(|f| f < floor || f > initial)
+        {
             return Err(OwnerError::InvalidBounds);
         }
         if let (Some(b), Some(f)) = (base_u, floor_u) {
@@ -794,15 +796,20 @@ impl Settings {
     }
 
     /// The (initial, floor) a path of `family` uses: the configured values on
-    /// the configured family, the profile's own after a family change.
+    /// the configured family, the profile's own after a family change. The
+    /// configured values were checked against the creating path's profile;
+    /// an IPv6 profile's base and floor follow the path's header bytes, so on
+    /// a later path they are clamped into that path's profile (the floor
+    /// within the profile's floor and base, the base no higher than the
+    /// profile's and never below the floor), which the controller accepts.
     fn bases(&self, family: Family, headers: u32) -> Option<(u32, u32)> {
-        let (initial, floor) = family_bases(family, headers)?;
+        let (base, floor) = family_bases(family, headers)?;
         if family == self.config_family {
-            let floor = self.floor_u.unwrap_or(floor);
-            let initial = self.base_u.unwrap_or(initial).max(floor);
+            let floor = self.floor_u.map_or(floor, |f| f.clamp(floor, base));
+            let initial = self.base_u.map_or(base, |b| b.min(base)).max(floor);
             Some((initial, floor))
         } else {
-            Some((initial, floor))
+            Some((base, floor))
         }
     }
 
@@ -868,9 +875,9 @@ fn codec_sizes(
     p: &PathFacts,
 ) -> Result<ControlSizes, OwnerError> {
     let headers = p.ip_header_bytes;
-    let (_, floor) = s
-        .bases(p.family, headers)
-        .ok_or(OwnerError::InvalidBounds)?;
+    // The inbound gate is the family's own floor: a raised local floor
+    // bounds what this side sends, not what the peer may confirm with.
+    let (_, family_floor) = family_bases(p.family, headers).ok_or(OwnerError::InvalidBounds)?;
     let bootstrap = s
         .bootstrap(p.family, headers)
         .ok_or(OwnerError::InvalidBounds)?;
@@ -879,7 +886,7 @@ fn codec_sizes(
         receive_max_u: s.receive_max_u,
         local_max_u: outer_u.min(p.hard_u).clamp(1, MAX_U),
         response_cap_u: bootstrap.max(mandatory.ack).min(MAX_U),
-        family_floor_u: floor,
+        family_floor_u: family_floor,
     })
 }
 
@@ -1081,6 +1088,18 @@ impl Owner {
 
     pub(crate) fn token(&self) -> u64 {
         self.cap.token
+    }
+
+    /// Controller events refused so far, for the entry-point tests.
+    #[cfg(test)]
+    pub(crate) fn controller_errors(&self) -> u64 {
+        self.counters.controller_errors
+    }
+
+    /// The inbound family floor the codec gates a peer's base with.
+    #[cfg(test)]
+    pub(crate) fn codec_family_floor(&self) -> u32 {
+        self.ctx.sizes().family_floor_u
     }
 
     /// Give up this context's place in the process initiation queue.
