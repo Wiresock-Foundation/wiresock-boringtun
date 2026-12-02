@@ -72,7 +72,7 @@ Verification, exact commands (PowerShell; read-only):
   Current managed-worktree Git status/diff has a sandbox context failure.
   Do not interpret a failure as clean. The validated read-only fallback is:
   Set-Location -LiteralPath 'D:/projects/wiresock-boringtun'
-  python '$CODEX_HOME/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_stage0_approval.py'
+  python "$env:CODEX_HOME/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_stage0_approval.py"
   It compares all base blobs and the full file inventory, validates docs and
   the release transition, and prints hashes plus exit status. Run subsequent
   relative-path commands from the intended worktree, not the primary checkout.

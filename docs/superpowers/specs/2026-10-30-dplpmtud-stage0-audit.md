@@ -84,8 +84,8 @@ Product tests, C/Rust ABI builds, encrypted golden vectors, OS socket qualificat
 Reproducible final commands, run from `D:/projects/wiresock-boringtun`:
 
 ```powershell
-python '$CODEX_HOME/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_stage0_approval.py'
-python '$CODEX_HOME/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_contract_layout.py'
+python "$env:CODEX_HOME/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_stage0_approval.py"
+python "$env:CODEX_HOME/visualizations/2026/10/30/01a18d46-c057-7ac3-a086-81a9f10db31a/verify_contract_layout.py"
 git status --short --branch
 git diff --check
 ```
