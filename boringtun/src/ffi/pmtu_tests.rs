@@ -6663,14 +6663,22 @@ fn pmtu_ffi_configured_base_and_floor_attach() {
     install(&acct);
     let (ka, kb) = (keys(), keys());
     let p = path(10, 100, 1472);
-    for (base_u, floor_u, expect) in [
-        (1100, 600, 0),
-        (1100, 0, 0),
-        (0, 600, 0),
-        (1208, 0, -3),
-        (0, 540, -3),
-        (700, 800, -3),
-        (0, 1300, -3),
+    // (base_u, floor_u, result, the controller's (initial, floor, bootstrap)).
+    // A base_u below the floor is raised to it; the bootstrap cap defaults
+    // to the floor in use.
+    for (base_u, floor_u, expect, sizes) in [
+        (1100, 600, 0, (1100, 600, 600)),
+        (1100, 0, 0, (1100, 548, 548)),
+        (0, 600, 0, (1200, 600, 600)),
+        (0, 1200, 0, (1200, 1200, 1200)),
+        (1200, 1200, 0, (1200, 1200, 1200)),
+        (548, 548, 0, (548, 548, 548)),
+        (500, 0, 0, (548, 548, 548)),
+        (1208, 0, -3, (0, 0, 0)),
+        (0, 540, -3, (0, 0, 0)),
+        (700, 800, -3, (0, 0, 0)),
+        (0, 1201, -3, (0, 0, 0)),
+        (0, 1300, -3, (0, 0, 0)),
     ] {
         let t = plain_tunnel(&ka, &kb, 7);
         let cfg = wgp_config_v1 {
@@ -6683,13 +6691,21 @@ fn pmtu_ffi_configured_base_and_floor_attach() {
         assert_eq!(r, expect, "base_u {base_u} floor_u {floor_u}");
         assert_eq!(attached(t), r == 0, "base_u {base_u} floor_u {floor_u}");
         let ctx = if r == 0 {
-            // A raised local floor bounds what this side sends, never the
-            // inbound gate for the peer's base: that stays the family's.
-            assert_eq!(
-                unsafe { seams::owner(ctx, |o| o.codec_family_floor()) },
-                548,
-                "base_u {base_u} floor_u {floor_u}: inbound gate"
-            );
+            unsafe {
+                assert_eq!(
+                    seams::owner(ctx, |o| o.controller_sizes()),
+                    sizes,
+                    "base_u {base_u} floor_u {floor_u}: sizes"
+                );
+                // A raised local floor bounds what this side sends, never
+                // the inbound gate for the peer's base: that stays the
+                // family's.
+                assert_eq!(
+                    seams::owner(ctx, |o| o.codec_family_floor()),
+                    548,
+                    "base_u {base_u} floor_u {floor_u}: inbound gate"
+                );
+            }
             ctx
         } else {
             // A refused configuration spent no attachment token.
@@ -6707,6 +6723,9 @@ fn pmtu_ffi_configured_base_and_floor_attach() {
             tunnel_free(t);
         }
     }
+    // IPv6 values configured on 40 header bytes follow each later IPv6
+    // path's profile, in either direction, and come back after an IPv4
+    // path; the controller accepts every change.
     let t = plain_tunnel(&ka, &kb, 7);
     let cfg = wgp_config_v1 {
         family: 6,
@@ -6714,26 +6733,47 @@ fn pmtu_ffi_configured_base_and_floor_attach() {
         floor_u: 1232,
         ..config(1)
     };
-    let p6 = wgp_path_v1 {
+    let p6 = |token: u64, headers: u32| wgp_path_v1 {
         family: 6,
-        ip_header_bytes: 40,
-        ..path(10, 100, 1472)
+        ip_header_bytes: headers,
+        ..path(token, 100, 1472)
     };
-    let (r, ctx) = create(t, &cfg, &p6, 1_000);
+    let (r, ctx) = create(t, &cfg, &p6(10, 40), 1_000);
     assert_eq!(r, 0);
     let errors = unsafe { seams::owner(ctx, |o| o.controller_errors()) };
-    let wider = wgp_path_v1 {
-        family: 6,
-        ip_header_bytes: 48,
-        ..path(11, 100, 1472)
-    };
+    let steps = [
+        (p6(11, 48), 1224, 1224),
+        (p6(12, 40), 1232, 1232),
+        (path(13, 100, 1472), 1200, 548),
+        (p6(14, 56), 1216, 1216),
+    ];
+    for (at, (next, initial, floor)) in (1_001u64..).zip(steps) {
+        let what = format!("family {} headers {}", next.family, next.ip_header_bytes);
+        unsafe {
+            assert_eq!(
+                wireguard_pmtu_path_v1(ctx, &next, wgp_u64::new(at)),
+                0,
+                "{what}"
+            );
+            assert_eq!(
+                seams::owner(ctx, |o| o.controller_errors()),
+                errors,
+                "{what}: the controller refused the path"
+            );
+            assert_eq!(
+                seams::owner(ctx, |o| o.controller_sizes()),
+                (initial, floor, floor),
+                "{what}: sizes"
+            );
+            let family_floor = if next.family == 6 { floor } else { 548 };
+            assert_eq!(
+                seams::owner(ctx, |o| o.codec_family_floor()),
+                family_floor,
+                "{what}: inbound gate"
+            );
+        }
+    }
     unsafe {
-        assert_eq!(wireguard_pmtu_path_v1(ctx, &wider, wgp_u64::new(1_001)), 0);
-        assert_eq!(
-            seams::owner(ctx, |o| o.controller_errors()),
-            errors,
-            "the controller refused the IPv6 path with 48 header bytes"
-        );
         wireguard_pmtu_destroy_v1(ctx);
         tunnel_free(t);
     }

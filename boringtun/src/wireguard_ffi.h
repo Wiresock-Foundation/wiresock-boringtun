@@ -1175,7 +1175,7 @@ struct wgp_config_v1
     uint32_t floor_u;       // 0: profile default
     uint32_t maximum_u;     // 0: outer 1500; U plus the path's headers <= 1500
     uint32_t fallback_u;    // 0: no fallback
-    uint32_t bootstrap_u;   // 0: the family floor
+    uint32_t bootstrap_u;   // 0: the floor in use (floor_u, else the profile's)
     uint32_t receive_max_u; // 0: 65507
     uint32_t host_features;
     uint32_t profile_id;

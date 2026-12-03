@@ -1096,6 +1096,12 @@ impl Owner {
         self.counters.controller_errors
     }
 
+    /// The controller's (initial, floor, bootstrap) U on the current path.
+    #[cfg(test)]
+    pub(crate) fn controller_sizes(&self) -> (u32, u32, u32) {
+        self.controller.test_sizes()
+    }
+
     /// The inbound family floor the codec gates a peer's base with.
     #[cfg(test)]
     pub(crate) fn codec_family_floor(&self) -> u32 {
