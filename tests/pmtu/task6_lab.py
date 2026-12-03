@@ -33,9 +33,11 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -48,6 +50,75 @@ ACK_U = 136
 APP_PORT = 9000
 WG_A, WG_B = 51820, 51821
 APP_LEN = 64  # inner UDP payload of the background application packets
+
+# ---------------------------------------------------------------- UAPI sockets
+#
+# A Device publishes its UAPI socket at a fixed host path,
+# /var/run/wireguard/IF.sock (the candidate CLI adds an
+# /var/run/amneziawg/IF.sock alias; amneziawg-go uses only the latter), and
+# first removes whatever is at that name. Network namespaces share those
+# paths, so a child that published on the host could replace or remove an
+# entry this run does not own. Each Device child therefore runs in its own
+# mount namespace whose /run holds only this run's directory, bind-mounted
+# at both names: the host paths are never read, replaced or removed. Cleanup
+# removes only a recorded directory that is still the one this run created.
+
+RUN_DIR = os.path.realpath("/var/run")
+UAPI_SUBDIRS = ("wireguard", "amneziawg")
+# A run directory holds this file with the run's random token: a device and
+# inode alone do not prove ownership, since a removed directory's inode
+# number can be reused at once by whatever takes the name next.
+UAPI_MARK = ".t6uapi-owner"
+
+
+def private_uapi(own):
+    """The prefix that runs a command with RUN_DIR private and the UAPI
+    directories bound to `own`'s subdirectories."""
+    script = ('set -e; mount -t tmpfs -o mode=0755 t6uapi "$0"; '
+              'for d in wireguard amneziawg; do mkdir "$0/$d"; mount --bind "$1/$d" "$0/$d"; done; '
+              'shift; exec "$@"')
+    return ["unshare", "--mount", "--propagation", "private", "--", "sh", "-c", script,
+            RUN_DIR, own]
+
+
+def identity(path):
+    """`device:inode` of `path` itself (a symlink is not followed)."""
+    st = os.lstat(path)
+    return "%d:%d" % (st.st_dev, st.st_ino)
+
+
+def published_socket(path):
+    """Whether a socket (not a file, directory or link) is at `path`."""
+    try:
+        return stat.S_ISSOCK(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def owner_token(path):
+    """The token in `path`'s UAPI_MARK, or None (absent, a link, unreadable)."""
+    try:
+        fd = os.open(os.path.join(path, UAPI_MARK), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    with os.fdopen(fd) as f:
+        return f.read().strip()
+
+
+def remove_owned_dir(path, ident, token):
+    """Remove `path` only while it is the directory recorded as `ident` and
+    still holds this run's `token`. Returns "removed", "absent" or "foreign";
+    a foreign entry is left alone. Links inside (the alias, dangling or not)
+    are removed, never followed."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "absent"
+    if (not stat.S_ISDIR(st.st_mode) or "%d:%d" % (st.st_dev, st.st_ino) != ident
+            or owner_token(path) != token):
+        return "foreign"
+    shutil.rmtree(path)
+    return "removed"
 
 # ---------------------------------------------------------------- X25519 (RFC 7748)
 
@@ -273,22 +344,30 @@ class Cell:
     def start(self, side, binary, kind="candidate", connected=True):
         ifname = self.ifname[side]
         log = os.path.join(self.dir, "%s-%s.log" % (side, kind))
+        own = self.lab.uapi_dir()
         if kind == "amneziawg-go":
-            sock = "/var/run/amneziawg/%s.sock" % ifname
+            sub = "amneziawg"
             cmd = ["env", "LOG_LEVEL=error", binary, "-f", ifname]
         else:
-            sock = "/var/run/wireguard/%s.sock" % ifname
+            sub = "wireguard"
             cmd = [binary, ifname, "--foreground", "--disable-drop-privileges", "--threads", "2"]
             if not connected:
                 cmd.append("--disable-connected-udp")
-        self.lab.created_socket(sock)
-        p = self.bg(side, cmd, log)
+        sock = os.path.join(own, sub, ifname + ".sock")
+        # The names are this run's own and unused: whatever appears there
+        # afterwards is this child's publication.
+        for s in UAPI_SUBDIRS:
+            if os.path.lexists(os.path.join(own, s, ifname + ".sock")):
+                raise SetupError("UAPI name %s is already taken in %s" % (ifname, own))
+        if shutil.which("unshare") is None:
+            raise SetupError("unshare is required to keep the UAPI socket off the host paths")
+        p = self.bg(side, private_uapi(own) + cmd, log)
         for _ in range(100):
-            if os.path.exists(sock) or p.poll() is not None:
+            if published_socket(sock) or p.poll() is not None:
                 break
             time.sleep(0.1)
-        if not os.path.exists(sock):
-            raise SetupError("%s %s did not publish %s" % (kind, ifname, sock))
+        if p.poll() is not None or not published_socket(sock):
+            raise SetupError("%s %s did not publish a UAPI socket at %s" % (kind, ifname, sock))
         self.socks[side] = sock
         self.ex(side, "sysctl", "-q", "-w", "net.ipv4.conf.all.rp_filter=0",
                 "net.ipv4.conf.%s.rp_filter=0" % ifname, "net.ipv4.conf.%s.accept_local=1" % ifname,
@@ -687,7 +766,8 @@ class Lab:
         self.tag = args.tag[:8]
         self.meta = {"tag": self.tag}
         self.ns_file = os.path.join(ev, "namespaces.txt")
-        self.sock_file = os.path.join(ev, "sockets.txt")
+        self.uapi_file = os.path.join(ev, "uapi-dirs.txt")
+        self.own_uapi = None
         self.lock = threading.Lock()
         self.k = 0
         self.ipv6_inner = False
@@ -698,10 +778,23 @@ class Lab:
             with open(self.ns_file, "a") as f:
                 f.write(ns + "\n")
 
-    def created_socket(self, path):
+    def uapi_dir(self):
+        """This run's own UAPI directory (see `private_uapi`), created once.
+        It is marked with a random token and recorded with its identity and
+        that token before any child uses it, so an interrupted run still
+        removes exactly it and nothing that later takes its name."""
         with self.lock:
-            with open(self.sock_file, "a") as f:
-                f.write(path + "\n")
+            if self.own_uapi is None:
+                own = tempfile.mkdtemp(prefix="t6uapi-%s-" % self.tag)
+                token = secrets.token_hex(16)
+                with open(os.path.join(own, UAPI_MARK), "x") as f:
+                    f.write(token + "\n")
+                with open(self.uapi_file, "a") as f:
+                    f.write("%s %s %s\n" % (own, identity(own), token))
+                for s in UAPI_SUBDIRS:
+                    os.mkdir(os.path.join(own, s))
+                self.own_uapi = own
+            return self.own_uapi
 
     def next_cell(self, name):
         with self.lock:
@@ -1299,15 +1392,10 @@ class Lab:
         return out
 
     def cleanup(self):
-        if os.path.exists(self.sock_file):
-            with open(self.sock_file) as f:
-                sockets = f.read().split()
-            for path in sockets:
-                if os.path.exists(path):
-                    try:
-                        os.unlink(path)
-                    except OSError:
-                        pass
+        """Delete exactly what this run recorded: its namespaces (and their
+        processes) first, then its own UAPI directories. Repeatable: a name
+        already removed, or now held by something else, is left alone, and
+        every decision is appended to uapi-cleanup.txt."""
         if os.path.exists(self.ns_file):
             with open(self.ns_file) as f:
                 namespaces = f.read().split()
@@ -1320,6 +1408,16 @@ class Lab:
                     except (OSError, ValueError):
                         pass
                 subprocess.run(["ip", "netns", "del", ns], capture_output=True)
+        if os.path.exists(self.uapi_file):
+            with open(self.uapi_file) as f:
+                recorded = [line.split() for line in f if line.strip()]
+            with open(os.path.join(self.ev, "uapi-cleanup.txt"), "a") as log:
+                for path, ident, token in recorded:
+                    try:
+                        outcome = remove_owned_dir(path, ident, token)
+                    except OSError as e:
+                        outcome = "error: %s" % e
+                    log.write("%s %s %s\n" % (path, ident, outcome))
 
 
 def main(argv=None):

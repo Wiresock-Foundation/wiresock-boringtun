@@ -20,6 +20,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -434,29 +435,181 @@ class Captures(unittest.TestCase):
              {"sport": 51820, "u": 112}, {"sport": 51821, "u": 1200}], {112}), [160, 1200])
 
 
+def unit_lab(root, tag):
+    """A Lab whose evidence and temporary directories are both under `root`."""
+    args = mock.Mock(tag=tag, repo=root, old_ref="x", awg_go=None, awg31_go=None,
+                     candidate="0" * 40)
+    return task6_lab.Lab(root, root, args)
+
+
+def fake_ip(calls):
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return mock.Mock(stdout="", returncode=0)
+    return run
+
+
+def try_symlink(target, link):
+    try:
+        os.symlink(target, link)
+        return True
+    except (OSError, NotImplementedError):
+        return False
+
+
 class Cleanup(unittest.TestCase):
-    def test_cleanup_deletes_exactly_the_recorded_namespaces_and_sockets(self):
-        with tempfile.TemporaryDirectory() as d:
-            args = mock.Mock(tag="t6unit1", repo=d, old_ref="x", awg_go=None, awg31_go=None,
-                             candidate="0" * 40)
-            lab = task6_lab.Lab(d, d, args)
+    def test_cleanup_deletes_exactly_the_recorded_namespaces_and_uapi_dir(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(task6_lab.tempfile, "tempdir", d):
+            lab = unit_lab(d, "t6unit1")
             lab.created("t6unit11-a")
             lab.created("t6unit11-r")
-            sock = os.path.join(d, "fake.sock")
-            open(sock, "w").close()
-            lab.created_socket(sock)
+            own = lab.uapi_dir()
+            self.assertIs(lab.uapi_dir(), own, "one directory per run")
+            open(os.path.join(own, "wireguard", "t6unit11a.sock"), "w").close()
             calls = []
-
-            def fake_run(cmd, **kw):
-                calls.append(cmd)
-                return mock.Mock(stdout="", returncode=0)
-
-            with mock.patch.object(task6_lab.subprocess, "run", fake_run):
+            with mock.patch.object(task6_lab.subprocess, "run", fake_ip(calls)):
                 lab.cleanup()
             deleted = [c[3] for c in calls if c[:3] == ["ip", "netns", "del"]]
             self.assertEqual(deleted, ["t6unit11-a", "t6unit11-r"])
-            self.assertFalse(os.path.exists(sock))
+            self.assertFalse(os.path.lexists(own))
             self.assertFalse(any("list" in c for c in calls), "never enumerates namespaces")
+            with open(os.path.join(d, "uapi-cleanup.txt")) as f:
+                self.assertEqual(f.read().split()[-1], "removed")
+
+    def test_uapi_cleanup_keeps_foreign_entries_on_every_pass(self):
+        """R5: a link inside (the CLI's amneziawg alias, dangling or not) is
+        removed without touching its target; a name already cleaned and then
+        taken by something else, or replaced before the first pass (an
+        interrupted run), is left alone by every later pass."""
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(task6_lab.tempfile, "tempdir", d), \
+                mock.patch.object(task6_lab.subprocess, "run", fake_ip([])):
+            target = os.path.join(d, "foreign-target.sock")
+            with open(target, "w") as f:
+                f.write("foreign")
+            lab = unit_lab(d, "t6unit2")
+            own = lab.uapi_dir()
+            alias = os.path.join(own, "amneziawg", "t6unit21a.sock")
+            dangling = os.path.join(own, "amneziawg", "t6unit21b.sock")
+            linked = try_symlink(target, alias) and try_symlink(
+                os.path.join(d, "absent", "wg.sock"), dangling)
+            lab.cleanup()
+            self.assertFalse(os.path.lexists(own))
+            self.assertTrue(os.path.exists(target), "a link target is never followed")
+            # The name is reused by something else between passes.
+            os.mkdir(own)
+            with open(os.path.join(own, "theirs"), "w") as f:
+                f.write("x")
+            lab.cleanup()
+            lab.cleanup()
+            self.assertTrue(os.path.exists(os.path.join(own, "theirs")))
+            # Interrupted run: replaced before any cleanup ran.
+            ev2 = os.path.join(d, "ev2")
+            os.mkdir(ev2)
+            lab2 = unit_lab(ev2, "t6unit3")
+            own2 = lab2.uapi_dir()
+            shutil.rmtree(own2)
+            os.mkdir(own2)
+            lab2.cleanup()
+            self.assertTrue(os.path.isdir(own2))
+            with open(os.path.join(d, "ev2", "uapi-cleanup.txt")) as f:
+                self.assertEqual(f.read().split()[-1], "foreign")
+            with open(os.path.join(d, "uapi-cleanup.txt")) as f:
+                outcomes = [line.split()[-1] for line in f]
+            self.assertEqual(outcomes, ["removed", "foreign", "foreign"])
+            if not linked:
+                self.skipTest("symbolic links are not available here; link cases not run")
+
+    def test_start_publishes_only_in_the_run_directory(self):
+        """R5: the child runs with RUN_DIR private and the run's directory
+        bound at both UAPI names; only a socket the child creates there
+        counts as publication, never an existing name or another file."""
+        if not hasattr(socket, "AF_UNIX"):
+            self.skipTest("no AF_UNIX sockets here")
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(task6_lab.tempfile, "tempdir", d), \
+                mock.patch.object(task6_lab.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(task6_lab.Cell, "ex", lambda self, *a, **k: None), \
+                mock.patch.object(task6_lab.time, "sleep", lambda s: None):
+            lab = unit_lab(d, "t6unit4")
+            launched = []
+
+            def launch(publish, alive=True):
+                def bg(cell, side, cmd, log):
+                    launched.append(cmd)
+                    child = mock.Mock()
+                    child.poll.return_value = None if alive else 1
+                    if publish is not None:
+                        publish(os.path.join(lab.uapi_dir(), "wireguard",
+                                             cell.ifname[side] + ".sock"))
+                    return child
+                return mock.patch.object(task6_lab.Cell, "bg", bg)
+
+            held = []
+
+            def real_socket(path):
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.bind(path)
+                held.append(s)
+
+            cell = task6_lab.Cell(lab, "pub", 1)
+            with launch(real_socket):
+                cell.start("a", "/candidate/cli")
+            own = lab.uapi_dir()
+            self.assertEqual(cell.socks["a"], os.path.join(own, "wireguard", "t6unit41a.sock"))
+            cmd = launched[-1]
+            self.assertEqual(cmd[:len(task6_lab.private_uapi(own))], task6_lab.private_uapi(own))
+            self.assertEqual(cmd[len(task6_lab.private_uapi(own)):][:2], ["/candidate/cli", "t6unit41a"])
+            self.assertEqual(cmd[:4], ["unshare", "--mount", "--propagation", "private"])
+            self.assertNotIn("/var/run/wireguard", " ".join(cmd))
+            # A regular file is not a publication, nor is a child that exits.
+            for k, (publish, alive) in enumerate(((lambda p: open(p, "w").close(), True),
+                                                  (real_socket, False), (None, True)), start=2):
+                c = task6_lab.Cell(lab, "bad%d" % k, k)
+                with launch(publish, alive), self.assertRaises(task6_lab.SetupError):
+                    c.start("a", "/candidate/cli")
+            # A name already present in the run's directory refuses before launch.
+            c = task6_lab.Cell(lab, "taken", 7)
+            open(os.path.join(own, "amneziawg", c.ifname["b"] + ".sock"), "w").close()
+            before = len(launched)
+            with launch(real_socket), self.assertRaises(task6_lab.SetupError):
+                c.start("b", "/candidate/cli")
+            self.assertEqual(len(launched), before, "nothing launched")
+            for s in held:
+                s.close()
+
+    def test_shell_fallback_removes_only_the_recorded_directory(self):
+        """R5: task6_matrix.sh's own cleanup obeys the same ownership rule,
+        and a second pass changes nothing."""
+        bash = shutil.which("bash")
+        if bash is None or not sys.platform.startswith("linux"):
+            self.skipTest("the shell fallback is checked on Linux")
+        script = os.path.join(HERE, "pmtu", "task6_matrix.sh")
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(task6_lab.tempfile, "tempdir", d):
+            target = os.path.join(d, "foreign-target.sock")
+            open(target, "w").close()
+            lab = unit_lab(d, "t6unit5")
+            own = lab.uapi_dir()
+            os.symlink(target, os.path.join(own, "amneziawg", "t6unit51a.sock"))
+            os.symlink(os.path.join(d, "absent"), os.path.join(own, "amneziawg", "t6unit51b.sock"))
+            # A recorded name now held by something else with the very same
+            # identity (an inode number reused) but not this run's token.
+            foreign = os.path.join(d, "t6uapi-t6unit5-foreign")
+            os.mkdir(foreign)
+            with open(os.path.join(foreign, task6_lab.UAPI_MARK), "w") as f:
+                f.write("1" * 32 + "\n")
+            with open(os.path.join(d, "uapi-dirs.txt"), "a") as f:
+                f.write("%s %s %s\n" % (foreign, task6_lab.identity(foreign), "0" * 32))
+            p = subprocess.run([bash, "-c", 'evidence="$1"; eval "$(sed -n "/^cleanup() {/,/^}/p" "$2")"; '
+                                'cleanup; cleanup', "_", d, script],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse(os.path.lexists(own), p.stdout)
+            self.assertTrue(os.path.isdir(foreign), p.stdout)
+            self.assertTrue(os.path.exists(target))
+            self.assertEqual(p.stdout.count("cleanup: removed"), 1, p.stdout)
 
     def test_uapi_sections_are_terminated(self):
         with tempfile.TemporaryDirectory() as d:

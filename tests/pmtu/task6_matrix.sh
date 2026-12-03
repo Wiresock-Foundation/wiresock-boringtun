@@ -16,8 +16,12 @@
 # turns any result into 3: such a run qualifies nothing.
 #
 # It runs only in the dedicated, approved disposable lab. Every namespace
-# and UAPI socket the run creates is recorded in the evidence directory as
-# it is created, and exactly those are removed on exit, error or signal.
+# and UAPI socket directory the run creates is recorded in the evidence
+# directory as it is created, and exactly those are removed on exit, error
+# or signal; a directory is removed only while it is still the one recorded
+# (device and inode). Device children publish their UAPI sockets only in
+# that directory, from a private mount namespace, never at the host's
+# /var/run/wireguard or /var/run/amneziawg names (task6_lab.private_uapi).
 # Nothing else is enumerated or deleted, no host module is loaded, and no
 # host route, firewall rule, sysctl or interface is changed (compared before
 # and after).
@@ -43,7 +47,7 @@ if [ "$(id -u)" != 0 ]; then
   echo "INCOMPLETE: the lab needs root for its own namespaces (sudo -E)" >&2; exit 3
 fi
 export PATH="$PATH:/usr/sbin:/sbin"
-for tool in git cargo ip nft tcpdump python3 ping sha256sum tar; do
+for tool in git cargo ip nft tcpdump python3 ping sha256sum tar unshare mount stat; do
   command -v "$tool" >/dev/null || { echo "INCOMPLETE: missing $tool" >&2; exit 3; }
 done
 [ -c /dev/net/tun ] || { echo "INCOMPLETE: no /dev/net/tun" >&2; exit 3; }
@@ -60,19 +64,35 @@ host_state() {
     sysctl net.ipv4.ip_forward net.ipv6.conf.all.forwarding
     nft -s list ruleset 2>&1 | sha256sum
     ip netns list
-    find /var/run/wireguard /var/run/amneziawg -type s 2>/dev/null | sort
+    # Every entry (socket, alias link, anything else) with its inode, so a
+    # replaced host entry shows as a change too.
+    find /var/run/wireguard /var/run/amneziawg -mindepth 1 -printf '%p %y %i\n' 2>/dev/null | sort
   } 2>&1 | sed -E 's/ (qlen|link-netnsid) [0-9]+//g'
 }
 cleanup() {
-  if [ -f "$evidence/sockets.txt" ]; then
-    while read -r s; do [ -n "$s" ] && rm -f -- "$s"; done < "$evidence/sockets.txt"
-  fi
   if [ -f "$evidence/namespaces.txt" ]; then
     while read -r ns; do
       [ -n "$ns" ] || continue
       ip netns pids "$ns" 2>/dev/null | xargs -r kill -9 2>/dev/null
       ip netns del "$ns" 2>/dev/null && echo "cleanup: deleted namespace $ns"
     done < "$evidence/namespaces.txt"
+  fi
+  # This run's own UAPI directories only: still a directory named t6uapi-*
+  # with the recorded identity and holding the recorded token (an inode
+  # number alone can be reused), else left alone (removed earlier, or since
+  # taken by something else). rm does not follow the links inside.
+  if [ -f "$evidence/uapi-dirs.txt" ]; then
+    while read -r dir ident token; do
+      [ -n "$dir" ] && [ -n "$token" ] || continue
+      case "$(basename -- "$dir")" in t6uapi-*) ;; *) echo "cleanup: $dir is not a run directory; left alone"; continue ;; esac
+      mark="$dir/.t6uapi-owner"
+      if [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -c '%d:%i' -- "$dir")" = "$ident" ] \
+         && [ -f "$mark" ] && [ ! -L "$mark" ] && [ "$(cat -- "$mark")" = "$token" ]; then
+        rm -rf --one-file-system -- "$dir" && echo "cleanup: removed $dir"
+      else
+        echo "cleanup: $dir is absent or not this run's; left alone"
+      fi
+    done < "$evidence/uapi-dirs.txt"
   fi
 }
 trap cleanup EXIT
