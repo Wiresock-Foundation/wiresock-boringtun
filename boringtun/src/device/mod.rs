@@ -517,6 +517,13 @@ fn index_prefixes<D>(index: &AllowedIps<Arc<D>>, owner: &Arc<D>) -> Vec<(IpAddr,
 /// peer held locked, and the packet waiting to be committed.
 type AcceptedFromPeer<'m> = (&'m Arc<Mutex<Peer>>, MutexGuard<'m, Peer>, Authenticated);
 
+/// An anonymous reading's source and, on Linux, the egress facts of the
+/// qualified shared sockets (see [`authenticate_anonymous`]).
+#[cfg(target_os = "linux")]
+type Arrival<'a> = Option<(SocketAddr, pmtu::PathFacts<'a>)>;
+#[cfg(not(target_os = "linux"))]
+type Arrival<'a> = Option<(SocketAddr, std::marker::PhantomData<&'a ()>)>;
+
 /// One candidate reading's trial on the anonymous socket: find the peer the
 /// packet names, and have that peer's tunnel authenticate it.
 ///
@@ -530,6 +537,10 @@ type AcceptedFromPeer<'m> = (&'m Arc<Mutex<Peer>>, MutexGuard<'m, Peer>, Authent
 ///
 /// A free function over the two peer maps rather than inline in the handler,
 /// so the device tests run the lookup production runs.
+///
+/// `arrival` is the reading's source with the egress facts an enabled peer's
+/// admission previews the path of a move with (`pmtu::authenticate`); the
+/// production handler always passes it.
 fn authenticate_anonymous<'m>(
     peers: &'m HashMap<x25519::PublicKey, Arc<Mutex<Peer>>>,
     peers_by_idx: &'m HashMap<u32, Arc<Mutex<Peer>>>,
@@ -537,6 +548,7 @@ fn authenticate_anonymous<'m>(
     public_key: &x25519::PublicKey,
     packet: Packet,
     dst: &mut [u8],
+    arrival: Arrival<'_>,
 ) -> Result<AcceptedFromPeer<'m>, WireGuardError> {
     let peer = match &packet {
         Packet::HandshakeInit(p) => parse_handshake_anon(private_key, public_key, p)
@@ -559,9 +571,12 @@ fn authenticate_anonymous<'m>(
     // with Noise key age refreshed and mandatory response storage
     // preflighted before any state moves.
     #[cfg(target_os = "linux")]
-    let packet = pmtu::authenticate(&mut guard, packet, dst)?;
+    let packet = pmtu::authenticate(&mut guard, packet, dst, arrival)?;
     #[cfg(not(target_os = "linux"))]
-    let packet = guard.tunnel.authenticate(packet, dst)?;
+    let packet = {
+        let _ = arrival;
+        guard.tunnel.authenticate(packet, dst)?
+    };
     Ok((peer, guard, packet))
 }
 
@@ -2068,6 +2083,10 @@ impl Device {
                     // peer locked until the packet is committed below.
                     let datagram = &t.src_buf[..packet_len];
                     let dst_buf = &mut t.dst_buf;
+                    #[cfg(target_os = "linux")]
+                    let arrival = Some((from, d.pmtu.path_facts(d.fwmark)));
+                    #[cfg(not(target_os = "linux"))]
+                    let arrival = None;
                     let outcome = inbound::receive(
                         &d.config.amnezia,
                         obf,
@@ -2083,6 +2102,7 @@ impl Device {
                                 public_key,
                                 packet,
                                 &mut dst_buf[..],
+                                arrival,
                             )
                         },
                     );
@@ -3197,6 +3217,7 @@ mod ingress_tests {
                         &server_public,
                         packet,
                         &mut dst[..],
+                        None,
                     )
                 },
             ) {
@@ -3366,6 +3387,7 @@ mod ingress_tests {
                         &self.server_public,
                         packet,
                         &mut dst[..],
+                        None,
                     )
                 },
             ) {
@@ -3846,6 +3868,7 @@ mod ingress_tests {
                         &self.server_public,
                         packet,
                         &mut dst[..],
+                        None,
                     )
                 },
             ) {

@@ -81,6 +81,9 @@ struct Net {
     b: End,
     clock: Cell<u64>,
     fwmark: Cell<Option<u32>>,
+    /// Whether the anonymous ingress gives `authenticate` the reading's
+    /// arrival (as production does); off, only the commit previews a move.
+    arrival: Cell<bool>,
 }
 
 fn shared_socket(ipv6: bool) -> SharedSocket {
@@ -243,6 +246,7 @@ impl Net {
             },
             clock: Cell::new(0),
             fwmark: Cell::new(None),
+            arrival: Cell::new(true),
         }
     }
 
@@ -412,6 +416,7 @@ impl Net {
                     &end.public,
                     packet,
                     &mut dst[..],
+                    self.arrival.get().then(|| (from, env.path())),
                 )
             },
         );
@@ -3995,6 +4000,109 @@ fn pmtu_wg_response_busy_handshake_completion() {
     let c = net.counters(true);
     assert_eq!((c.response_dropped, c.response_refused), (0, 1));
     assert!(!net.take(false).is_empty(), "the keepalive reached B");
+}
+
+/// A handshake initiation from a new source is answered on the path it
+/// moves the endpoint to, so its answer is admitted under that candidate
+/// path's limits before anything commits -- at authentication and again at
+/// the commit. The candidate's egress link (scripted route facts) is one
+/// byte too small for the response while the current path's budget is
+/// ample: refused before the commit, the endpoint and path untouched,
+/// nothing sent, and the same datagram retried later is accepted once the
+/// candidate carries the response exactly; its copy is a replay. A reading
+/// from the current source needs no preview (no lookup).
+#[test]
+fn pmtu_move_answer_admitted_on_candidate_path() {
+    use super::pmtu::test_routes;
+    for arrival in [true, false] {
+        let label = if arrival { "authenticate" } else { "commit" };
+        let net = Net::new(Some(Policy::Preferred), None);
+        net.arrival.set(arrival);
+        let t = net.establish(&ipv4(200, true));
+        net.take(true);
+        // The current source: answered, no route lookup for it.
+        let looked = test_routes::seen().len();
+        let init = initiation_from(&net, false);
+        let responses = wg_responses(&net, true);
+        net.ingress(true, &init, net.b.addr, false, t);
+        assert_eq!(wg_responses(&net, true), responses + 1, "{}", label);
+        assert_eq!(test_routes::seen().len(), looked, "{}: no preview", label);
+        let response = net
+            .take(false)
+            .into_iter()
+            .find(|(d, _, _)| d[0] == 2)
+            .expect("the current-source response");
+        let size = response.0.len() as u32;
+        let roamed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        roamed.set_nonblocking(true).unwrap();
+        let new_from = roamed.local_addr().unwrap();
+        let egress = |if_mtu: u32| pmtu_socket::RouteFacts {
+            local: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ifindex: 99,
+            if_mtu,
+        };
+        // One byte short on the candidate path; the current one has room.
+        test_routes::script(new_from, Some(egress(size + 28 - 1)));
+        assert!(net.owner(true, |o| o.host_cap().0) > size);
+        let path = net.owner(true, |o| o.path_generation());
+        let before = net.counters(true);
+        let responses = wg_responses(&net, true);
+        let init = initiation_from(&net, false);
+        net.ingress(true, &init, new_from, false, t + 1);
+        let after = net.counters(true);
+        assert_eq!(
+            after.response_refused,
+            before.response_refused + 1,
+            "{}: refused",
+            label
+        );
+        assert_eq!(after.response_dropped, before.response_dropped, "{}", label);
+        assert_eq!(
+            net.a.peer.lock().endpoint().addr,
+            Some(net.b.addr),
+            "{}: the endpoint stays",
+            label
+        );
+        assert_eq!(net.owner(true, |o| o.path_generation()), path, "{}", label);
+        assert_eq!(wg_responses(&net, true), responses, "{}", label);
+        let mut buf = [0u8; 2048];
+        assert!(
+            roamed.recv_from(&mut buf).is_err(),
+            "{}: nothing sent",
+            label
+        );
+        // The candidate carries the response exactly: the same datagram is
+        // accepted, once, and answered on the new path.
+        test_routes::script(new_from, Some(egress(size + 28)));
+        net.ingress(true, &init, new_from, false, t + 2);
+        assert_eq!(
+            net.a.peer.lock().endpoint().addr,
+            Some(new_from),
+            "{}: adopted",
+            label
+        );
+        assert!(net.owner(true, |o| o.path_generation()) > path, "{}", label);
+        assert_eq!(net.owner(true, |o| o.host_cap().0), size, "{}", label);
+        assert_eq!(wg_responses(&net, true), responses + 1, "{}", label);
+        let (n, _) = roamed
+            .recv_from(&mut buf)
+            .expect("the response, on the new path");
+        assert_eq!((n as u32, buf[0]), (size, 2), "{}", label);
+        net.ingress(true, &init, new_from, false, t + 3);
+        assert_eq!(
+            wg_responses(&net, true),
+            responses + 1,
+            "{}: the copy is a replay",
+            label
+        );
+        let c = net.counters(true);
+        assert_eq!(
+            (c.response_dropped, c.response_refused),
+            (before.response_dropped, before.response_refused + 1),
+            "{}",
+            label
+        );
+    }
 }
 
 /// Mandatory response admission on both ingress paths. Connected: a busy

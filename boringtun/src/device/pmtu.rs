@@ -666,8 +666,32 @@ pub(super) struct Env<'a> {
     pub(super) clock: &'a dyn Fn() -> MonotonicMillis,
 }
 
-impl Env<'_> {
-    fn shared(&self, remote: SocketAddr) -> Option<&SharedSocket> {
+impl<'a> Env<'a> {
+    fn shared(&self, remote: SocketAddr) -> Option<&'a SharedSocket> {
+        self.path().shared(remote)
+    }
+
+    pub(super) fn path(&self) -> PathFacts<'a> {
+        PathFacts {
+            shared4: self.shared4,
+            shared6: self.shared6,
+            fwmark: self.fwmark,
+        }
+    }
+}
+
+/// The egress facts a pin is made of: the device's qualified shared sockets
+/// and its fwmark. All an admission needs to preview the path a reading's
+/// answer would leave on, before anything is adopted.
+#[derive(Clone, Copy)]
+pub(super) struct PathFacts<'a> {
+    pub(super) shared4: Option<&'a SharedSocket>,
+    pub(super) shared6: Option<&'a SharedSocket>,
+    pub(super) fwmark: Option<u32>,
+}
+
+impl<'a> PathFacts<'a> {
+    fn shared(&self, remote: SocketAddr) -> Option<&'a SharedSocket> {
         match remote {
             SocketAddr::V4(_) => self.shared4,
             SocketAddr::V6(_) => self.shared6,
@@ -989,16 +1013,20 @@ fn local_u(pin: Option<Pin>, family: Family, headers: u32) -> u32 {
 /// The route facts of a pin's flow: its destination, fwmark and the source
 /// port of the socket it leaves from. `None` when the lookup fails.
 fn route_of(pin: &Pin, peer: &Peer, env: &Env) -> Option<RouteFacts> {
-    let sport = match pin.socket {
+    let sock = match pin.socket {
         PmtuSocket::Shared { .. } => env.shared(pin.to).and_then(|s| s.sock.local_addr().ok()),
         PmtuSocket::Connected { .. } => peer
             .endpoint()
             .conn
             .as_ref()
             .and_then(|c| c.local_addr().ok()),
-    }
-    .and_then(|a| a.as_socket())
-    .map(|a| a.port());
+    };
+    route_from(pin, sock)
+}
+
+/// [`route_of`] with the source socket's local address given.
+fn route_from(pin: &Pin, sock: Option<socket2::SockAddr>) -> Option<RouteFacts> {
+    let sport = sock.and_then(|a| a.as_socket()).map(|a| a.port());
     #[cfg(test)]
     if let Some(answer) = test_routes::answer(pin.to, pin.fwmark, sport) {
         return answer;
@@ -1458,11 +1486,19 @@ impl PeerPmtu {
     /// handshake response -- so such a reading is refused before any
     /// handshake state moves. Receive budgets nothing else.
     fn limits(&self, busy_response: bool) -> Limits {
+        self.limits_on(self.host_u(), None, busy_response)
+    }
+
+    /// [`Self::limits`] under the host cap `host`; `fresh` additionally caps
+    /// the operational size with the initial size a new path's controller
+    /// starts from.
+    fn limits_on(&self, host: u32, fresh: Option<u32>, busy_response: bool) -> Limits {
         let s = self.controller.status();
-        let host = self.host_u().max(1);
+        let host = host.max(1);
         let base = s
             .operational
             .map_or(self.bootstrap_u(), UdpPayloadBytes::get);
+        let base = fresh.map_or(base, |f| base.min(f));
         let ordinary = base.min(host).max(1);
         let answer = if busy_response { 1 } else { ordinary };
         let candidate = s.hard_max.get().min(host).max(1);
@@ -1565,6 +1601,57 @@ impl PeerPmtu {
                 }
             }
         }
+    }
+
+    /// The limits a reading from `from` must be admitted under: the current
+    /// ones from the current endpoint, and for a reading that would move the
+    /// endpoint, the limits of the candidate path its answer would leave on
+    /// once adopted -- previewed, nothing adopted. The candidate is the pin
+    /// [`Self::desired_pin`] makes after the move (the qualified shared
+    /// socket of `from`'s family: a move closes any connected socket), with
+    /// its route facts looked up now. Its host cap follows [`local_u`] (an
+    /// unknown route is the family floor), and the operational size is the
+    /// smaller of the current one and the initial size the new path's
+    /// controller starts from: whichever of the two applies after the move
+    /// (the new configuration admitted or not), the answer fits.
+    fn admission_limits(
+        &self,
+        current: Option<SocketAddr>,
+        moves: bool,
+        from: SocketAddr,
+        path: &PathFacts,
+        busy_response: bool,
+    ) -> Limits {
+        if !moves || current == Some(from) {
+            return self.limits(busy_response);
+        }
+        let pin = path.shared(from).map(|shared| {
+            let mut pin = Pin {
+                to: from,
+                socket: PmtuSocket::Shared {
+                    sem: shared.sem,
+                    id: shared.id,
+                },
+                fwmark: path.fwmark,
+                route: None,
+                qualified: shared.readback.qualified(),
+            };
+            pin.route = route_from(&pin, shared.sock.local_addr().ok());
+            pin
+        });
+        let family = family_of(Some(from));
+        let headers = headers_of(family);
+        let host = self
+            .settings
+            .max_outer
+            .saturating_sub(headers + pmtu_socket::UDP_HEADER)
+            .min(local_u(pin, family, headers))
+            .min(MAX_U);
+        let initial = match family {
+            Family::Ipv4 => 1200,
+            Family::Ipv6 => family_base(family, headers).unwrap_or(1232),
+        };
+        self.limits_on(host, Some(initial), busy_response)
     }
 
     // ------------------------------------------------------------ path
@@ -3229,6 +3316,15 @@ impl DevicePmtu {
         self.shared4.is_some() || self.shared6.is_some()
     }
 
+    /// The egress facts an anonymous reading's admission previews.
+    pub(super) fn path_facts(&self, fwmark: Option<u32>) -> PathFacts<'_> {
+        PathFacts {
+            shared4: self.shared4.as_ref(),
+            shared6: self.shared6.as_ref(),
+            fwmark,
+        }
+    }
+
     pub(super) fn env<'a>(
         &'a self,
         diag: &'a DeviceUdpDiagnostics,
@@ -3878,7 +3974,9 @@ pub(super) fn authenticate(
     peer: &mut Peer,
     packet: Packet,
     dst: &mut [u8],
+    arrival: Option<(SocketAddr, PathFacts)>,
 ) -> Result<Authenticated, WireGuardError> {
+    let current = peer.endpoint().addr;
     let Peer { pmtu, tunnel, .. } = peer;
     let Some(o) = pmtu.as_mut() else {
         return tunnel.authenticate(packet, dst);
@@ -3887,7 +3985,18 @@ pub(super) fn authenticate(
     // timer callback has run since the session aged out.
     o.refresh_noise(tunnel);
     let busy = !o.response_admissible();
-    let limits = o.limits(busy);
+    // A handshake message from a new source is answered on the path it
+    // would move the endpoint to: its answer is admitted under that path's
+    // previewed limits. (Only these two kinds are answered here, and they
+    // passed mac1 and the rate limiter; a transport frame from a new source
+    // is previewed at the commit, once authenticated.)
+    let limits = match (arrival, &packet) {
+        (Some((from, path)), Packet::HandshakeInit(_) | Packet::HandshakeResponse(_)) => {
+            let from = super::peer::canonical_endpoint(from);
+            o.admission_limits(current, true, from, &path, busy)
+        }
+        _ => o.limits(busy),
+    };
     let result = tunnel.authenticate_with_budget(packet, dst, limits.ordinary_budget());
     if matches!(result, Err(WireGuardError::OutputBudgetExceeded)) {
         o.counters.response_refused += 1;
@@ -3920,14 +4029,24 @@ pub(super) fn commit_shared(
         let replaced = new_source.then(|| p.tunnel.begin_new_path());
         // Admitted again after this entry's own expiry, path and cap
         // changes: the commit re-admits the answer under these limits.
+        // A move is admitted under the previewed limits of the path it
+        // moves to, before anything is committed: a refused answer leaves
+        // the endpoint, the old path and the handshake as they were.
         let busy = !o.response_admissible();
+        let limits = o.admission_limits(
+            p.endpoint().addr,
+            packet.moves_endpoint(),
+            from,
+            &env.path(),
+            busy,
+        );
         let ingress = Ingress {
             original_u: datagram.len() as u32,
             truncated: datagram.len() >= super::MAX_UDP_SIZE,
             retired: false,
             candidate_path: candidate,
             source: Some(from),
-            limits: o.limits(busy),
+            limits,
             now: MonotonicMillis(now),
         };
         let (result, report) = p.tunnel.pmtu_commit_authenticated(
