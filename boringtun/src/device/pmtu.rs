@@ -972,6 +972,74 @@ fn family_base(family: Family, headers: u32) -> Option<u32> {
     }
 }
 
+/// The local interface ceiling L as U for a pin: the route's egress link
+/// MTU minus `headers` and UDP. No pin, nothing to cap (no egress either).
+/// A pin whose route facts are unknown -- the lookup failed -- is capped at
+/// the family floor, so an unknown route never authorizes a larger send.
+fn local_u(pin: Option<Pin>, family: Family, headers: u32) -> u32 {
+    match pin {
+        None => MAX_U,
+        Some(Pin { route: Some(r), .. }) => {
+            r.if_mtu.saturating_sub(headers + pmtu_socket::UDP_HEADER)
+        }
+        Some(Pin { route: None, .. }) => family_base(family, headers).unwrap_or(548),
+    }
+}
+
+/// The route facts of a pin's flow: its destination, fwmark and the source
+/// port of the socket it leaves from. `None` when the lookup fails.
+fn route_of(pin: &Pin, peer: &Peer, env: &Env) -> Option<RouteFacts> {
+    let sport = match pin.socket {
+        PmtuSocket::Shared { .. } => env.shared(pin.to).and_then(|s| s.sock.local_addr().ok()),
+        PmtuSocket::Connected { .. } => peer
+            .endpoint()
+            .conn
+            .as_ref()
+            .and_then(|c| c.local_addr().ok()),
+    }
+    .and_then(|a| a.as_socket())
+    .map(|a| a.port());
+    #[cfg(test)]
+    if let Some(answer) = test_routes::answer(pin.to, pin.fwmark, sport) {
+        return answer;
+    }
+    pmtu_socket::route_facts_from(pin.to, pin.fwmark, sport).ok()
+}
+
+/// A test seam for the route lookup: scripted route facts per destination
+/// on this thread, else the kernel's answer.
+#[cfg(test)]
+pub(super) mod test_routes {
+    use super::RouteFacts;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+
+    thread_local! {
+        static ROUTES: RefCell<HashMap<SocketAddr, Option<RouteFacts>>> = RefCell::new(HashMap::new());
+        static SEEN: RefCell<Vec<(SocketAddr, Option<u32>, Option<u16>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Answer lookups toward `to` with `facts` (`None`: the lookup fails).
+    pub(in crate::device) fn script(to: SocketAddr, facts: Option<RouteFacts>) {
+        ROUTES.with(|r| r.borrow_mut().insert(to, facts));
+    }
+
+    /// Every lookup made on this thread, in order, with its inputs.
+    pub(in crate::device) fn seen() -> Vec<(SocketAddr, Option<u32>, Option<u16>)> {
+        SEEN.with(|s| s.borrow().clone())
+    }
+
+    pub(super) fn answer(
+        to: SocketAddr,
+        fwmark: Option<u32>,
+        sport: Option<u16>,
+    ) -> Option<Option<RouteFacts>> {
+        SEEN.with(|s| s.borrow_mut().push((to, fwmark, sport)));
+        ROUTES.with(|r| r.borrow().get(&to).copied())
+    }
+}
+
 fn headers_of(family: Family) -> u32 {
     match family {
         Family::Ipv4 => pmtu_socket::IPV4_HEADER,
@@ -1283,6 +1351,11 @@ impl PeerPmtu {
             .as_ref()
             .map(|o| o.bytes.as_slice())
     }
+    /// The host cap U and the pinned route facts.
+    #[cfg(test)]
+    pub(super) fn host_cap(&self) -> (u32, Option<RouteFacts>) {
+        (self.host_u(), self.pin.and_then(|p| p.route))
+    }
     #[cfg(test)]
     pub(super) fn pinned_socket(&self) -> Option<PmtuSocket> {
         self.pinned()
@@ -1361,9 +1434,7 @@ impl PeerPmtu {
             .settings
             .max_outer
             .saturating_sub(headers + pmtu_socket::UDP_HEADER);
-        let local = self.pin.and_then(|p| p.route).map_or(MAX_U, |r| {
-            r.if_mtu.saturating_sub(headers + pmtu_socket::UDP_HEADER)
-        });
+        let local = local_u(self.pin, self.family, headers);
         outer.min(local).min(MAX_U)
     }
 
@@ -1548,7 +1619,7 @@ impl PeerPmtu {
         }
         match desired {
             Some(mut pin) => {
-                pin.route = pmtu_socket::route_facts(pin.to, pin.fwmark).ok();
+                pin.route = route_of(&pin, peer, env);
                 self.new_path(Some(pin), now, None)
             }
             None => self.new_path(None, now, None),
@@ -1585,9 +1656,7 @@ impl PeerPmtu {
         let family = family_of(pin.map(|p| p.to));
         self.family = family;
         let headers = self.headers();
-        let local_u = pin.and_then(|p| p.route).map_or(MAX_U, |r| {
-            r.if_mtu.saturating_sub(headers + pmtu_socket::UDP_HEADER)
-        });
+        let local_u = local_u(pin, family, headers);
         let qualified = pin.is_some_and(|p| p.qualified);
         self.reconfigure_codec(now);
         let config = controller_config(
@@ -1656,9 +1725,7 @@ impl PeerPmtu {
             Err(_) => UNFIT_MANDATORY,
         };
         let headers = self.headers();
-        let local_u = self.pin.and_then(|p| p.route).map_or(MAX_U, |r| {
-            r.if_mtu.saturating_sub(headers + pmtu_socket::UDP_HEADER)
-        });
+        let local_u = local_u(self.pin, self.family, headers);
         let config = controller_config(
             &settings,
             &mandatory,
@@ -2314,7 +2381,7 @@ impl PeerPmtu {
 
     fn pin_now(&self, peer: &Peer, env: &Env) -> Option<Pin> {
         self.desired_pin(peer, env).map(|mut p| {
-            p.route = pmtu_socket::route_facts(p.to, p.fwmark).ok();
+            p.route = route_of(&p, peer, env);
             p
         })
     }

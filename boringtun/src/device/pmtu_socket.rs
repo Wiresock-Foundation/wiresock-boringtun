@@ -20,15 +20,16 @@
 //! `UDP_GRO` is verified off, so the kernel cannot truncate or coalesce a
 //! received datagram and the received length is the original U.
 //!
-//! The `unsafe` here is confined to `setsockopt`/`getsockopt`/`ioctl`/
-//! `getifaddrs` calls on descriptors and buffers this module owns, each
+//! The `unsafe` here is confined to `setsockopt`/`getsockopt`/`ioctl`, the
+//! one rtnetlink route query (`socket`/`sendto`/`recv`) and
+//! `if_indextoname` calls on descriptors and buffers this module owns, each
 //! checked and with sizes from `size_of`.
 
 use std::convert::TryFrom;
 use std::io;
 use std::mem::{size_of, MaybeUninit};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
@@ -235,11 +236,17 @@ pub(crate) fn new_shared(ipv6: bool, port: u16, fwmark: Option<u32>) -> io::Resu
     Ok(sock)
 }
 
-/// The local facts of the route toward one endpoint: the source address the
-/// kernel selects, the interface that owns it and that interface's MTU. A
-/// UDP `connect` on a throwaway socket is a route lookup only; nothing is
-/// sent. The interface MTU is the local physical ceiling (L), never the
-/// kernel's cached path-MTU estimate and never the TUN MTU.
+/// The local facts of the route one UDP flow toward an endpoint takes: the
+/// interface the kernel's route actually sends it out of (not the interface
+/// the selected source address is assigned to -- a route may leave through
+/// another link), the source the route selects, and the egress link's MTU.
+/// The lookup is the kernel's own (`RTM_GETROUTE`, as `ip route get`), with
+/// the inputs that select the route for this flow: destination and family,
+/// fwmark, UDP and its ports, the caller's uid and an IPv6 scope's
+/// interface. Nothing is sent. The link MTU is the local physical ceiling
+/// (L), never the kernel's cached path-MTU estimate (a route's MTU metric is
+/// not read) and never the TUN MTU. A failed lookup is an error: the caller
+/// must not treat an unknown route as unlimited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RouteFacts {
     pub(crate) local: IpAddr,
@@ -247,7 +254,45 @@ pub(crate) struct RouteFacts {
     pub(crate) if_mtu: u32,
 }
 
+/// [`route_facts_from`] with no known source port (tests).
+#[cfg(test)]
 pub(crate) fn route_facts(remote: SocketAddr, fwmark: Option<u32>) -> io::Result<RouteFacts> {
+    route_facts_from(remote, fwmark, None)
+}
+
+/// The route facts of the flow from local UDP port `sport` (the socket the
+/// datagrams leave from, when known) to `remote` under `fwmark`.
+pub(crate) fn route_facts_from(
+    remote: SocketAddr,
+    fwmark: Option<u32>,
+    sport: Option<u16>,
+) -> io::Result<RouteFacts> {
+    let egress = route_get(remote, fwmark, sport)?;
+    let local = match egress.prefsrc {
+        Some(src) => src,
+        None => selected_source(remote, fwmark)?,
+    };
+    let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
+    // Safety: if_indextoname writes at most IFNAMSIZ bytes, NUL-terminated.
+    if unsafe { libc::if_indextoname(egress.oif, name.as_mut_ptr()) }.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let sock = Socket::new(
+        Domain::for_address(remote),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    let if_mtu = interface_mtu(&sock, &name)?;
+    Ok(RouteFacts {
+        local,
+        ifindex: egress.oif,
+        if_mtu,
+    })
+}
+
+/// The source a UDP `connect` selects (a route lookup only; nothing is
+/// sent), for a route reply that names no preferred source.
+fn selected_source(remote: SocketAddr, fwmark: Option<u32>) -> io::Result<IpAddr> {
     let sock = Socket::new(
         Domain::for_address(remote),
         Type::DGRAM,
@@ -257,70 +302,206 @@ pub(crate) fn route_facts(remote: SocketAddr, fwmark: Option<u32>) -> io::Result
         sock.set_mark(mark)?;
     }
     sock.connect(&remote.into())?;
-    let local = sock
+    Ok(sock
         .local_addr()?
         .as_socket()
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EAFNOSUPPORT))?
-        .ip();
-    let (ifindex, name) = interface_of(local)?;
-    let if_mtu = interface_mtu(&sock, &name)?;
-    Ok(RouteFacts {
-        local,
-        ifindex,
-        if_mtu,
-    })
+        .ip())
 }
 
-/// The interface that has `local` assigned, by walking `getifaddrs`.
-fn interface_of(local: IpAddr) -> io::Result<(u32, [libc::c_char; libc::IFNAMSIZ])> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // Safety: getifaddrs writes a list head we free below exactly once.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+// rtnetlink, as linux/netlink.h and linux/rtnetlink.h define it.
+const NLMSG_HDRLEN: usize = 16;
+const RTMSG_LEN: usize = 12;
+const NLMSG_ERROR: u16 = 2;
+const NLM_F_REQUEST: u16 = 1;
+const RTM_NEWROUTE: u16 = 24;
+const RTM_GETROUTE: u16 = 26;
+const RTA_DST: u16 = 1;
+const RTA_OIF: u16 = 4;
+const RTA_PREFSRC: u16 = 7;
+const RTA_MARK: u16 = 16;
+const RTA_UID: u16 = 25;
+const RTA_IP_PROTO: u16 = 27;
+const RTA_SPORT: u16 = 28;
+const RTA_DPORT: u16 = 29;
+const NLA_TYPE_MASK: u16 = 0x3fff;
+
+/// What one route lookup answered.
+#[derive(Debug)]
+struct Egress {
+    oif: u32,
+    prefsrc: Option<IpAddr>,
+}
+
+fn put_attr(msg: &mut Vec<u8>, kind: u16, data: &[u8]) {
+    msg.extend_from_slice(&((4 + data.len()) as u16).to_ne_bytes());
+    msg.extend_from_slice(&kind.to_ne_bytes());
+    msg.extend_from_slice(data);
+    while msg.len() % 4 != 0 {
+        msg.push(0);
+    }
+}
+
+/// One `RTM_GETROUTE` for the flow, answered by the kernel's route lookup.
+fn route_get(remote: SocketAddr, fwmark: Option<u32>, sport: Option<u16>) -> io::Result<Egress> {
+    let (family, dst, scope) = match remote {
+        SocketAddr::V4(a) => (libc::AF_INET, a.ip().octets().to_vec(), 0),
+        SocketAddr::V6(a) => (libc::AF_INET6, a.ip().octets().to_vec(), a.scope_id()),
+    };
+    let mut msg = vec![0u8; NLMSG_HDRLEN];
+    // rtmsg: family, destination prefix length, the rest zero.
+    msg.push(family as u8);
+    msg.push((dst.len() * 8) as u8);
+    msg.extend_from_slice(&[0u8; RTMSG_LEN - 2]);
+    put_attr(&mut msg, RTA_DST, &dst);
+    if scope != 0 {
+        put_attr(&mut msg, RTA_OIF, &scope.to_ne_bytes());
+    }
+    if let Some(mark) = fwmark {
+        put_attr(&mut msg, RTA_MARK, &mark.to_ne_bytes());
+    }
+    // Safety: getuid has no preconditions.
+    put_attr(&mut msg, RTA_UID, &unsafe { libc::getuid() }.to_ne_bytes());
+    put_attr(&mut msg, RTA_IP_PROTO, &[libc::IPPROTO_UDP as u8]);
+    if let Some(port) = sport {
+        put_attr(&mut msg, RTA_SPORT, &port.to_be_bytes());
+    }
+    put_attr(&mut msg, RTA_DPORT, &remote.port().to_be_bytes());
+    let len = msg.len() as u32;
+    msg[0..4].copy_from_slice(&len.to_ne_bytes());
+    msg[4..6].copy_from_slice(&RTM_GETROUTE.to_ne_bytes());
+    msg[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+    msg[8..12].copy_from_slice(&1u32.to_ne_bytes());
+
+    // Safety: plain socket creation; the descriptor is owned below.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut found = None;
-    let mut cur = head;
-    while !cur.is_null() {
-        // Safety: `cur` is a node of the list getifaddrs returned, unfreed.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        if ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() {
-            continue;
-        }
-        // Safety: a non-null sockaddr from getifaddrs of the family it names.
-        let family = unsafe { (*ifa.ifa_addr).sa_family } as libc::c_int;
-        let addr = match family {
-            libc::AF_INET => {
-                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-                IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)))
-            }
-            libc::AF_INET6 => {
-                let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-                IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr))
-            }
-            _ => continue,
-        };
-        if addr == local {
-            let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
-            // Safety: ifa_name is a NUL-terminated string of at most IFNAMSIZ.
-            let src = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_bytes();
-            if src.len() >= libc::IFNAMSIZ {
-                continue;
-            }
-            for (d, s) in name.iter_mut().zip(src) {
-                *d = *s as libc::c_char;
-            }
-            // Safety: `name` is NUL-terminated (zero-filled, shorter than IFNAMSIZ).
-            let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-            if index != 0 {
-                found = Some((index, name));
-                break;
-            }
-        }
+    // Safety: `fd` is a fresh descriptor owned by nothing else.
+    let fd = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) };
+    let timeout = libc::timeval {
+        tv_sec: 2,
+        tv_usec: 0,
+    };
+    // Safety: a valid timeval for SO_RCVTIMEO on an open socket.
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &timeout as *const libc::timeval as *const libc::c_void,
+            size_of::<libc::timeval>() as libc::socklen_t,
+        );
     }
-    // Safety: the head getifaddrs returned, freed once.
-    unsafe { libc::freeifaddrs(head) };
-    found.ok_or_else(|| io::Error::from_raw_os_error(libc::EADDRNOTAVAIL))
+    // Safety: a zeroed sockaddr_nl names the kernel.
+    let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    // Safety: `msg` and `kernel` are valid for the lengths given.
+    let sent = unsafe {
+        libc::sendto(
+            fd.as_raw_fd(),
+            msg.as_ptr() as *const libc::c_void,
+            msg.len(),
+            0,
+            &kernel as *const libc::sockaddr_nl as *const libc::sockaddr,
+            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buf = vec![0u8; 8192];
+    // Safety: `buf` is writable for its length.
+    let n = unsafe {
+        libc::recv(
+            fd.as_raw_fd(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+            0,
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    parse_route_reply(&buf[..n as usize])
+}
+
+fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_ne_bytes(
+        <[u8; 2]>::try_from(b.get(at..at + 2)?).ok()?,
+    ))
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_ne_bytes(
+        <[u8; 4]>::try_from(b.get(at..at + 4)?).ok()?,
+    ))
+}
+
+/// The output interface and preferred source of a route reply; the
+/// kernel's error, or EPROTO for a reply without an output interface.
+fn parse_route_reply(reply: &[u8]) -> io::Result<Egress> {
+    let bad = || io::Error::from_raw_os_error(libc::EPROTO);
+    let mut at = 0;
+    while at + NLMSG_HDRLEN <= reply.len() {
+        let len = u32_at(reply, at).ok_or_else(bad)? as usize;
+        let kind = u16_at(reply, at + 4).ok_or_else(bad)?;
+        if len < NLMSG_HDRLEN || at + len > reply.len() {
+            return Err(bad());
+        }
+        let body = &reply[at + NLMSG_HDRLEN..at + len];
+        match kind {
+            NLMSG_ERROR => {
+                let errno = u32_at(body, 0).ok_or_else(bad)? as i32;
+                if errno != 0 {
+                    return Err(io::Error::from_raw_os_error(-errno));
+                }
+            }
+            RTM_NEWROUTE => {
+                let family = i32::from(*body.first().ok_or_else(bad)?);
+                let mut oif = None;
+                let mut prefsrc = None;
+                let mut a = RTMSG_LEN;
+                while a + 4 <= body.len() {
+                    let alen = usize::from(u16_at(body, a).ok_or_else(bad)?);
+                    let akind = u16_at(body, a + 2).ok_or_else(bad)? & NLA_TYPE_MASK;
+                    if alen < 4 || a + alen > body.len() {
+                        return Err(bad());
+                    }
+                    let data = &body[a + 4..a + alen];
+                    match (akind, family, data.len()) {
+                        (RTA_OIF, _, 4) => oif = u32_at(data, 0),
+                        (RTA_PREFSRC, libc::AF_INET, 4) => {
+                            prefsrc = Some(IpAddr::V4(Ipv4Addr::new(
+                                data[0], data[1], data[2], data[3],
+                            )))
+                        }
+                        (RTA_PREFSRC, libc::AF_INET6, 16) => {
+                            let mut o = [0u8; 16];
+                            o.copy_from_slice(data);
+                            prefsrc = Some(IpAddr::V6(Ipv6Addr::from(o)));
+                        }
+                        _ => {}
+                    }
+                    a += (alen + 3) & !3;
+                }
+                return match oif {
+                    Some(oif) if oif != 0 => Ok(Egress { oif, prefsrc }),
+                    _ => Err(bad()),
+                };
+            }
+            _ => {}
+        }
+        at += (len + 3) & !3;
+    }
+    Err(bad())
 }
 
 fn interface_mtu(sock: &Socket, name: &[libc::c_char; libc::IFNAMSIZ]) -> io::Result<u32> {
@@ -389,13 +570,179 @@ mod tests {
         );
     }
 
-    /// Route facts name the interface owning the selected source and its MTU.
+    /// Route facts name the route's egress interface, its source and its MTU.
     #[test]
     fn pmtu_socket_route_facts_loopback() {
         let facts = route_facts("127.0.0.1:9".parse().unwrap(), None).unwrap();
         assert_eq!(facts.local, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert!(facts.ifindex > 0);
         assert!(facts.if_mtu >= 1280, "{:?}", facts);
+    }
+
+    fn nl(kind: u16, body: &[u8]) -> Vec<u8> {
+        let mut m = Vec::new();
+        m.extend_from_slice(&((NLMSG_HDRLEN + body.len()) as u32).to_ne_bytes());
+        m.extend_from_slice(&kind.to_ne_bytes());
+        m.extend_from_slice(&[0u8; 10]);
+        m.extend_from_slice(body);
+        m
+    }
+
+    /// A route reply yields its output interface and preferred source; a
+    /// kernel error, a reply without an output interface and a truncated
+    /// reply are errors, never a default interface.
+    #[test]
+    fn pmtu_socket_route_reply_parse() {
+        let mut body = vec![libc::AF_INET as u8, 32];
+        body.extend_from_slice(&[0u8; RTMSG_LEN - 2]);
+        let mut with_src = body.clone();
+        put_attr(&mut with_src, RTA_PREFSRC, &[10, 70, 1, 1]);
+        put_attr(&mut with_src, RTA_OIF, &3u32.to_ne_bytes());
+        let e = parse_route_reply(&nl(RTM_NEWROUTE, &with_src)).unwrap();
+        assert_eq!((e.oif, e.prefsrc), (3, Some("10.70.1.1".parse().unwrap())));
+        let mut no_oif = body.clone();
+        put_attr(&mut no_oif, RTA_PREFSRC, &[10, 70, 1, 1]);
+        let err = parse_route_reply(&nl(RTM_NEWROUTE, &no_oif)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPROTO));
+        let mut nack = (-libc::ENETUNREACH).to_ne_bytes().to_vec();
+        nack.extend_from_slice(&[0u8; 16]);
+        let err = parse_route_reply(&nl(NLMSG_ERROR, &nack)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENETUNREACH));
+        let whole = nl(RTM_NEWROUTE, &with_src);
+        let err = parse_route_reply(&whole[..whole.len() - 2]).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPROTO));
+        assert!(parse_route_reply(&[]).is_err());
+    }
+
+    fn ifindex_of(name: &str) -> u32 {
+        let c = std::ffi::CString::new(name).unwrap();
+        // Safety: a NUL-terminated name.
+        unsafe { libc::if_nametoindex(c.as_ptr()) }
+    }
+
+    /// The first global IPv4 address assigned to a link other than `lo`,
+    /// with that link's name.
+    fn assigned_ipv4() -> Option<(Ipv4Addr, String)> {
+        let out = std::process::Command::new("ip")
+            .args(["-o", "-4", "addr", "show", "scope", "global"])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|line| {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                let link = f.get(1)?.to_string();
+                let addr = f.get(3)?.split('/').next()?.parse().ok()?;
+                (link != "lo").then_some((addr, link))
+            })
+    }
+
+    /// The egress is the interface the kernel's route uses, not the one the
+    /// selected source is assigned to: a host's own address is routed
+    /// through `lo` though it is assigned to another link, whose MTU then
+    /// differs. Unprivileged; skipped when no such address exists.
+    #[test]
+    fn pmtu_socket_route_facts_use_the_route_egress() {
+        let Some((addr, assigned)) = assigned_ipv4() else {
+            println!("skipped: no non-loopback IPv4 address here");
+            return;
+        };
+        let facts = route_facts(SocketAddr::new(IpAddr::V4(addr), 9), None).unwrap();
+        assert_eq!(facts.local, IpAddr::V4(addr));
+        assert_ne!(ifindex_of(&assigned), ifindex_of("lo"));
+        assert_eq!(
+            facts.ifindex,
+            ifindex_of("lo"),
+            "{} is assigned to {} but routed through lo: {:?}",
+            addr,
+            assigned,
+            facts
+        );
+        let lo = route_facts("127.0.0.1:9".parse().unwrap(), None).unwrap();
+        assert_eq!(facts.if_mtu, lo.if_mtu, "the egress link's MTU");
+    }
+
+    /// The source on one link and the route out of another with a different
+    /// MTU, in IPv4 and IPv6, an IPv6 link-local scope and an fwmark policy
+    /// route, against same-route controls; the egress link's MTU caps a
+    /// complete UDP payload. Privileged: it builds its own network namespace
+    /// (unshared by this test's thread, gone when the thread ends) and runs
+    /// only with `BORINGTUN_PMTU_EGRESS_NETNS=1` in the disposable lab.
+    #[test]
+    #[ignore]
+    fn pmtu_socket_egress_namespace() {
+        if std::env::var_os("BORINGTUN_PMTU_EGRESS_NETNS").is_none() {
+            println!("pmtu_socket_egress_namespace: skipped, BORINGTUN_PMTU_EGRESS_NETNS unset");
+            return;
+        }
+        // Safety: unshare affects only this thread's network namespace.
+        assert_eq!(
+            unsafe { libc::unshare(libc::CLONE_NEWNET) },
+            0,
+            "unshare: {}",
+            io::Error::last_os_error()
+        );
+        let ip = |args: &str| {
+            let s = std::process::Command::new("ip")
+                .args(args.split_whitespace())
+                .status()
+                .unwrap();
+            assert!(s.success(), "ip {}", args);
+        };
+        ip("link set lo up");
+        for (name, mtu, v4, v6) in [
+            ("d1", 1500, "10.70.1.1/24", "fd70:1::1/64"),
+            ("d2", 1280, "10.70.2.1/24", "fd70:2::1/64"),
+            ("d3", 1400, "10.70.3.1/24", "fd70:3::1/64"),
+        ] {
+            ip(&format!("link add {} type dummy", name));
+            ip(&format!("link set {} mtu {} up", name, mtu));
+            ip(&format!("addr add {} dev {}", v4, name));
+            ip(&format!("-6 addr add {} dev {} nodad", v6, name));
+        }
+        ip("-6 addr add fe80::3/64 dev d3 nodad");
+        // Routes whose egress is not the source's link.
+        ip("route add 10.70.9.0/24 dev d2 src 10.70.1.1");
+        ip("-6 route add fd70:9::/64 dev d2 src fd70:1::1");
+        ip("rule add fwmark 7 table 70");
+        ip("route add 10.70.9.0/24 dev d3 src 10.70.1.1 table 70");
+        let (d1, d2, d3) = (ifindex_of("d1"), ifindex_of("d2"), ifindex_of("d3"));
+        let check = |remote: &str, mark: Option<u32>, oif: u32, mtu: u32| {
+            let remote: SocketAddr = remote.parse().unwrap();
+            let f = route_facts(remote, mark).unwrap();
+            assert_eq!(
+                (f.ifindex, f.if_mtu),
+                (oif, mtu),
+                "{} mark {:?}: {:?}",
+                remote,
+                mark,
+                f
+            );
+            f
+        };
+        let v4 = check("10.70.9.9:9", None, d2, 1280);
+        assert_eq!(
+            v4.local,
+            "10.70.1.1".parse::<IpAddr>().unwrap(),
+            "the source stays on d1"
+        );
+        check("10.70.1.9:9", None, d1, 1500);
+        let v6 = check("[fd70:9::9]:9", None, d2, 1280);
+        assert_eq!(v6.local, "fd70:1::1".parse::<IpAddr>().unwrap());
+        check("[fd70:1::9]:9", None, d1, 1500);
+        check(&format!("[fe80::9%{}]:9", d3), None, d3, 1400);
+        check("10.70.9.9:9", Some(7), d3, 1400);
+        // No route: the lookup fails instead of naming some interface.
+        let none = route_facts("10.99.0.1:9".parse().unwrap(), None).unwrap_err();
+        assert_eq!(none.raw_os_error(), Some(libc::ENETUNREACH), "{}", none);
+        // The egress MTU caps a complete UDP payload on a qualified socket.
+        let sock = new_shared(false, 0, None).unwrap();
+        let to: SockAddr = "10.70.9.9:9".parse::<SocketAddr>().unwrap().into();
+        let cap = (1280 - IPV4_HEADER - UDP_HEADER) as usize;
+        assert_eq!(sock.send_to(&vec![0u8; cap], &to).unwrap(), cap);
+        let over = sock.send_to(&vec![0u8; cap + 1], &to).unwrap_err();
+        assert_eq!(over.raw_os_error(), Some(libc::EMSGSIZE), "{}", over);
+        println!("pmtu_socket_egress_namespace: ok, IPv4 cap {} on d2", cap);
     }
 
     /// The one privileged, namespace-only qualification smoke. Outside the

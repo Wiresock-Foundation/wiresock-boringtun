@@ -1121,6 +1121,58 @@ fn pmtu_known_route_fwmark_source_change_invalidates() {
     assert_eq!(net.owner(true, |o| o.path_generation()), p2);
 }
 
+/// The local ceiling is the route's egress link, looked up for the pinned
+/// flow (destination, fwmark, the socket's source port), and an unknown
+/// route never lifts it: a failed lookup caps every send at the family
+/// floor rather than leaving only the profile's outer cap.
+#[test]
+fn pmtu_local_cap_follows_route_egress_and_unknown_is_floor() {
+    use super::pmtu::test_routes;
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let to = net.b.addr;
+    let egress = pmtu_socket::RouteFacts {
+        local: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ifindex: 99,
+        if_mtu: 1280,
+    };
+    test_routes::script(to, Some(egress));
+    let t = net.establish(&ipv4(200, true));
+    // 1280 - 20 - 8: the egress link, not the outer cap or the loopback MTU.
+    assert_eq!(net.owner(true, |o| o.host_cap()), (1252, Some(egress)));
+    assert_eq!(net.status(true).hard_max.get(), 1252);
+    let port = net.a.addr.port();
+    assert!(
+        test_routes::seen().contains(&(to, None, Some(port))),
+        "{:?}",
+        test_routes::seen()
+    );
+    // The route inputs carry the fwmark: a mark change re-pins and looks up
+    // again with it.
+    net.fwmark.set(Some(7));
+    net.service(true, t + 1);
+    assert!(test_routes::seen().contains(&(to, Some(7), Some(port))));
+    // The lookup fails: the IPv4 floor, never the outer cap.
+    test_routes::script(to, None);
+    net.fwmark.set(None);
+    net.service(true, t + 2);
+    assert_eq!(net.owner(true, |o| o.host_cap()), (548, None));
+    assert_eq!(net.status(true).hard_max.get(), 548);
+    // The connected socket's source port is the one looked up.
+    test_routes::script(to, Some(egress));
+    connect(&net, true);
+    net.service(true, t + 3);
+    assert_eq!(net.owner(true, |o| o.host_cap()), (1252, Some(egress)));
+    let conn = net
+        .a
+        .peer
+        .lock()
+        .endpoint()
+        .conn
+        .as_ref()
+        .map(|c| c.local_addr().unwrap().as_socket().unwrap().port());
+    assert!(test_routes::seen().contains(&(to, None, conn)));
+}
+
 #[test]
 fn pmtu_exact_receive_rejects_truncation_and_retired_input() {
     // The first full-size PROBE A sends arrives with one byte appended. On
