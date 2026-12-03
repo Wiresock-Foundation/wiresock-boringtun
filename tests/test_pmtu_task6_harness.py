@@ -639,19 +639,24 @@ class Cleanup(unittest.TestCase):
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash is not available")
+        # Run from the scripts' own directory by a relative name: a `bash`
+        # that is not the host's own (WSL's bash.exe on Windows) cannot open
+        # a host absolute path, but resolves a relative one against the
+        # working directory it was given.
         pmtu = os.path.join(HERE, "pmtu")
         for script, status in (("task6_matrix.sh", 3), ("task4_socket_smoke.sh", 2)):
             for argv in (["--evidence-dir"], ["--evidence-dir", "/abs/ok", "--evidence-dir"]):
-                with tempfile.TemporaryDirectory() as d:
-                    try:
-                        p = subprocess.run([bash, os.path.join(pmtu, script), *argv], cwd=d,
-                                           capture_output=True, text=True, timeout=10,
-                                           stdin=subprocess.DEVNULL)
-                    except subprocess.TimeoutExpired:
-                        self.fail("%s %s did not return within 10 s" % (script, argv))
-                    self.assertEqual(p.returncode, status, (script, argv, p.stderr))
-                    self.assertIn("--evidence-dir", p.stderr, (script, argv))
-                    self.assertEqual(os.listdir(d), [], "nothing created before refusing")
+                before = sorted(os.listdir(pmtu))
+                try:
+                    p = subprocess.run([bash, script, *argv], cwd=pmtu,
+                                       capture_output=True, text=True, timeout=10,
+                                       stdin=subprocess.DEVNULL)
+                except subprocess.TimeoutExpired:
+                    self.fail("%s %s did not return within 10 s" % (script, argv))
+                self.assertEqual(p.returncode, status, (script, argv, p.stderr))
+                self.assertIn("--evidence-dir", p.stderr, (script, argv))
+                self.assertEqual(sorted(os.listdir(pmtu)), before,
+                                 "nothing created before refusing")
 
     def test_x25519_matches_rfc7748(self):
         k = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
