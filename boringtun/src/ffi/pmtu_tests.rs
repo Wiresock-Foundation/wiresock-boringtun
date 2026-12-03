@@ -2587,8 +2587,25 @@ fn pmtu_ffi_retired_truncated_and_forged_input() {
     assert_eq!(net.status(B).inbound_base_seen, 0);
 }
 
-#[test]
-fn pmtu_ffi_cookie_output_uses_candidate_path() {
+/// A responder context under handshake load whose latest answer is a
+/// cookie reply routed to an observed candidate path, never adopted; any
+/// earlier initiation that completed adopted its own candidate.
+struct CookieUnderLoad {
+    _acct: Arc<Accounting>,
+    ctx: *mut wireguard_pmtu_v1,
+    tb: Tunnel,
+    x: Tunnel,
+    res: wgp_result_v1,
+    token: u64,
+    request_len: usize,
+    adopted: u64,
+    /// The host time the cookie was produced.
+    at: u64,
+}
+
+/// With `report_cookie`, the cookie reply is reported sent like every
+/// answer before it; otherwise it is left unsent.
+fn cookie_under_load(report_cookie: bool) -> CookieUnderLoad {
     let acct = Arc::new(Accounting::with_manual_clock(1_000));
     install(&acct);
     let (ka, kb) = (keys(), keys());
@@ -2629,25 +2646,54 @@ fn pmtu_ffi_cookie_output_uses_candidate_path() {
             )
         };
         if ret == 0 && res.kind == 1 {
-            // Report it sent so the response class is free again.
-            let mut e = event(1, res.handle.get(), &cand);
-            e.path_generation = res.path_generation;
-            e.profile_generation = res.profile_generation;
-            e.actual_u = res.output_len;
-            e.accepted_at_ms = wgp_u64::new(1_000 + k);
-            assert_eq!(
-                unsafe { wireguard_pmtu_event_v1(ctx, &e, wgp_u64::new(1_000 + k)) },
-                0
-            );
-            if res.event_flags & 2 != 0 {
+            let answer = res.event_flags & 2 != 0;
+            if answer || report_cookie {
+                // Report it sent so the response class is free again.
+                let mut e = event(1, res.handle.get(), &cand);
+                e.path_generation = res.path_generation;
+                e.profile_generation = res.profile_generation;
+                e.actual_u = res.output_len;
+                e.accepted_at_ms = wgp_u64::new(1_000 + k);
+                assert_eq!(
+                    unsafe { wireguard_pmtu_event_v1(ctx, &e, wgp_u64::new(1_000 + k)) },
+                    0
+                );
+            }
+            if answer {
                 adopted = token;
             } else {
-                cookie = Some((res, token, init.len()));
+                cookie = Some((res, token, init.len(), 1_000 + k));
                 break;
             }
         }
     }
-    let (res, token, request_len) = cookie.expect("the responder came under load");
+    let (res, token, request_len, at) = cookie.expect("the responder came under load");
+    CookieUnderLoad {
+        _acct: acct,
+        ctx,
+        tb,
+        x,
+        res,
+        token,
+        request_len,
+        adopted,
+        at,
+    }
+}
+
+#[test]
+fn pmtu_ffi_cookie_output_uses_candidate_path() {
+    let CookieUnderLoad {
+        _acct,
+        ctx,
+        tb,
+        x,
+        res,
+        token,
+        request_len,
+        adopted,
+        ..
+    } = cookie_under_load(true);
     assert_eq!(
         res.path_generation.get(),
         token,
@@ -6871,5 +6917,132 @@ fn pmtu_ffi_configured_base_and_floor_attach() {
     unsafe {
         wireguard_pmtu_destroy_v1(ctx);
         tunnel_free(t);
+    }
+}
+
+/// A numeric local-interface refusal of a cookie reply, an output bound to
+/// an observed candidate path that was never adopted, completes that output
+/// only: the active path keeps its token and hard ceiling, nothing is
+/// canceled and its held output stays eligible. The same refusal of an
+/// output on the active path still lowers that path's ceiling.
+#[test]
+fn pmtu_ffi_candidate_refusal_keeps_active_path() {
+    let f = cookie_under_load(false);
+    let ctx = f.ctx;
+    let now = wgp_u64::new(f.at);
+    let active = unsafe { seams::owner(ctx, |o| o.active_path()) };
+    assert_eq!(active, (f.adopted, 1472));
+    assert_eq!(f.res.path_generation.get(), f.token);
+    assert_ne!(f.token, f.adopted);
+    // A held output on the active path: the initiation a write produces.
+    let pkt = ipv4(
+        Ipv4Addr::new(10, 9, 0, 1),
+        Ipv4Addr::new(10, 9, 0, 2),
+        100,
+        false,
+    );
+    let mut out = vec![0u8; 2048];
+    let mut held = result();
+    let ret = unsafe {
+        wireguard_pmtu_write_v1(
+            ctx,
+            pkt.as_ptr(),
+            pkt.len() as u32,
+            &inner(Ipv4Addr::new(10, 9, 0, 1)),
+            &open_limits(),
+            now,
+            out.as_mut_ptr(),
+            2048,
+            &mut held,
+        )
+    };
+    assert_eq!(
+        (ret, held.kind, held.path_generation.get()),
+        (0, 1, f.adopted)
+    );
+    assert!(held.output_len > 60);
+    let mut before = status_rec();
+    assert_eq!(
+        unsafe { wireguard_pmtu_status_v1(ctx, now, &mut before) },
+        0
+    );
+    // The cookie, refused on its candidate route below every held output.
+    let mut e = event(3, f.res.handle.get(), &path(f.token, 200, 1472));
+    e.path_generation = f.res.path_generation;
+    e.profile_generation = f.res.profile_generation;
+    e.code = 2;
+    e.numeric_limit_u = 60;
+    assert_eq!(unsafe { wireguard_pmtu_event_v1(ctx, &e, now) }, 0);
+    assert_eq!(
+        unsafe { wireguard_pmtu_event_v1(ctx, &e, now) },
+        -7,
+        "the cookie is complete"
+    );
+    let mut after = status_rec();
+    assert_eq!(unsafe { wireguard_pmtu_status_v1(ctx, now, &mut after) }, 0);
+    assert_eq!(
+        unsafe { seams::owner(ctx, |o| (o.active_path(), o.pending_cancellations())) },
+        ((f.adopted, 1472), 0),
+        "the active path, its ceiling and its outputs are untouched"
+    );
+    for (name, b, a) in [
+        (
+            "path",
+            before.path_generation.get(),
+            after.path_generation.get(),
+        ),
+        (
+            "operational",
+            u64::from(before.operational_u),
+            u64::from(after.operational_u),
+        ),
+        (
+            "hinted",
+            u64::from(before.hinted_u),
+            u64::from(after.hinted_u),
+        ),
+        (
+            "inner MPS",
+            u64::from(before.inner_mps),
+            u64::from(after.inner_mps),
+        ),
+        ("state", u64::from(before.state), u64::from(after.state)),
+        ("reason", u64::from(before.reason), u64::from(after.reason)),
+    ] {
+        assert_eq!(b, a, "{} changed", name);
+    }
+    let mut p = result();
+    let mut buf = vec![0u8; 2048];
+    let ret =
+        unsafe { wireguard_pmtu_poll_v1(ctx, &open_limits(), now, buf.as_mut_ptr(), 2048, &mut p) };
+    assert!(
+        ret == 1 || p.kind != 6,
+        "no cancellation record: {} {}",
+        ret,
+        p.kind
+    );
+    // The held output is still live: its own numeric refusal on the active
+    // path is accepted, and lowers that path's ceiling.
+    let mut e = event(3, held.handle.get(), &path(f.adopted, 200, 1472));
+    e.path_generation = held.path_generation;
+    e.profile_generation = held.profile_generation;
+    e.code = 2;
+    e.numeric_limit_u = 100;
+    assert_eq!(unsafe { wireguard_pmtu_event_v1(ctx, &e, now) }, 0);
+    assert_eq!(
+        unsafe { seams::owner(ctx, |o| o.active_path()) },
+        (f.adopted, 100),
+        "a refusal on the active path lowers it"
+    );
+    let mut lowered = status_rec();
+    assert_eq!(
+        unsafe { wireguard_pmtu_status_v1(ctx, now, &mut lowered) },
+        0
+    );
+    assert_eq!(lowered.hinted_u, 100);
+    unsafe {
+        wireguard_pmtu_destroy_v1(ctx);
+        tunnel_free(f.tb);
+        tunnel_free(f.x);
     }
 }

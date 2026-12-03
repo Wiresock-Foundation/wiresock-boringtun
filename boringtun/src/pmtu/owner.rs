@@ -1159,6 +1159,12 @@ impl Owner {
         )
     }
 
+    /// The active path's host token and hard ceiling.
+    #[cfg(test)]
+    pub(crate) fn active_path(&self) -> (u64, u32) {
+        (self.path.facts.path_generation, self.path.facts.hard_u)
+    }
+
     /// The host time of the Activate whose handshake cycle is still owed.
     #[cfg(all(test, feature = "mock-instant"))]
     pub(crate) fn activation_pending(&self) -> Option<u64> {
@@ -3173,7 +3179,12 @@ impl Owner {
                 }
                 self.counters.refused += 1;
                 self.terminal(class, &out, LocalFailure::Refused, now);
-                if let RefusedCode::LocalInterfaceBound(Some(limit)) = code {
+                // A numeric bound belongs to the route the output was sent
+                // on: only the active path's own output lowers that path. A
+                // cookie reply bound to a tentative candidate just completes;
+                // its bound is not a fact about the active path.
+                let active = out.host_path == self.path.facts.path_generation;
+                if let (true, RefusedCode::LocalInterfaceBound(Some(limit))) = (active, code) {
                     self.lower_hard(limit, now);
                     // Every unsent output above the new bound is invalid
                     // from now on: its record is queued before any further
