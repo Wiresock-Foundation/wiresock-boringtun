@@ -19,9 +19,11 @@
 # and UAPI socket directory the run creates is recorded in the evidence
 # directory as it is created, and exactly those are removed on exit, error
 # or signal; a directory is removed only while it is still the one recorded
-# (device and inode). Device children publish their UAPI sockets only in
-# that directory, from a private mount namespace, never at the host's
-# /var/run/wireguard or /var/run/amneziawg names (task6_lab.private_uapi).
+# (device and inode). Device children, and the retained suites that publish
+# UAPI sockets, do so only in that directory from a private mount namespace:
+# the host's /var/run/wireguard and /var/run/amneziawg are never written or
+# created (task6_lab.private_uapi, task6_lab.private_run). The snapshot
+# compares those directories' own nodes as well as their entries.
 # Nothing else is enumerated or deleted, no host module is loaded, and no
 # host route, firewall rule, sysctl or interface is changed (compared before
 # and after).
@@ -64,10 +66,41 @@ host_state() {
     sysctl net.ipv4.ip_forward net.ipv6.conf.all.forwarding
     nft -s list ruleset 2>&1 | sha256sum
     ip netns list
-    # Every entry (socket, alias link, anything else) with its inode, so a
-    # replaced host entry shows as a change too.
-    find /var/run/wireguard /var/run/amneziawg -mindepth 1 -printf '%p %y %i\n' 2>/dev/null | sort
+    uapi_state /var/run/wireguard /var/run/amneziawg
   } 2>&1 | sed -E 's/ (qlen|link-netnsid) [0-9]+//g'
+}
+# The host UAPI directories themselves -- absent, a directory, a link with
+# its target, anything else, each with its identity and owner -- and every
+# entry under a directory (socket, alias link with its target, anything
+# else) with its inode, owner and mode. No time field: a routine access is
+# no change; a directory or entry created, removed, replaced or retargeted
+# is one.
+uapi_state() {
+  local d
+  for d in "$@"; do
+    if [ -L "$d" ]; then
+      echo "node $d link $(stat -c '%d:%i %u:%g' -- "$d") -> $(readlink -- "$d")"
+    elif [ -d "$d" ]; then
+      echo "node $d dir $(stat -c '%d:%i %u:%g %a' -- "$d")"
+      find "$d" -mindepth 1 -printf 'entry %p %y %i %U:%G %m %l\n' 2>&1 | sort
+    elif [ -e "$d" ]; then
+      echo "node $d other $(stat -c '%F %d:%i %u:%g %a' -- "$d")"
+    else
+      echo "node $d absent"
+    fi
+  done
+  return 0
+}
+# 0 when the before and after snapshots are identical; otherwise 3, which
+# turns any result into INCOMPLETE: such a run qualifies nothing. The
+# difference is written to $3.
+host_verdict() {
+  if diff -u "$1" "$2" > "$3"; then
+    echo "host state unchanged"
+    return 0
+  fi
+  echo "HOST STATE CHANGED: this run qualifies nothing"
+  return 3
 }
 cleanup() {
   if [ -f "$evidence/namespaces.txt" ]; then
@@ -116,11 +149,7 @@ status=$?
 echo "matrix exit=$status"
 cleanup
 host_state > "$evidence/host-state-after.txt"
-if diff -u "$evidence/host-state-before.txt" "$evidence/host-state-after.txt" > "$evidence/host-state.diff"; then
-  echo "host state unchanged"
-else
-  echo "HOST STATE CHANGED: this run qualifies nothing"
-  status=3
-fi
+host_verdict "$evidence/host-state-before.txt" "$evidence/host-state-after.txt" \
+  "$evidence/host-state.diff" || status=3
 echo "harness exit=$status"
 exit $status

@@ -60,8 +60,10 @@ APP_LEN = 64  # inner UDP payload of the background application packets
 # paths, so a child that published on the host could replace or remove an
 # entry this run does not own. Each Device child therefore runs in its own
 # mount namespace whose /run holds only this run's directory, bind-mounted
-# at both names: the host paths are never read, replaced or removed. Cleanup
-# removes only a recorded directory that is still the one this run created.
+# at both names: the host paths are never read, replaced or removed. The
+# retained suites whose daemons publish there run the same way, in their own
+# PID namespace as well (`private_run`). Cleanup removes only a recorded
+# directory that is still the one this run created.
 
 RUN_DIR = os.path.realpath("/var/run")
 UAPI_SUBDIRS = ("wireguard", "amneziawg")
@@ -79,6 +81,29 @@ def private_uapi(own):
               'shift; exec "$@"')
     return ["unshare", "--mount", "--propagation", "private", "--", "sh", "-c", script,
             RUN_DIR, own]
+
+
+# The retained suites whose daemons publish UAPI sockets under /var/run (the
+# candidate CLI, amneziawg-go). The Task 4 smoke and the Task 5 C host
+# publish none and run as they are.
+UAPI_SUITES = ("awg_go_interop", "hp_interop", "awg31_interop", "awg_interop_poc")
+
+
+def private_run(own):
+    """The prefix that runs a retained suite -- the script, the daemons it
+    starts and the helpers that talk to their UAPI sockets -- in its own
+    mount and PID namespaces. RUN_DIR is a private tmpfs there, with the UAPI
+    directories bound to `own`'s subdirectories and a private netns
+    directory for the namespaces the suite names: nothing it publishes or
+    names reaches the host's /run, and the host's UAPI directories are not
+    even created. Every process the suite leaves dies with it, also when the
+    harness is interrupted (`--kill-child`: the suite's PID namespace ends
+    with it). The suites themselves are unchanged."""
+    script = ('set -e; mount -t tmpfs -o mode=0755 t6run "$0"; '
+              'for d in wireguard amneziawg; do mkdir "$0/$d"; mount --bind "$1/$d" "$0/$d"; done; '
+              'mkdir "$0/netns"; shift; exec "$@"')
+    return ["unshare", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc",
+            "--propagation", "private", "--", "sh", "-c", script, RUN_DIR, own]
 
 
 def identity(path):
@@ -828,12 +853,33 @@ class Lab:
             self.old_cli = os.path.join(otgt, "debug", "boringtun-cli")
             self.meta["old_cli"] = {"ref": self.args.old_ref, "sha256": hashlib.sha256(
                 open(self.old_cli, "rb").read()).hexdigest()}
-        for key in ("awg_go", "awg31_go"):
-            path = getattr(self.args, key, None)
-            if path and os.path.exists(path):
-                gv = subprocess.run(["go", "version", "-m", path], capture_output=True, text=True)
-                self.meta[key] = {"path": path, "sha256": hashlib.sha256(
-                    open(path, "rb").read()).hexdigest(), "go_version_m": gv.stdout[-1200:]}
+
+    def oracle_provenance(self, key):
+        """Record the provenance of the amneziawg-go oracle at `args.<key>`
+        (its hash and `go version -m`), once, before the first selected work
+        that uses it. Returns None when recorded, or when there is no such
+        binary (the work's own availability rule applies); otherwise why it
+        cannot be recorded -- that work is then INCOMPLETE, never run with an
+        unrecorded oracle. Work that does not use an oracle never asks, so it
+        needs no Go."""
+        path = getattr(self.args, key, None)
+        if not (path and os.path.exists(path)):
+            return None
+        with self.lock:
+            if key in self.meta:
+                return None
+            go = shutil.which("go")
+            if go is None:
+                return ("missing prerequisite: go is not on PATH, and `go version -m` must "
+                        "record the provenance of %s" % path)
+            gv = subprocess.run([go, "version", "-m", path], capture_output=True, text=True)
+            if gv.returncode != 0:
+                return ("missing prerequisite: `go version -m %s` failed (exit %d): %s"
+                        % (path, gv.returncode, (gv.stderr or gv.stdout).strip()[-300:]))
+            with open(path, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+            self.meta[key] = {"path": path, "sha256": digest, "go_version_m": gv.stdout[-1200:]}
+            return None
 
     # ------------------------------------------------------------ scenarios
 
@@ -1281,13 +1327,20 @@ class Lab:
             jobs.append((self.ack_outage, ("endpoint_required", "")))
         if "inner_feedback" in families:
             jobs.append((self.inner_feedback, ()))
+        results = {}
         if "legacy_oracle" in families:
+            # Only the amneziawg-go oracle cells need its recorded provenance
+            # (and so Go); without it they are INCOMPLETE, the rest still run.
+            missing = self.oracle_provenance("awg31_go")
             for oracle in ("boringtun-ea0f5f8", "amneziawg-go-v3.1.20260828"):
                 for pol in ("disabled", "preferred", "preferred-fallback1300", "required"):
                     for ci in (True, False):
-                        jobs.append((self.legacy_oracle, (oracle, pol, ci)))
+                        if missing and oracle.startswith("amneziawg-go"):
+                            for key in cell_keys("legacy_oracle", (oracle, pol, ci)):
+                                results[key] = {"incomplete": missing}
+                        else:
+                            jobs.append((self.legacy_oracle, (oracle, pol, ci)))
             jobs.append((self.legacy_oracle, ("boringtun-ea0f5f8", "preferred", False, True)))
-        results = {}
         sem = threading.Semaphore(12)
 
         def work(fn, args):
@@ -1383,10 +1436,21 @@ class Lab:
                 cmd = ["bash", os.path.join(self.src, "scripts/awg-interop-poc.sh"), cli]
             else:
                 continue
+            oracle = {"awg_go_interop": "awg_go", "hp_interop": "awg_go",
+                      "awg31_interop": "awg31_go"}.get(name)
+            missing = self.oracle_provenance(oracle) if oracle else None
+            if missing:
+                out[name] = {"incomplete": missing}
+                continue
+            isolation = None
+            if name in UAPI_SUITES:
+                cmd = private_run(self.uapi_dir()) + cmd
+                isolation = "private_run"
             started = time.time()
             with open(log, "w") as f:
                 r = subprocess.run(cmd, cwd=self.src, env=env, stdout=f, stderr=subprocess.STDOUT)
-            out[name] = {"exit": r.returncode, "log": log, "seconds": int(time.time() - started)}
+            out[name] = {"exit": r.returncode, "log": log, "seconds": int(time.time() - started),
+                         "isolation": isolation}
             if os.path.isdir(nested):
                 out[name]["nested"] = copy_evidence(nested, os.path.join(base, name))
         return out

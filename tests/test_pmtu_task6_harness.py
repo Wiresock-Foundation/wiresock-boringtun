@@ -2263,6 +2263,342 @@ def cell_of(sub_id):
     raise KeyError(sub_id)
 
 
+MATRIX_SH = os.path.join(HERE, "pmtu", "task6_matrix.sh")
+# The wrapper's own snapshot and verdict functions, run as they are.
+SHELL_FUNCS = ('eval "$(sed -n "/^uapi_state() {/,/^}/p;/^host_verdict() {/,/^}/p" "$1")"; '
+               'shift; ')
+
+# A stand-in retained suite for the isolation fixture: it names a network
+# namespace, starts a daemon that publishes a UAPI-like socket and its alias
+# under /run, talks to it through the alias, and then ends as asked.
+FAKE_SUITE = r"""
+import os, socket, subprocess, sys, time
+mode, token, out = sys.argv[1], sys.argv[2], sys.argv[3]
+ns = "t6fx" + token[:8]
+subprocess.run(["ip", "netns", "add", ns], check=True)
+sock = "/run/wireguard/%s.sock" % ns
+DAEMON = (
+    "import os, socket, sys\n"
+    "for d in ('/run/wireguard', '/run/amneziawg'):\n"
+    "    os.makedirs(d, exist_ok=True)  # as the real daemons create them\n"
+    "srv = socket.socket(socket.AF_UNIX); srv.bind(sys.argv[1]); srv.listen(4)\n"
+    "os.symlink(sys.argv[1], '/run/amneziawg/' + os.path.basename(sys.argv[1]))\n"
+    "while True:\n"
+    "    c, _ = srv.accept(); c.sendall(c.recv(64).upper()); c.close()\n")
+daemon = subprocess.Popen([sys.executable, "-c", DAEMON, sock, "daemon-" + token])
+for _ in range(200):
+    if os.path.lexists("/var/run/amneziawg/%s.sock" % ns):
+        break
+    time.sleep(0.05)
+c = socket.socket(socket.AF_UNIX)
+c.connect("/var/run/amneziawg/%s.sock" % ns)
+c.sendall(b"ping " + token.encode())
+reply = c.recv(64)
+c.close()
+with open(out, "w") as f:
+    f.write(reply.decode())
+if mode == "interrupt":
+    time.sleep(600)
+subprocess.run(["ip", "netns", "del", ns], check=True)
+sys.exit(1 if mode == "fail" else 0)
+"""
+
+# Runs as root in its own mount namespace, whose private /run stands in for
+# the host's: it is populated (or not), snapshotted with the wrapper's own
+# function, and every launch mode of the fake suite is checked against it.
+ISOLATION_DRIVER = r"""
+import json, os, secrets, socket, subprocess, sys, time, types
+pmtu, root = sys.argv[1], sys.argv[2]
+sys.path.insert(0, pmtu)
+import task6_lab
+subprocess.run(["mount", "-t", "tmpfs", "t6fixture", task6_lab.RUN_DIR], check=True)
+fake = os.path.join(root, "fake_suite.py")
+snapshot = ('eval "$(sed -n "/^uapi_state() {/,/^}/p" "$1")"; '
+            'uapi_state /var/run/wireguard /var/run/amneziawg /var/run/netns')
+
+
+def snap():
+    return subprocess.run(["bash", "-c", snapshot, "_", os.path.join(pmtu, "task6_matrix.sh")],
+                          capture_output=True, text=True, check=True).stdout
+
+
+def alive(token):
+    return subprocess.run(["pgrep", "-f", token], capture_output=True).returncode == 0
+
+
+def settle(token):
+    for _ in range(100):
+        if not alive(token):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+results = []
+keep = []
+for initial in ("absent", "populated"):
+    for d in os.listdir(task6_lab.RUN_DIR):
+        subprocess.run(["rm", "-rf", "--one-file-system", os.path.join(task6_lab.RUN_DIR, d)])
+    if initial == "populated":
+        for d in task6_lab.UAPI_SUBDIRS:
+            os.mkdir(os.path.join(task6_lab.RUN_DIR, d))
+        unrelated = socket.socket(socket.AF_UNIX)
+        unrelated.bind(os.path.join(task6_lab.RUN_DIR, "wireguard", "unrelated.sock"))
+        keep.append(unrelated)
+        os.symlink(os.path.join(task6_lab.RUN_DIR, "wireguard", "unrelated.sock"),
+                   os.path.join(task6_lab.RUN_DIR, "amneziawg", "unrelated.sock"))
+        os.symlink("/nonexistent/t6fx.sock",
+                   os.path.join(task6_lab.RUN_DIR, "wireguard", "dangling.sock"))
+    for mode in ("ok", "fail", "interrupt", "unwrapped"):
+        ev = os.path.join(root, "ev-%s-%s" % (initial, mode))
+        os.mkdir(ev)
+        lab = task6_lab.Lab(ev, root, types.SimpleNamespace(tag="t6fx" + mode[:3]))
+        token = secrets.token_hex(8)
+        out = os.path.join(ev, "reply.txt")
+        before = snap()
+        cmd = [sys.executable, "-I", fake, mode if mode != "unwrapped" else "ok", token, out]
+        own = None
+        if mode != "unwrapped":
+            own = lab.uapi_dir()
+            cmd = task6_lab.private_run(own) + cmd
+        if mode == "interrupt":
+            p = subprocess.Popen(cmd)
+            for _ in range(400):
+                if os.path.exists(out):
+                    break
+                time.sleep(0.05)
+            p.kill()
+            code = p.wait()
+        else:
+            code = subprocess.run(cmd).returncode
+        reply = open(out).read() if os.path.exists(out) else None
+        gone = settle(token)
+        if not gone:
+            subprocess.run(["pkill", "-9", "-f", token])
+        published = sorted(os.listdir(os.path.join(own, "wireguard"))) if own else None
+        after = snap()
+        lab.cleanup()
+        log = os.path.join(ev, "uapi-cleanup.txt")
+        cleanup = open(log).read() if os.path.exists(log) else ""
+        results.append({"initial": initial, "mode": mode, "exit": code, "reply": reply,
+                        "daemons_gone": gone, "published": published,
+                        "own_removed": own is not None and not os.path.lexists(own),
+                        "cleanup": cleanup, "before": before, "after": after})
+print(json.dumps(results))
+"""
+
+
+class RetainedSuiteIsolation(unittest.TestCase):
+    """R5 follow-up: the retained suites publish their UAPI sockets only in
+    the run's own directory, and the wrapper's snapshot compares the host
+    UAPI directories' own nodes, so an absent directory that appears, or a
+    directory replaced, makes the run INCOMPLETE (exit 3)."""
+
+    def shell(self, snippet, *args):
+        bash = shutil.which("bash")
+        if bash is None or not sys.platform.startswith("linux"):
+            self.skipTest("the wrapper's shell functions are checked on Linux")
+        return subprocess.run([bash, "-c", SHELL_FUNCS + snippet, "_", MATRIX_SH, *args],
+                              capture_output=True, text=True, timeout=30)
+
+    def state(self, *dirs):
+        p = self.shell('uapi_state "$@"', *dirs)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout
+
+    def verdict(self, d, before, after):
+        a, b = os.path.join(d, "before.txt"), os.path.join(d, "after.txt")
+        for path, text in ((a, before), (b, after)):
+            with open(path, "w") as f:
+                f.write(text)
+        return self.shell('host_verdict "$@"', a, b, os.path.join(d, "diff.txt")).returncode
+
+    def test_snapshot_compares_the_directory_nodes(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = os.path.join(d, "fx")
+            os.mkdir(fx)
+            wg, awg = os.path.join(fx, "wireguard"), os.path.join(fx, "amneziawg")
+            absent = self.state(wg, awg)
+            self.assertIn("node %s absent" % wg, absent)
+            self.assertEqual(self.verdict(d, absent, self.state(wg, awg)), 0, "unchanged")
+            os.mkdir(awg)
+            self.assertEqual(self.verdict(d, absent, self.state(wg, awg)), 3,
+                             "an absent directory that appears, even empty, is a change")
+            os.rmdir(awg)
+            # Initially populated: an unrelated socket, its alias, a dangling
+            # alias.
+            os.mkdir(wg)
+            os.mkdir(awg)
+            unrelated = socket.socket(socket.AF_UNIX)
+            self.addCleanup(unrelated.close)
+            unrelated.bind(os.path.join(wg, "unrelated.sock"))
+            os.symlink(os.path.join(wg, "unrelated.sock"), os.path.join(awg, "unrelated.sock"))
+            os.symlink(os.path.join(d, "nowhere.sock"), os.path.join(wg, "dangling.sock"))
+            populated = self.state(wg, awg)
+            self.assertIn("dangling.sock l", populated)
+            self.assertIn(os.path.join(d, "nowhere.sock"), populated)
+            # Routine access changes no field the snapshot records.
+            os.listdir(wg)
+            for path in (wg, awg, os.path.join(wg, "unrelated.sock")):
+                os.utime(path, (12345, 12345), follow_symlinks=False)
+            self.assertEqual(self.verdict(d, populated, self.state(wg, awg)), 0, "access")
+            # An alias retargeted.
+            os.remove(os.path.join(wg, "dangling.sock"))
+            os.symlink(os.path.join(d, "elsewhere.sock"), os.path.join(wg, "dangling.sock"))
+            retargeted = self.state(wg, awg)
+            self.assertEqual(self.verdict(d, populated, retargeted), 3, "alias retargeted")
+            # The directory replaced by another with the same entries (the
+            # old one kept alive, so the new one cannot reuse its inode).
+            os.rename(awg, awg + ".old")
+            os.mkdir(awg)
+            os.symlink(os.path.join(wg, "unrelated.sock"), os.path.join(awg, "unrelated.sock"))
+            self.assertEqual(self.verdict(d, retargeted, self.state(wg, awg)), 3, "replaced")
+            # The directory replaced by a link to one.
+            shutil.rmtree(awg)
+            os.symlink(awg + ".old", awg)
+            linked = self.state(wg, awg)
+            self.assertIn("node %s link" % awg, linked)
+            self.assertEqual(self.verdict(d, retargeted, linked), 3, "now a link")
+
+    def scripted_lab(self, d, go):
+        oracle = os.path.join(d, "amneziawg-go")
+        with open(oracle, "wb") as f:
+            f.write(b"oracle")
+        lab = task6_lab.Lab(d, d, SimpleNamespace(
+            tag="t6unit9", repo=d, candidate="0" * 40, work_dir=d,
+            awg_go=oracle, awg31_go=oracle))
+        lab.cli = os.path.join(d, "boringtun-cli")
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[:2] == ["stat", "-f"]:
+                return mock.Mock(stdout="ext2/ext3\n", returncode=0)
+            return mock.Mock(stdout="path oracle\n", stderr="", returncode=0)
+
+        real_which = shutil.which
+
+        def which(name, *a, **kw):
+            if name == "go":
+                return "/usr/local/go/bin/go" if go else None
+            return real_which(name, *a, **kw)
+
+        return lab, calls, run, mock.patch.object(task6_lab.shutil, "which", which)
+
+    def test_retained_uapi_suites_run_in_the_private_namespace(self):
+        scripts = {"awg_go_interop": "awg-go-interop.sh", "hp_interop": "hp-interop.py",
+                   "awg31_interop": "awg31-interop.sh",
+                   "task4_socket_smoke": "task4_socket_smoke.sh",
+                   "task5_ffi_conformance": "task5_ffi_conformance.sh"}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(task6_lab.tempfile, "tempdir", d):
+            lab, calls, run, which = self.scripted_lab(d, go=True)
+            with which, mock.patch.object(task6_lab.subprocess, "run", run):
+                out = lab.run_scripts(sorted(scripts))
+            prefix = task6_lab.private_run(lab.uapi_dir())
+            self.assertEqual(prefix[:7], ["unshare", "--mount", "--pid", "--fork",
+                                          "--kill-child", "--mount-proc", "--propagation"])
+            launched = {}
+            for c in calls:
+                for name, script in scripts.items():
+                    if any(a.endswith(script) for a in c):
+                        launched[name] = c
+            self.assertEqual(sorted(launched), sorted(scripts))
+            for name in ("awg_go_interop", "hp_interop", "awg31_interop"):
+                self.assertEqual(launched[name][:len(prefix)], prefix, name)
+                self.assertEqual(out[name]["isolation"], "private_run", name)
+            for name in ("task4_socket_smoke", "task5_ffi_conformance"):
+                self.assertEqual(launched[name][0], "bash", name)
+                self.assertIsNone(out[name]["isolation"], name)
+            self.assertEqual(sum(c[:3] == ["/usr/local/go/bin/go", "version", "-m"]
+                                 for c in calls), 2, "provenance recorded once per oracle")
+
+    def test_missing_go_is_incomplete_only_for_oracle_work(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(task6_lab.tempfile, "tempdir", d):
+            lab, calls, run, which = self.scripted_lab(d, go=False)
+            with which, mock.patch.object(task6_lab.subprocess, "run", run):
+                out = lab.run_scripts(["awg_go_interop", "awg31_interop", "hp_interop",
+                                       "task4_socket_smoke"])
+            for name in ("awg_go_interop", "awg31_interop", "hp_interop"):
+                self.assertIn("go is not on PATH", out[name]["incomplete"], name)
+            self.assertEqual(out["task4_socket_smoke"]["exit"], 0, "needs no Go")
+            self.assertFalse(any("version" in c for c in calls))
+            ran = []
+
+            def legacy_oracle(*args):
+                ran.append(args)
+                return ("legacy-%s-%s-%s" % (args[0], args[1], len(ran)), {"ok": True})
+
+            def converge(*args):
+                ran.append(args)
+                return ("converge-%s" % len(ran), {"ok": True})
+
+            lab.build = lambda: None
+            lab.legacy_oracle = legacy_oracle
+            lab.converge = converge
+            with which:
+                res = lab.run_scenarios(["legacy_oracle"])
+            missing = sorted(k for k, v in res.items() if "incomplete" in v)
+            self.assertEqual(len(missing), 8, res)
+            self.assertTrue(all("amneziawg-go" in k for k in missing), missing)
+            self.assertTrue(all("go is not on PATH" in res[k]["incomplete"] for k in missing))
+            self.assertEqual(len(ran), 9, "every boringtun oracle cell still runs")
+            self.assertTrue(all(a[0] == "boringtun-ea0f5f8" for a in ran), ran)
+            asked = []
+            with mock.patch.object(lab, "oracle_provenance", lambda key: asked.append(key)):
+                lab.run_scenarios(["converge"])
+            self.assertEqual(asked, [], "no oracle, no Go")
+
+    def test_private_run_leaves_host_uapi_untouched(self):
+        """Prevention, as root in a disposable fixture: a private /run stands
+        in for the host's, initially absent and initially populated (an
+        unrelated socket, its alias, a dangling alias). The fake suite's
+        daemon publishes and answers through its private socket. After a
+        successful, a failed and an interrupted launch the stand-in host is
+        unchanged, every daemon is gone, the run's own directory held the
+        socket and is the only thing cleanup removes. An unwrapped launch,
+        the control, changes the stand-in host, and the wrapper's verdict
+        for it is 3."""
+        if not sys.platform.startswith("linux") or os.geteuid() != 0 \
+                or shutil.which("unshare") is None or shutil.which("ip") is None:
+            self.skipTest("needs root, unshare and ip on Linux (the approved lab)")
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "fake_suite.py"), "w") as f:
+                f.write(FAKE_SUITE)
+            with open(os.path.join(d, "driver.py"), "w") as f:
+                f.write(ISOLATION_DRIVER)
+            p = subprocess.run(["unshare", "--mount", "--propagation", "private", "--",
+                                sys.executable, "-I", "-B", os.path.join(d, "driver.py"),
+                                os.path.join(HERE, "pmtu"), d],
+                               capture_output=True, text=True, timeout=300)
+            self.assertEqual(p.returncode, 0, p.stderr[-3000:])
+            results = json.loads(p.stdout.strip().splitlines()[-1])
+            self.assertEqual(len(results), 8)
+            for r in results:
+                label = "%s/%s" % (r["initial"], r["mode"])
+                self.assertTrue(r["reply"] and r["reply"].startswith("PING "), label)
+                if r["mode"] == "unwrapped":
+                    # Without the wrapper the stand-in host changes, the
+                    # verdict is 3, and the daemon outlives its suite (the
+                    # driver kills it).
+                    self.assertNotEqual(r["before"], r["after"], label)
+                    self.assertEqual(self.verdict(d, r["before"], r["after"]), 3, label)
+                    self.assertFalse(r["daemons_gone"], label)
+                    continue
+                self.assertTrue(r["daemons_gone"], label)
+                self.assertEqual(r["exit"], {"ok": 0, "fail": 1, "interrupt": -9}[r["mode"]],
+                                 label)
+                self.assertEqual(r["before"], r["after"], label)
+                self.assertEqual(self.verdict(d, r["before"], r["after"]), 0, label)
+                self.assertTrue(any(n.startswith("t6fx") for n in r["published"]), label)
+                self.assertTrue(r["own_removed"], label)
+                self.assertEqual(r["cleanup"].count(" removed"), 1, label)
+                if r["initial"] == "populated":
+                    self.assertIn("unrelated.sock s", r["after"], label)
+                    self.assertIn("dangling.sock l", r["after"], label)
+
+
 class NestedSuites(unittest.TestCase):
     """T6-H4: nested suites run on ext4 work storage; evidence is copied."""
 
