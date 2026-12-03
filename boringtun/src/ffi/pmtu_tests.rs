@@ -2425,6 +2425,101 @@ fn pmtu_ffi_tentative_ingress_adopts_once() {
     );
 }
 
+/// An unauthenticated datagram: the host still observed its source.
+fn forged_datagram() -> Vec<u8> {
+    [0x01u8, 0, 0, 0]
+        .iter()
+        .copied()
+        .chain(vec![7u8; 144])
+        .collect()
+}
+
+/// A tentative token stays bound to the one source it was observed with,
+/// however other candidates interleave: reusing it for another source is -7
+/// with nothing consumed, no flag and no adoption, and the datagram stays
+/// eligible. A token at or below the highest seen whose binding is not known
+/// (never observed, or no longer among the remembered candidates) is refused
+/// the same way. The current path and a bound candidate keep working.
+#[test]
+fn pmtu_ffi_tentative_tokens_keep_their_source() {
+    let (mut net, _) = attached_pair();
+    assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
+    let current = net.status(A).path_generation.get();
+    let source =
+        |i: u8| -> SocketAddr { format!("198.51.100.{}:4000{}", i, i % 10).parse().unwrap() };
+    let (c1, c2) = (path(40, 100, 1400), path(41, 100, 1400));
+    let forged = forged_datagram();
+    // Two candidates observed, interleaved; nothing authenticates or adopts.
+    for (c, s) in [(&c1, source(11)), (&c2, source(12)), (&c1, source(11))] {
+        let (ret, r, _) = net.read_as(A, &forged, &rx(c, s, forged.len()));
+        assert_eq!((ret, r.input_consumed, r.event_flags & 7), (1, 1, 0));
+    }
+    let d = net.data_sent(B, 100);
+    let refused = |net: &mut Net, c: &wgp_path_v1, s: SocketAddr, what: &str| {
+        let (ret, r, _) = net.read_as(A, &d, &rx(c, s, d.len()));
+        assert_eq!(
+            (ret, r.code, r.input_consumed, r.event_flags & 7),
+            (-7, 7, 0, 0),
+            "{}",
+            what
+        );
+        assert_eq!(net.status(A).path_generation.get(), current, "{}", what);
+    };
+    // The first token, superseded by the second, reused for a third source.
+    refused(&mut net, &c1, source(13), "token 40 bound to .11");
+    refused(&mut net, &c2, source(11), "token 41 bound to .12");
+    // A token below the highest seen that no source was observed with.
+    refused(
+        &mut net,
+        &path(39, 100, 1400),
+        source(14),
+        "token 39 never issued",
+    );
+    // A legitimate read on the current path is unaffected.
+    let now = net.data_sent(B, 100);
+    let (ret, r, _) = net.read(A, &now);
+    assert_eq!((ret, r.kind, r.event_flags & 7), (0, 2, 3), "current path");
+    // The refused datagram, from the source token 40 is bound to, adopts once.
+    let (ret, r, _) = net.read_as(A, &d, &rx(&c1, source(11), d.len()));
+    assert_eq!(
+        (ret, r.kind, r.input_consumed, r.event_flags & 7),
+        (0, 2, 1, 7),
+        "eligible and adopted"
+    );
+    assert_eq!(net.status(A).path_generation.get(), 40);
+    // Token 41 is still a candidate bound to .12, above the new current one.
+    let d2 = net.data_sent(B, 100);
+    let (ret, r, _) = net.read_as(A, &d2, &rx(&c2, source(13), d2.len()));
+    assert_eq!((ret, r.input_consumed), (-7, 0), "token 41 after adoption");
+    // Remembered candidates are bounded: the oldest of nine new ones is no
+    // longer known, a later one still is.
+    for i in 0..9u8 {
+        let (ret, _, _) = net.read_as(
+            A,
+            &forged,
+            &rx(
+                &path(50 + u64::from(i), 100, 1400),
+                source(20 + i),
+                forged.len(),
+            ),
+        );
+        assert_eq!(ret, 1);
+    }
+    let (ret, r, _) = net.read_as(A, &d2, &rx(&path(50, 100, 1400), source(20), d2.len()));
+    assert_eq!(
+        (ret, r.input_consumed),
+        (-7, 0),
+        "token 50 no longer remembered"
+    );
+    let (ret, r, _) = net.read_as(A, &d2, &rx(&path(58, 100, 1400), source(28), d2.len()));
+    assert_eq!(
+        (ret, r.input_consumed, r.event_flags & 7),
+        (0, 1, 7),
+        "token 58 still bound to .28"
+    );
+    assert_eq!(net.status(A).path_generation.get(), 58);
+}
+
 #[test]
 fn pmtu_ffi_retired_truncated_and_forged_input() {
     let mut net = Net::new(1, 1);

@@ -77,6 +77,8 @@ const UDP_HEADER: u32 = 8;
 const T_START_MS: u64 = 16000;
 /// Pending output-cancellation records an owner may hold.
 const MAX_CANCELLATIONS: usize = 3;
+/// Tentative candidate tokens an owner remembers with their sources.
+const MAX_CANDIDATES: usize = 8;
 /// The largest original IPv4 packet one context may retain.
 const MAX_ORIGINAL: usize = 65535;
 /// The largest generated feedback packet (an IPv6 PTB).
@@ -624,8 +626,10 @@ pub(crate) struct Owner {
     path: PathState,
     /// The highest host path token ever seen: a trusted path or a candidate.
     max_token: u64,
-    /// The last tentative candidate token and the source observed with it.
-    candidate: Option<(u64, SocketAddr)>,
+    /// The tentative candidate tokens observed since the last path change,
+    /// each with the one source it was observed with: the most recent
+    /// `MAX_CANDIDATES`, oldest first (see `tentative_token_ok`).
+    candidates: VecDeque<(u64, SocketAddr)>,
     profile: u64,
     host_profile: u64,
     outputs: [Option<Output>; 3],
@@ -1043,7 +1047,7 @@ impl Owner {
                 endpoint: None,
             },
             max_token: path.path_generation,
-            candidate: None,
+            candidates: VecDeque::new(),
             profile: 1,
             host_profile: path.profile_generation,
             outputs: [None, None, None],
@@ -2241,10 +2245,9 @@ impl Owner {
         }
         let tentative = token > current;
         if tentative {
-            let reused = self
-                .candidate
-                .is_some_and(|(t, s)| t == token && s != rx.source);
-            if reused || cand.profile_generation != self.host_profile {
+            if !self.tentative_token_ok(token, rx.source)
+                || cand.profile_generation != self.host_profile
+            {
                 return self.outcome(Err(OwnerError::StaleHandle));
             }
         } else if cand != self.path.facts || self.path.endpoint.is_some_and(|e| e != rx.source) {
@@ -2351,8 +2354,7 @@ impl Owner {
                 return o;
             }
         } else if tentative {
-            self.candidate = Some((token, rx.source));
-            self.max_token = self.max_token.max(token);
+            self.remember_candidate(token, rx.source);
         } else if report.peer_authenticated && self.path.endpoint.is_none() {
             self.path.endpoint = Some(rx.source);
         }
@@ -2494,6 +2496,33 @@ impl Owner {
         }
     }
 
+    /// Whether a tentative `token` may come with `source` (v1 guide, "Ingress
+    /// and paths"): a token is bound to the one source it was first observed
+    /// with. A remembered token is valid only with that source. A token not
+    /// remembered is valid only while fresh -- above every token seen, as
+    /// `path_v1` requires -- because a lower one was either not issued in
+    /// order or was superseded and forgotten, so its binding can no longer be
+    /// checked. Either refusal is -7 before authentication with nothing
+    /// consumed, and the host tags the source afresh.
+    fn tentative_token_ok(&self, token: u64, source: SocketAddr) -> bool {
+        match self.candidates.iter().find(|&&(t, _)| t == token) {
+            Some(&(_, bound)) => bound == source,
+            None => token > self.max_token,
+        }
+    }
+
+    /// Remember the source a tentative token was observed with; the oldest
+    /// binding goes when `MAX_CANDIDATES` are held.
+    fn remember_candidate(&mut self, token: u64, source: SocketAddr) {
+        if !self.candidates.iter().any(|&(t, _)| t == token) {
+            if self.candidates.len() == MAX_CANDIDATES {
+                self.candidates.pop_front();
+            }
+            self.candidates.push_back((token, source));
+        }
+        self.max_token = self.max_token.max(token);
+    }
+
     /// Move to a new path: identities, unsent outputs and retained drains
     /// bound to the old one are invalidated before anything else.
     fn new_path(
@@ -2511,7 +2540,9 @@ impl Owner {
             endpoint,
         };
         self.max_token = self.max_token.max(facts.path_generation);
-        self.candidate = None;
+        // Tokens at or below the new current one are stale from now on; a
+        // newer candidate keeps its binding.
+        self.candidates.retain(|&(t, _)| t > facts.path_generation);
         self.ctx.path_changed(internal);
         for class in Class::ALL {
             if self.outputs[class.index()]
