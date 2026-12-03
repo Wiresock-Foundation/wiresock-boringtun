@@ -480,6 +480,26 @@ class Cleanup(unittest.TestCase):
             self.assertIn("pmtu_activate=true", sent[0])
             self.assertIn("endpoint=[fd61:6:3::1]:51820", sent[1])
 
+    def test_trailing_evidence_dir_is_refused_promptly(self):
+        """R6: a trailing --evidence-dir without its operand is an invalid
+        invocation, reported at once and before any root or lab work."""
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash is not available")
+        pmtu = os.path.join(HERE, "pmtu")
+        for script, status in (("task6_matrix.sh", 3), ("task4_socket_smoke.sh", 2)):
+            for argv in (["--evidence-dir"], ["--evidence-dir", "/abs/ok", "--evidence-dir"]):
+                with tempfile.TemporaryDirectory() as d:
+                    try:
+                        p = subprocess.run([bash, os.path.join(pmtu, script), *argv], cwd=d,
+                                           capture_output=True, text=True, timeout=10,
+                                           stdin=subprocess.DEVNULL)
+                    except subprocess.TimeoutExpired:
+                        self.fail("%s %s did not return within 10 s" % (script, argv))
+                    self.assertEqual(p.returncode, status, (script, argv, p.stderr))
+                    self.assertIn("--evidence-dir", p.stderr, (script, argv))
+                    self.assertEqual(os.listdir(d), [], "nothing created before refusing")
+
     def test_x25519_matches_rfc7748(self):
         k = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
         pub = task6_lab.x25519(k, (9).to_bytes(32, "little")).hex()

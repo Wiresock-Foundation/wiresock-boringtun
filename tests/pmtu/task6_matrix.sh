@@ -28,7 +28,10 @@ args=("$@")
 evidence=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --evidence-dir) evidence="${2:-}"; shift 2 ;;
+    --evidence-dir)
+      # A missing operand would leave `shift 2` failing and the loop stuck.
+      [ $# -ge 2 ] || { echo "INVALID: --evidence-dir needs a directory" >&2; exit 3; }
+      evidence="$2"; shift 2 ;;
     *) shift ;;
   esac
 done

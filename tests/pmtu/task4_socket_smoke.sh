@@ -35,7 +35,10 @@ set -uo pipefail
 evidence=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --evidence-dir) evidence="${2:-}"; shift 2 ;;
+    --evidence-dir)
+      # A missing operand would leave `shift 2` failing and the loop stuck.
+      [ $# -ge 2 ] || { echo "--evidence-dir needs a directory" >&2; exit 2; }
+      evidence="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
