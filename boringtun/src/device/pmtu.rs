@@ -3322,8 +3322,8 @@ impl super::Device {
             }
             // Its registration was canceled without running (a hang-up):
             // nothing would wake a waiter that joined it. Its descriptor is
-            // already closed, so the entry just goes, and a fresh
-            // registration replaces it.
+            // closed, or about to be by the canceling worker, so the entry
+            // just goes, and a fresh registration replaces it.
             waits.entries.remove(&sem);
         }
         let dup = match socket {

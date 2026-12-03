@@ -290,7 +290,7 @@ impl Status {
 // ---------------------------------------------------------------- isolation
 
 /// The watchdog limit of one isolated scenario.
-pub(super) const SCENARIO_LIMIT: Duration = Duration::from_secs(1800);
+pub(in crate::device) const SCENARIO_LIMIT: Duration = Duration::from_secs(1800);
 
 /// Run `body` in a child process of this test binary, under a watchdog.
 ///
@@ -300,7 +300,7 @@ pub(super) const SCENARIO_LIMIT: Duration = Duration::from_secs(1800);
 /// single `test result:` stays the only one, and fails unless the child
 /// exits successfully. On the deadline it records each child thread's name,
 /// wait channel and kernel stack, then kills only the child.
-pub(super) fn isolated(module: &str, name: &str, limit: Duration, body: impl FnOnce()) {
+pub(in crate::device) fn isolated(module: &str, name: &str, limit: Duration, body: impl FnOnce()) {
     if std::env::var("T6_CHILD").ok().as_deref() == Some(name) {
         body();
         return;

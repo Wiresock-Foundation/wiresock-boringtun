@@ -4,7 +4,7 @@
 // This module contains some integration tests for boringtun
 // Those tests require docker and sudo privileges to run
 #[cfg(all(test, target_os = "linux"))]
-mod pmtu;
+pub(super) mod pmtu;
 #[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     #[cfg(target_os = "linux")]

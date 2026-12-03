@@ -3556,14 +3556,39 @@ mod tests {
     /// the reaper. The duplicate still closes at once, and an unrelated
     /// registration that reuses its descriptor number before the reap is
     /// left untouched by it.
+    ///
+    /// Runs in a child process: between the close and the move below, any
+    /// other test in this process could take the freed number.
     #[test]
     #[cfg(all(target_os = "linux", feature = "mock-instant"))]
     fn pmtu_canceled_writable_registration_spares_a_reused_number() {
+        use crate::device::integration_tests::pmtu::{isolated, SCENARIO_LIMIT};
+        isolated(
+            module_path!(),
+            "pmtu_canceled_writable_registration_spares_a_reused_number",
+            SCENARIO_LIMIT,
+            canceled_writable_registration_body,
+        );
+    }
+
+    /// A Device whose opted-in peer's owner is blocked on its shared
+    /// socket (an EAGAIN send), with one writable registration armed for it.
+    /// The caller holds the diagnostics lock.
+    #[cfg(all(target_os = "linux", feature = "mock-instant"))]
+    #[allow(clippy::type_complexity)]
+    fn armed_writable_wait() -> (
+        crate::device::dev_lock::Lock<Device>,
+        (
+            std::os::unix::net::UnixDatagram,
+            UnixStream,
+            std::net::UdpSocket,
+        ),
+        x25519::PublicKey,
+        usize,
+        crate::device::udp_diagnostics::PmtuSocket,
+    ) {
         use crate::device::udp_diagnostics::{FaultRule, Op, Site, Step};
-        use crate::device::Action;
-        use std::os::unix::io::AsRawFd;
-        let _diag = crate::device::udp_diagnostics::diag_lock();
-        let (device, _tun_peer, _api_peer) = socket_device();
+        let (device, tun_peer, api_peer) = socket_device();
         let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let key = x25519::PublicKey::from(&x25519::StaticSecret::from([2; 32]));
         let k = encode_hex(key.as_bytes());
@@ -3606,6 +3631,16 @@ mod tests {
             assert_eq!(d.queue.registered_count(), baseline + 1, "armed");
             socket
         };
+        (device, (tun_peer, api_peer, sink), key, baseline, socket)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mock-instant"))]
+    fn canceled_writable_registration_body() {
+        use crate::device::Action;
+        use std::os::unix::io::AsRawFd;
+        let _diag = crate::device::udp_diagnostics::diag_lock();
+        let (device, _keep, key, baseline, socket) = armed_writable_wait();
+        let k = encode_hex(key.as_bytes());
         let fd = device.read().pmtu.waits.lock().fd(socket.sem()).unwrap();
         let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         assert_ne!(other.as_raw_fd(), fd);
@@ -3640,6 +3675,44 @@ mod tests {
             libc::close(fd);
         }
         drop(other);
+    }
+
+    /// An owner that blocks again on a socket whose writable registration
+    /// was canceled without running (a hang-up) gets a fresh registration;
+    /// joining the dead entry would leave nothing to wake it.
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "mock-instant"))]
+    fn pmtu_rearm_after_canceled_writable_registration_registers_anew() {
+        let _diag = crate::device::udp_diagnostics::diag_lock();
+        let (device, _keep, key, baseline, socket) = armed_writable_wait();
+        let k = encode_hex(key.as_bytes());
+        let canceled = device.read().pmtu.waits.lock().fd(socket.sem()).unwrap();
+        // What the event loop does on EPOLLHUP: cancel, without the handler.
+        unsafe { device.read().queue.clear_event_by_fd(canceled) };
+        assert_eq!(device.read().queue.registered_count(), baseline);
+        {
+            let d = device.read();
+            let peer = Arc::clone(d.peers.get(&key).unwrap());
+            let mut p = peer.lock();
+            d.arm_pmtu_writable(&peer, &mut p, socket);
+        }
+        let d = device.read();
+        assert_eq!(d.queue.registered_count(), baseline + 1, "registered anew");
+        assert_eq!(d.pmtu.waits.lock().len(), 1);
+        let fresh = d.pmtu.waits.lock().fd(socket.sem()).unwrap();
+        assert_ne!(
+            unsafe { libc::fcntl(fresh, libc::F_GETFD) },
+            -1,
+            "the fresh registration's duplicate is open"
+        );
+        drop(d);
+        // The fresh registration is the entry's: removing the peer reaps it.
+        assert_eq!(
+            uapi_set(&device, &format!("public_key={k}\nremove=true\n\n")),
+            0
+        );
+        assert_eq!(device.read().pmtu.waits.lock().len(), 0, "reaped");
+        assert_eq!(device.read().queue.registered_count(), baseline);
     }
 
     // Coordinator diagnostics of the 255b9a0 recheck, committed verbatim.
