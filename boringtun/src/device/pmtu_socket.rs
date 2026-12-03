@@ -254,23 +254,93 @@ pub(crate) struct RouteFacts {
     pub(crate) if_mtu: u32,
 }
 
-/// [`route_facts_from`] with no known source port (tests).
-#[cfg(test)]
-pub(crate) fn route_facts(remote: SocketAddr, fwmark: Option<u32>) -> io::Result<RouteFacts> {
-    route_facts_from(remote, fwmark, None)
+/// The routing inputs that come from the socket a flow leaves from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FlowSource {
+    /// The socket's concrete source address: a connected socket's (its
+    /// route was chosen for that source, which a source-address rule can
+    /// send through another link). `None` for a wildcard-bound socket,
+    /// whose unconnected sends the kernel routes without a source.
+    pub(crate) addr: Option<IpAddr>,
+    pub(crate) port: Option<u16>,
+    /// The uid the kernel routes the socket's flows as (`sk_uid`, which
+    /// `fstat` on the socket reports): the uid that created it or a later
+    /// `fchown`, not necessarily the process's current uid.
+    pub(crate) uid: Option<u32>,
 }
 
-/// The route facts of the flow from local UDP port `sport` (the socket the
-/// datagrams leave from, when known) to `remote` under `fwmark`.
+impl FlowSource {
+    /// The routing inputs of `sock`: its local address (a wildcard address
+    /// is no source) and port, and its owner uid. Unreadable parts are
+    /// `None`.
+    pub(crate) fn of(sock: &Socket) -> Self {
+        let local = sock.local_addr().ok().and_then(|a| a.as_socket());
+        let mut st = MaybeUninit::<libc::stat>::uninit();
+        // Safety: fstat writes a whole `stat` for an open descriptor.
+        let uid = (unsafe { libc::fstat(sock.as_raw_fd(), st.as_mut_ptr()) } == 0)
+            // Safety: initialized by the successful fstat above.
+            .then(|| unsafe { st.assume_init() }.st_uid);
+        FlowSource {
+            addr: local.map(|a| a.ip()).filter(|ip| !ip.is_unspecified()),
+            port: local.map(|a| a.port()),
+            uid,
+        }
+    }
+}
+
+/// [`route_facts_from`] with no socket (tests).
+#[cfg(test)]
+pub(crate) fn route_facts(remote: SocketAddr, fwmark: Option<u32>) -> io::Result<RouteFacts> {
+    route_facts_from(remote, fwmark, FlowSource::default())
+}
+
+/// The route facts of the flow from the socket described by `from` to
+/// `remote` under `fwmark`.
+///
+/// A concrete source (a connected socket) is part of the lookup. IPv4
+/// routes a connected socket for the source it selected (the connect looks
+/// the route up again with it), so a source-address rule decides its link:
+/// that lookup is the socket's route. IPv6 picks the source after the route
+/// and does not look up again, so a wildcard-bound connected socket keeps
+/// the destination's route; which of the two applies is the kernel's
+/// choice, not something to bet on. For IPv6 both are looked up and the
+/// smaller link MTU is the ceiling: never above either route's link, and
+/// both must succeed.
 pub(crate) fn route_facts_from(
     remote: SocketAddr,
     fwmark: Option<u32>,
-    sport: Option<u16>,
+    from: FlowSource,
 ) -> io::Result<RouteFacts> {
-    let egress = route_get(remote, fwmark, sport)?;
-    let local = match egress.prefsrc {
-        Some(src) => src,
-        None => selected_source(remote, fwmark)?,
+    let facts = route_facts_once(remote, fwmark, from)?;
+    match (remote, from.addr) {
+        (SocketAddr::V6(_), Some(_)) => {
+            let unsourced = FlowSource { addr: None, ..from };
+            let other = route_facts_once(remote, fwmark, unsourced)?;
+            Ok(if other.if_mtu < facts.if_mtu {
+                RouteFacts {
+                    local: facts.local,
+                    ..other
+                }
+            } else {
+                facts
+            })
+        }
+        _ => Ok(facts),
+    }
+}
+
+/// One route lookup for `from` and that link's MTU.
+fn route_facts_once(
+    remote: SocketAddr,
+    fwmark: Option<u32>,
+    from: FlowSource,
+) -> io::Result<RouteFacts> {
+    let egress = route_get(remote, fwmark, from)?;
+    // A connected socket's own source; else the route's preferred source;
+    // else the one source selection gives.
+    let local = match (from.addr, egress.prefsrc) {
+        (Some(src), _) | (None, Some(src)) => src,
+        (None, None) => selected_source(remote, fwmark)?,
     };
     let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
     // Safety: if_indextoname writes at most IFNAMSIZ bytes, NUL-terminated.
@@ -317,6 +387,7 @@ const NLM_F_REQUEST: u16 = 1;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_GETROUTE: u16 = 26;
 const RTA_DST: u16 = 1;
+const RTA_SRC: u16 = 2;
 const RTA_OIF: u16 = 4;
 const RTA_PREFSRC: u16 = 7;
 const RTA_MARK: u16 = 16;
@@ -343,27 +414,40 @@ fn put_attr(msg: &mut Vec<u8>, kind: u16, data: &[u8]) {
 }
 
 /// One `RTM_GETROUTE` for the flow, answered by the kernel's route lookup.
-fn route_get(remote: SocketAddr, fwmark: Option<u32>, sport: Option<u16>) -> io::Result<Egress> {
+fn route_get(remote: SocketAddr, fwmark: Option<u32>, from: FlowSource) -> io::Result<Egress> {
     let (family, dst, scope) = match remote {
         SocketAddr::V4(a) => (libc::AF_INET, a.ip().octets().to_vec(), 0),
         SocketAddr::V6(a) => (libc::AF_INET6, a.ip().octets().to_vec(), a.scope_id()),
     };
+    // A concrete source of the destination's family, as a full-length
+    // prefix (`ip route get ... from SRC`); a wildcard socket gives none.
+    let src = match (from.addr, remote) {
+        (Some(IpAddr::V4(s)), SocketAddr::V4(_)) => Some(s.octets().to_vec()),
+        (Some(IpAddr::V6(s)), SocketAddr::V6(_)) => Some(s.octets().to_vec()),
+        _ => None,
+    };
     let mut msg = vec![0u8; NLMSG_HDRLEN];
-    // rtmsg: family, destination prefix length, the rest zero.
+    // rtmsg: family, destination and source prefix lengths, the rest zero.
     msg.push(family as u8);
     msg.push((dst.len() * 8) as u8);
-    msg.extend_from_slice(&[0u8; RTMSG_LEN - 2]);
+    msg.push(src.as_ref().map_or(0, |s| (s.len() * 8) as u8));
+    msg.extend_from_slice(&[0u8; RTMSG_LEN - 3]);
     put_attr(&mut msg, RTA_DST, &dst);
+    if let Some(src) = &src {
+        put_attr(&mut msg, RTA_SRC, src);
+    }
     if scope != 0 {
         put_attr(&mut msg, RTA_OIF, &scope.to_ne_bytes());
     }
     if let Some(mark) = fwmark {
         put_attr(&mut msg, RTA_MARK, &mark.to_ne_bytes());
     }
+    // The socket's own uid; the process's only when no socket is given.
     // Safety: getuid has no preconditions.
-    put_attr(&mut msg, RTA_UID, &unsafe { libc::getuid() }.to_ne_bytes());
+    let uid = from.uid.unwrap_or_else(|| unsafe { libc::getuid() });
+    put_attr(&mut msg, RTA_UID, &uid.to_ne_bytes());
     put_attr(&mut msg, RTA_IP_PROTO, &[libc::IPPROTO_UDP as u8]);
-    if let Some(port) = sport {
+    if let Some(port) = from.port {
         put_attr(&mut msg, RTA_SPORT, &port.to_be_bytes());
     }
     put_attr(&mut msg, RTA_DPORT, &remote.port().to_be_bytes());
@@ -663,8 +747,10 @@ mod tests {
     }
 
     /// The source on one link and the route out of another with a different
-    /// MTU, in IPv4 and IPv6, an IPv6 link-local scope and an fwmark policy
-    /// route, against same-route controls; the egress link's MTU caps a
+    /// MTU, in IPv4 and IPv6, an IPv6 link-local scope, an fwmark policy
+    /// route, a source-address rule for a connected socket and a uid rule
+    /// for a socket owned by another uid, against same-route and
+    /// destination-only controls; the egress link's MTU caps a
     /// complete UDP payload. Privileged: it builds its own network namespace
     /// (unshared by this test's thread, gone when the thread ends) and runs
     /// only with `BORINGTUN_PMTU_EGRESS_NETNS=1` in the disposable lab.
@@ -732,6 +818,65 @@ mod tests {
         check("[fd70:1::9]:9", None, d1, 1500);
         check(&format!("[fe80::9%{}]:9", d3), None, d3, 1400);
         check("10.70.9.9:9", Some(7), d3, 1400);
+        // A connected socket is routed for its concrete source: the main
+        // route to 10.70.8.0/24 leaves d1, a rule for d1's source address
+        // sends that source's traffic out of d2. A destination-only lookup
+        // finds d1; the socket's own inputs find d2, as the kernel does.
+        ip("route add 10.70.8.0/24 dev d1");
+        ip("rule add from 10.70.1.1 lookup 90 pref 100");
+        ip("route add 10.70.8.0/24 dev d2 table 90");
+        let route_mtu = |sock: &Socket| {
+            let mut mtu: libc::c_int = 0;
+            let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+            // Safety: an int option into an int buffer of the given length.
+            let rc = unsafe {
+                libc::getsockopt(
+                    sock.as_raw_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_MTU,
+                    &mut mtu as *mut libc::c_int as *mut libc::c_void,
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "IP_MTU");
+            mtu as u32
+        };
+        let connected = |to: &str, uid: Option<u32>| {
+            let to: SocketAddr = to.parse().unwrap();
+            let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+            if let Some(uid) = uid {
+                // Safety: fchown on an open socket descriptor.
+                let rc = unsafe { libc::fchown(sock.as_raw_fd(), uid, u32::MAX) };
+                assert_eq!(rc, 0, "fchown: {}", io::Error::last_os_error());
+            }
+            sock.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())
+                .unwrap();
+            sock.connect(&to.into()).unwrap();
+            (to, sock)
+        };
+        let (to8, s8) = connected("10.70.8.8:9", None);
+        check("10.70.8.8:9", None, d1, 1500);
+        let from = FlowSource::of(&s8);
+        assert_eq!(from.addr, Some("10.70.1.1".parse().unwrap()), "{:?}", from);
+        let f = route_facts_from(to8, None, from).unwrap();
+        assert_eq!((f.ifindex, f.if_mtu), (d2, 1280), "{:?} {:?}", from, f);
+        assert_eq!(route_mtu(&s8), 1280, "the kernel's connected route");
+        // The socket's uid, not the process's: a socket handed to another
+        // owner is routed as that owner (`sk_uid`).
+        ip("route add 10.70.7.0/24 dev d1");
+        ip("rule add uidrange 4242-4242 lookup 91 pref 90");
+        ip("route add 10.70.7.0/24 dev d3 table 91");
+        let (to7, s7) = connected("10.70.7.7:9", Some(4242));
+        check("10.70.7.7:9", None, d1, 1500);
+        let from = FlowSource::of(&s7);
+        assert_eq!(from.uid, Some(4242), "{:?}", from);
+        let f = route_facts_from(to7, None, from).unwrap();
+        assert_eq!((f.ifindex, f.if_mtu), (d3, 1400), "{:?} {:?}", from, f);
+        assert_eq!(
+            route_mtu(&s7),
+            1400,
+            "the kernel routes the socket as its owner"
+        );
         // No route: the lookup fails instead of naming some interface.
         let none = route_facts("10.99.0.1:9".parse().unwrap(), None).unwrap_err();
         assert_eq!(none.raw_os_error(), Some(libc::ENETUNREACH), "{}", none);

@@ -72,7 +72,7 @@ use mock_instant::thread_local::Instant;
 
 use super::inner_mtu::{inject_feedback, FeedbackSink, Injection};
 use super::peer::Peer;
-use super::pmtu_socket::{self, Readback, RouteFacts};
+use super::pmtu_socket::{self, FlowSource, Readback, RouteFacts};
 use super::udp_diagnostics::{self, DeviceUdpDiagnostics, ListenerId, PmtuSocket, SendOutcome};
 use crate::noise::amnezia::AmneziaConfig;
 use crate::noise::budget::transport_plaintext_room;
@@ -1010,42 +1010,39 @@ fn local_u(pin: Option<Pin>, family: Family, headers: u32) -> u32 {
     }
 }
 
-/// The route facts of a pin's flow: its destination, fwmark and the source
-/// port of the socket it leaves from. `None` when the lookup fails.
+/// The route facts of a pin's flow: its destination, fwmark and the routing
+/// inputs of the socket it leaves from -- a connected socket's concrete
+/// source address, the port and the socket's uid (a wildcard shared socket
+/// stays sourceless). `None` when the lookup fails.
 fn route_of(pin: &Pin, peer: &Peer, env: &Env) -> Option<RouteFacts> {
-    let sock = match pin.socket {
-        PmtuSocket::Shared { .. } => env.shared(pin.to).and_then(|s| s.sock.local_addr().ok()),
-        PmtuSocket::Connected { .. } => peer
-            .endpoint()
-            .conn
-            .as_ref()
-            .and_then(|c| c.local_addr().ok()),
+    let from = match pin.socket {
+        PmtuSocket::Shared { .. } => env.shared(pin.to).map(|s| FlowSource::of(&s.sock)),
+        PmtuSocket::Connected { .. } => peer.endpoint().conn.as_ref().map(FlowSource::of),
     };
-    route_from(pin, sock)
+    route_from(pin, from.unwrap_or_default())
 }
 
-/// [`route_of`] with the source socket's local address given.
-fn route_from(pin: &Pin, sock: Option<socket2::SockAddr>) -> Option<RouteFacts> {
-    let sport = sock.and_then(|a| a.as_socket()).map(|a| a.port());
+/// [`route_of`] with the socket's routing inputs given.
+fn route_from(pin: &Pin, from: FlowSource) -> Option<RouteFacts> {
     #[cfg(test)]
-    if let Some(answer) = test_routes::answer(pin.to, pin.fwmark, sport) {
+    if let Some(answer) = test_routes::answer(pin.to, pin.fwmark, from) {
         return answer;
     }
-    pmtu_socket::route_facts_from(pin.to, pin.fwmark, sport).ok()
+    pmtu_socket::route_facts_from(pin.to, pin.fwmark, from).ok()
 }
 
 /// A test seam for the route lookup: scripted route facts per destination
 /// on this thread, else the kernel's answer.
 #[cfg(test)]
 pub(super) mod test_routes {
-    use super::RouteFacts;
+    use super::{FlowSource, RouteFacts};
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::net::SocketAddr;
 
     thread_local! {
         static ROUTES: RefCell<HashMap<SocketAddr, Option<RouteFacts>>> = RefCell::new(HashMap::new());
-        static SEEN: RefCell<Vec<(SocketAddr, Option<u32>, Option<u16>)>> = const { RefCell::new(Vec::new()) };
+        static SEEN: RefCell<Vec<(SocketAddr, Option<u32>, FlowSource)>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Answer lookups toward `to` with `facts` (`None`: the lookup fails).
@@ -1054,16 +1051,16 @@ pub(super) mod test_routes {
     }
 
     /// Every lookup made on this thread, in order, with its inputs.
-    pub(in crate::device) fn seen() -> Vec<(SocketAddr, Option<u32>, Option<u16>)> {
+    pub(in crate::device) fn seen() -> Vec<(SocketAddr, Option<u32>, FlowSource)> {
         SEEN.with(|s| s.borrow().clone())
     }
 
     pub(super) fn answer(
         to: SocketAddr,
         fwmark: Option<u32>,
-        sport: Option<u16>,
+        from: FlowSource,
     ) -> Option<Option<RouteFacts>> {
-        SEEN.with(|s| s.borrow_mut().push((to, fwmark, sport)));
+        SEEN.with(|s| s.borrow_mut().push((to, fwmark, from)));
         ROUTES.with(|r| r.borrow().get(&to).copied())
     }
 }
@@ -1636,7 +1633,7 @@ impl PeerPmtu {
                 route: None,
                 qualified: shared.readback.qualified(),
             };
-            pin.route = route_from(&pin, shared.sock.local_addr().ok());
+            pin.route = route_from(&pin, FlowSource::of(&shared.sock));
             pin
         });
         let family = family_of(Some(from));

@@ -1127,7 +1127,8 @@ fn pmtu_known_route_fwmark_source_change_invalidates() {
 }
 
 /// The local ceiling is the route's egress link, looked up for the pinned
-/// flow (destination, fwmark, the socket's source port), and an unknown
+/// flow (destination, fwmark, the socket's source port and uid, and a
+/// connected socket's concrete source address), and an unknown
 /// route never lifts it: a failed lookup caps every send at the family
 /// floor rather than leaving only the profile's outer cap.
 #[test]
@@ -1146,23 +1147,31 @@ fn pmtu_local_cap_follows_route_egress_and_unknown_is_floor() {
     assert_eq!(net.owner(true, |o| o.host_cap()), (1252, Some(egress)));
     assert_eq!(net.status(true).hard_max.get(), 1252);
     let port = net.a.addr.port();
-    assert!(
-        test_routes::seen().contains(&(to, None, Some(port))),
-        "{:?}",
-        test_routes::seen()
-    );
+    // Safety: getuid has no preconditions.
+    let uid = Some(unsafe { libc::getuid() });
+    let looked = |mark: Option<u32>, addr: Option<IpAddr>, port: Option<u16>| {
+        let want = pmtu_socket::FlowSource { addr, port, uid };
+        test_routes::seen().contains(&(to, mark, want))
+    };
+    // The shared socket is wildcard-bound: no source address.
+    assert!(looked(None, None, Some(port)), "{:?}", test_routes::seen());
     // The route inputs carry the fwmark: a mark change re-pins and looks up
     // again with it.
     net.fwmark.set(Some(7));
     net.service(true, t + 1);
-    assert!(test_routes::seen().contains(&(to, Some(7), Some(port))));
+    assert!(
+        looked(Some(7), None, Some(port)),
+        "{:?}",
+        test_routes::seen()
+    );
     // The lookup fails: the IPv4 floor, never the outer cap.
     test_routes::script(to, None);
     net.fwmark.set(None);
     net.service(true, t + 2);
     assert_eq!(net.owner(true, |o| o.host_cap()), (548, None));
     assert_eq!(net.status(true).hard_max.get(), 548);
-    // The connected socket's source port is the one looked up.
+    // The connected socket's concrete source address and port are the ones
+    // looked up.
     test_routes::script(to, Some(egress));
     connect(&net, true);
     net.service(true, t + 3);
@@ -1174,8 +1183,143 @@ fn pmtu_local_cap_follows_route_egress_and_unknown_is_floor() {
         .endpoint()
         .conn
         .as_ref()
-        .map(|c| c.local_addr().unwrap().as_socket().unwrap().port());
-    assert!(test_routes::seen().contains(&(to, None, conn)));
+        .map(|c| c.local_addr().unwrap().as_socket().unwrap())
+        .unwrap();
+    assert!(!conn.ip().is_unspecified(), "{}", conn);
+    assert!(
+        looked(None, Some(conn.ip()), Some(conn.port())),
+        "{:?}",
+        test_routes::seen()
+    );
+}
+
+/// A connected socket's route depends on its concrete source, and a
+/// source-address rule can send it through another link than the
+/// destination's own route. In a private network namespace with a 1500 link
+/// (s0, holding the sources) and a 1280 link (s1), and a rule sending the
+/// sources' traffic to table 80, each case has a destination whose main
+/// route and table-80 route leave different links (both orientations). The
+/// production owner pins the wildcard shared socket first (its unconnected
+/// sends take the main route), then the production connected socket,
+/// wildcard-bound and connected as the Device does. Expected, and checked
+/// against the kernel's own route MTU of that connected socket (`IP_MTU` /
+/// `IPV6_MTU`): IPv4 connects route by the selected source, so the cap is
+/// exactly the source route's link; IPv6 connects keep the destination's
+/// route, and the owner takes the smaller of the two links, never above the
+/// kernel's. A whole datagram at the cap is sent and one byte more refused.
+/// Privileged; only with `BORINGTUN_PMTU_EGRESS_NETNS=1` in the disposable
+/// lab.
+#[test]
+#[ignore]
+fn pmtu_connected_route_follows_socket_source_namespace() {
+    if std::env::var_os("BORINGTUN_PMTU_EGRESS_NETNS").is_none() {
+        println!("pmtu_connected_route_follows_socket_source_namespace: skipped, marker unset");
+        return;
+    }
+    // Safety: unshare affects only this thread's network namespace.
+    assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0, "unshare");
+    let ip = |args: &str| {
+        let s = std::process::Command::new("ip")
+            .args(args.split_whitespace())
+            .status()
+            .unwrap();
+        assert!(s.success(), "ip {}", args);
+    };
+    ip("link set lo up");
+    ip("link add s0 type dummy");
+    ip("link set s0 mtu 1500 up");
+    ip("link add s1 type dummy");
+    ip("link set s1 mtu 1280 up");
+    ip("addr add 192.0.2.1/24 dev s0");
+    ip("addr add 203.0.113.1/24 dev s1");
+    ip("-6 addr add 2001:db8:a::1/64 dev s0 nodad");
+    ip("-6 addr add 2001:db8:b::1/64 dev s1 nodad");
+    ip("rule add from 192.0.2.1 lookup 80");
+    ip("-6 rule add from 2001:db8:a::1 lookup 80");
+    // A: main route out of s0 (1500), the source's table out of s1 (1280).
+    ip("route add 198.51.100.0/24 dev s0");
+    ip("route add 198.51.100.0/24 dev s1 table 80");
+    ip("-6 route add 2001:db8:9::/64 dev s0");
+    ip("-6 route add 2001:db8:9::/64 dev s1 table 80");
+    // B: main route out of s1 (1280) with the s0 source, the source's table
+    // out of s0 (1500).
+    ip("route add 198.51.99.0/24 dev s1 src 192.0.2.1");
+    ip("route add 198.51.99.0/24 dev s0 table 80");
+    ip("-6 route add 2001:db8:8::/64 dev s1 src 2001:db8:a::1");
+    ip("-6 route add 2001:db8:8::/64 dev s0 table 80");
+    // (v6, destination, shared cap, kernel route MTU of the connected
+    // socket, connected cap)
+    for (v6, to, shared_u, kernel_mtu, connected_u) in [
+        (false, "198.51.100.1:51820", 1472u32, 1280u32, 1252u32),
+        (false, "198.51.99.1:51820", 1252, 1500, 1472),
+        (true, "[2001:db8:9::1]:51820", 1452, 1500, 1232),
+        (true, "[2001:db8:8::1]:51820", 1232, 1280, 1232),
+    ] {
+        let to: SocketAddr = to.parse().unwrap();
+        let headers = if v6 { 48 } else { 28 };
+        let net = Net::with(
+            Some(Policy::Preferred),
+            Some(Policy::Preferred),
+            AmneziaConfig::default(),
+            v6,
+        );
+        net.a.peer.lock().set_endpoint(to);
+        net.service(true, 1);
+        let (cap, route) = net.owner(true, |o| o.host_cap());
+        assert_eq!(cap, shared_u, "{}: wildcard shared: {:?}", to, route);
+        connect(&net, true);
+        net.service(true, 2);
+        let (cap, route) = net.owner(true, |o| o.host_cap());
+        let p = net.a.peer.lock();
+        let conn = p.endpoint().conn.as_ref().unwrap().try_clone().unwrap();
+        drop(p);
+        let local = conn.local_addr().unwrap().as_socket().unwrap();
+        // The kernel's own view of the connected socket's route.
+        let (level, opt) = if v6 {
+            (libc::IPPROTO_IPV6, libc::IPV6_MTU)
+        } else {
+            (libc::IPPROTO_IP, libc::IP_MTU)
+        };
+        let mut mtu: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // Safety: an int option into an int buffer of the given length.
+        let rc = unsafe {
+            libc::getsockopt(
+                std::os::unix::io::AsRawFd::as_raw_fd(&conn),
+                level,
+                opt,
+                &mut mtu as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "route MTU of the connected socket");
+        assert_eq!(
+            mtu as u32, kernel_mtu,
+            "{}: the kernel's route from {}",
+            to, local
+        );
+        assert_eq!(
+            cap, connected_u,
+            "{}: connected from {}: {:?}",
+            to, local, route
+        );
+        assert!(
+            cap + headers <= kernel_mtu,
+            "{}: never above the kernel's link",
+            to
+        );
+        let at_cap = conn.send(&vec![0u8; connected_u as usize]).unwrap();
+        assert_eq!(at_cap, connected_u as usize);
+        if cap + headers == kernel_mtu {
+            let over = conn.send(&vec![0u8; connected_u as usize + 1]).unwrap_err();
+            assert_eq!(over.raw_os_error(), Some(libc::EMSGSIZE), "{}", over);
+        }
+        println!(
+            "pmtu_connected_route_follows_socket_source_namespace: {} from {}: shared {} \
+             kernel {} connected {} ({:?})",
+            to, local, shared_u, mtu, cap, route
+        );
+    }
 }
 
 #[test]
