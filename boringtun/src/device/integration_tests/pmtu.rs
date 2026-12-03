@@ -804,15 +804,14 @@ impl Side {
         self
     }
 
+    /// The PMTU keys of this side's peer section. An activation is not among
+    /// them: `Pair::on_process` applies it once both peers are configured.
     fn keys(&self) -> String {
         let mut s = String::new();
         if self.policy != "legacy" {
             let _ = writeln!(s, "pmtu_policy={}", self.policy);
         }
         s.push_str(&self.extra);
-        if self.activate {
-            s.push_str("pmtu_activate=true\n");
-        }
         s
     }
 }
@@ -865,6 +864,21 @@ impl Pair {
             b.keys()
         );
         assert_eq!(dev_b.set(peer_a.trim_end()), UAPI_OK, "B's peer section");
+        // An explicit activation asks for a WireGuard handshake at once, sent
+        // by a Device worker at its next due tick. It is applied only after
+        // both peer sections: an initiation that reaches a Device that does not
+        // know its sender yet is dropped, and under mock time the workers'
+        // Noise clocks never advance, so it would never be retransmitted (on
+        // the native clock Noise resends it after REKEY_TIMEOUT).
+        let activate = |dev: &mut Dev, side: &Side, peer: &PublicKey, name: &str| {
+            if side.activate {
+                let section = format!("public_key={}\npmtu_activate=true", encode(peer.as_bytes()));
+                assert_eq!(dev.set(&section), UAPI_OK, "{}'s activation", name);
+            }
+        };
+        let (public_a, public_b) = (dev_a.public, dev_b.public);
+        activate(&mut dev_a, &a, &public_b, "A");
+        activate(&mut dev_b, &b, &public_a, "B");
         Pair {
             process,
             a: dev_a,
