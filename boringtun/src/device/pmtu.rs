@@ -5083,7 +5083,8 @@ fn write_hint_status(
     let c = o.counters;
     writeln!(
         w,
-        "pmtu_hints=applied:{},ignored:{},short:{},insufficient:{},ambiguous:{},below_min:{},         contradicted:{}",
+        "pmtu_hints=applied:{},ignored:{},short:{},insufficient:{},ambiguous:{},below_min:{},\
+         contradicted:{}",
         h.applied(),
         h.ignored_total(),
         h.identity(IdentityLimit::Short),

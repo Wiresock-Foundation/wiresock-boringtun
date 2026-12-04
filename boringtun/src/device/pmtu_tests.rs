@@ -6674,10 +6674,9 @@ fn device_hints_ordinary_core_path() {
     let l = net.lines(true, t + 10);
     assert_eq!(l["pmtu_os_hint_grade"], "matched");
     assert_eq!(l["pmtu_search_bound_u"], "1272");
-    assert!(
-        l["pmtu_hints"].starts_with("applied:1,ignored:0,"),
-        "{}",
-        l["pmtu_hints"]
+    assert_eq!(
+        l["pmtu_hints"],
+        "applied:1,ignored:0,short:0,insufficient:0,ambiguous:0,below_min:0,contradicted:0"
     );
 }
 

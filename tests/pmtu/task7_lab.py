@@ -54,6 +54,21 @@ def parse_counters(line):
     return out
 
 
+HINT_COUNTERS = ("applied", "ignored", "short", "insufficient", "ambiguous",
+                 "below_min", "contradicted")
+
+
+def parse_hint_counters(line):
+    """The `pmtu_hints` line: exactly the seven counters, in order, as
+    `name:digits`. Anything else (absent, reordered, padded, extra or
+    missing fields) raises, so a cell never reads a missing counter as 0."""
+    fields = [f.partition(":") for f in (line or "").split(",")]
+    if line is None or tuple(k for k, _, _ in fields) != HINT_COUNTERS or \
+            not all(v.isdigit() for _, _, v in fields):
+        raise ValueError("malformed pmtu_hints status line: %r" % (line,))
+    return {k: int(v) for k, _, v in fields}
+
+
 def u_or_none(v):
     return int(v) if v not in (None, "none", "") and str(v).isdigit() else None
 
@@ -238,7 +253,7 @@ class Cell7(task6_lab.Cell):
 
 def summarize_status(st):
     """The hint-relevant fields of one status read, as numbers."""
-    hints = parse_counters(st.get("pmtu_hints"))
+    hints = parse_hint_counters(st.get("pmtu_hints"))
     ignored = parse_counters(st.get("pmtu_hints_ignored"))
     device = parse_counters(st.get("pmtu_hint_device"))
     return {
@@ -253,12 +268,13 @@ def summarize_status(st):
         "kernel_cached_mtu": u_or_none(st.get("pmtu_kernel_cached_mtu")),
         "confirmation_due_in_ms": u_or_none(st.get("pmtu_confirmation_due_in_ms")),
         "inner_mps": u_or_none(st.get("pmtu_inner_mps")),
-        "applied": hints.get("applied", 0),
-        "ignored": hints.get("ignored", 0),
-        "short": hints.get("short", 0),
-        "insufficient": hints.get("insufficient", 0),
-        "below_min": hints.get("below_min", 0),
-        "contradicted": hints.get("contradicted", 0),
+        "applied": hints["applied"],
+        "ignored": hints["ignored"],
+        "short": hints["short"],
+        "insufficient": hints["insufficient"],
+        "ambiguous": hints["ambiguous"],
+        "below_min": hints["below_min"],
+        "contradicted": hints["contradicted"],
         "ignored_by_reason": ignored,
         "drained": device.get("drained", 0),
         "malformed": device.get("malformed", 0),

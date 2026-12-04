@@ -4633,16 +4633,15 @@ fn task7_l_blocked_icmp_no_responder_unknown_delivery_body() {
         );
         assert!(s.is("pmtu_os_hint_u", "none"), "{}", s.summary());
         assert!(s.is("pmtu_search_bound_u", "none"), "{}", s.summary());
-        for name in [
-            "applied",
-            "ignored",
-            "short",
-            "insufficient",
-            "ambiguous",
-            "below_min",
-        ] {
-            assert_eq!(s.counter("pmtu_hints", name), 0, "{} {}", name, s.summary());
-        }
+        assert_eq!(
+            s.get("pmtu_hints"),
+            Some(
+                "applied:0,ignored:0,short:0,insufficient:0,ambiguous:0,below_min:0,contradicted:0"
+            ),
+            "hints={} {}",
+            hints,
+            s.summary()
+        );
         for name in ["drained", "malformed", "entry_faults", "preempted_sends"] {
             assert_eq!(
                 s.counter("pmtu_hint_device", name),

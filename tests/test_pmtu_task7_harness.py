@@ -22,6 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PMTU = os.path.join(HERE, "pmtu")
 sys.path.insert(0, PMTU)
 import task7_errqueue_probe as probe  # noqa: E402
+import task7_lab as lab  # noqa: E402
 import task7_matrix as matrix  # noqa: E402
 
 MANIFEST = os.path.join(PMTU, "task7_scenarios.json")
@@ -372,6 +373,30 @@ class ProbeHelperTests(unittest.TestCase):
         ans = probe.answers({}, {"uname": "x"})
         for q in matrix.QUESTIONS:
             self.assertEqual(ans[q]["status"], "INCOMPLETE", q)
+
+
+class StatusParserTests(unittest.TestCase):
+    LINE = "applied:1,ignored:2,short:3,insufficient:4,ambiguous:5,below_min:6,contradicted:7"
+
+    def test_hint_line_reads_all_seven_counters(self):
+        self.assertEqual(lab.parse_hint_counters(self.LINE),
+                         dict(zip(lab.HINT_COUNTERS, range(1, 8))))
+
+    def test_malformed_hint_lines_are_refused(self):
+        for bad in (None, "", self.LINE.replace(",contradicted", ",  contradicted"),
+                    self.LINE.replace(",contradicted:7", ""), self.LINE + ",extra:0",
+                    self.LINE.replace("short:3,insufficient:4", "insufficient:4,short:3"),
+                    self.LINE.replace("ambiguous:5", "ambiguous:x")):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                lab.parse_hint_counters(bad)
+
+    def test_summary_carries_every_hint_counter(self):
+        st = {"pmtu_hints": self.LINE, "pmtu_hints_ignored": "", "pmtu_hint_device": ""}
+        sm = lab.summarize_status(st)
+        for i, name in enumerate(lab.HINT_COUNTERS, 1):
+            self.assertEqual(sm[name], i, name)
+        with self.assertRaises(ValueError):
+            lab.summarize_status({})
 
 
 if __name__ == "__main__":
