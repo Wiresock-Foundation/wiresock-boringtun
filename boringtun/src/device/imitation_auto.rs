@@ -352,7 +352,9 @@ mod tests {
                 Some(from.into()),
                 &candidates,
                 init,
-                |p| authenticate_anonymous(&peers, &indices, &secret, &public, p, &mut output),
+                |p| {
+                    authenticate_anonymous(&peers, &indices, &secret, &public, p, &mut output, None)
+                },
             ) else {
                 panic!("authenticated peer");
             };
@@ -395,7 +397,9 @@ mod tests {
                 Some(roam.into()),
                 &candidates,
                 &keepalive,
-                |p| authenticate_anonymous(&peers, &indices, &secret, &public, p, &mut output),
+                |p| {
+                    authenticate_anonymous(&peers, &indices, &secret, &public, p, &mut output, None)
+                },
             ) else {
                 panic!("authenticated roam");
             };
@@ -535,6 +539,7 @@ mod tests {
                             &self.public,
                             p,
                             &mut scratch,
+                            None,
                         )
                     },
                 ) {
@@ -593,6 +598,7 @@ mod tests {
                         &self.public,
                         p,
                         &mut dst,
+                        None,
                     )
                 },
             ) {

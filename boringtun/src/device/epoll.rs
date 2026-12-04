@@ -21,9 +21,20 @@ pub enum WaitResult<'a, H> {
 }
 
 /// Implements a registry of pollable events
+///
+/// Descriptor ownership: the descriptors this poll's factories create
+/// (`new_periodic_event`'s timerfd, `new_notifier`'s eventfd,
+/// `new_signal_event`'s signalfd) belong to the poll and are closed exactly
+/// once, when their event is destroyed -- removed, displaced, rolled back
+/// after a refused registration, or dropped with the poll. A descriptor a
+/// caller registers (`new_event`, `new_stream_event`, `new_write_event`:
+/// sockets, the TUN) stays its caller's and is never closed here.
 pub struct EventPoll<H: Sized> {
     events: Mutex<Vec<Option<Box<Event<H>>>>>,
     epoll: RawFd, // The OS epoll
+    /// Test-only record of every owned descriptor closed, in order.
+    #[cfg(test)]
+    closed_owned: std::sync::Arc<Mutex<Vec<RawFd>>>,
     /// Test-only fault injection for the next `EPOLL_CTL_ADD`. Scoped to this
     /// poll instance rather than a global, so arming it in one test cannot
     /// disturb another test's device running concurrently.
@@ -66,9 +77,34 @@ struct Event<H> {
     notifier: bool,     // Is a notification event
     needs_read: bool,   // This event needs to be read to be cleared
     drain_eof: bool,    // Stream handler must consume buffered bytes before EOF
+    /// `fd` itself when the poll created it; `None` when the caller owns it.
+    /// Dropped with the event, after the handler. Never read: it is held
+    /// only for its `Drop`, which closes the descriptor.
+    #[allow(dead_code)]
+    owned: Option<QueueFd>,
+}
+
+/// A descriptor the poll created and owns: closed once, on drop. Callers
+/// that destroy an event do so after its `EPOLL_CTL_DEL` and outside the
+/// events lock, so the close follows the removal and no handler destructor
+/// runs under the lock.
+struct QueueFd {
+    fd: RawFd,
+    #[cfg(test)]
+    log: std::sync::Arc<Mutex<Vec<RawFd>>>,
+}
+
+impl Drop for QueueFd {
+    fn drop(&mut self) {
+        unsafe { close(self.fd) };
+        #[cfg(test)]
+        self.log.lock().push(self.fd);
+    }
 }
 
 impl<H> Drop for EventPoll<H> {
+    /// Closes the epoll descriptor; the events vector is dropped right after
+    /// (no lock is held), closing each owned descriptor once.
     fn drop(&mut self) {
         unsafe { close(self.epoll) };
     }
@@ -259,6 +295,164 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
     }
+
+    // ------------------------------------------------ descriptor ownership
+
+    /// A descriptor's identity: its device and inode. A closed number that the
+    /// kernel hands out again (to another test thread, say) has a different
+    /// identity, so "still this descriptor" never confuses reuse with
+    /// survival.
+    fn identity(fd: RawFd) -> Option<(u64, u64)> {
+        let mut st: stat = unsafe { std::mem::zeroed() };
+        (unsafe { fstat(fd, &mut st) } == 0).then_some((st.st_dev as u64, st.st_ino as u64))
+    }
+
+    fn alive(fd: RawFd, id: Option<(u64, u64)>) -> bool {
+        id.is_some() && identity(fd) == id
+    }
+
+    /// Descriptors the poll's factories create -- timerfd, eventfd,
+    /// signalfd -- belong to the poll: removing the event closes its
+    /// descriptor, and dropping the poll closes every one still registered.
+    /// (c194b06 closed only the epoll descriptor: T6-O2, 7 per Device.)
+    #[test]
+    fn queue_created_descriptors_close_on_removal_and_poll_drop() {
+        let poll: EventPoll<H> = EventPoll::new().unwrap();
+        let timer = poll
+            .new_periodic_event(Box::new(|| {}), Duration::from_secs(3600))
+            .unwrap()
+            .trigger;
+        let notifier = poll.new_notifier(Box::new(|| {})).unwrap().trigger;
+        let signal = poll
+            .new_signal_event(SIGUSR2, Box::new(|| {}))
+            .unwrap()
+            .trigger;
+        let epoll = poll.epoll;
+        let ids: Vec<_> = [timer, notifier, signal, epoll]
+            .iter()
+            .map(|&fd| (fd, identity(fd)))
+            .collect();
+        assert!(
+            ids.iter().all(|&(fd, id)| alive(fd, id)),
+            "created and open"
+        );
+
+        unsafe { poll.clear_event_by_fd(timer) };
+        assert!(
+            !alive(timer, ids[0].1),
+            "removal closes the timerfd it created"
+        );
+        assert!(alive(notifier, ids[1].1) && alive(signal, ids[2].1));
+
+        drop(poll);
+        for &(fd, id) in &ids[1..] {
+            assert!(
+                !alive(fd, id),
+                "the poll's drop leaves descriptor {} open",
+                fd
+            );
+        }
+    }
+
+    /// A registration epoll refuses after the factory created its descriptor
+    /// (partial setup: two events registered, the third refused) releases
+    /// that descriptor with the rest, and still reports epoll's errno.
+    #[test]
+    fn partial_setup_failure_releases_every_created_descriptor() {
+        let poll: EventPoll<H> = EventPoll::new().unwrap();
+        let a = poll.new_notifier(Box::new(|| {})).unwrap().trigger;
+        let b = poll
+            .new_periodic_event(Box::new(|| {}), Duration::from_secs(3600))
+            .unwrap()
+            .trigger;
+        let (ida, idb) = (identity(a), identity(b));
+        poll.fail_next_registration();
+        let err = poll
+            .new_periodic_event(Box::new(|| {}), Duration::from_secs(3600))
+            .err()
+            .expect("the armed registration fails");
+        assert!(
+            matches!(err, Error::EventQueue(ref e) if e.raw_os_error() == Some(EBADF)),
+            "epoll's errno is reported: {:?}",
+            err
+        );
+        assert_eq!(
+            poll.registered_count(),
+            2,
+            "the refused event was rolled back"
+        );
+        drop(poll);
+        assert!(!alive(a, ida) && !alive(b, idb), "setup descriptors leaked");
+    }
+
+    /// Descriptors a caller registers (sockets, the TUN) stay the caller's:
+    /// neither removal nor the poll's drop closes them, so their owner's own
+    /// close is the only one.
+    #[test]
+    fn externally_owned_descriptors_are_never_closed_by_the_poll() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = socket.as_raw_fd();
+        let id = identity(fd);
+        let poll: EventPoll<H> = EventPoll::new().unwrap();
+        poll.new_event(fd, Box::new(|| {})).unwrap();
+        unsafe { poll.clear_event_by_fd(fd) };
+        assert!(alive(fd, id), "removal closed a borrowed descriptor");
+        poll.new_event(fd, Box::new(|| {})).unwrap();
+        drop(poll);
+        assert!(
+            alive(fd, id),
+            "the poll's drop closed a borrowed descriptor"
+        );
+        drop(socket);
+        assert!(
+            !alive(fd, id),
+            "the owner's close is the one that closes it"
+        );
+    }
+
+    /// Every descriptor the poll created is closed exactly once, whichever
+    /// way its event ends -- removal, a refused registration's rollback, or
+    /// the poll's drop -- and no borrowed descriptor is ever closed by the
+    /// poll (the test-only close log records every owned close).
+    #[test]
+    fn owned_descriptors_close_exactly_once_on_every_path() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let borrowed = socket.as_raw_fd();
+        let poll: EventPoll<H> = EventPoll::new().unwrap();
+        let log = Arc::clone(&poll.closed_owned);
+        poll.new_event(borrowed, Box::new(|| {})).unwrap();
+        let removed = poll.new_notifier(Box::new(|| {})).unwrap().trigger;
+        let kept = poll
+            .new_periodic_event(Box::new(|| {}), Duration::from_secs(3600))
+            .unwrap()
+            .trigger;
+        unsafe { poll.clear_event_by_fd(removed) };
+        assert_eq!(*log.lock(), vec![removed], "removal closes once");
+        poll.fail_next_registration();
+        assert!(poll.new_notifier(Box::new(|| {})).is_err());
+        let rolled_back = {
+            let l = log.lock();
+            assert_eq!(l.len(), 2, "the rollback closes the refused descriptor");
+            l[1]
+        };
+        drop(poll);
+        let mut closed = log.lock().clone();
+        assert_eq!(
+            closed.len(),
+            3,
+            "every owned descriptor exactly once: {:?}",
+            closed
+        );
+        closed.sort_unstable();
+        let mut expected = vec![removed, kept, rolled_back];
+        expected.sort_unstable();
+        assert_eq!(closed, expected);
+        assert!(
+            !closed.contains(&borrowed),
+            "a borrowed descriptor was closed"
+        );
+        assert!(identity(borrowed).is_some());
+    }
 }
 
 impl<H: Sync + Send> EventPoll<H> {
@@ -272,6 +466,8 @@ impl<H: Sync + Send> EventPoll<H> {
         Ok(EventPoll {
             events: Mutex::new(vec![]),
             epoll,
+            #[cfg(test)]
+            closed_owned: Default::default(),
             #[cfg(test)]
             fail_next_add: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -299,6 +495,15 @@ impl<H: Sync + Send> EventPoll<H> {
         self.new_read_event(trigger, handler, false)
     }
 
+    /// Take ownership of a descriptor a factory just created.
+    fn owned(&self, fd: RawFd) -> QueueFd {
+        QueueFd {
+            fd,
+            #[cfg(test)]
+            log: std::sync::Arc::clone(&self.closed_owned),
+        }
+    }
+
     pub fn new_stream_event(&self, trigger: RawFd, handler: H) -> Result<EventRef, Error> {
         self.new_read_event(trigger, handler, true)
     }
@@ -321,6 +526,7 @@ impl<H: Sync + Send> EventPoll<H> {
             notifier: false,
             needs_read: false,
             drain_eof,
+            owned: None,
         };
 
         self.register_event(ev)
@@ -343,6 +549,7 @@ impl<H: Sync + Send> EventPoll<H> {
             notifier: false,
             needs_read: false,
             drain_eof: false,
+            owned: None,
         };
 
         self.register_event(ev)
@@ -361,6 +568,7 @@ impl<H: Sync + Send> EventPoll<H> {
             },
             efd => efd,
         };
+        let owned = self.owned(tfd);
 
         let ts = timespec {
             tv_sec: period.as_secs() as _,
@@ -380,7 +588,7 @@ impl<H: Sync + Send> EventPoll<H> {
             // before anything else runs", and a rule with an exception in it is
             // the one that gets re-broken.
             let err = io::Error::last_os_error();
-            unsafe { close(tfd) };
+            drop(owned);
             return Err(Error::Timer(err));
         }
 
@@ -394,6 +602,7 @@ impl<H: Sync + Send> EventPoll<H> {
             notifier: false,
             needs_read: true,
             drain_eof: false,
+            owned: Some(owned),
         };
 
         self.register_event(ev)
@@ -424,6 +633,7 @@ impl<H: Sync + Send> EventPoll<H> {
             notifier: true,
             needs_read: false,
             drain_eof: false,
+            owned: Some(self.owned(efd)),
         };
 
         self.register_event(ev)
@@ -452,6 +662,7 @@ impl<H: Sync + Send> EventPoll<H> {
             notifier: false,
             needs_read: true,
             drain_eof: false,
+            owned: Some(self.owned(sfd)),
         };
 
         self.register_event(ev)

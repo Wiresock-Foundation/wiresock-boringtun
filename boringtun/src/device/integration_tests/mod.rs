@@ -3,6 +3,8 @@
 
 // This module contains some integration tests for boringtun
 // Those tests require docker and sudo privileges to run
+#[cfg(all(test, target_os = "linux"))]
+pub(super) mod pmtu;
 #[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     #[cfg(target_os = "linux")]
@@ -6714,5 +6716,590 @@ allowed_ip=10.66.66.2/32",
         wait_until("the new generation's ERROR", Duration::from_secs(5), || {
             udp_count(&wg, Line::ErrorListener) == 2
         });
+    }
+
+    // DPLPMTUD through the production Device handlers, without root: TUN and
+    // UAPI on socketpairs, real UDP on loopback, the Devices' own worker
+    // threads and event loops. A shared manual process clock stands in for
+    // time (mock time is per thread and frozen in workers).
+
+    #[cfg(target_os = "linux")]
+    use crate::device::pmtu::ProcessPmtu;
+
+    /// A Device on socketpair TUN and UAPI descriptors.
+    #[cfg(target_os = "linux")]
+    struct PairDevice {
+        handle: DeviceHandle,
+        tun: UnixDatagram,
+        uapi: UnixStream,
+        public: PublicKey,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl PairDevice {
+        fn new(connected: bool, process: &Arc<ProcessPmtu>) -> PairDevice {
+            let (device_end, tun) = UnixDatagram::pair().unwrap();
+            let (uapi_end, uapi) = UnixStream::pair().unwrap();
+            uapi.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            tun.set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let handle = DeviceHandle::new(
+                &device_end.into_raw_fd().to_string(),
+                DeviceConfig {
+                    n_threads: 2,
+                    use_connected_socket: connected,
+                    use_multi_queue: false,
+                    uapi_fd: uapi_end.into_raw_fd(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            // The workers already wait in their event loops holding the
+            // read lock: the upgrade asks them to yield, as the UAPI
+            // handlers do, or it can wait for them forever.
+            handle
+                .device
+                .read()
+                .try_writeable(
+                    |d| d.trigger_yield(),
+                    |d| {
+                        d.cancel_yield();
+                        d.set_pmtu_process(Arc::clone(process))
+                    },
+                )
+                .unwrap();
+            let secret = StaticSecret::random_from_rng(OsRng);
+            let public = PublicKey::from(&secret);
+            let mut dev = PairDevice {
+                handle,
+                tun,
+                uapi,
+                public,
+            };
+            let setting = format!("private_key={}\nlisten_port=0", encode(secret.to_bytes()));
+            assert_eq!(uapi_stream_set(&mut dev.uapi, &setting), UAPI_OK);
+            dev
+        }
+
+        fn port(&self) -> u16 {
+            self.handle.device.read().listen_port
+        }
+
+        fn set(&mut self, setting: &str) -> String {
+            uapi_stream_set(&mut self.uapi, setting)
+        }
+
+        /// `get=1` over the production UAPI stream.
+        fn get(&mut self) -> String {
+            write!(self.uapi, "get=1\n\n").unwrap();
+            let mut reader = BufReader::new(&self.uapi);
+            let mut reply = String::new();
+            while !reply.ends_with("\n\n") {
+                if reader.read_line(&mut reply).unwrap() == 0 {
+                    break;
+                }
+            }
+            reply
+        }
+
+        fn received(&self, qualified: bool) -> usize {
+            self.handle.device.read().pmtu.received[usize::from(qualified)].load(Ordering::Relaxed)
+        }
+
+        /// The next packet the device wrote to its TUN within `rounds` clock
+        /// steps of `step` ms each.
+        fn tun_packet(&self, process: &ProcessPmtu, rounds: usize, step: u64) -> Option<Vec<u8>> {
+            let mut buf = vec![0u8; MAX_UDP_SIZE];
+            for _ in 0..rounds {
+                if let Ok(n) = self.tun.recv(&mut buf) {
+                    return Some(buf[..n].to_vec());
+                }
+                process.advance_manual(step);
+            }
+            None
+        }
+    }
+
+    /// The value of `key` in a `get=1` reply's last peer block naming it.
+    #[cfg(target_os = "linux")]
+    fn uapi_value(reply: &str, key: &str) -> Option<String> {
+        reply
+            .lines()
+            .filter_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            .next_back()
+            .map(str::to_owned)
+    }
+
+    /// Two Devices with a required DPLPMTUD peer each, through every
+    /// production body: UAPI parse/prepare/apply on `set=1` and the status
+    /// on `get=1`; A's TUN handler owning the first packet until both
+    /// required gates open; the shared (or connected) receive handlers
+    /// authenticating once and answering E; the 250 ms timer round and the
+    /// due tick driving the controllers to a confirmed capability; B's TUN
+    /// write of the retained packet. Legacy peers share B's port, so its
+    /// reuse-port group holds a legacy listener and a qualified socket at
+    /// once: datagrams reach both, and both demultiplex mixed peers.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pmtu_two_devices_negotiate_through_production_handlers() {
+        for connected in [false, true] {
+            let process = Arc::new(ProcessPmtu::with_manual_clock(1));
+            let mut a = PairDevice::new(connected, &process);
+            let mut b = PairDevice::new(connected, &process);
+            let (ip_a, ip_b) = (Ipv4Addr::new(10, 77, 0, 1), Ipv4Addr::new(10, 77, 0, 2));
+            let to_b = format!(
+                "public_key={}\nendpoint=127.0.0.1:{}\nallowed_ip={}/32\n\
+                 pmtu_policy=endpoint_required\npmtu_activate=true",
+                encode(b.public.as_bytes()),
+                b.port(),
+                ip_b
+            );
+            assert_eq!(a.set(&to_b), UAPI_OK);
+            let to_a = format!(
+                "public_key={}\nendpoint=127.0.0.1:{}\nallowed_ip={}/32\n\
+                 pmtu_policy=endpoint_required",
+                encode(a.public.as_bytes()),
+                a.port(),
+                ip_a
+            );
+            assert_eq!(b.set(&to_a), UAPI_OK);
+
+            // The first packet is owned by A until A's outbound and B's
+            // inbound gates open, then delivered whole, once.
+            let first = packet_v4(ip_a, ip_b, 600, 1);
+            a.tun.send(&first).unwrap();
+            let got = b
+                .tun_packet(&process, 1_500, 100)
+                .unwrap_or_else(|| panic!("connected={}: {}", connected, a.get()));
+            assert_same(&got, &first);
+            assert!(b.tun_packet(&process, 5, 100).is_none(), "delivered once");
+            let status = a.get();
+            assert_eq!(
+                uapi_value(&status, "pmtu_capability").as_deref(),
+                Some("confirmed"),
+                "{}",
+                status
+            );
+            assert_eq!(
+                uapi_value(&status, "pmtu_outbound_ready").as_deref(),
+                Some("1")
+            );
+            assert_eq!(
+                uapi_value(&status, "pmtu_local_refusal").as_deref(),
+                Some("none")
+            );
+            assert_eq!(
+                uapi_value(&b.get(), "pmtu_inbound_ready").as_deref(),
+                Some("1")
+            );
+            // Steady state: a packet within the inner MPS goes whole; a
+            // larger DF=0 one leaves as encrypted IPv4 fragments of it that
+            // B delivers in order, covering it exactly.
+            let p = packet_v4(ip_a, ip_b, 1000, 2);
+            a.tun.send(&p).unwrap();
+            assert_same(&b.tun_packet(&process, 50, 10).expect("A -> B"), &p);
+            let big = packet_v4(ip_a, ip_b, 1300, 3);
+            a.tun.send(&big).unwrap();
+            let mut covered = 0usize;
+            let mut more = true;
+            while more {
+                let f = b.tun_packet(&process, 50, 10).expect("a fragment");
+                let flags = u16::from_be_bytes([f[6], f[7]]);
+                assert_eq!(usize::from(flags & 0x1fff) * 8, covered, "in order");
+                assert_eq!(&f[20..], &big[20 + covered..20 + covered + f.len() - 20]);
+                covered += f.len() - 20;
+                more = flags & 0x2000 != 0;
+            }
+            assert_eq!(covered, big.len() - 20, "the fragments cover the packet");
+
+            // Legacy peers on B's port, B -> C and C -> B, until the
+            // reuse-port group has delivered datagrams to both members.
+            let mut legacy = Vec::new();
+            let mut tag = 10;
+            while legacy.len() < 32
+                && (legacy.len() < 2 || b.received(false) == 0 || b.received(true) == 0)
+            {
+                let mut c = LoopbackPeer::new(b.public);
+                c.sock
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                assert_eq!(b.set(&c.uapi_entry()), UAPI_OK);
+                tag += 1;
+                let out = packet_v4(ip_b, c.v4, 200, tag);
+                b.tun.send(&out).unwrap();
+                assert_same(&c.accept_session(), &out);
+                tag += 1;
+                let back = packet_v4(c.v4, ip_b, 300, tag);
+                let mut wire = vec![0u8; MAX_UDP_SIZE];
+                match c.tunn.encapsulate(&back, &mut wire) {
+                    TunnResult::WriteToNetwork(d) => {
+                        c.sock.send_to(d, ("127.0.0.1", b.port())).unwrap();
+                    }
+                    other => panic!("{:?}", other),
+                }
+                assert_same(&b.tun_packet(&process, 100, 0).expect("C -> B"), &back);
+                legacy.push(c);
+            }
+            assert!(
+                b.received(false) > 0 && b.received(true) > 0,
+                "connected={}: the group delivered only to one member ({} legacy, {} qualified)",
+                connected,
+                b.received(false),
+                b.received(true)
+            );
+            // The enabled peer still works beside them.
+            let p = packet_v4(ip_a, ip_b, 800, 99);
+            a.tun.send(&p).unwrap();
+            assert_same(
+                &b.tun_packet(&process, 50, 10).expect("A -> B after legacy"),
+                &p,
+            );
+        }
+    }
+
+    /// A listener rebind refused while the qualified pair is being replaced
+    /// leaves everything as it was: the port, both listeners, the qualified
+    /// sockets and their identities, the registered events -- and the
+    /// enabled peer keeps exchanging data.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pmtu_refused_rebind_keeps_the_qualified_pair() {
+        let process = Arc::new(ProcessPmtu::with_manual_clock(1));
+        let mut a = PairDevice::new(false, &process);
+        let mut b = PairDevice::new(false, &process);
+        let (ip_a, ip_b) = (Ipv4Addr::new(10, 78, 0, 1), Ipv4Addr::new(10, 78, 0, 2));
+        let to_b = format!(
+            "public_key={}\nendpoint=127.0.0.1:{}\nallowed_ip={}/32\npmtu_policy=endpoint_preferred",
+            encode(b.public.as_bytes()),
+            b.port(),
+            ip_b
+        );
+        assert_eq!(a.set(&to_b), UAPI_OK);
+        let to_a = format!(
+            "public_key={}\nendpoint=127.0.0.1:{}\nallowed_ip={}/32\npmtu_policy=endpoint_preferred",
+            encode(a.public.as_bytes()),
+            a.port(),
+            ip_a
+        );
+        assert_eq!(b.set(&to_a), UAPI_OK);
+        let first = packet_v4(ip_a, ip_b, 400, 1);
+        a.tun.send(&first).unwrap();
+        assert_same(&b.tun_packet(&process, 1_500, 100).expect("first"), &first);
+        let snapshot = |dev: &PairDevice| {
+            let d = dev.handle.device.read();
+            (
+                d.listen_port,
+                d.udp_listener_fds.clone(),
+                d.pmtu.shared4.as_ref().map(|s| s.sem),
+                d.pmtu.shared6.as_ref().map(|s| s.sem),
+                d.pmtu.fds.clone(),
+                d.queue.registered_non_stream_count(),
+            )
+        };
+        let listeners = a.handle.device.read().udp_listener_fds.len();
+        // Fail each qualified registration in turn: the first qualified
+        // socket, then (with IPv6) the second, after the listeners.
+        let qualified = a.handle.device.read().pmtu.fds.len();
+        for allowed in listeners..listeners + qualified {
+            let before = snapshot(&a);
+            a.handle
+                .device
+                .read()
+                .queue
+                .fail_non_stream_registration_after(allowed);
+            let reply = a.set("listen_port=0");
+            assert_ne!(reply, UAPI_OK, "allowed {}", allowed);
+            assert_eq!(snapshot(&a), before, "allowed {}", allowed);
+            let p = packet_v4(ip_a, ip_b, 500, allowed as u16 + 2);
+            a.tun.send(&p).unwrap();
+            assert_same(&b.tun_packet(&process, 100, 10).expect("after refusal"), &p);
+        }
+        // An accepted rebind replaces the pair, and data still flows once
+        // B learns A's new port from A's next handshake.
+        let before = snapshot(&a);
+        assert_eq!(a.set("listen_port=0"), UAPI_OK);
+        let after = snapshot(&a);
+        assert_ne!(after.0, before.0);
+        assert_ne!(after.2, before.2, "new qualified identity");
+    }
+
+    /// A section that changes the keepalive and the outer cap of a live,
+    /// confirmed peer at once is one profile transition through the
+    /// production handlers: the next generation, U 1372, a fresh
+    /// negotiation to a confirmed capability within the new cap, and data
+    /// still flowing.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pmtu_mixed_section_renegotiates_through_production_handlers() {
+        let process = Arc::new(ProcessPmtu::with_manual_clock(1));
+        let mut a = PairDevice::new(false, &process);
+        let mut b = PairDevice::new(false, &process);
+        let (ip_a, ip_b) = (Ipv4Addr::new(10, 80, 0, 1), Ipv4Addr::new(10, 80, 0, 2));
+        let to_b = format!(
+            "public_key={}\nendpoint=127.0.0.1:{}\nallowed_ip={}/32\n\
+             pmtu_policy=endpoint_preferred\npmtu_activate=true",
+            encode(b.public.as_bytes()),
+            b.port(),
+            ip_b
+        );
+        assert_eq!(a.set(&to_b), UAPI_OK);
+        let to_a = format!(
+            "public_key={}\nendpoint=127.0.0.1:{}\nallowed_ip={}/32\npmtu_policy=endpoint_preferred",
+            encode(a.public.as_bytes()),
+            a.port(),
+            ip_a
+        );
+        assert_eq!(b.set(&to_a), UAPI_OK);
+        let first = packet_v4(ip_a, ip_b, 600, 1);
+        a.tun.send(&first).unwrap();
+        assert_same(&b.tun_packet(&process, 1_500, 100).expect("first"), &first);
+        let confirmed = |a: &mut PairDevice| {
+            for _ in 0..1_500 {
+                let status = a.get();
+                if uapi_value(&status, "pmtu_capability").as_deref() == Some("confirmed") {
+                    return status;
+                }
+                process.advance_manual(100);
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("never confirmed: {}", a.get());
+        };
+        let status = confirmed(&mut a);
+        let generation: u64 = uapi_value(&status, "pmtu_profile_generation")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let section = format!(
+            "public_key={}\npersistent_keepalive_interval=5\npmtu_max_outer=1400",
+            encode(b.public.as_bytes())
+        );
+        assert_eq!(a.set(&section), UAPI_OK);
+        let status = a.get();
+        assert_eq!(
+            uapi_value(&status, "pmtu_profile_generation"),
+            Some((generation + 1).to_string()),
+            "one transition: {}",
+            status
+        );
+        assert_eq!(
+            uapi_value(&status, "pmtu_max_outer").as_deref(),
+            Some("1400")
+        );
+        assert_eq!(
+            uapi_value(&status, "pmtu_configured_u").as_deref(),
+            Some("1372")
+        );
+        assert_eq!(
+            uapi_value(&status, "persistent_keepalive_interval").as_deref(),
+            Some("5")
+        );
+        assert_eq!(
+            uapi_value(&status, "pmtu_local_refusal").as_deref(),
+            Some("none")
+        );
+        let status = confirmed(&mut a);
+        let hard: u32 = uapi_value(&status, "pmtu_hard_max_u")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(hard <= 1372, "{}", status);
+        assert_eq!(
+            uapi_value(&status, "pmtu_profile_generation"),
+            Some((generation + 1).to_string())
+        );
+        let p = packet_v4(ip_a, ip_b, 1000, 2);
+        a.tun.send(&p).unwrap();
+        assert_same(
+            &b.tun_packet(&process, 100, 10)
+                .expect("data after the change"),
+            &p,
+        );
+    }
+
+    /// A failed live preparation stops a confirmed peer's DPLPMTUD through
+    /// the production handlers, and the stop is latched until an explicit
+    /// restart. The failure is a test-only `ConfigRefusal::Entropy` injected
+    /// into A's owner for its next `prepare_profile`, reached by a
+    /// keepalive-only UAPI section (the real Live plan and apply path). Then:
+    /// every PMTU-specific restart attempt is refused (`errno=22`) before
+    /// the section changes anything; an ordinary section is applied without
+    /// a transition; traffic both ways for 20 s revives nothing (no request,
+    /// no disabled-codec refusal loop, outbound blocked, inbound delivered in
+    /// preferred mode); `pmtu_policy=disabled` detaches the owner; and a
+    /// fresh opt-in builds a new owner that negotiates to a confirmed
+    /// capability with data flowing again.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pmtu_fail_closed_latches_until_explicit_reenable() {
+        use crate::device::pmtu::ConfigRefusal;
+        let process = Arc::new(ProcessPmtu::with_manual_clock(1));
+        let mut a = PairDevice::new(false, &process);
+        let mut b = PairDevice::new(false, &process);
+        let (ip_a, ip_b) = (Ipv4Addr::new(10, 81, 0, 1), Ipv4Addr::new(10, 81, 0, 2));
+        let to_b = format!(
+            "public_key={}\nendpoint=127.0.0.1:{}\nallowed_ip={}/32\n\
+             pmtu_policy=endpoint_preferred\npmtu_activate=true",
+            encode(b.public.as_bytes()),
+            b.port(),
+            ip_b
+        );
+        assert_eq!(a.set(&to_b), UAPI_OK);
+        let to_a = format!(
+            "public_key={}\nendpoint=127.0.0.1:{}\nallowed_ip={}/32\n\
+             pmtu_policy=endpoint_preferred\npmtu_activate=true",
+            encode(a.public.as_bytes()),
+            a.port(),
+            ip_a
+        );
+        assert_eq!(b.set(&to_a), UAPI_OK);
+        let first = packet_v4(ip_a, ip_b, 600, 1);
+        a.tun.send(&first).unwrap();
+        assert_same(&b.tun_packet(&process, 1_500, 100).expect("first"), &first);
+        let confirmed = |a: &mut PairDevice| {
+            for _ in 0..1_500 {
+                let status = a.get();
+                if uapi_value(&status, "pmtu_capability").as_deref() == Some("confirmed") {
+                    return status;
+                }
+                process.advance_manual(100);
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("never confirmed: {}", a.get());
+        };
+        let back = packet_v4(ip_b, ip_a, 600, 3);
+        b.tun.send(&back).unwrap();
+        assert_same(&a.tun_packet(&process, 1_500, 100).expect("back"), &back);
+        confirmed(&mut b);
+        let status = confirmed(&mut a);
+        let generation = uapi_value(&status, "pmtu_profile_generation").unwrap();
+        let peer_b = b.public;
+        let owner_of_b = |a: &PairDevice, f: &dyn Fn(&crate::device::pmtu::PeerPmtu)| {
+            let d = a.handle.device.read();
+            let p = d.peers.get(&peer_b).unwrap().lock();
+            f(p.pmtu.as_ref().expect("an attached owner"));
+        };
+        owner_of_b(&a, &|o| o.inject_prepare_failure(ConfigRefusal::Entropy));
+        let section = |extra: &str| format!("public_key={}\n{}", encode(peer_b.as_bytes()), extra);
+        assert_eq!(a.set(&section("persistent_keepalive_interval=7")), UAPI_OK);
+        let stopped = |a: &mut PairDevice| {
+            let status = a.get();
+            let value = |k: &str| uapi_value(&status, k);
+            assert_eq!(
+                value("pmtu_stopped").as_deref(),
+                Some("profile_refused"),
+                "{}",
+                status
+            );
+            assert_eq!(
+                value("pmtu_local_refusal").as_deref(),
+                Some("profile_refused")
+            );
+            assert_eq!(value("pmtu_policy").as_deref(), Some("endpoint_preferred"));
+            assert_eq!(
+                value("pmtu_state").as_deref(),
+                Some("disabled"),
+                "{}",
+                status
+            );
+            assert_eq!(
+                value("pmtu_capability").as_deref(),
+                Some("none"),
+                "{}",
+                status
+            );
+            assert_eq!(
+                value("pmtu_outbound_ready").as_deref(),
+                Some("0"),
+                "{}",
+                status
+            );
+            assert_eq!(
+                value("pmtu_inbound_ready").as_deref(),
+                Some("0"),
+                "{}",
+                status
+            );
+            assert_eq!(value("pmtu_profile_generation"), Some(generation.clone()));
+            status
+        };
+        let status = stopped(&mut a);
+        let errors = uapi_value(&status, "pmtu_errors").expect("the error counters");
+        assert!(errors.contains("controller_errors:"), "{}", errors);
+        // PMTU-specific restart attempts are refused before the section --
+        // here also adding an allowed IP -- changes anything.
+        for extra in [
+            "pmtu_activate=true",
+            "pmtu_max_outer=1400",
+            "pmtu_bootstrap_u=1000",
+            "pmtu_policy=endpoint_required",
+        ] {
+            let reply = a.set(&section(&format!("allowed_ip=10.81.9.9/32\n{}", extra)));
+            assert_eq!(reply, uapi_errno(libc::EINVAL), "{}", extra);
+            let status = stopped(&mut a);
+            assert!(!status.contains("allowed_ip=10.81.9.9/32"), "{}", extra);
+        }
+        // An ordinary section is applied; the owner stays stopped.
+        assert_eq!(a.set(&section("persistent_keepalive_interval=9")), UAPI_OK);
+        let status = stopped(&mut a);
+        assert_eq!(
+            uapi_value(&status, "persistent_keepalive_interval").as_deref(),
+            Some("9")
+        );
+        // Traffic both ways revives nothing: outbound stays blocked, inbound
+        // is delivered (preferred), and no request is made or refused.
+        let refused = |status: &str| {
+            uapi_value(status, "pmtu_errors")
+                .and_then(|e| {
+                    e.split(',')
+                        .find_map(|f| f.strip_prefix("encode_refused:")?.parse::<u64>().ok())
+                })
+                .expect("encode_refused")
+        };
+        let before = refused(&status);
+        for tag in 0..20u16 {
+            let out = packet_v4(ip_a, ip_b, 500, 100 + tag);
+            a.tun.send(&out).unwrap();
+            assert_eq!(b.tun_packet(&process, 10, 100), None, "outbound blocked");
+            // B's own ordinary class can be briefly busy (its sender's
+            // bounded state, not A's): a packet it drops is sent again.
+            let delivered = (0..3u16).find_map(|attempt| {
+                let inbound = packet_v4(ip_b, ip_a, 500, 200 + tag * 3 + attempt);
+                b.tun.send(&inbound).unwrap();
+                a.tun_packet(&process, 100, 10).map(|got| (got, inbound))
+            });
+            let (got, inbound) = delivered.expect("inbound delivered");
+            assert_same(&got, &inbound);
+        }
+        let status = stopped(&mut a);
+        assert_eq!(refused(&status), before, "no disabled-codec refusal loop");
+        // Explicit disable detaches the owner; a fresh opt-in negotiates anew.
+        assert_eq!(a.set(&section("pmtu_policy=disabled")), UAPI_OK);
+        assert_eq!(uapi_value(&a.get(), "pmtu_policy"), None, "a legacy peer");
+        assert_eq!(
+            a.set(&section(
+                "pmtu_policy=endpoint_preferred\npmtu_activate=true"
+            )),
+            UAPI_OK
+        );
+        let status = a.get();
+        assert_eq!(uapi_value(&status, "pmtu_stopped").as_deref(), Some("none"));
+        assert_eq!(
+            uapi_value(&status, "pmtu_local_refusal").as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            uapi_value(&status, "pmtu_profile_generation").as_deref(),
+            Some("1")
+        );
+        let status = confirmed(&mut a);
+        assert_eq!(
+            uapi_value(&status, "pmtu_outbound_ready").as_deref(),
+            Some("1")
+        );
+        assert_eq!(refused(&status), 0, "a fresh owner's counters");
+        let p = packet_v4(ip_a, ip_b, 1000, 2);
+        a.tun.send(&p).unwrap();
+        assert_same(&b.tun_packet(&process, 100, 10).expect("data again"), &p);
     }
 }

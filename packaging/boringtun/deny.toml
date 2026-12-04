@@ -17,6 +17,9 @@ ignore = [
     # docs/BORINGTUN_ARTIFACTS.md. Remove once upstream removes or replaces
     # daemonize.
     { id = "RUSTSEC-2025-0069", reason = "daemonize 0.5.0 is unmaintained, not a disclosed vulnerability (no fix available). It is a direct dependency of boringtun-cli that runs only without --foreground, and WireSock runs boringtun-cli exclusively in foreground mode. Accepted for the experimental release; pinned to this advisory." },
+    # Not reachable in this artifact; see docs/BORINGTUN_ARTIFACTS.md. Remove
+    # once x25519-dalek moves to curve25519-dalek >= 5.1.0.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 selects its affected AVX-512 backend only when compiled with a nightly toolchain; the artifacts are built with the pinned stable toolchain. The crate is reached only through x25519-dalek, whose x-only scalar multiplication the advisory lists as unaffected and whose public-key derivation multiplies only the fixed basepoint; BoringTun's own code uses no Edwards or Ristretto points. The fixed 5.1.0 is outside x25519-dalek 2.x's ^4 requirement. Pinned to this advisory." },
 ]
 
 [licenses]

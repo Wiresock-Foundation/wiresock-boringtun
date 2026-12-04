@@ -100,6 +100,17 @@ pub struct Peer {
     /// The lifetime of the connected socket last committed to
     /// `endpoint.conn`; current only while `conn` is present.
     conn_lifetime: Option<ConnLifetime>,
+    /// Whether the connected socket last committed was created with the
+    /// DPLPMTUD qualified egress policy (read back before publication).
+    conn_qualified: bool,
+    /// The never-reused semantic identity of the connected socket committed
+    /// by `commit_connection_lifetime`; 0 while none is (a socket stored but
+    /// not yet committed, or a spent allocator). Atomic only so the `&self`
+    /// endpoint mutators can clear it.
+    conn_sem: std::sync::atomic::AtomicU64,
+    /// The opt-in DPLPMTUD owner; `None` keeps every legacy path.
+    #[cfg(target_os = "linux")]
+    pub(super) pmtu: Option<Box<super::pmtu::PeerPmtu>>,
 }
 
 /// The lifetime of one connected socket committed to `endpoint.conn`, so its
@@ -162,6 +173,10 @@ impl Peer {
             udp_diag: PeerUdpDiagnostics::default(),
             conn_gen: DiagGen::Untracked,
             conn_lifetime: None,
+            conn_qualified: false,
+            conn_sem: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            pmtu: None,
         }
     }
 
@@ -190,6 +205,7 @@ impl Peer {
     }
 
     pub fn shutdown_endpoint(&self) {
+        self.conn_sem.store(0, Ordering::Relaxed);
         if let Some(conn) = self.endpoint.write().conn.take() {
             tracing::info!("Disconnecting from endpoint");
             // Best-effort: the socket is being dropped either way, so the
@@ -235,6 +251,7 @@ impl Peer {
         if endpoint.addr != Some(addr) {
             // We only need to update the endpoint if it differs from the current one
             if let Some(conn) = endpoint.conn.take() {
+                self.conn_sem.store(0, Ordering::Relaxed);
                 // Same as `shutdown_endpoint`, and more exposed: fires once
                 // per source-address change of an authenticated peer that has a
                 // connected socket open, so a peer alternating addresses drives
@@ -261,6 +278,19 @@ impl Peer {
         &self,
         port: u16,
         fwmark: Option<u32>,
+    ) -> Result<socket2::Socket, Error> {
+        self.connect_endpoint_with(port, fwmark, false)
+    }
+
+    /// [`Self::connect_endpoint`], with the DPLPMTUD qualified egress policy
+    /// applied and read back before the bind and connect when `qualified`.
+    /// A policy that does not read back exactly fails the upgrade, so the
+    /// peer stays on its shared qualified socket.
+    pub(crate) fn connect_endpoint_with(
+        &self,
+        port: u16,
+        fwmark: Option<u32>,
+        qualified: bool,
     ) -> Result<socket2::Socket, Error> {
         let mut endpoint = self.endpoint.write();
 
@@ -305,11 +335,27 @@ impl Peer {
             udp_conn.set_mark(fwmark)?;
         }
 
+        #[cfg(target_os = "linux")]
+        if qualified {
+            let readback = super::pmtu_socket::qualify(&udp_conn, addr.is_ipv6())?;
+            if !readback.qualified() {
+                return Err(Error::IoError(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "qualified connected socket read-back failed",
+                )));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = qualified;
+
         udp_conn.bind(&bind_addr)?;
         udp_conn.connect(&addr.into())?;
         udp_conn.set_nonblocking(true)?;
 
         endpoint.conn = Some(conn_dup);
+        // Not committed yet: no semantic identity until
+        // `commit_connection_lifetime` gives it a fresh one.
+        self.conn_sem.store(0, Ordering::Relaxed);
 
         // Deliberately silent. An earlier revision of this function logged
         // "Connected endpoint" here, and an earlier revision of this comment
@@ -325,6 +371,25 @@ impl Peer {
         let _ = addr;
 
         Ok(udp_conn)
+    }
+
+    /// Whether a section's keepalive bounds or pre-shared key would change
+    /// what this peer runs with: the normalized keepalive range (`(0, 0)` is
+    /// off), and the effective key (`None` and 32 zero bytes are the same key,
+    /// as `Tunn::set_preshared_key` compares them). A reload of unchanged
+    /// values is not a change.
+    pub(crate) fn ordinary_change(
+        &self,
+        keepalive: Option<(u16, u16)>,
+        preshared_key: Option<[u8; 32]>,
+    ) -> bool {
+        let keepalive_changed = keepalive.is_some_and(|range| {
+            Some(range).filter(|&r| r != (0, 0)) != self.persistent_keepalive_range()
+        });
+        let effective = |key: Option<[u8; 32]>| key.unwrap_or([0u8; 32]);
+        let key_changed =
+            preshared_key.is_some() && effective(preshared_key) != effective(self.preshared_key);
+        keepalive_changed || key_changed
     }
 
     /// Replace this peer's pre-shared key, discarding sessions if it changed.
@@ -409,9 +474,37 @@ impl Peer {
     /// returned token. Called under the same peer lock as the commit, before
     /// the handler exists.
     pub(crate) fn commit_connection_lifetime(&mut self) -> ConnLifetime {
+        #[cfg(target_os = "linux")]
+        let sem = super::pmtu_socket::semantic_id();
+        #[cfg(not(target_os = "linux"))]
+        let sem = None;
+        self.commit_connection_lifetime_with(sem)
+    }
+
+    /// [`Self::commit_connection_lifetime`] with a given semantic identity;
+    /// `None` (a spent allocator) leaves the socket without one, so a
+    /// DPLPMTUD owner cannot pin it and sends nothing on it.
+    pub(crate) fn commit_connection_lifetime_with(&mut self, sem: Option<u64>) -> ConnLifetime {
         let lifetime = ConnLifetime(Arc::new(()));
         self.conn_lifetime = Some(lifetime.clone());
+        self.conn_sem.store(sem.unwrap_or(0), Ordering::Relaxed);
         lifetime
+    }
+
+    /// The semantic identity of the connected socket committed now, without
+    /// the endpoint lock: for a caller that has seen `conn` present.
+    pub(crate) fn assigned_connected_semantic(&self) -> Option<u64> {
+        Some(self.conn_sem.load(Ordering::Relaxed)).filter(|&s| s != 0)
+    }
+
+    /// Record whether the connected socket just committed is qualified.
+    pub(crate) fn set_connected_qualified(&mut self, qualified: bool) {
+        self.conn_qualified = qualified;
+    }
+
+    /// Whether the connected socket last committed is qualified.
+    pub(crate) fn connected_qualified(&self) -> bool {
+        self.conn_qualified
     }
 
     /// Is `lifetime` the connected socket this peer uses now, still connected

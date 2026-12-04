@@ -22,6 +22,8 @@
 //! and hands the ceiling it returns to the optional bytes, which shrink to
 //! fit it rather than fail.
 
+use std::convert::TryFrom;
+
 use super::errors::WireGuardError;
 use super::DATA_OVERHEAD_SZ;
 
@@ -113,6 +115,16 @@ pub(crate) fn admit(
 /// (on a 32-bit target, from `2^32 - 32 - s4` bytes up).
 pub(crate) fn transport_frame(plaintext_len: usize, s4: usize) -> Option<usize> {
     plaintext_len.checked_add(DATA_OVERHEAD_SZ)?.checked_add(s4)
+}
+
+/// The inverse of [`transport_frame`]: the largest plaintext a transport
+/// frame of `u` complete UDP payload bytes carries under an `s4`-byte prefix,
+/// before optional padding. `None` when not even an empty frame fits; a
+/// result is a finite size, never zero-as-unbounded.
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
+pub(crate) fn transport_plaintext_room(u: u32, s4: usize) -> Option<u32> {
+    let overhead = u32::try_from(DATA_OVERHEAD_SZ.checked_add(s4)?).ok()?;
+    u.checked_sub(overhead)
 }
 
 /// The range a Jc junk datagram is drawn from under a `control` budget,
@@ -272,5 +284,24 @@ mod tests {
                 assert!(matches!(got, Err(WireGuardError::OutputBudgetExceeded)));
             }
         }
+    }
+
+    /// The inverse framing size round-trips `transport_frame` and refuses a
+    /// U that cannot hold even an empty frame, rather than wrapping.
+    #[test]
+    fn transport_plaintext_room_inverts_transport_frame() {
+        for (u, s4) in [
+            (1200u32, 0usize),
+            (1200, 64),
+            (548, 0),
+            (65507, 1064),
+            (32, 0),
+        ] {
+            let room = transport_plaintext_room(u, s4).unwrap();
+            assert_eq!(transport_frame(room as usize, s4), Some(u as usize));
+        }
+        assert_eq!(transport_plaintext_room(31, 0), None);
+        assert_eq!(transport_plaintext_room(95, 64), None);
+        assert_eq!(transport_plaintext_room(u32::MAX, usize::MAX), None);
     }
 }

@@ -223,6 +223,11 @@ pub(super) enum Site {
     TunV6,
     /// The connected-socket receive loop.
     ConnectedRecv,
+    /// A DPLPMTUD-enabled peer's output on its device's qualified shared
+    /// socket of the endpoint's family.
+    PmtuShared,
+    /// A DPLPMTUD-enabled peer's output on its qualified connected socket.
+    PmtuConnected,
 }
 
 /// Who could have caused this operation, which is what bounds its severity.
@@ -249,7 +254,9 @@ impl Site {
             | Site::ConnectedFlush
             | Site::TunConnected
             | Site::TunV4
-            | Site::TunV6 => Provenance::ConfiguredPeer,
+            | Site::TunV6
+            | Site::PmtuShared
+            | Site::PmtuConnected => Provenance::ConfiguredPeer,
             Site::ConnectedReply => Provenance::Mixed,
             Site::ProbeReply | Site::CookieReply => Provenance::Unauthenticated,
             Site::ConnectedRecv => Provenance::ConnectedRecv,
@@ -268,6 +275,7 @@ impl Site {
             Site::ConnectedFlush => "connected-flush",
             Site::TunConnected | Site::TunV4 | Site::TunV6 => "tun",
             Site::ConnectedRecv => "connected-recv",
+            Site::PmtuShared | Site::PmtuConnected => "pmtu",
         }
     }
 }
@@ -930,6 +938,111 @@ pub(super) fn tun_send_step(
         false,
     );
     true
+}
+
+/// The qualified socket a DPLPMTUD-enabled peer's output is pinned to. `sem`
+/// is the socket's never-reused semantic identity, the only correctness
+/// input; the diagnostic generation and listener identity ride along for the
+/// observation alone (they may be `Untracked`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PmtuSocket {
+    /// The peer's connected socket with this semantic identity, and only it.
+    Connected { sem: u64, gen: DiagGen },
+    /// The device's qualified shared socket of the endpoint's family.
+    Shared { sem: u64, id: ListenerId },
+}
+
+impl PmtuSocket {
+    /// The socket's semantic identity.
+    pub(super) fn sem(self) -> u64 {
+        match self {
+            PmtuSocket::Connected { sem, .. } | PmtuSocket::Shared { sem, .. } => sem,
+        }
+    }
+}
+
+/// What one PMTU-owned send attempt returned, copied for the owner after
+/// the observer has seen the same result. `Retired` means the pinned
+/// connected socket is no longer the peer's: no syscall was made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SendOutcome {
+    Accepted(usize),
+    Failed {
+        kind: io::ErrorKind,
+        errno: Option<i32>,
+    },
+    Retired,
+}
+
+/// A DPLPMTUD-enabled peer's output (sites `PmtuShared`/`PmtuConnected`):
+/// exactly one boundary call on the pinned socket, one observation, and the
+/// result handed back to the owner -- which alone decides what it means.
+/// Like `tun_send_step`, the connected socket is used under the endpoint's
+/// read guard and observed once the guard is gone. No retry here.
+pub(super) fn pmtu_send_step(
+    env: &DeviceUdpDiagnostics,
+    p: &mut Peer,
+    pinned: PmtuSocket,
+    shared: Option<&Socket>,
+    to: SocketAddr,
+    packet: &[u8],
+) -> SendOutcome {
+    let (attempt, target, site) = {
+        let endpoint = p.endpoint();
+        match pinned {
+            PmtuSocket::Connected { sem, gen } => {
+                let conn = match endpoint.conn.as_ref() {
+                    Some(conn)
+                        if p.assigned_connected_semantic() == Some(sem)
+                            && endpoint.addr == Some(to) =>
+                    {
+                        conn
+                    }
+                    _ => return SendOutcome::Retired,
+                };
+                let meta = AttemptMeta {
+                    site: Site::PmtuConnected,
+                    socket: SocketRef::Connected(gen),
+                    dest: Some(to),
+                };
+                (
+                    single_send_attempt(env, conn, meta, packet),
+                    Target::Connected { gen, to: Some(to) },
+                    Site::PmtuConnected,
+                )
+            }
+            PmtuSocket::Shared { id, .. } => {
+                let meta = AttemptMeta {
+                    site: Site::PmtuShared,
+                    socket: SocketRef::Listener(id),
+                    dest: Some(to),
+                };
+                (
+                    listener_send_to_attempt(env, shared, meta, packet, &to.into()),
+                    Target::Listener { id, to },
+                    Site::PmtuShared,
+                )
+            }
+        }
+    };
+    let index = p.index();
+    observe_peer_send(
+        env,
+        p.udp_diagnostics_mut(),
+        index,
+        target,
+        site,
+        packet.len(),
+        &attempt,
+        false,
+    );
+    match attempt.result {
+        Ok(n) => SendOutcome::Accepted(n),
+        Err(e) => SendOutcome::Failed {
+            kind: e.kind(),
+            errno: e.raw_os_error(),
+        },
+    }
 }
 
 /// Device plumbing at the connected-socket upgrade: give the peer's freshly

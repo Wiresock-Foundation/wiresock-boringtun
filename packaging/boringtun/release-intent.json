@@ -1,8 +1,7 @@
 {
-  "schema": 2,
-  "bump": "none",
-  "scope": "release-presentation",
+  "schema": 1,
+  "bump": "minor",
   "base_version": "0.8.0",
-  "version": "0.8.0",
-  "reason": "Allow the exact reviewed 0.8.0 wrap-only body amendment and document its old-workflow limitation; maintain presentation verification without building or publishing another release."
+  "version": "0.9.0",
+  "reason": "Add opt-in DPLPMTUD with the Rust controller, authenticated E control, inner packet feedback and fragmentation, a Linux Device owner, and an owning v1 C API with the pmtu::PmtuTunnel wrapper. Legacy mutators on attached tunnels return error 20. Task 7.0 adds the pure Rust secondary evidence model and correlated size-report classifier while keeping the public secondary doors closed. Event, State, RequestKind, Scope, Reason and OwnerReason are non-exhaustive to allow future variants. Downstream matches need a wildcard arm. Config and Status remain exhaustive, so callers can use struct literals and patterns that account for the new fields. Existing v1 records and numeric values are preserved. The unpublished 0.9.0 minor includes this Rust API change."
 }

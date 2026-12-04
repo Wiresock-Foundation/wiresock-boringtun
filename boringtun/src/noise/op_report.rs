@@ -114,6 +114,13 @@ pub(crate) struct OpState {
     /// rather than `begin_op`, so a Rust receive never advances the C
     /// operation sequence.
     receive_input: Option<AuthenticatedPacketKind>,
+    /// The token of the DPLPMTUD owning context attached to this tunnel, 0
+    /// when none is (R3 section 9). Set and cleared only by that owner;
+    /// while it is nonzero every legacy mutator refuses before it mutates.
+    attachment: u64,
+    /// Legacy calls refused while attached, saturating; the owner takes it
+    /// as the bounded `legacy_api_refused` status.
+    legacy_refused: u32,
 }
 
 impl Default for OpState {
@@ -126,6 +133,8 @@ impl Default for OpState {
             input_kind: PacketKind::None,
             output_kind: PacketKind::None,
             receive_input: None,
+            attachment: 0,
+            legacy_refused: 0,
         }
     }
 }
@@ -173,6 +182,40 @@ impl OpState {
         self.slot_serial[slot] = self.next_session_serial;
         self.next_session_serial = self.next_session_serial.saturating_add(1);
         self.events |= event::SESSION_STORED;
+    }
+
+    /// The serial of the session in `slot` if it identifies that session alone:
+    /// `None` for an empty slot and for the saturated last serial, which
+    /// `session_stored` can hand to more than one session. E control binds
+    /// evidence only to a unique serial and refuses otherwise; the C report
+    /// keeps its saturating values unchanged.
+    pub(super) fn unique_slot_serial(&self, slot: usize) -> Option<u64> {
+        match self.slot_serial[slot] {
+            0 | u64::MAX => None,
+            serial => Some(serial),
+        }
+    }
+
+    /// Test seam: put the serial allocator at the end of its domain.
+    #[cfg(test)]
+    pub(super) fn set_next_session_serial(&mut self, next: u64) {
+        self.next_session_serial = next;
+    }
+
+    pub(super) fn attachment(&self) -> u64 {
+        self.attachment
+    }
+
+    pub(super) fn set_attachment(&mut self, token: u64) {
+        self.attachment = token;
+    }
+
+    pub(super) fn note_legacy_refused(&mut self) {
+        self.legacy_refused = self.legacy_refused.saturating_add(1);
+    }
+
+    pub(super) fn take_legacy_refused(&mut self) -> u32 {
+        std::mem::take(&mut self.legacy_refused)
     }
 
     pub(super) fn session_removed(&mut self, slot: usize) {
@@ -253,6 +296,15 @@ impl Tunn {
             op_seq: entry.op_seq,
             burst_due_ms: self.burst_due_ms(),
         }
+    }
+
+    /// The kind the latest network output was recorded as by the site that
+    /// produced it (`note_output`), whichever entry point produced it. The
+    /// DPLPMTUD owner reads it right after a producer returned network output,
+    /// to bound a timer output or WG answer by the right host cap.
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn last_output_kind(&self) -> PacketKind {
+        self.meta.output_kind
     }
 
     /// The serial of the session in slot `current`, 0 when that slot is empty.

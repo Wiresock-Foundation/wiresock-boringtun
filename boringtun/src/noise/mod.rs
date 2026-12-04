@@ -54,6 +54,10 @@ pub(crate) mod timers;
 pub(crate) mod op_report;
 // What one operation may produce, from the same entry points.
 pub(crate) mod budget;
+// DPLPMTUD E control: crate-private codec and per-peer context; no public entry point yet.
+pub(crate) mod pmtu_control;
+#[cfg(test)]
+mod pmtu_control_tests;
 
 use amnezia::AmneziaConfig;
 use budget::{ControlOutput, OutputBudget};
@@ -82,6 +86,10 @@ use mock_instant::thread_local::Instant;
 
 /// The default value to use for rate limiting, when no other rate limiter is defined
 const PEER_HANDSHAKE_RATE_LIMIT: u64 = 10;
+
+/// What [`Tunn::try_set_obfuscation`] answers while a DPLPMTUD owning context
+/// is attached (R3 section 9): profile replacement needs an explicit detach.
+pub const PMTU_API_REQUIRED: &str = "DPLPMTUD owning API required";
 
 const IPV4_MIN_HEADER_SIZE: usize = 20;
 const IPV4_LEN_OFF: usize = 2;
@@ -355,9 +363,12 @@ pub(crate) enum Authenticated {
     HandshakeResponse(Box<handshake::AuthenticatedResponse>),
     CookieReply([u8; 16]),
     /// The plaintext is in the `dst` handed to `authenticate`, at `..len`.
+    /// `counter` is the authenticated transport counter it was opened under:
+    /// provenance for E control dispatch, which the legacy commit ignores.
     Data {
         receiver_idx: u32,
         len: usize,
+        counter: u64,
     },
 }
 
@@ -670,6 +681,9 @@ impl Tunn {
         static_public: x25519::PublicKey,
         rate_limiter: Option<Arc<RateLimiter>>,
     ) {
+        if self.legacy_refused() {
+            return;
+        }
         self.timers.should_reset_rr = rate_limiter.is_none();
         self.rate_limiter = rate_limiter.unwrap_or_else(|| {
             Arc::new(RateLimiter::new(&static_public, PEER_HANDSHAKE_RATE_LIMIT))
@@ -743,6 +757,9 @@ impl Tunn {
     /// of the refused one is applied. Use [`Self::try_set_obfuscation`] to
     /// be told.
     pub fn set_obfuscation(&mut self, obf: ObfuscationRanges, amnezia: AmneziaConfig) {
+        if self.legacy_refused() {
+            return;
+        }
         if let Err(e) = self.try_set_obfuscation(obf, amnezia) {
             tracing::error!(
                 message = "refusing AmneziaWG parameters; the tunnel keeps its previous ones",
@@ -763,6 +780,9 @@ impl Tunn {
         obf: ObfuscationRanges,
         amnezia: AmneziaConfig,
     ) -> Result<(), String> {
+        if self.legacy_refused() {
+            return Err(PMTU_API_REQUIRED.to_string());
+        }
         // The same check, and the only one, the constructors run: without it
         // this would be the one door into a configuration they refuse.
         amnezia.check_header_protection_nonce()?;
@@ -837,14 +857,14 @@ impl Tunn {
     /// authenticated on, returning the window it replaces so the caller can
     /// put it back with [`Self::restore_udp_window`] if that packet is not,
     /// in the end, accepted.
-    #[cfg(feature = "device")]
+    #[cfg(any(feature = "device", feature = "ffi-bindings"))]
     pub(crate) fn begin_new_path(&self) -> u32 {
         self.udp_window
             .swap(amnezia::DEFAULT_UDP_WINDOW, AtomicOrdering::Relaxed)
     }
 
     /// Put back a window [`Self::begin_new_path`] replaced.
-    #[cfg(feature = "device")]
+    #[cfg(any(feature = "device", feature = "ffi-bindings"))]
     pub(crate) fn restore_udp_window(&self, window: u32) {
         self.udp_window.store(window, AtomicOrdering::Relaxed);
     }
@@ -853,7 +873,7 @@ impl Tunn {
     /// the device, when the peer's endpoint moves: the tunnel binds evidence
     /// only to a source IP, so it would otherwise follow the peer to another
     /// UDP port of the same host and shape a rekey there.
-    #[cfg(feature = "device")]
+    #[cfg(any(feature = "device", feature = "ffi-bindings"))]
     pub(crate) fn discard_imitation_hint(&mut self) {
         self.auto_imitation.clear_pending();
     }
@@ -898,6 +918,91 @@ impl Tunn {
         self.udp_window.store(window, AtomicOrdering::Relaxed);
     }
 
+    /// Whether a DPLPMTUD owning context is attached (R3 section 9): while
+    /// one is, every legacy mutator refuses before it mutates.
+    pub(crate) fn pmtu_attached(&self) -> bool {
+        self.meta.attachment() != 0
+    }
+
+    /// The legacy-call guard: `true` -- and one more bounded
+    /// `legacy_api_refused` -- when an owner is attached, before the caller
+    /// touches any input, nonce, replay window, operation sequence, queue,
+    /// timer or key. An unattached tunnel pays one comparison.
+    pub(crate) fn legacy_refused(&mut self) -> bool {
+        if self.pmtu_attached() {
+            self.meta.note_legacy_refused();
+            return true;
+        }
+        false
+    }
+
+    /// Attach the owner holding `cap`, exclusively: `false`, changing
+    /// nothing, when another owner is attached.
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn pmtu_attach(&mut self, cap: &crate::pmtu::owner::Attachment) -> bool {
+        if self.pmtu_attached() {
+            return false;
+        }
+        self.meta.set_attachment(cap.token());
+        self.meta.take_legacy_refused();
+        true
+    }
+
+    /// Detach the owner holding `cap`, restoring legacy operation; another
+    /// owner's capability changes nothing.
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn pmtu_detach(&mut self, cap: &crate::pmtu::owner::Attachment) -> bool {
+        if !self.pmtu_owned_by(cap) {
+            return false;
+        }
+        self.meta.set_attachment(0);
+        self.meta.take_legacy_refused();
+        true
+    }
+
+    /// Whether `cap` is the capability of the owner attached to this tunnel.
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn pmtu_owned_by(&self, cap: &crate::pmtu::owner::Attachment) -> bool {
+        self.meta.attachment() == cap.token()
+    }
+
+    /// Legacy calls refused since the last take, for the owner's status.
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn pmtu_take_legacy_refused(&mut self) -> u32 {
+        self.meta.take_legacy_refused()
+    }
+
+    /// The attached owner's padding-MTU update (`wireguard_pmtu_update_v1`):
+    /// the same clamp the legacy setter stores, through the owner's
+    /// capability only.
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn pmtu_owned_padding_mtu(
+        &mut self,
+        cap: &crate::pmtu::owner::Attachment,
+        mtu: u16,
+    ) -> bool {
+        if !self.pmtu_owned_by(cap) {
+            return false;
+        }
+        self.amnezia.content_padding_mtu = mtu;
+        true
+    }
+
+    /// The attached owner's keepalive-range update, already normalized by
+    /// [`normalize_persistent_keepalive_range`] as the legacy setter does.
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn pmtu_owned_keepalive_range(
+        &mut self,
+        cap: &crate::pmtu::owner::Attachment,
+        range: (u16, u16),
+    ) -> bool {
+        if !self.pmtu_owned_by(cap) {
+            return false;
+        }
+        self.timers.set_persistent_keepalive_range(range);
+        true
+    }
+
     /// Update only the MTU the content padding is clamped against.
     ///
     /// The MTU is runtime link state, not obfuscation configuration, so this
@@ -908,6 +1013,9 @@ impl Tunn {
     /// change would keep anyway (it is read only for transport), but a link
     /// property has no business going through the configuration path.
     pub fn set_content_padding_mtu(&mut self, mtu: u16) {
+        if self.legacy_refused() {
+            return;
+        }
         self.amnezia.content_padding_mtu = mtu;
     }
 
@@ -937,6 +1045,9 @@ impl Tunn {
     /// unaffected and re-handshaking would be gratuitous. A fixed interval
     /// replaces any range set by [`Self::set_persistent_keepalive_range`].
     pub fn set_persistent_keepalive(&mut self, keepalive: Option<u16>) {
+        if self.legacy_refused() {
+            return;
+        }
         self.timers.set_persistent_keepalive(keepalive);
     }
 
@@ -951,6 +1062,9 @@ impl Tunn {
     /// packets, owes a keepalive when it turns the timer on, and an identical
     /// update changes nothing.
     pub fn set_persistent_keepalive_range(&mut self, low: u32, high: u32) -> bool {
+        if self.legacy_refused() {
+            return false;
+        }
         match normalize_persistent_keepalive_range(low, high) {
             Some(range) => {
                 self.timers.set_persistent_keepalive_range(range);
@@ -980,6 +1094,9 @@ impl Tunn {
     /// keeps it: the initiation it defers is formatted later, and the new key
     /// is mixed in when its response is consumed.
     pub fn set_preshared_key(&mut self, preshared_key: Option<[u8; 32]>) {
+        if self.legacy_refused() {
+            return;
+        }
         // Compare the *effective* key, not the `Option`. The handshake mixes
         // `preshared_key.unwrap_or([0u8; 32])`, so `None` and `Some([0; 32])`
         // are the same key cryptographically -- and wg's tooling clears a PSK
@@ -1045,6 +1162,9 @@ impl Tunn {
     /// queued packets are still dropped by the existing handshake-expiry,
     /// reset and teardown rules.
     pub fn encapsulate<'a>(&mut self, src: &[u8], dst: &'a mut [u8]) -> TunnResult<'a> {
+        if self.legacy_refused() {
+            return TunnResult::Err(WireGuardError::PmtuApiRequired);
+        }
         self.encapsulate_with_budget(src, dst, OutputBudget::UNBOUNDED)
     }
 
@@ -1220,6 +1340,9 @@ impl Tunn {
         datagram: &[u8],
         dst: &'a mut [u8],
     ) -> TunnResult<'a> {
+        if self.legacy_refused() {
+            return TunnResult::Err(WireGuardError::PmtuApiRequired);
+        }
         self.decapsulate_source(
             src_addr.map(Source::from),
             datagram,
@@ -1239,6 +1362,9 @@ impl Tunn {
         datagram: &[u8],
         dst: &'a mut [u8],
     ) -> TunnResult<'a> {
+        if self.legacy_refused() {
+            return TunnResult::Err(WireGuardError::PmtuApiRequired);
+        }
         self.decapsulate_source(
             src.map(Source::from),
             datagram,
@@ -1287,6 +1413,9 @@ impl Tunn {
         datagram: &[u8],
         dst: &'a mut [u8],
     ) -> (TunnResult<'a>, Option<AuthenticatedPacketKind>) {
+        if self.legacy_refused() {
+            return (TunnResult::Err(WireGuardError::PmtuApiRequired), None);
+        }
         if datagram.is_empty() {
             return (TunnResult::Done, None);
         }
@@ -1324,6 +1453,20 @@ impl Tunn {
         datagram: &[u8],
         dst: &'a mut [u8],
         budget: OutputBudget,
+    ) -> TunnResult<'a> {
+        self.decapsulate_source_with(source, datagram, dst, budget, None)
+    }
+
+    /// [`Self::decapsulate_source`], with an E control context's hook taking
+    /// over the commit of an accepted reading (`Tunn::pmtu_read`). Without one
+    /// this is the legacy receive, unchanged.
+    fn decapsulate_source_with<'a>(
+        &mut self,
+        source: Option<Source>,
+        datagram: &[u8],
+        dst: &'a mut [u8],
+        budget: OutputBudget,
+        control: Option<&mut pmtu_control::ReadHook<'_>>,
     ) -> TunnResult<'a> {
         // Auto imitation evidence stays keyed on the address, as it was.
         let src_addr = source.map(Source::address);
@@ -1378,7 +1521,12 @@ impl Tunn {
         match outcome {
             Inbound::Accepted(packet) => {
                 let hint = self.auto_imitation.hint(src_addr);
-                self.commit_with_imitation_and_budget(packet, datagram, hint, dst, budget)
+                match control {
+                    Some(hook) => self.commit_pmtu(hook, packet, datagram, hint, dst, budget),
+                    None => {
+                        self.commit_with_imitation_and_budget(packet, datagram, hint, dst, budget)
+                    }
+                }
             }
             Inbound::NotOurs => TunnResult::Err(WireGuardError::InvalidPacket),
             Inbound::Refused(refusal) => {
@@ -1578,10 +1726,10 @@ impl Tunn {
                 // failing as a replay. The rate limiter's mac1 and load checks
                 // have already passed (`inbound::receive`); a trailer is
                 // optional and shrinks to what is left.
-                budget::admit(
-                    Some(HANDSHAKE_RESP_SZ + self.amnezia.handshake_response_junk_size()),
+                self.admit_answer(
+                    AuthenticatedPacketKind::HandshakeInitiation,
                     dst.len(),
-                    budget.control_for(ControlOutput::Other),
+                    budget,
                 )?;
                 self.handshake
                     .authenticate_initiation(&p)
@@ -1605,10 +1753,10 @@ impl Tunn {
                 // Unlike the data path, whose equivalent error is retryable,
                 // that would cost the keepalive for good. The same holds for
                 // the transport budget, checked first.
-                budget::admit(
-                    budget::transport_frame(0, self.amnezia.transport_junk_size()),
+                self.admit_answer(
+                    AuthenticatedPacketKind::HandshakeResponse,
                     dst.len(),
-                    budget.transport,
+                    budget,
                 )?;
 
                 self.handshake
@@ -1633,12 +1781,42 @@ impl Tunn {
                     tracing::trace!(message = "No current session available", remote_idx = r_idx);
                     WireGuardError::NoCurrentSession
                 })?;
+                let counter = p.counter;
                 let len = session.receive_packet_data(p, dst)?.len();
                 Ok(Authenticated::Data {
                     receiver_idx: r_idx,
                     len,
+                    counter,
                 })
             }
+        }
+    }
+
+    /// Admit the datagram an accepted handshake message of `kind` must be
+    /// answered with -- the response to an initiation (`HANDSHAKE_RESP_SZ`
+    /// plus its S2 prefix, control budget), the keepalive completing a
+    /// response (an empty transport frame plus S4, transport budget) --
+    /// against `budget` and `dst_len`. Other kinds are answered with nothing.
+    fn admit_answer(
+        &self,
+        kind: AuthenticatedPacketKind,
+        dst_len: usize,
+        budget: OutputBudget,
+    ) -> Result<(), WireGuardError> {
+        match kind {
+            AuthenticatedPacketKind::HandshakeInitiation => budget::admit(
+                Some(HANDSHAKE_RESP_SZ + self.amnezia.handshake_response_junk_size()),
+                dst_len,
+                budget.control_for(ControlOutput::Other),
+            )
+            .map(drop),
+            AuthenticatedPacketKind::HandshakeResponse => budget::admit(
+                budget::transport_frame(0, self.amnezia.transport_junk_size()),
+                dst_len,
+                budget.transport,
+            )
+            .map(drop),
+            AuthenticatedPacketKind::Transport | AuthenticatedPacketKind::CookieReply => Ok(()),
         }
     }
 
@@ -1695,7 +1873,9 @@ impl Tunn {
                 self.commit_handshake_response(*response, dst, budget)
             }
             Authenticated::CookieReply(cookie) => self.commit_cookie_reply(cookie),
-            Authenticated::Data { receiver_idx, len } => self.commit_data(receiver_idx, len, dst),
+            Authenticated::Data {
+                receiver_idx, len, ..
+            } => self.commit_data(receiver_idx, len, dst),
         }
         .unwrap_or_else(TunnResult::from)
     }
@@ -1938,6 +2118,9 @@ impl Tunn {
         dst: &'a mut [u8],
         force_resend: bool,
     ) -> TunnResult<'a> {
+        if self.legacy_refused() {
+            return TunnResult::Err(WireGuardError::PmtuApiRequired);
+        }
         self.format_handshake_initiation_with_budget(dst, force_resend, OutputBudget::UNBOUNDED)
     }
 
