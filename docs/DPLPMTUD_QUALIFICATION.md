@@ -13,7 +13,9 @@ Operator documentation for each surface: [Linux Device](DPLPMTUD_DEVICE.md), [ow
 | Windows i686 and x86_64 (FFI) | **Unqualified.** Rust 1.75 library builds and portable tests only; no approved isolated Windows host lab | build and portable gates |
 | macOS | **Unqualified.** The Device owner is Linux-only (the `pmtu_*` keys are refused elsewhere); no host evidence | none |
 | SOCKS, TCP, relays, UDP GSO/GRO, jumbograms, receiver reassembly | **Unsupported for E.** A transport that fragments, splits or reassembles cannot qualify; the qualified socket factory refuses such settings | T6-09 negative controls |
-| R and I tiers (one-sided responders, inner echo), OS/ICMP error-queue hints as evidence | **Deferred** to plan Task 7 | `DEFERRED_TASK7` cells |
+| Linux OS size hints (`pmtu_os_hints=on`), IPv4, qualified connected sockets | **Stage 7.L**: measured only by the stage runner's record for one exact candidate (see *Stage 7.L* below); bounded hints, never delivery evidence | `tests/pmtu/task7_matrix.sh --stage hints` |
+| Linux OS size hints over IPv6; shared sockets; C host hint reports | **Rejected / excluded**: IPv6 reports are `unqualified_family` until a 7.0 amendment; shared sockets never carry the option; the C host route is stage 7.F | stage 7.L cells and Device tests |
+| R and I tiers (one-sided responders, inner echo) | **Deferred** to later Task 7 stages | Task 6 `DEFERRED_TASK7` cells (unchanged) |
 | JNI | Guards only: attached tunnels refuse JNI driving (error 20); driving an attached tunnel from Java is unsupported | `tests/pmtu/task5_jni_guard.sh` |
 
 The matrix exits 0 only when every mandatory initial-Linux cell passes. Its per-platform table always lists Windows and macOS as unqualified, whatever Linux shows.
@@ -27,7 +29,7 @@ The matrix exits 0 only when every mandatory initial-Linux cell passes. Its per-
 | Task 5 C-host conformance (`task5_ffi_conformance.sh`, retained in the matrix) | The C API over qualified UDP sockets, including one AWG S4 = 64 profile (row R20, IPv4, unconnected) | AWG qualification of the Linux CLI |
 | Legacy and interoperability suites | An unmodified older BoringTun and a pinned amneziawg-go v3.1.20260828, both with a plain profile, as legacy peers; the existing AWG, header-protection and AWG 3.1 interoperability scripts (DPLPMTUD disabled) | E over arbitrary AWG sockets or profiles |
 
-Windows and macOS host networking remain unqualified. The R and I tiers and OS/ICMP error-queue hint ingestion remain plan Task 7. Defaults are unchanged by any of this.
+Windows and macOS host networking remain unqualified. The R and I tiers remain later Task 7 stages; OS hint ingestion is stage 7.L (below), IPv4 connected sockets only. Defaults are unchanged by any of this.
 
 ## How the matrix runs
 
@@ -61,6 +63,30 @@ bash tests/pmtu/task6_matrix.sh --candidate FULL_SHA --base BASE_SHA --repo REPO
 - for a PASS, both exits are 0.
 
 A failed cell stays 1 only with that failed run's own exits. Otherwise it reports INCOMPLETE (3) with the reason, and never PASS: an interrupted run, a changed host, a missing snapshot, a record of another run, or a matrix that wrote its cells and then failed or was killed. Evidence recorded before this check existed has no record and is reported the same way: "no completed final host cleanup check is recorded". Its cell results are still shown, but it qualifies nothing. A proven cell failure with a valid record stays 1. A missing oracle, a missing capture or zero selected tests is never a pass.
+
+## Stage 7.L: Linux OS size hints
+
+The Task 6 record is immutable: its four `DEFERRED_TASK7` cells stay deferred there. Stage 7.L supplies its own record for the OS-hint evidence, from `tests/pmtu/task7_matrix.sh --stage hints`, which runs, for one exact candidate:
+
+1. the error-queue probe (`tests/pmtu/task7_errqueue_probe.py`): the kernel contract Q-L1..Q-L8, measured in its own disposable A--R--B--F namespaces with crafted and real ICMP errors, before anything else;
+2. the exactly named Rust tests of the stage (`device_hints_*`, `pmtu_hints_*`, `task7_l_*`, `pmtu_kernel_cached_pmtu_diagnostic_only`), from the candidate's own build;
+3. the real-kernel cells, each judged from A's status, captures on R decoded by `task6_pcap.py` and B's application log: a matched IPv4 PTB, an IPv6 PTB (rejected), an RFC 792 minimum quote (FlowOnly `short`), a shaped S4 = 64 profile (the router's 520-byte quote covers W + 32 = 96; a crafted 64-byte quote does not), an off-path guess (rejected `nonmatching_quote`; a wrong port is not delivered at all), a stale kernel cache, blocked ICMP with no responder, mixed peers, and the preempted send (fault-injected Device test plus the probe's Q-L4 row);
+4. the connected primary-E regression with `pmtu_os_hints=on` and ICMP dropped (IPv4 and IPv6, 1500/1420/1280).
+
+Exits are 0 PASS, 1 a demonstrated failure, 3 incomplete. Missing prerequisites are INCOMPLETE, never positive evidence, and an offline `--evaluate` needs the run's own completed cleanup record, as for Task 6.
+
+Kernel contract measured on Ubuntu 24.04.4 LTS on WSL2, kernel `6.18.33.2-microsoft-standard-WSL2` (lab observations; no kernel source was consulted):
+
+| ID | Finding |
+| --- | --- |
+| Q-L1 | `msg_name` of a PTB entry is the original destination address and port (IPv4 and IPv6). |
+| Q-L2 | The normal data is the quoted UDP payload from its first byte, no IP or UDP header; a Linux router quotes 520 UDP-payload bytes over IPv4 (a 576-byte error) and 1184 over IPv6 (a 1280-byte error). |
+| Q-L3 | IPv6: `IPPROTO_IPV6`/`IPV6_RECVERR`, origin ICMP6 (3), type 2, code 0, `ee_info` = MTU, errno `EMSGSIZE`. IPv6 hints nevertheless stay rejected until the classifier is amended. |
+| Q-L4 | The next send after a queued error fails with that error (`EMSGSIZE`) and transmits nothing; the entry stays queued and `POLLERR` persists until the queue is drained; the following send succeeds. |
+| Q-L5 | Under PROBE a datagram above the local link MTU fails with `EMSGSIZE`, nothing is sent, and the socket gets a LOCAL-origin entry with the link MTU in `ee_info` (and, on this kernel, the destination in `msg_name`). |
+| Q-L6 | Setting the error option changes no qualification read-back, and the wire keeps DF and whole datagrams. |
+| Q-L7 | A PTB updates the route cache (`IP_MTU`/`IPV6_MTU` report it), but a PROBE send above it still leaves whole with DF. |
+| Q-L8 | In a reuse-port group an ICMP error goes to the member the quoted tuple selects, not to the sender (4 of 6 rounds elsewhere), and a connected member with that tuple receives errors for the unconnected sender's datagrams. Shared sockets are therefore excluded. |
 
 ## Operating guidance
 
