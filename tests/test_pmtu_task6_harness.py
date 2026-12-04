@@ -1533,13 +1533,15 @@ class FinalCleanupQualification(BoundDiagnostics):
             self.skipTest("the wrapper's shell functions are checked on Linux")
         funcs = ('eval "$(sed -n "/^host_verdict() {/,/^}/p;/^final_disposition() {/,/^}/p" '
                  '"$1")"; shift; final_disposition "$@"')
-        results = self.results(self.good)
         changed = SNAPSHOT.replace("wireguard absent", "wireguard dir 1:2 0:0 755")
         for label, matrix, after, want, line in (
             ("clean", 0, SNAPSHOT, 0, "QUALIFICATION: PASS"),
             ("changed host", 0, changed, 3, "QUALIFICATION: no full PASS"),
             ("failing cell", 1, SNAPSHOT, 1, "QUALIFICATION: no full PASS"),
         ):
+            # The record the matrix wrote for that exit: a proven failure
+            # where it exited 1.
+            results = self.results(self.good, source_failed=matrix == 1)
             ev = self.evidence(results, cleanup=False)
             write_cleanup(ev, after=after, record=False)
             p = subprocess.run([bash, "-c", funcs, "_", MATRIX_SH, ev, str(matrix)],
