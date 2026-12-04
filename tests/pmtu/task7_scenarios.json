@@ -1,0 +1,270 @@
+{
+  "schema": 1,
+  "harness": "task7-matrix/1",
+  "stage": "7.L",
+  "stage_feature": "hints",
+  "probe": {
+    "mandatory": true,
+    "questions": ["Q-L1", "Q-L2", "Q-L3", "Q-L4", "Q-L5", "Q-L6", "Q-L7", "Q-L8"]
+  },
+  "named_tests": {
+    "features": "device,ffi-bindings,mock-instant",
+    "names": [
+      "device::pmtu_tests::device_hints_errqueue_record_to_report",
+      "device::pmtu_tests::device_hints_quote_measured_from_udp_payload",
+      "device::pmtu_tests::device_hints_ring_records_send_time_w_and_window",
+      "device::pmtu_tests::device_hints_ring_skips_handshake_cookie_junk",
+      "device::pmtu_tests::device_hints_ipv6_unqualified_family_until_q_l3",
+      "device::pmtu_tests::device_hints_rejected_never_reaches_controller",
+      "device::pmtu_tests::device_hints_ordinary_core_path",
+      "device::pmtu_tests::device_hints_admitted_overflow_status",
+      "device::pmtu_tests::device_hints_post_overflow_x1",
+      "device::pmtu_tests::device_hints_post_overflow_x1_keeps_live_old_triple",
+      "device::pmtu_tests::device_hints_x1_retry_present_and_m0",
+      "device::pmtu_tests::device_hints_stopped_d1",
+      "device::pmtu_tests::device_hints_entry_fault_no_accounting",
+      "device::pmtu_tests::pmtu_hints_all_off_unchanged",
+      "device::pmtu_tests::pmtu_hints_opt_in_pending_until_connected_socket",
+      "device::pmtu_tests::pmtu_hints_new_peer_socket_has_option",
+      "device::pmtu_tests::pmtu_hints_mixed_peers_independent",
+      "device::pmtu_tests::pmtu_hints_disable_drains_without_effect",
+      "device::pmtu_tests::pmtu_hints_socket_replacement",
+      "device::pmtu_tests::pmtu_hints_shared_socket_never_set",
+      "device::pmtu_tests::pmtu_hints_option_read_back",
+      "device::pmtu_tests::pmtu_hints_preempted_send_is_terminal_refused",
+      "device::pmtu_tests::task7_l_matched_black_hole_recovers",
+      "device::pmtu_tests::task7_l_matched_candidate_bound",
+      "device::pmtu_tests::task7_l_below_min_observation_only",
+      "device::pmtu_tests::task7_l_shaped_prefix_short_quote_flow_only",
+      "device::pmtu_tests::task7_l_flow_only_schedules_once",
+      "device::pmtu_tests::task7_l_sent_candidate_allows_due_pull_without_new_request",
+      "device::pmtu_tests::task7_l_hints_never_confirm",
+      "device::integration_tests::pmtu::task7_l_blocked_icmp_no_responder_unknown_delivery",
+      "device::pmtu_tests::pmtu_kernel_cached_pmtu_diagnostic_only"
+    ]
+  },
+  "cells": [
+    {
+      "id": "t7-l-ptb-v4-connected-matched",
+      "mandatory": true,
+      "method": "real_kernel",
+      "observations": ["status", "capture", "application"],
+      "checks": [
+        {"metric": "completed", "op": "==", "value": true},
+        {"metric": "matched_seen", "op": "==", "value": true},
+        {"metric": "final.applied", "op": ">=", "value": 1},
+        {"metric": "final.confirmed_u", "op": "==", "value": 1272},
+        {"metric": "final.search_bound_u", "op": "==", "value": 1272},
+        {"metric": "icmp_to_a", "op": ">=", "value": 1},
+        {"metric": "icmp_quote_lens", "op": "contains", "value": 548},
+        {"metric": "hard_max_probes", "op": "==", "value": 1},
+        {"metric": "max_u_after_first_icmp", "op": "<=", "value": 1272},
+        {"metric": "full_mps_delivered", "op": "==", "value": true},
+        {"metric": "delivered_b", "op": ">=", "value": 1}
+      ]
+    },
+    {
+      "id": "t7-l-ptb-v6-connected",
+      "mandatory": true,
+      "method": "real_kernel",
+      "grade": "rejected_until_q_l3_amendment",
+      "observations": ["status", "capture", "application"],
+      "checks": [
+        {"metric": "completed", "op": "==", "value": true},
+        {"metric": "final.applied", "op": "==", "value": 0},
+        {"metric": "final.ignored_by_reason.unqualified_family", "op": ">=", "value": 1},
+        {"metric": "final.search_bound_u", "op": "==", "value": null},
+        {"metric": "icmp_to_a", "op": ">=", "value": 1},
+        {"metric": "icmp_quote_lens", "op": "contains", "value": 1232},
+        {"metric": "final.confirmed_u", "op": "<=", "value": 1252},
+        {"metric": "final.confirmed_u", "op": ">=", "value": 1245},
+        {"metric": "hard_max_probes", "op": ">=", "value": 2},
+        {"metric": "delivered_b", "op": ">=", "value": 1}
+      ]
+    },
+    {
+      "id": "t7-l-ptb-min-quote-flow-only",
+      "mandatory": true,
+      "method": "real_kernel_crafted_icmp",
+      "unavailable_when": "the on-path router cannot send the crafted RFC 792 minimum quote",
+      "observations": ["status", "capture", "application"],
+      "checks": [
+        {"metric": "completed", "op": "==", "value": true},
+        {"metric": "reported", "op": "==", "value": true},
+        {"metric": "after.os_hint_grade", "op": "==", "value": "flow_only"},
+        {"metric": "after.os_hint_identity", "op": "==", "value": "short"},
+        {"metric": "after.os_hint_u", "op": "==", "value": 1072},
+        {"metric": "deltas.short", "op": "==", "value": 1},
+        {"metric": "deltas.applied", "op": "==", "value": 1},
+        {"metric": "after.confirmed_u", "op": "==", "ref": "before.confirmed_u"},
+        {"metric": "crafted_on_wire", "op": ">=", "value": 1},
+        {"metric": "crafted_quote_lens", "op": "contains", "value": 28},
+        {"metric": "delivered_b", "op": ">=", "value": 1}
+      ]
+    },
+    {
+      "id": "t7-l-quote-coverage-shaped-s4",
+      "mandatory": true,
+      "method": "real_kernel_and_crafted_icmp",
+      "observations": ["status", "capture", "application"],
+      "checks": [
+        {"metric": "completed", "op": "==", "value": true},
+        {"metric": "matched_seen", "op": "==", "value": true},
+        {"metric": "router_quote_payload", "op": "contains", "value": 520},
+        {"metric": "insufficient_reported", "op": "==", "value": true},
+        {"metric": "deltas.insufficient", "op": "==", "value": 1},
+        {"metric": "after.os_hint_identity", "op": "==", "value": "insufficient"},
+        {"metric": "delivered_b", "op": ">=", "value": 1}
+      ]
+    },
+    {
+      "id": "t7-l-spoof-offpath-rejected",
+      "mandatory": true,
+      "method": "real_kernel_crafted_icmp",
+      "observations": ["status", "capture", "application"],
+      "checks": [
+        {"metric": "completed", "op": "==", "value": true},
+        {"metric": "rejected_reported", "op": "==", "value": true},
+        {"metric": "deltas.ignored_by_reason.nonmatching_quote", "op": "==", "value": 1},
+        {"metric": "deltas.applied", "op": "==", "value": 0},
+        {"metric": "deltas.drained", "op": "==", "value": 1},
+        {"metric": "after.confirmed_u", "op": "==", "ref": "before.confirmed_u"},
+        {"metric": "after.search_bound_u", "op": "==", "value": null},
+        {"metric": "forged_on_wire", "op": ">=", "value": 2},
+        {"metric": "delivered_b", "op": ">=", "value": 1}
+      ]
+    },
+    {
+      "id": "t7-l-stale-cache-after-ptb",
+      "mandatory": true,
+      "method": "real_kernel",
+      "observations": ["status", "capture", "application"],
+      "checks": [
+        {"metric": "completed", "op": "==", "value": true},
+        {"metric": "final.applied", "op": "==", "value": 0},
+        {"metric": "cached_mtus", "op": "contains", "value": 1300},
+        {"metric": "hard_max_after_ptb", "op": ">=", "value": 1},
+        {"metric": "hard_max_after_ptb_whole_df", "op": "==", "value": true},
+        {"metric": "final.confirmed_u", "op": "<=", "value": 1272},
+        {"metric": "final.confirmed_u", "op": ">=", "value": 1265},
+        {"metric": "delivered_b", "op": ">=", "value": 1}
+      ]
+    },
+    {
+      "id": "t7-l-blocked-icmp-no-responder",
+      "mandatory": true,
+      "method": "real_kernel",
+      "observations": ["status", "capture", "application"],
+      "checks": [
+        {"metric": "completed", "op": "==", "value": true},
+        {"metric": "final.os_hints", "op": "==", "value": "on"},
+        {"metric": "final.applied", "op": "==", "value": 0},
+        {"metric": "final.drained", "op": "==", "value": 0},
+        {"metric": "final.os_hint_u", "op": "==", "value": null},
+        {"metric": "icmp_to_a", "op": "==", "value": 0},
+        {"metric": "hard_max_probes", "op": ">=", "value": 3},
+        {"metric": "final.confirmed_u", "op": "<=", "value": 1272},
+        {"metric": "final.confirmed_u", "op": ">=", "value": 1265},
+        {"metric": "delivered_b", "op": ">=", "value": 1}
+      ]
+    },
+    {
+      "id": "t7-l-mixed-peers-shared-untouched",
+      "mandatory": true,
+      "method": "real_kernel",
+      "observations": ["status", "capture", "application"],
+      "checks": [
+        {"metric": "b_completed", "op": "==", "value": true},
+        {"metric": "b2_completed", "op": "==", "value": true},
+        {"metric": "b.os_hints", "op": "==", "value": "on"},
+        {"metric": "b2.os_hints", "op": "==", "value": "off"},
+        {"metric": "b.applied", "op": ">=", "value": 1},
+        {"metric": "b2.applied", "op": "==", "value": 0},
+        {"metric": "b2.ignored", "op": "==", "value": 0},
+        {"metric": "b2.drained", "op": "==", "value": 0},
+        {"metric": "icmp_to_a", "op": ">=", "value": 2},
+        {"metric": "delivered_b", "op": ">=", "value": 1}
+      ]
+    },
+    {
+      "id": "t7-l-preempted-send",
+      "mandatory": true,
+      "method": "fault_injected_and_real_kernel_probe",
+      "observations": ["named_test", "probe"],
+      "checks": [
+        {"metric": "named.device::pmtu_tests::pmtu_hints_preempted_send_is_terminal_refused", "op": "==", "value": "passed"},
+        {"metric": "probe.Q-L4.status", "op": "==", "value": "ANSWERED"},
+        {"metric": "probe.Q-L4.rows.4.preempted_send", "op": "==", "value": 90},
+        {"metric": "probe.Q-L4.rows.4.preempted_on_wire", "op": "==", "value": false},
+        {"metric": "probe.Q-L4.rows.4.entry_still_queued", "op": "==", "value": true},
+        {"metric": "probe.Q-L4.rows.4.next_on_wire", "op": "==", "value": true}
+      ]
+    },
+    {"id": "t7-l-e-hints-on-ipv4-connected-1500", "mandatory": true, "method": "real_kernel", "regression": true, "ceiling_u": 1472,
+     "observations": ["status", "capture", "application"],
+     "checks": [
+       {"metric": "completed", "op": "==", "value": true},
+       {"metric": "final.os_hints", "op": "==", "value": "on"},
+       {"metric": "final.applied", "op": "==", "value": 0},
+       {"metric": "final.confirmed_u", "op": "<=", "value": 1472},
+       {"metric": "final.confirmed_u", "op": ">=", "value": 1465},
+       {"metric": "fragments", "op": "==", "value": 0},
+       {"metric": "df_off", "op": "==", "value": 0},
+       {"metric": "delivered_b", "op": ">=", "value": 1}]},
+    {"id": "t7-l-e-hints-on-ipv4-connected-1420", "mandatory": true, "method": "real_kernel", "regression": true, "ceiling_u": 1392,
+     "observations": ["status", "capture", "application"],
+     "checks": [
+       {"metric": "completed", "op": "==", "value": true},
+       {"metric": "final.os_hints", "op": "==", "value": "on"},
+       {"metric": "final.applied", "op": "==", "value": 0},
+       {"metric": "final.confirmed_u", "op": "<=", "value": 1392},
+       {"metric": "final.confirmed_u", "op": ">=", "value": 1385},
+       {"metric": "fragments", "op": "==", "value": 0},
+       {"metric": "df_off", "op": "==", "value": 0},
+       {"metric": "delivered_b", "op": ">=", "value": 1}]},
+    {"id": "t7-l-e-hints-on-ipv4-connected-1280", "mandatory": true, "method": "real_kernel", "regression": true, "ceiling_u": 1252,
+     "observations": ["status", "capture", "application"],
+     "checks": [
+       {"metric": "completed", "op": "==", "value": true},
+       {"metric": "final.os_hints", "op": "==", "value": "on"},
+       {"metric": "final.applied", "op": "==", "value": 0},
+       {"metric": "final.confirmed_u", "op": "<=", "value": 1252},
+       {"metric": "final.confirmed_u", "op": ">=", "value": 1245},
+       {"metric": "fragments", "op": "==", "value": 0},
+       {"metric": "df_off", "op": "==", "value": 0},
+       {"metric": "delivered_b", "op": ">=", "value": 1}]},
+    {"id": "t7-l-e-hints-on-ipv6-connected-1500", "mandatory": true, "method": "real_kernel", "regression": true, "ceiling_u": 1452,
+     "observations": ["status", "capture", "application"],
+     "checks": [
+       {"metric": "completed", "op": "==", "value": true},
+       {"metric": "final.os_hints", "op": "==", "value": "on"},
+       {"metric": "final.applied", "op": "==", "value": 0},
+       {"metric": "final.confirmed_u", "op": "<=", "value": 1452},
+       {"metric": "final.confirmed_u", "op": ">=", "value": 1445},
+       {"metric": "fragments", "op": "==", "value": 0},
+       {"metric": "df_off", "op": "==", "value": 0},
+       {"metric": "delivered_b", "op": ">=", "value": 1}]},
+    {"id": "t7-l-e-hints-on-ipv6-connected-1420", "mandatory": true, "method": "real_kernel", "regression": true, "ceiling_u": 1372,
+     "observations": ["status", "capture", "application"],
+     "checks": [
+       {"metric": "completed", "op": "==", "value": true},
+       {"metric": "final.os_hints", "op": "==", "value": "on"},
+       {"metric": "final.applied", "op": "==", "value": 0},
+       {"metric": "final.confirmed_u", "op": "<=", "value": 1372},
+       {"metric": "final.confirmed_u", "op": ">=", "value": 1365},
+       {"metric": "fragments", "op": "==", "value": 0},
+       {"metric": "df_off", "op": "==", "value": 0},
+       {"metric": "delivered_b", "op": ">=", "value": 1}]},
+    {"id": "t7-l-e-hints-on-ipv6-connected-1280", "mandatory": true, "method": "real_kernel", "regression": true, "ceiling_u": 1232,
+     "observations": ["status", "capture", "application"],
+     "checks": [
+       {"metric": "completed", "op": "==", "value": true},
+       {"metric": "final.os_hints", "op": "==", "value": "on"},
+       {"metric": "final.applied", "op": "==", "value": 0},
+       {"metric": "final.confirmed_u", "op": "<=", "value": 1232},
+       {"metric": "final.confirmed_u", "op": ">=", "value": 1225},
+       {"metric": "fragments", "op": "==", "value": 0},
+       {"metric": "df_off", "op": "==", "value": 0},
+       {"metric": "delivered_b", "op": ">=", "value": 1}]}
+  ]
+}
