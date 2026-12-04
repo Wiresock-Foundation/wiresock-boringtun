@@ -5209,6 +5209,12 @@ fn ipv4_checksum(b: &[u8]) -> u16 {
 /// application-active. Returns the net, the time and A's evidence expiry.
 fn padded_searched(padding: u32) -> (Net, u64, u64) {
     let amnezia = AmneziaConfig::default().with_content_padding_addition(padding, padding, 1420);
+    searched(amnezia)
+}
+
+/// Two Preferred ends with `amnezia`; A searched up to at least U1400 while
+/// application-active. Returns the net, the time and A's evidence expiry.
+fn searched(amnezia: AmneziaConfig) -> (Net, u64, u64) {
     let net = Net::with(
         Some(Policy::Preferred),
         Some(Policy::Preferred),
@@ -5549,5 +5555,121 @@ fn pr126_r3_device_roaming_cap_req_answered_under_adopted_sizes() {
             "{}: its CAP_ACK is owned for the new source",
             label
         );
+    }
+}
+
+/// PR126 R5 follow-up: A's held WG handshake *response* itself, with AWG
+/// 3.1 RandomTrailers on. A responder keeps its current session, so the
+/// response -- serialized, under A's searched cap, with a trailer set by
+/// the existing deterministic draw seam (`amnezia::OPTIONAL_DRAW_WORD`) --
+/// can be held on WouldBlock across the end of A's activity lease, same
+/// path and same session, while A's cap falls below it. Over the cap: a
+/// 1300-byte response; writable sends none of its bytes (it is canceled for
+/// the reduced cap). Fitting: a 1000-byte response, sent once, unchanged.
+#[test]
+fn pr126_r5_held_handshake_response_with_random_trailers() {
+    use crate::noise::amnezia::OPTIONAL_DRAW_WORD;
+    for (label, len, fits) in [("over the cap", 1300usize, false), ("fitting", 1000, true)] {
+        let (net, t, _) = searched(AmneziaConfig::default().with_random_trailers(true));
+        // The trailer is drawn within the tunnel's UDP window, the largest
+        // datagram seen on this endpoint: large application data both ways
+        // (U 1382, within the searched cap) opens it above the response.
+        let t = t + 250;
+        net.write(true, &ipv4(1350, true), t);
+        net.write(false, &ipv4(1350, true), t);
+        net.tick(t);
+        let s = net.status(true);
+        let end = s
+            .idle_deadline
+            .or(s.evidence_expiry)
+            .expect("a deadline that ends the lease")
+            .0;
+        let at = end.saturating_sub(4_000).max(t + 250);
+        net.service(true, at);
+        let init = initiation_from(&net, false);
+        fail_sends_to(&net, net.b.addr, vec![Step::Fail(libc::EAGAIN); 4096]);
+        let session = net.a.peer.lock().tunnel.pmtu_current_session();
+        // The response's trailer: the next optional draw, set to exactly
+        // `len - 92` (a draw word below the range is the drawn value).
+        OPTIONAL_DRAW_WORD.with(|c| c.set(Some((len - 92) as u64)));
+        net.ingress(true, &init, net.b.addr, false, at);
+        let armed = OPTIONAL_DRAW_WORD.with(|c| c.take());
+        assert!(armed.is_none(), "{}: the trailer draw used the word", label);
+        assert!(
+            net.owner(true, |o| o.output_blocked(Class::Response)),
+            "{}: held",
+            label
+        );
+        let ids = net.owner(true, |o| o.output_ids());
+        assert_eq!(ids[1].map(|(_, k)| k), Some(Kind::WgResponse), "{}", label);
+        let held = net.owner(true, |o| o.output_bytes(Class::Response).unwrap().to_vec());
+        assert_eq!(held.len(), len, "{}: the trailer-extended response", label);
+        assert_eq!(held[0], 2, "{}: a handshake response", label);
+        let cap_then = net.owner(true, |o| o.ordinary_cap_now());
+        assert!(
+            held.len() <= cap_then as usize,
+            "{}: it fit when serialized",
+            label
+        );
+        let path = net.owner(true, |o| o.path_generation());
+        let mut now = at;
+        while net.owner(true, |o| o.ordinary_cap_now()) >= cap_then && now < at + 12_000 {
+            now += 250;
+            net.service(true, now);
+        }
+        let cap = net.owner(true, |o| o.ordinary_cap_now());
+        assert!(
+            cap < cap_then,
+            "{}: the cap fell ({} -> {})",
+            label,
+            cap_then,
+            cap
+        );
+        assert_eq!(
+            (cap as usize) >= held.len(),
+            fits,
+            "{}: {} vs {}",
+            label,
+            cap,
+            held.len()
+        );
+        assert!(
+            now < at + 16_000,
+            "{}: within the response's own deadline",
+            label
+        );
+        assert_eq!(
+            net.owner(true, |o| o.path_generation()),
+            path,
+            "{}: same path",
+            label
+        );
+        let same = net.a.peer.lock().tunnel.pmtu_current_session();
+        assert_eq!(same, session, "{}: same session", label);
+        if !fits && !net.owner(true, |o| o.output_blocked(Class::Response)) {
+            let c = net.owner(true, |o| o.last_cancel()).expect("canceled");
+            assert_eq!(
+                (c.class, c.reason),
+                (Class::Response, Cause::CapReduced),
+                "{}",
+                label
+            );
+        }
+        net.diag.plan(vec![]);
+        net.take(false);
+        net.writable(true, now);
+        let to_b = net.take(false);
+        let sent = to_b.iter().filter(|(d, _, _)| *d == held).count();
+        if fits {
+            assert_eq!(sent, 1, "{}: sent once, unchanged", label);
+        } else {
+            assert_eq!(sent, 0, "{}: none of the held bytes", label);
+            assert!(
+                to_b.iter().all(|(d, _, _)| d.len() <= cap as usize),
+                "{}: nothing above cap {}",
+                label,
+                cap
+            );
+        }
     }
 }
