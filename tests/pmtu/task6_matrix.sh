@@ -91,6 +91,42 @@ uapi_state() {
   done
   return 0
 }
+# The run's final disposition, once cleanup ran and both snapshots exist:
+# the host verdict, then a record of that completed check bound to this
+# run's results.json by hash (final-cleanup.json, written atomically), which
+# the offline evaluator requires for a qualification PASS. A run interrupted
+# before this point leaves no record. $1 the evidence directory, $2 the
+# matrix's own exit; returns the final status.
+final_disposition() {
+  local status="$2" host=unchanged
+  if ! host_verdict "$1/host-state-before.txt" "$1/host-state-after.txt" "$1/host-state.diff"; then
+    host=changed
+    status=3
+  fi
+  python3 -B -c '
+import hashlib, json, os, sys
+ev, matrix, final, host = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+def digest(name):
+    try:
+        with open(os.path.join(ev, name), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+rec = {"schema": 1, "completed": True, "host_state": host, "matrix_exit": matrix,
+       "harness_exit": final, "results_sha256": digest("results.json"),
+       "before_sha256": digest("host-state-before.txt"),
+       "after_sha256": digest("host-state-after.txt")}
+tmp = os.path.join(ev, "final-cleanup.json.tmp")
+with open(tmp, "w") as f:
+    json.dump(rec, f, indent=1, sort_keys=True)
+os.replace(tmp, os.path.join(ev, "final-cleanup.json"))
+' "$1" "$2" "$status" "$host" || { echo "INCOMPLETE: the final host check could not be recorded"; status=3; }
+  case "$status" in
+    0) echo "QUALIFICATION: PASS (every mandatory cell, and the final host check)" ;;
+    *) echo "QUALIFICATION: no full PASS (harness exit $status)" ;;
+  esac
+  return "$status"
+}
 # 0 when the before and after snapshots are identical; otherwise 3, which
 # turns any result into INCOMPLETE: such a run qualifies nothing. The
 # difference is written to $3.
@@ -149,7 +185,7 @@ status=$?
 echo "matrix exit=$status"
 cleanup
 host_state > "$evidence/host-state-after.txt"
-host_verdict "$evidence/host-state-before.txt" "$evidence/host-state-after.txt" \
-  "$evidence/host-state.diff" || status=3
+final_disposition "$evidence" "$status"
+status=$?
 echo "harness exit=$status"
 exit $status

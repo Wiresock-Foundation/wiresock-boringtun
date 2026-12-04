@@ -1316,6 +1316,7 @@ class QualificationIdentity(unittest.TestCase):
         rec = evaluate_one(manifest(), "T6-01", "ipv4-shared-1420", run_with([GOOD_01]))
         with open(os.path.join(ev, "results.json"), "w") as f:
             json.dump(full_record(meta, replace=[rec]), f)
+        write_cleanup(ev)
         return ev
 
     def test_offline_evaluation_needs_a_bound_identity(self):
@@ -1373,6 +1374,35 @@ class QualificationIdentity(unittest.TestCase):
 
 PASS_LINE = "initial Linux scope: **PASS**"
 
+SNAPSHOT = "node /var/run/wireguard absent\nnode /var/run/amneziawg absent\n"
+
+
+def write_cleanup(ev, before=SNAPSHOT, after=SNAPSHOT, host="unchanged", record=True,
+                  completed=True, results_sha=None):
+    """The wrapper's final host check of the run in `ev`: synthetic before
+    and after snapshots (`None`: that file absent) and its record bound to
+    the run's results.json (`record=False`: none, as an interrupted run)."""
+    for name, text in (("host-state-before.txt", before), ("host-state-after.txt", after)):
+        if text is not None:
+            with open(os.path.join(ev, name), "w", encoding="utf-8") as f:
+                f.write(text)
+    if not record:
+        return
+
+    def digest(name):
+        try:
+            with open(os.path.join(ev, name), "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            return None
+    rec = {"schema": 1, "completed": completed, "host_state": host, "matrix_exit": 0,
+           "harness_exit": 0 if host == "unchanged" else 3,
+           "results_sha256": results_sha or digest("results.json"),
+           "before_sha256": digest("host-state-before.txt"),
+           "after_sha256": digest("host-state-after.txt")}
+    with open(os.path.join(ev, m.CLEANUP_RECORD), "w", encoding="utf-8") as f:
+        json.dump(rec, f)
+
 
 class BoundDiagnostics(unittest.TestCase):
     """Shared fixtures: a throwaway candidate repository holding the tested
@@ -1400,14 +1430,17 @@ class BoundDiagnostics(unittest.TestCase):
         rec = evaluate_one(man, "T6-01", "ipv4-shared-1420", {"cargo": {"task6_mtu_matrix": record}})
         return full_record(meta, replace=[rec], sources={"task6_mtu_matrix": record})
 
-    def evidence(self, data=None, raw=None):
+    def evidence(self, data=None, raw=None, cleanup=True):
         """A new evidence directory holding results.json (`data` as JSON,
-        or `raw` bytes as they are)."""
+        or `raw` bytes as they are) and, unless `cleanup` is false, the
+        wrapper's completed, successful final host check of that run."""
         self.n += 1
         ev = os.path.join(self.d, "ev-%d" % self.n)
         os.makedirs(ev)
         with open(os.path.join(ev, "results.json"), "wb") as f:
             f.write(raw if raw is not None else json.dumps(data).encode())
+        if cleanup:
+            write_cleanup(ev)
         return ev
 
     def evaluate(self, ev, scenarios=MANIFEST, mod=None):
@@ -1429,6 +1462,99 @@ class BoundDiagnostics(unittest.TestCase):
         if why:
             self.assertIn(why, out)
         return out
+
+
+class FinalCleanupQualification(BoundDiagnostics):
+    """PR126 R9: a full PASS needs the wrapper's completed, successful final
+    host check of the same run, recomputed from its record and both
+    snapshots. Private copies of a valid bound record; synthetic snapshots
+    only; no real host state or archived evidence is read or changed."""
+
+    def cli(self, ev):
+        """The actual `--evaluate` command line, as a process."""
+        p = subprocess.run([sys.executable, "-B", os.path.join(HERE, "pmtu", "task6_matrix.py"),
+                            "--evaluate", "--candidate", self.sha, "--repo", self.repo,
+                            "--scenarios", MANIFEST, "--evidence-dir", ev],
+                           capture_output=True, text=True, timeout=120)
+        return p.returncode, p.stdout + p.stderr
+
+    def incomplete(self, ev, why):
+        for code, out in (self.evaluate(ev), self.cli(ev)):
+            self.assertEqual(code, 3, out)
+            self.assertNotIn(PASS_LINE, out)
+            self.assertIn(why, out)
+            self.assertIn("qualifies nothing", out)
+
+    def test_pr126_r9_offline_pass_needs_the_completed_final_check(self):
+        results = self.results(self.good)
+        # The completed clean positive control: 0 and full PASS, both ways.
+        ev = self.evidence(results)
+        for code, out in (self.evaluate(ev), self.cli(ev)):
+            self.assertEqual(code, 0, out)
+            self.assertIn(PASS_LINE, out)
+        # Equal snapshots but no record: an interrupted or older run.
+        ev = self.evidence(results, cleanup=False)
+        write_cleanup(ev, record=False)
+        self.incomplete(ev, "no completed final host cleanup check is recorded")
+        # Interrupted after the cell results, before cleanup completed.
+        ev = self.evidence(results, cleanup=False)
+        write_cleanup(ev, after=None, record=False)
+        self.incomplete(ev, "no completed final host cleanup check is recorded")
+        # A changed host, recorded as such by the wrapper.
+        ev = self.evidence(results, cleanup=False)
+        write_cleanup(ev, after=SNAPSHOT.replace("amneziawg absent", "amneziawg dir 1:2 0:0 755"),
+                      host="changed")
+        self.incomplete(ev, "the host state changed during the run")
+        # A record claiming "unchanged" over differing snapshots.
+        ev = self.evidence(results, cleanup=False)
+        write_cleanup(ev, after=SNAPSHOT + "node /run/x dir 1:3 0:0 755\n")
+        self.incomplete(ev, "the host state changed during the run")
+        # Missing final snapshot with a record.
+        ev = self.evidence(results, cleanup=False)
+        write_cleanup(ev, after=None)
+        self.incomplete(ev, "a host snapshot")
+        # A record of another run (its results hash).
+        ev = self.evidence(results, cleanup=False)
+        write_cleanup(ev, results_sha="0" * 64)
+        self.incomplete(ev, "the cleanup record is not this run's")
+        # An incomplete check.
+        ev = self.evidence(results, cleanup=False)
+        write_cleanup(ev, completed=False)
+        self.incomplete(ev, "did not complete")
+        # A failing cell with a valid final check keeps its verdict: 1.
+        ev = self.evidence(self.results(self.good, source_failed=True))
+        code, out = self.evaluate(ev)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn(PASS_LINE, out)
+
+    def test_pr126_r9_wrapper_records_its_final_disposition(self):
+        bash = shutil.which("bash")
+        if bash is None or not sys.platform.startswith("linux"):
+            self.skipTest("the wrapper's shell functions are checked on Linux")
+        funcs = ('eval "$(sed -n "/^host_verdict() {/,/^}/p;/^final_disposition() {/,/^}/p" '
+                 '"$1")"; shift; final_disposition "$@"')
+        results = self.results(self.good)
+        changed = SNAPSHOT.replace("wireguard absent", "wireguard dir 1:2 0:0 755")
+        for label, matrix, after, want, line in (
+            ("clean", 0, SNAPSHOT, 0, "QUALIFICATION: PASS"),
+            ("changed host", 0, changed, 3, "QUALIFICATION: no full PASS"),
+            ("failing cell", 1, SNAPSHOT, 1, "QUALIFICATION: no full PASS"),
+        ):
+            ev = self.evidence(results, cleanup=False)
+            write_cleanup(ev, after=after, record=False)
+            p = subprocess.run([bash, "-c", funcs, "_", MATRIX_SH, ev, str(matrix)],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, want, (label, p.stdout, p.stderr))
+            self.assertIn(line, p.stdout, label)
+            with open(os.path.join(ev, m.CLEANUP_RECORD), encoding="utf-8") as f:
+                rec = json.load(f)
+            self.assertEqual(rec["completed"], True, label)
+            self.assertEqual(rec["host_state"], "unchanged" if after == SNAPSHOT else "changed")
+            self.assertEqual(rec["harness_exit"], want, label)
+            # The offline evaluator agrees with the wrapper's disposition.
+            code, out = self.evaluate(ev)
+            self.assertEqual(code, want, (label, out))
+            self.assertEqual(PASS_LINE in out, want == 0, label)
 
 
 class RecordedIdentityStructure(BoundDiagnostics):
@@ -2739,11 +2865,13 @@ class FailClosed(unittest.TestCase):
                 json.dump(full_record(meta, replace=[rec], sources={
                     "task6_mtu_matrix": self.run_record(
                         [GOOD_01], passed=0, failed=1, exit_code=101)}), f)
+            write_cleanup(ev)
             with contextlib.redirect_stdout(io.StringIO()):
                 code = m.main(["--evaluate", "--scenarios", MANIFEST, "--evidence-dir", ev,
                                "--candidate", sha, "--repo", repo])
             with open(os.path.join(ev, "results.json"), "w") as f:
                 json.dump(full_record(meta, replace=[rec]), f)
+            write_cleanup(ev)
             with contextlib.redirect_stdout(io.StringIO()):
                 control = m.main(["--evaluate", "--scenarios", MANIFEST, "--evidence-dir", ev,
                                   "--candidate", sha, "--repo", repo])

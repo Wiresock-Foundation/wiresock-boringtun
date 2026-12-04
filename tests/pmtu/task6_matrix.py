@@ -1299,6 +1299,57 @@ def candidate_tree(repo, candidate):
     return p.stdout.strip(), None
 
 
+# The wrapper's record of a completed final host check: written by
+# task6_matrix.sh after cleanup and the after snapshot, bound to the run's
+# results by hash. A run interrupted before that point has none.
+CLEANUP_RECORD = "final-cleanup.json"
+
+
+def cleanup_record_errors(ev):
+    """Why `ev` holds no completed, successful final host check of this very
+    run ([] when it does): the wrapper's record, its binding to this run's
+    results.json, both snapshot files, their recorded hashes, and that they
+    are equal -- recomputed here, never taken on trust."""
+    def digest(name):
+        try:
+            with open(os.path.join(ev, name), "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            return None
+    path = os.path.join(ev, CLEANUP_RECORD)
+    try:
+        with open(path, encoding="utf-8") as f:
+            rec = json.load(f)
+    except FileNotFoundError:
+        return ["no completed final host cleanup check is recorded (%s is absent): a run "
+                "interrupted before its cleanup finished, or evidence older than this check, "
+                "proves nothing about the host it ran on" % CLEANUP_RECORD]
+    except (OSError, ValueError) as e:
+        return ["the final host cleanup record %s cannot be read: %s" % (path, e)]
+    if not isinstance(rec, dict) or rec.get("schema") != 1:
+        return ["the final host cleanup record %s is not a schema-1 record" % path]
+    errors = []
+    if rec.get("completed") is not True:
+        errors.append("the final host cleanup check did not complete")
+    results = digest("results.json")
+    if rec.get("results_sha256") != results:
+        errors.append("the cleanup record is not this run's: it names results %s, the evidence "
+                      "holds %s" % (rec.get("results_sha256"), results))
+    before, after = digest("host-state-before.txt"), digest("host-state-after.txt")
+    if before is None or after is None:
+        errors.append("a host snapshot (host-state-before.txt, host-state-after.txt) is missing")
+    else:
+        if rec.get("before_sha256") != before or rec.get("after_sha256") != after:
+            errors.append("the recorded snapshot hashes are not those of the snapshot files")
+        if before != after:
+            errors.append("the host state changed during the run (the before and after "
+                          "snapshots differ)")
+    if rec.get("host_state") != "unchanged":
+        errors.append("the wrapper's final host verdict is %r, not 'unchanged'"
+                      % rec.get("host_state"))
+    return errors
+
+
 def evaluate_only(args):
     """Re-evaluate a finished run's recorded observations (no new runs).
 
@@ -1307,7 +1358,13 @@ def evaluate_only(args):
     the run must have recorded a verified identity of those same bytes, its
     candidate and candidate tree. The record must then hold exactly one
     usable result for every cell of that manifest, classified as the
-    manifest classifies it. Otherwise exit 3 with the reason."""
+    manifest classifies it. Otherwise exit 3 with the reason.
+
+    A full PASS also needs the wrapper's completed final host check of this
+    same run (`cleanup_record_errors`); without it -- an interrupted run,
+    a changed host, older evidence -- the evaluation is INCOMPLETE (3) and
+    no PASS is printed. A proven cell failure stays 1 when that check
+    holds."""
     manifest, unreadable = read_selected_manifest(args.scenarios)
     if unreadable:
         print("INCOMPLETE:", unreadable)
@@ -1368,6 +1425,14 @@ def evaluate_only(args):
         for name, where in sorted(unrecorded_sources(manifest, sources, platform).items()):
             print("INCOMPLETE: sources: no run is recorded for %s, the source of mandatory "
                   "cell %s" % (name, where))
+    cleanup = cleanup_record_errors(args.evidence_dir)
+    if cleanup:
+        for e in cleanup:
+            print("INCOMPLETE: cleanup:", e)
+        print("INCOMPLETE: the cells' verdict was %s; without a completed, successful final "
+              "host check of this run it qualifies nothing" % overall)
+        print(summary_markdown(old["meta"], manifest, old["results"], "INCOMPLETE"))
+        return 3
     print(summary_markdown(old["meta"], manifest, old["results"], overall))
     return code
 
