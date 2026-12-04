@@ -5673,3 +5673,1742 @@ fn pr126_r5_held_handshake_response_with_random_trailers() {
         }
     }
 }
+
+// ================================================================ stage 7.L: OS hints
+//
+// The Linux error-queue adapter and Device wiring (contract §§10-12, plan
+// §3). Reports enter through the owner's ordinary report path
+// (`hint_records`, which the connected handler's drain calls) as plain
+// kernel records: fault-injected where a test needs a record the loopback
+// kernel cannot produce (an ICMP size report), the real kernel queue where
+// it can (`device_hints_quote_measured_from_udp_payload`). The pure 7.0
+// classifier and controller do every grading, row and count; nothing here
+// mints a validated hint.
+
+use super::pmtu::errqueue::{self, ErrRecord};
+use crate::pmtu::hints::{HintGrade, HintOutcome, HintRejectionReason, IdentityLimit};
+
+/// Owner settings with no fallback or local bound (the written traces).
+fn hint_settings(policy: Policy) -> PmtuSettings {
+    PmtuSettings {
+        policy,
+        ..PmtuSettings::default()
+    }
+}
+
+/// The first lease jitter a controller seeded with `n` draws: the
+/// controller's own derivation (ChaCha20 over the epoch nonce and
+/// "PMTU jitter v001", rejection-sampled onto 0..=3000). A trace that needs
+/// zero jitter checks the lease it observes, so a drift here fails loudly.
+fn first_jitter(n: [u8; 16]) -> u64 {
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::{RngCore, SeedableRng};
+    let mut seed = [0u8; 32];
+    seed[..16].copy_from_slice(&n);
+    seed[16..].copy_from_slice(b"PMTU jitter v001");
+    let mut rng = ChaCha20Rng::from_seed(seed);
+    let range = 3001u64;
+    let zone = u64::MAX - u64::MAX % range;
+    loop {
+        let v = rng.next_u64();
+        if v < zone {
+            return v % range;
+        }
+    }
+}
+
+fn zero_jitter_nonce() -> [u8; 16] {
+    (1u64..)
+        .map(|i| {
+            let mut n = [0xA5u8; 16];
+            n[..8].copy_from_slice(&i.to_le_bytes());
+            n
+        })
+        .find(|&n| first_jitter(n) == 0)
+        .expect("a nonce with zero first jitter")
+}
+
+impl Net {
+    /// Replace one end's owner: `settings`, `pmtu_os_hints`, and an epoch
+    /// nonce for its controller (queued for both construction draws).
+    fn hint_owner(&self, a: bool, settings: PmtuSettings, hints: bool, nonce: Option<[u8; 16]>) {
+        if let Some(n) = nonce {
+            test_nonces::push(n);
+            test_nonces::push(n);
+        }
+        let end = self.end(a);
+        let to = self.end(!a).addr;
+        let mut o = PeerPmtu::new(&self.process, settings, &self.amnezia, Some(to)).unwrap();
+        o.set_os_hints(hints);
+        end.peer.lock().pmtu = Some(Box::new(o));
+    }
+
+    /// Drained records reaching one end's owner through the ordinary report
+    /// path, as from its current connected socket (or `socket` if given).
+    fn report_on(&self, a: bool, records: Vec<ErrRecord>, socket: Option<u64>, now: u64) {
+        let end = self.end(a);
+        let now = self.at(now);
+        let clock = || MonotonicMillis(self.clock.get());
+        let env = self.env(end, &clock);
+        let mut p = end.peer.lock();
+        let sem = socket.unwrap_or_else(|| p.assigned_connected_semantic().unwrap_or(0));
+        hint_records(&mut p, &env, &records, sem, now);
+    }
+
+    fn report(&self, a: bool, records: Vec<ErrRecord>, now: u64) {
+        self.report_on(a, records, None, now)
+    }
+
+    /// The classifier outcomes this end's owner recorded since the last call.
+    fn outcomes(&self, a: bool) -> Vec<Option<HintOutcome>> {
+        self.owner(a, |o| std::mem::take(&mut o.hint_outcomes))
+    }
+
+    /// One end's `get=1` PMTU lines at `now`.
+    fn lines(&self, a: bool, now: u64) -> HashMap<String, String> {
+        let mut out = Vec::new();
+        write_status(&mut self.end(a).peer.lock(), MonotonicMillis(now), &mut out);
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    }
+
+    /// The peer's endpoint as the kernel would name it in `msg_name`.
+    fn endpoint_of(&self, a: bool) -> SocketAddr {
+        self.end(a).peer.lock().endpoint().addr.unwrap()
+    }
+
+    /// Every datagram queued for the other end, by U, without delivering.
+    fn sent_by(&self, a: bool) -> Vec<Vec<u8>> {
+        self.take(!a).into_iter().map(|(d, _, _)| d).collect()
+    }
+
+    fn connected_fd(&self, a: bool) -> i32 {
+        use std::os::unix::io::AsRawFd;
+        self.end(a)
+            .peer
+            .lock()
+            .endpoint()
+            .conn
+            .as_ref()
+            .unwrap()
+            .as_raw_fd()
+    }
+}
+
+/// Commit a qualified connected socket for one end, with the error option
+/// iff `hints`, as the device's upgrade does.
+fn connect_hinted(net: &Net, a: bool, hints: bool) {
+    let end = net.end(a);
+    let mut p = end.peer.lock();
+    let sock = p
+        .connect_endpoint_hinted(end.addr.port(), None, true, hints)
+        .expect("qualified connected socket");
+    drop(sock);
+    udp_diagnostics::commit_connected_socket(&net.diag, &mut p);
+    p.set_connected_qualified(true);
+    p.commit_connection_lifetime();
+}
+
+fn recverr(net: &Net, a: bool) -> bool {
+    let p = net.end(a).peer.lock();
+    let ep = p.endpoint();
+    let ipv6 = ep.addr.unwrap().is_ipv6();
+    pmtu_socket::recverr_enabled(ep.conn.as_ref().unwrap(), ipv6).unwrap()
+}
+
+/// A, preferred with no fallback and hints `hints`, on a qualified connected
+/// socket (with the option iff `option`), E established with B on loopback.
+fn hint_pair(hints: bool, option: bool) -> (Net, u64) {
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    net.hint_owner(true, hint_settings(Policy::Preferred), hints, None);
+    connect_hinted(&net, true, option);
+    let t = net.establish(&ipv4(200, true));
+    let t = drive_complete(&net, t);
+    (net, t)
+}
+
+/// Run both ends, with A's application traffic every 250 ms step, until A's
+/// search completes on the open loopback path (C at the hard maximum).
+fn drive_complete(net: &Net, from: u64) -> u64 {
+    let mut now = from;
+    while net.status(true).state != crate::pmtu::State::Complete {
+        assert!(
+            now < from + 120_000,
+            "no completion: {:?}",
+            net.status(true)
+        );
+        now += 250;
+        {
+            net.write(true, &ipv4(208, true), now);
+        }
+        net.tick(now);
+    }
+    now
+}
+
+fn validated(o: &Option<HintOutcome>) -> (u32, HintGrade) {
+    match o {
+        Some(HintOutcome::Validated(h)) => (h.value().get(), h.grade()),
+        other => panic!("not validated: {:?}", other),
+    }
+}
+
+fn rejected(o: &Option<HintOutcome>) -> HintRejectionReason {
+    match o {
+        Some(HintOutcome::Rejected(r)) => r.reason,
+        other => panic!("not rejected: {:?}", other),
+    }
+}
+
+/// One ordinary datagram from A carrying an inner packet of `inner` bytes (a
+/// multiple of 16, so no padding), fully Sent: its exact bytes, whose
+/// length is the U (32 + S4 + inner).
+fn ordinary(net: &Net, inner: usize, now: u64) -> Vec<u8> {
+    assert_eq!(inner % 16, 0);
+    let u = inner + net.a.peer.lock().tunnel.pmtu_transport_overhead() as usize;
+    net.take(false);
+    net.write(true, &ipv4(inner, true), now);
+    let sent = net.sent_by(true);
+    sent.into_iter()
+        .find(|d| d.len() == u)
+        .unwrap_or_else(|| panic!("no datagram of U {}", u))
+}
+
+// ---------------------------------------------------------------- lifecycle (§10.2)
+
+#[test]
+fn pmtu_hints_option_read_back() {
+    // The option reads back on both families' qualified sockets, and leaves
+    // every qualification read-back as it was (lab Q-L6).
+    for ipv6 in [false, true] {
+        if ipv6 && !ipv6_available() {
+            continue;
+        }
+        let domain = if ipv6 {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        };
+        let s = socket2::Socket::new(domain, socket2::Type::DGRAM, None).unwrap();
+        let before = pmtu_socket::qualify(&s, ipv6).unwrap();
+        assert!(before.qualified());
+        assert!(!pmtu_socket::recverr_enabled(&s, ipv6).unwrap());
+        pmtu_socket::enable_recverr(&s, ipv6).unwrap();
+        assert!(pmtu_socket::recverr_enabled(&s, ipv6).unwrap());
+        assert_eq!(
+            pmtu_socket::readback(&s, ipv6).unwrap(),
+            before,
+            "ipv6={}",
+            ipv6
+        );
+    }
+}
+
+#[test]
+fn pmtu_hints_all_off_unchanged() {
+    // Hints off: the connected socket gets no option, nothing is recorded or
+    // drained, every counter stays zero, and the status says off.
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let hints = wants_hints(&net.a.peer.lock());
+    assert!(!hints);
+    let sock = net
+        .a
+        .peer
+        .lock()
+        .connect_endpoint_hinted(net.a.addr.port(), None, true, hints)
+        .unwrap();
+    drop(sock);
+    {
+        let mut p = net.a.peer.lock();
+        udp_diagnostics::commit_connected_socket(&net.diag, &mut p);
+        p.set_connected_qualified(true);
+        p.commit_connection_lifetime();
+    }
+    assert!(!recverr(&net, true));
+    let t = net.establish(&ipv4(200, true));
+    ordinary(&net, 1152, t);
+    net.owner(true, |o| {
+        assert!(!o.hint_records.is_empty(), "every full Sent was offered");
+        assert!(
+            o.hint_records.iter().all(|(_, stored)| !stored),
+            "nothing recorded"
+        );
+        assert!(o.hint_outcomes.is_empty(), "nothing drained");
+        assert_eq!(o.hint_counters(), Default::default());
+        assert_eq!(o.counters().hint_drained, 0);
+    });
+    let conn = net
+        .a
+        .peer
+        .lock()
+        .endpoint()
+        .conn
+        .as_ref()
+        .unwrap()
+        .try_clone()
+        .unwrap();
+    assert!(errqueue::read_errqueue(&conn, false, 16).is_empty());
+    let l = net.lines(true, t + 1);
+    assert_eq!(l["pmtu_os_hints"], "off");
+    assert_eq!(l["pmtu_os_hint_u"], "none");
+    assert_eq!(l["pmtu_search_bound_u"], "none");
+}
+
+#[test]
+fn pmtu_hints_opt_in_pending_until_connected_socket() {
+    // An existing peer opting in keeps its socket and path: pending until
+    // the next connected-socket creation; with no connected socket at all it
+    // is unavailable, a different state.
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let t = net.establish(&ipv4(200, true));
+    net.owner(true, |o| o.set_os_hints(true));
+    assert_eq!(
+        net.lines(true, t)["pmtu_os_hints"],
+        "unavailable_no_connected_socket"
+    );
+    connect_hinted(&net, true, false);
+    net.service(true, t + 1);
+    let gen = net.owner(true, |o| o.path_generation());
+    let sem = net.a.peer.lock().assigned_connected_semantic();
+    assert_eq!(net.lines(true, t + 2)["pmtu_os_hints"], "pending");
+    // The setting itself is a plan of its own, not a profile transition.
+    let update = PmtuUpdate {
+        os_hints: Some(true),
+        ..PmtuUpdate::default()
+    };
+    let plan = {
+        let p = net.a.peer.lock();
+        prepare(
+            &net.process,
+            p.pmtu.as_deref(),
+            &update,
+            &net.amnezia,
+            None,
+            false,
+            &mut || Ok(()),
+        )
+        .unwrap()
+    };
+    assert!(matches!(plan, Plan::Hints(ref inner, true) if matches!(**inner, Plan::Keep)));
+    net.service(true, t + 3);
+    assert_eq!(
+        net.owner(true, |o| o.path_generation()),
+        gen,
+        "no path change"
+    );
+    assert_eq!(
+        net.a.peer.lock().assigned_connected_semantic(),
+        sem,
+        "same socket"
+    );
+    assert!(!recverr(&net, true), "never set in place");
+    // The next creation (here: after the socket retires) carries it.
+    net.a.peer.lock().shutdown_endpoint();
+    let hints = wants_hints(&net.a.peer.lock());
+    assert!(hints);
+    connect_hinted(&net, true, hints);
+    assert!(recverr(&net, true));
+    assert_eq!(net.lines(true, t + 4)["pmtu_os_hints"], "on");
+}
+
+#[test]
+fn pmtu_hints_new_peer_socket_has_option() {
+    // A peer configured with hints on gets the option at creation of its
+    // qualified connected socket, which is otherwise qualified as before.
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    let update = PmtuUpdate {
+        policy: Some(Policy::Preferred),
+        os_hints: Some(true),
+        ..PmtuUpdate::default()
+    };
+    let plan = prepare(
+        &net.process,
+        None,
+        &update,
+        &net.amnezia,
+        Some(net.b.addr),
+        false,
+        &mut || Ok(()),
+    )
+    .unwrap();
+    let Plan::Hints(inner, true) = plan else {
+        panic!("a hints plan")
+    };
+    let Plan::Attach(mut owner, _) = *inner else {
+        panic!("a new owner")
+    };
+    owner.set_os_hints(true);
+    net.a.peer.lock().pmtu = Some(owner);
+    let hints = wants_hints(&net.a.peer.lock());
+    assert!(hints);
+    connect_hinted(&net, true, hints);
+    assert!(recverr(&net, true));
+    let p = net.a.peer.lock();
+    let ep = p.endpoint();
+    assert!(pmtu_socket::readback(ep.conn.as_ref().unwrap(), false)
+        .unwrap()
+        .qualified());
+}
+
+#[test]
+fn pmtu_hints_shared_socket_never_set() {
+    // Shared qualified sockets never carry the option, whatever a peer asks;
+    // a peer on them has no hints (unavailable) and records nothing.
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    net.hint_owner(true, hint_settings(Policy::Preferred), true, None);
+    let t = net.establish(&ipv4(200, true));
+    for s in [&net.a.shared, &net.b.shared] {
+        assert!(!pmtu_socket::recverr_enabled(&s.sock, false).unwrap());
+    }
+    let fresh = pmtu_socket::new_shared(false, 0, None).unwrap();
+    assert!(!pmtu_socket::recverr_enabled(&fresh, false).unwrap());
+    ordinary(&net, 1152, t);
+    net.owner(true, |o| {
+        assert!(
+            o.hint_records.iter().all(|(_, stored)| !stored),
+            "{:?}",
+            o.hint_records
+        )
+    });
+    assert_eq!(
+        net.lines(true, t + 1)["pmtu_os_hints"],
+        "unavailable_no_connected_socket"
+    );
+}
+
+#[test]
+fn pmtu_hints_mixed_peers_independent() {
+    // A hints on (its socket with the option), B off (without): each peer's
+    // socket and accounting is its own.
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    net.hint_owner(true, hint_settings(Policy::Preferred), true, None);
+    connect_hinted(&net, true, true);
+    connect_hinted(&net, false, false);
+    let t = net.establish(&ipv4(200, true));
+    assert!(recverr(&net, true));
+    assert!(!recverr(&net, false));
+    let to_b = net.endpoint_of(true);
+    net.report(true, vec![errqueue::ptb_record(to_b, 1128, &[])], t + 10);
+    let out = net.outcomes(true);
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        net.owner(true, |o| o.hint_counters().applied()),
+        1,
+        "{:?}",
+        out
+    );
+    assert_eq!(net.owner(false, |o| o.hint_counters()), Default::default());
+    assert_eq!(net.lines(true, t + 11)["pmtu_os_hints"], "on");
+    assert_eq!(net.lines(false, t + 11)["pmtu_os_hints"], "off");
+    assert_eq!(net.lines(false, t + 11)["pmtu_os_hint_u"], "none");
+}
+
+#[test]
+fn pmtu_hints_disable_drains_without_effect() {
+    // Off is immediate for effects: later entries are still drained and
+    // counted `hints_disabled` with no observation or controller effect; the
+    // option stays on the socket and an existing bound keeps its own rules.
+    let (net, t) = hint_pair(true, true);
+    let to_b = net.endpoint_of(true);
+    let s0 = net.status(true);
+    assert!(s0.confirmed.expect("confirmed").get() > 1300);
+    let d = ordinary(&net, 1264, t);
+    let u = d.len() as u32;
+    // A matched report below C: S1 with a bound (raw = MTU - 28 = U - 8).
+    net.report(
+        true,
+        vec![errqueue::ptb_record(to_b, u + 20, &d[..64])],
+        t + 10,
+    );
+    let (v, g) = validated(&net.outcomes(true)[0]);
+    assert!(matches!(g, HintGrade::Matched(_)), "{:?}", g);
+    let bound = net.status(true).search_bound;
+    assert!(bound.is_some());
+    assert!(net.status(true).os_hint.is_some());
+    assert_eq!(v, u - 8);
+    net.owner(true, |o| o.set_os_hints(false));
+    assert!(net.status(true).os_hint.is_none(), "observation cleared");
+    let before = net.status(true);
+    net.report(true, vec![errqueue::ptb_record(to_b, 600, &[])], t + 20);
+    assert_eq!(
+        rejected(&net.outcomes(true)[0]),
+        HintRejectionReason::HintsDisabled
+    );
+    let after = net.status(true);
+    assert_eq!(after.search_bound, bound, "bound kept by its own rules");
+    assert_eq!(
+        (after.operational, after.state, after.os_hint),
+        (before.operational, before.state, None)
+    );
+    assert_eq!(
+        net.owner(true, |o| o
+            .hint_counters()
+            .ignored(HintRejectionReason::HintsDisabled)),
+        1
+    );
+    assert!(
+        recverr(&net, true),
+        "the option stays until the socket retires"
+    );
+    assert_eq!(net.lines(true, t + 21)["pmtu_os_hints"], "off");
+}
+
+#[test]
+fn pmtu_hints_socket_replacement() {
+    // Replacing the connected socket is a path change: the old socket's ring
+    // entries can no longer match, its reports are stale, and the new socket
+    // has the option iff hints are on at its creation.
+    let (net, t) = hint_pair(true, true);
+    let to_b = net.endpoint_of(true);
+    let d = ordinary(&net, 1264, t);
+    let gen = net.owner(true, |o| o.path_generation());
+    net.a.peer.lock().shutdown_endpoint();
+    connect_hinted(&net, true, true);
+    net.service(true, t + 10);
+    assert!(net.owner(true, |o| o.path_generation()) > gen);
+    assert!(recverr(&net, true));
+    // A long quote of the old socket's datagram matches nothing stored.
+    net.report(
+        true,
+        vec![errqueue::ptb_record(to_b, 1200, &d[..64])],
+        t + 20,
+    );
+    assert_eq!(
+        rejected(&net.outcomes(true)[0]),
+        HintRejectionReason::NonmatchingQuote
+    );
+    // A short report from the retired socket (identity 0) is stale.
+    net.report_on(
+        true,
+        vec![errqueue::ptb_record(to_b, 1200, &[])],
+        Some(0),
+        t + 21,
+    );
+    assert_eq!(
+        rejected(&net.outcomes(true)[0]),
+        HintRejectionReason::StaleSocket
+    );
+    // Hints off at the next creation: that socket has no option.
+    net.owner(true, |o| o.set_os_hints(false));
+    net.a.peer.lock().shutdown_endpoint();
+    let hints = wants_hints(&net.a.peer.lock());
+    connect_hinted(&net, true, hints);
+    assert!(!recverr(&net, true));
+}
+
+// ---------------------------------------------------------------- acquisition
+
+#[test]
+fn device_hints_errqueue_record_to_report() {
+    // Every adapted field comes from the record: msg_name, origin, type,
+    // code, ee_info and the quote; malformed records make no report.
+    let to: SocketAddr = "192.0.2.7:51820".parse().unwrap();
+    let quote: Vec<u8> = (0..64u8).collect();
+    let rec = errqueue::ptb_record(to, 1300, &quote);
+    let r = errqueue::adapt(&rec, 42, MonotonicMillis(7)).unwrap();
+    assert_eq!(r.socket, 42);
+    assert_eq!(r.destination, to);
+    assert!(r.message_too_large);
+    assert_eq!(r.origin, crate::pmtu::hints::HintOrigin::Icmp);
+    assert_eq!((r.icmp_type, r.icmp_code, r.mtu), (3, 4, Some(1300)));
+    assert_eq!(r.received_at, MonotonicMillis(7));
+    assert_eq!(r.quote, &quote[..]);
+    let v6: SocketAddr = "[2001:db8::7]:51820".parse().unwrap();
+    let r6 = errqueue::ptb_record(v6, 1280, &[]);
+    let r6 = errqueue::adapt(&r6, 1, MonotonicMillis(0)).unwrap();
+    assert_eq!(
+        (r6.origin, r6.icmp_type, r6.icmp_code),
+        (crate::pmtu::hints::HintOrigin::Icmp6, 2, 0)
+    );
+    let local = errqueue::local_record(to, 1500);
+    let rl = errqueue::adapt(&local, 1, MonotonicMillis(0)).unwrap();
+    assert_eq!(rl.origin, crate::pmtu::hints::HintOrigin::Local);
+    // Malformed: control truncation, no extended error, the other family's
+    // origin, no destination; an absent MTU is a report without one.
+    let mut m = rec.clone();
+    m.control_truncated = true;
+    assert_eq!(
+        errqueue::adapt(&m, 1, MonotonicMillis(0)).err(),
+        Some(errqueue::Malformed::ControlTruncated)
+    );
+    let mut m = rec.clone();
+    m.error = None;
+    assert_eq!(
+        errqueue::adapt(&m, 1, MonotonicMillis(0)).err(),
+        Some(errqueue::Malformed::NoExtendedError)
+    );
+    let mut m = rec.clone();
+    m.foreign = true;
+    assert_eq!(
+        errqueue::adapt(&m, 1, MonotonicMillis(0)).err(),
+        Some(errqueue::Malformed::WrongFamily)
+    );
+    let mut m = rec.clone();
+    m.ipv6 = true;
+    assert_eq!(
+        errqueue::adapt(&m, 1, MonotonicMillis(0)).err(),
+        Some(errqueue::Malformed::WrongFamily)
+    );
+    let mut m = rec.clone();
+    m.name = None;
+    assert_eq!(
+        errqueue::adapt(&m, 1, MonotonicMillis(0)).err(),
+        Some(errqueue::Malformed::NoDestination)
+    );
+    let mut m = rec.clone();
+    m.error.as_mut().unwrap().origin = 4;
+    assert_eq!(
+        errqueue::adapt(&m, 1, MonotonicMillis(0)).err(),
+        Some(errqueue::Malformed::UnknownOrigin)
+    );
+    let mut m = rec;
+    m.error.as_mut().unwrap().info = 0;
+    assert_eq!(
+        errqueue::adapt(&m, 1, MonotonicMillis(0)).unwrap().mtu,
+        None
+    );
+}
+
+#[test]
+fn device_hints_quote_measured_from_udp_payload() {
+    // The real loopback kernel: a datagram to a closed port draws an ICMP
+    // error that lands on the error queue of a socket carrying the option.
+    // Its data is the UDP payload from the first byte and its name the
+    // original destination (Q-L1/Q-L2 on this kernel, unprivileged).
+    let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+    assert!(pmtu_socket::qualify(&s, false).unwrap().qualified());
+    pmtu_socket::enable_recverr(&s, false).unwrap();
+    let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = closed.local_addr().unwrap();
+    drop(closed);
+    s.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+        .unwrap();
+    s.connect(&to.into()).unwrap();
+    let payload: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
+    s.send(&payload).unwrap();
+    let mut records = Vec::new();
+    for _ in 0..50 {
+        records = errqueue::read_errqueue(&s, false, 16);
+        if !records.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(records.len(), 1, "{:?}", records);
+    let r = &records[0];
+    assert_eq!(r.name, Some(to));
+    assert_eq!(r.data, payload, "the quote starts at the UDP payload");
+    let e = r.error.unwrap();
+    assert_eq!((e.origin, e.icmp_type, e.icmp_code), (2, 3, 3));
+    let report = errqueue::adapt(r, 9, MonotonicMillis(1)).unwrap();
+    assert!(
+        !report.message_too_large,
+        "a port error is not a size report"
+    );
+    assert_eq!(report.quote, &payload[..]);
+    // The queue is drained, bounded, and nothing is left.
+    assert!(errqueue::read_errqueue(&s, false, 16).is_empty());
+}
+
+#[test]
+fn device_hints_ring_records_send_time_w_and_window() {
+    // A full Sent records the actual bytes at the send-time W: with S4 0 a
+    // 32-byte quote matches; with a 64-byte S4 only a quote reaching
+    // W + 32 = 96 bytes can, and 95 bytes is identity-limited.
+    for s4 in [0usize, 64] {
+        let net = Net::with(
+            Some(Policy::Preferred),
+            Some(Policy::Preferred),
+            AmneziaConfig::new(0, 0, 0, s4 as u16),
+            false,
+        );
+        net.hint_owner(true, hint_settings(Policy::Preferred), true, None);
+        connect_hinted(&net, true, true);
+        let t = net.establish(&ipv4(200, true));
+        let to_b = net.endpoint_of(true);
+        let seen = net.owner(true, |o| o.hint_records.len());
+        let d = ordinary(&net, 960, t);
+        let u = d.len();
+        assert_eq!(u, 992 + s4);
+        net.owner(true, |o| {
+            assert!(
+                o.hint_records[seen..].contains(&(Kind::Data, true)),
+                "{:?}",
+                o.hint_records
+            );
+        });
+        let mtu = (u as u32) - 100 + 28;
+        // W + 31 bytes: the window is not covered (with W = 0 that is also
+        // shorter than a window, the `short` identity).
+        net.report(
+            true,
+            vec![errqueue::ptb_record(to_b, mtu, &d[..s4 + 31])],
+            t + 10,
+        );
+        let (_, g) = validated(&net.outcomes(true)[0]);
+        let limit = if s4 == 0 {
+            IdentityLimit::Short
+        } else {
+            IdentityLimit::Insufficient
+        };
+        assert_eq!(g, HintGrade::FlowOnly(limit), "s4={}", s4);
+        // W + 32 bytes: covered and equal at the stored W.
+        net.report(
+            true,
+            vec![errqueue::ptb_record(to_b, mtu, &d[..s4 + 32])],
+            t + 11,
+        );
+        let (v, g) = validated(&net.outcomes(true)[0]);
+        assert!(
+            matches!(g, HintGrade::Matched(m) if m.size.get() == u as u32),
+            "s4={} {:?}",
+            s4,
+            g
+        );
+        assert_eq!(v, (u as u32) - 100);
+    }
+}
+
+#[test]
+fn device_hints_ring_skips_handshake_cookie_junk() {
+    // Handshake, cookie, junk and timer outputs are never records, however
+    // the classifier is later asked about them.
+    let net = Net::with(
+        Some(Policy::Preferred),
+        Some(Policy::Preferred),
+        AmneziaConfig::new(0, 0, 0, 0),
+        false,
+    );
+    net.hint_owner(true, hint_settings(Policy::Preferred), true, None);
+    connect_hinted(&net, true, true);
+    net.write(true, &ipv4(200, true), 0);
+    let first = net.take(false);
+    let init = first
+        .iter()
+        .map(|(d, _, _)| d.clone())
+        .find(|d| d.len() == 148)
+        .expect("handshake initiation");
+    for (d, from, connected) in &first {
+        net.ingress(false, d, *from, *connected, 0);
+    }
+    net.run(0, 6_000, 250);
+    net.owner(true, |o| {
+        // Every full Sent was offered to the ring; only transport data was
+        // stored, and no handshake or timer output ever was.
+        assert!(
+            o.hint_records.iter().any(|(k, _)| *k == Kind::Handshake),
+            "{:?}",
+            o.hint_records
+        );
+        for (k, stored) in &o.hint_records {
+            if matches!(k, Kind::Handshake | Kind::Timer | Kind::WgResponse) {
+                assert!(!stored, "{:?} was recorded", k);
+            }
+        }
+        assert!(
+            o.hint_records.iter().any(|(k, s)| *k == Kind::CapReq && *s),
+            "{:?}",
+            o.hint_records
+        );
+    });
+    let to_b = net.endpoint_of(true);
+    net.report(
+        true,
+        vec![errqueue::ptb_record(to_b, 1000, &init[..64])],
+        6_010,
+    );
+    assert_eq!(
+        rejected(&net.outcomes(true)[0]),
+        HintRejectionReason::NonmatchingQuote
+    );
+}
+
+#[test]
+fn device_hints_ipv6_unqualified_family_until_q_l3() {
+    // An IPv6 PTB is rejected `unqualified_family`: Q-L3 is answered by the
+    // lab, but qualifying IPv6 hints is a 7.0 classifier amendment.
+    if !ipv6_available() {
+        return;
+    }
+    let net = Net::with(
+        Some(Policy::Preferred),
+        Some(Policy::Preferred),
+        AmneziaConfig::default(),
+        true,
+    );
+    net.hint_owner(true, hint_settings(Policy::Preferred), true, None);
+    connect_hinted(&net, true, true);
+    let t = net.establish(&ipv6(200));
+    assert!(recverr(&net, true));
+    let to_b = net.endpoint_of(true);
+    let before = net.status(true);
+    net.report(true, vec![errqueue::ptb_record(to_b, 1300, &[])], t + 10);
+    assert_eq!(
+        rejected(&net.outcomes(true)[0]),
+        HintRejectionReason::UnqualifiedFamily
+    );
+    let after = net.status(true);
+    assert_eq!(
+        (after.operational, after.confirmed, after.os_hint),
+        (before.operational, before.confirmed, None)
+    );
+}
+
+#[test]
+fn device_hints_rejected_never_reaches_controller() {
+    // Rejected reports change only the classifier's rejection counters: the
+    // controller's status is otherwise identical.
+    let (net, t) = hint_pair(true, true);
+    let to_b = net.endpoint_of(true);
+    let before = net.status(true);
+    let wrong: SocketAddr = SocketAddr::new(to_b.ip(), to_b.port().wrapping_add(1));
+    let mut not_too_big = errqueue::ptb_record(to_b, 1300, &[]);
+    not_too_big.error.as_mut().unwrap().errno = libc::ECONNREFUSED as u32;
+    let records = vec![
+        errqueue::ptb_record(wrong, 1300, &[]),
+        errqueue::local_record(to_b, 1300),
+        not_too_big,
+        errqueue::ptb_record(to_b, 60, &[]),
+        errqueue::ptb_record(to_b, 1500 + 28, &[]),
+    ];
+    net.report(true, records, t);
+    let reasons: Vec<_> = net.outcomes(true).iter().map(rejected).collect();
+    assert_eq!(
+        reasons,
+        vec![
+            HintRejectionReason::WrongFlow,
+            HintRejectionReason::LocalOrigin,
+            HintRejectionReason::OtherErrno,
+            HintRejectionReason::MtuInvalid,
+            HintRejectionReason::NotSmaller,
+        ]
+    );
+    let after = net.status(true);
+    assert_eq!(after, before, "no controller effect");
+    let h = net.owner(true, |o| o.hint_counters());
+    assert_eq!((h.applied(), h.ignored_total()), (0, 5));
+}
+
+// ---------------------------------------------------------------- exact-time drivers
+
+/// Bring A's owner from a cold start at `start` to a confirmed capability:
+/// the first application packet at `start` (demand, handshake), every
+/// exchange at `start` until A has fully Sent its CAP_REQ, B's answers at
+/// `start`, and B's CAP ACK delivered to A only at `ack_at` (SRTT =
+/// `ack_at - start`).
+fn bring_up(net: &Net, start: u64, ack_at: u64) {
+    net.write(true, &ipv4(208, true), start);
+    for _ in 0..12 {
+        net.deliver(false, start);
+        net.service(false, start);
+        let sent = net.owner(true, |o| {
+            o.emitted.iter().any(|(k, _)| *k == Kind::CapReq) && o.output_accepted(Class::Initiated)
+        });
+        if sent {
+            break;
+        }
+        net.deliver(true, start);
+        net.service(true, start);
+    }
+    net.deliver(false, start);
+    net.service(false, start);
+    net.deliver(true, ack_at);
+    assert_eq!(
+        net.status(true).capability,
+        CapabilityOutcome::Confirmed,
+        "{:?}",
+        net.status(true)
+    );
+}
+
+/// Service A at `at` until it has fully Sent an initiated PROBE of U `u`;
+/// the PROBE's bytes, taken off B's queue without delivery.
+fn sent_probe(net: &Net, at: u64, u: usize) -> Vec<u8> {
+    net.take(false);
+    let before = net.owner(true, |o| o.initiations());
+    net.service(true, at);
+    assert_eq!(
+        net.owner(true, |o| o.initiations()),
+        before + 1,
+        "{:?}",
+        net.status(true)
+    );
+    assert!(net.owner(true, |o| o.output_accepted(Class::Initiated)));
+    net.sent_by(true)
+        .into_iter()
+        .find(|d| d.len() == u)
+        .unwrap_or_else(|| panic!("no PROBE of U {}", u))
+}
+
+// ---------------------------------------------------------------- D-H6
+
+#[test]
+fn pmtu_hints_preempted_send_is_terminal_refused() {
+    let (net, t) = hint_pair(true, true);
+    let to_b = net.endpoint_of(true);
+    // A send fails on a queued remote error (fault-injected send result and
+    // queue): one terminal local refusal, the queue drained and classified,
+    // the output released once, never resent, never a loss.
+    fail_sends(&net, Site::PmtuConnected, vec![Step::Fail(libc::EMSGSIZE)]);
+    errqueue::inject(
+        net.connected_fd(true),
+        vec![errqueue::ptb_record(to_b, 1300, &[])],
+    );
+    let before = net.counters(true);
+    let timeouts = net.status(true).network_timeouts;
+    net.write(true, &ipv4(496, true), t + 10);
+    let c = net.counters(true);
+    assert_eq!(c.send_preempted, before.send_preempted + 1);
+    assert_eq!(
+        (c.emsgsize, c.refused),
+        (before.emsgsize, before.refused),
+        "{:?}",
+        c
+    );
+    assert_eq!(net.owner(true, |o| o.output_ids()[2]), None, "released");
+    let out = net.outcomes(true);
+    assert_eq!(out.len(), 1, "drained and classified");
+    assert_eq!(
+        validated(&out[0]).1,
+        HintGrade::FlowOnly(IdentityLimit::Short)
+    );
+    assert_eq!(
+        net.lines(true, t + 11)["pmtu_local_refusal"],
+        "send_preempted_by_async_error"
+    );
+    let attempts = net.attempts(Site::PmtuConnected);
+    net.writable(true, t + 20);
+    net.service(true, t + 30);
+    assert_eq!(net.attempts(Site::PmtuConnected), attempts, "never resent");
+    assert_eq!(net.status(true).network_timeouts, timeouts, "not a loss");
+    // Control: a definite WouldBlock keeps its same-bytes writable retry and
+    // drains nothing.
+    errqueue::inject(
+        net.connected_fd(true),
+        vec![errqueue::ptb_record(to_b, 1300, &[])],
+    );
+    fail_sends(&net, Site::PmtuConnected, vec![Step::Fail(libc::EAGAIN)]);
+    net.write(true, &ipv4(496, true), t + 40);
+    assert!(net.owner(true, |o| o.output_blocked(Class::Ordinary)));
+    let held = net.owner(true, |o| o.output_bytes(Class::Ordinary).unwrap().to_vec());
+    assert!(net.outcomes(true).is_empty());
+    assert_eq!(
+        errqueue::take_injected(net.connected_fd(true)).len(),
+        1,
+        "a WouldBlock drains nothing"
+    );
+    net.take(false);
+    net.writable(true, t + 50);
+    assert_eq!(
+        net.take(false)
+            .iter()
+            .filter(|(d, _, _)| *d == held)
+            .count(),
+        1
+    );
+    // Control: a local EMSGSIZE (its own LOCAL entry, lab Q-L5) is the
+    // ordinary local refusal, not a preemption. (One fixture at a time: each
+    // holds the diagnostics test lock.)
+    drop(net);
+    let (net2, t2) = hint_pair(true, true);
+    let to_b2 = net2.endpoint_of(true);
+    fail_sends(&net2, Site::PmtuConnected, vec![Step::Fail(libc::EMSGSIZE)]);
+    errqueue::inject(
+        net2.connected_fd(true),
+        vec![errqueue::local_record(to_b2, 1500)],
+    );
+    let b2 = net2.counters(true);
+    net2.write(true, &ipv4(496, true), t2 + 10);
+    let c2 = net2.counters(true);
+    assert_eq!(
+        (c2.send_preempted, c2.emsgsize),
+        (b2.send_preempted, b2.emsgsize + 1)
+    );
+    assert_eq!(
+        rejected(&net2.outcomes(true)[0]),
+        HintRejectionReason::LocalOrigin
+    );
+}
+
+// ---------------------------------------------------------------- ordinary core
+
+#[test]
+fn device_hints_ordinary_core_path() {
+    // Qualified connected socket -> its queue -> plain record -> report ->
+    // the 7.0 classifier -> the controller: the drain reads the socket's
+    // queue (fault-injected entries in the place of the kernel's) and the
+    // owner path applies the validated result.
+    let (net, t) = hint_pair(true, true);
+    let to_b = net.endpoint_of(true);
+    let d = ordinary(&net, 1264, t);
+    errqueue::inject(
+        net.connected_fd(true),
+        vec![errqueue::ptb_record(to_b, 1300, &d[..64])],
+    );
+    let records = {
+        let p = net.a.peer.lock();
+        let ep = p.endpoint();
+        let r = errqueue::read_errqueue(ep.conn.as_ref().unwrap(), false, errqueue::DRAIN_LIMIT);
+        r
+    };
+    assert_eq!(records.len(), 1);
+    net.report(true, records, t + 10);
+    let (v, g) = validated(&net.outcomes(true)[0]);
+    assert_eq!(v, 1272);
+    assert!(matches!(g, HintGrade::Matched(_)));
+    let s = net.status(true);
+    assert_eq!(s.search_bound.map(|u| u.get()), Some(1272));
+    assert_eq!(
+        s.search_bound_expiry,
+        Some(MonotonicMillis(t + 10 + 600_000))
+    );
+    assert_eq!(
+        s.os_hint.map(|h| (h.value.get(), h.age_ms)),
+        Some((1272, 0))
+    );
+    assert_eq!(s.reason, crate::pmtu::Reason::OsHint);
+    let l = net.lines(true, t + 10);
+    assert_eq!(l["pmtu_os_hint_grade"], "matched");
+    assert_eq!(l["pmtu_search_bound_u"], "1272");
+    assert!(
+        l["pmtu_hints"].starts_with("applied:1,ignored:0,"),
+        "{}",
+        l["pmtu_hints"]
+    );
+}
+
+/// The HE-28a subject (contract §11.6): qualified preferred IPv4 E, floor
+/// 548, mandatory/bootstrap 600 (an S1 of 452 makes the initiation 600),
+/// hard 1472; CAP at `n-2000` with its ACK at `n-1960`, the first Base h
+/// fully Sent at `n-1000` (network deadline `n+15000`). Returns h's bytes.
+fn he28a(n: u64) -> (Net, Vec<u8>) {
+    let net = Net::with(None, None, AmneziaConfig::new(452, 0, 0, 0), false);
+    let settings = PmtuSettings {
+        bootstrap_u: Some(600),
+        ..hint_settings(Policy::Preferred)
+    };
+    net.hint_owner(false, settings, false, None);
+    net.hint_owner(true, settings, true, None);
+    connect_hinted(&net, true, true);
+    bring_up(&net, n - 2000, n - 1960);
+    let h = sent_probe(&net, n - 1000, 1200);
+    assert_eq!(
+        net.owner(true, |o| o.initiated_network_deadline()),
+        Some(n + 15_000)
+    );
+    let s = net.status(true);
+    assert_eq!(
+        (s.state, s.operational.map(|u| u.get()), s.confirmed),
+        (crate::pmtu::State::Base, Some(1200), None)
+    );
+    (net, h)
+}
+
+const HE28A_OVERFLOW: u64 = u64::MAX - 599_999;
+
+#[test]
+fn device_hints_admitted_overflow_status() {
+    let n = HE28A_OVERFLOW;
+    let (net, h) = he28a(n);
+    let to_b = net.endpoint_of(true);
+    let before = net.status(true);
+    let emitted = net.owner(true, |o| o.emitted.len());
+    let errors = net.counters(true).controller_errors;
+    net.report(true, vec![errqueue::ptb_record(to_b, 1128, &h[..64])], n);
+    // Admitted: classified Matched 1100 and accounted once, then the row's
+    // checked bound expiry (n + 600000 = MAX + 1) fails closed.
+    let (v, g) = validated(&net.outcomes(true)[0]);
+    assert_eq!(v, 1100);
+    assert!(matches!(g, HintGrade::Matched(m) if m.size.get() == 1200));
+    let hc = net.owner(true, |o| o.hint_counters());
+    assert_eq!((hc.applied(), hc.ignored_total()), (1, 0));
+    let s = net.status(true);
+    assert_eq!(s.state, crate::pmtu::State::Error);
+    assert_eq!((s.operational, s.confirmed), (None, None));
+    assert_eq!(s.reason, before.reason, "the existing reason");
+    assert_eq!(s.search_bound, None, "no partial bound");
+    assert_eq!(s.search_bound_expiry, None);
+    assert_eq!(s.retry_deadline, None);
+    assert_eq!(
+        s.os_hint.map(|o| (o.value.get(), o.age_ms)),
+        Some((1100, 0))
+    );
+    assert_eq!(net.counters(true).controller_errors, errors + 1);
+    // The fully Sent h is retired; nothing new was produced or sent.
+    assert_eq!(net.owner(true, |o| o.output_ids()[0]), None);
+    assert_eq!(net.owner(true, |o| o.emitted.len()), emitted);
+    let l = net.lines(true, n);
+    assert_eq!(l["pmtu_operational_u"], "none");
+    assert_eq!(l["pmtu_reason"], reason_name(before.reason));
+    assert_eq!(l["pmtu_state"], "error");
+    assert_eq!(l["pmtu_search_bound_u"], "none");
+    assert_eq!(l["pmtu_os_hint_u"], "1100");
+}
+
+#[test]
+fn device_hints_post_overflow_x1() {
+    // The actual HE-28a.overflow poststate, then a distinct short report on
+    // the same attached Error owner at the same n: X1 (contract §11.6).
+    let n = HE28A_OVERFLOW;
+    let (net, h) = he28a(n);
+    let to_b = net.endpoint_of(true);
+    let reason = net.status(true).reason;
+    net.report(true, vec![errqueue::ptb_record(to_b, 1128, &h[..64])], n);
+    net.outcomes(true);
+    let initiations = net.owner(true, |o| o.initiations());
+    let pre = net.owner(true, |o| o.hint_counters());
+    net.report(true, vec![errqueue::ptb_record(to_b, 1100, &[])], n);
+    let (v, g) = validated(&net.outcomes(true)[0]);
+    assert_eq!((v, g), (1072, HintGrade::FlowOnly(IdentityLimit::Short)));
+    let hc = net.owner(true, |o| o.hint_counters());
+    assert_eq!(hc.applied(), pre.applied() + 1);
+    assert_eq!(hc.ignored_total(), pre.ignored_total());
+    assert_eq!(
+        hc.identity(IdentityLimit::Short),
+        pre.identity(IdentityLimit::Short) + 1
+    );
+    assert_eq!(
+        (
+            hc.identity(IdentityLimit::Insufficient),
+            hc.identity(IdentityLimit::Ambiguous),
+            hc.below_min()
+        ),
+        (0, 0, 0)
+    );
+    let s = net.status(true);
+    assert_eq!(s.state, crate::pmtu::State::Error);
+    assert_eq!(s.reason, reason);
+    assert_eq!(
+        (s.operational, s.confirmed, s.search_bound, s.retry_deadline),
+        (None, None, None, None)
+    );
+    assert_eq!(
+        s.os_hint.map(|o| (o.value.get(), o.age_ms)),
+        Some((1072, 0))
+    );
+    assert_eq!(
+        net.owner(true, |o| o.initiations()),
+        initiations,
+        "no new work"
+    );
+    assert_eq!(net.owner(true, |o| o.output_ids()), [None, None, None]);
+    let l = net.lines(true, n);
+    assert_eq!(l["pmtu_os_hint_grade"], "flow_only");
+    assert_eq!(l["pmtu_os_hint_identity"], "short");
+}
+
+#[test]
+fn device_hints_post_overflow_x1_keeps_live_old_triple() {
+    // HE-28a.keep-on-error: a live 1101/1096/MAX-1 triple from another
+    // ordinary entry at n-2; the tightening Base report at n fails closed
+    // with the whole old triple kept, and the X1 report keeps it too.
+    let n = HE28A_OVERFLOW;
+    let (net, h) = he28a(n);
+    let to_b = net.endpoint_of(true);
+    let d = ordinary(&net, 1088, n - 500);
+    assert_eq!(d.len(), 1120);
+    net.report(
+        true,
+        vec![errqueue::ptb_record(to_b, 1129, &d[..64])],
+        n - 2,
+    );
+    assert!(matches!(
+        validated(&net.outcomes(true)[0]).1,
+        HintGrade::Matched(_)
+    ));
+    let triple = (Some(1096), Some(MonotonicMillis(u64::MAX - 1)));
+    let s = net.status(true);
+    assert_eq!(
+        (s.search_bound.map(|u| u.get()), s.search_bound_expiry),
+        triple
+    );
+    assert_eq!(s.state, crate::pmtu::State::Base, "B2 keeps the live Base");
+    net.report(true, vec![errqueue::ptb_record(to_b, 1128, &h[..64])], n);
+    net.outcomes(true);
+    let s = net.status(true);
+    assert_eq!(s.state, crate::pmtu::State::Error);
+    assert_eq!(
+        (s.search_bound.map(|u| u.get()), s.search_bound_expiry),
+        triple
+    );
+    net.report(true, vec![errqueue::ptb_record(to_b, 1100, &[])], n);
+    assert_eq!(
+        validated(&net.outcomes(true)[0]).1,
+        HintGrade::FlowOnly(IdentityLimit::Short)
+    );
+    let s = net.status(true);
+    assert_eq!(
+        (s.search_bound.map(|u| u.get()), s.search_bound_expiry),
+        triple
+    );
+    assert_eq!(net.lines(true, n)["pmtu_search_bound_u"], "1096");
+}
+
+#[test]
+fn device_hints_x1_retry_present_and_m0() {
+    // HE-17: a floor failed by actual timeouts -> attached Error with a
+    // retry; a short report is X1 and keeps that retry. A below-floor short
+    // report on the same owner is M0 (observation only, below_min +1).
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    net.hint_owner(true, hint_settings(Policy::Preferred), true, None);
+    connect_hinted(&net, true, true);
+    bring_up(&net, 1_000, 1_040);
+    let mut now = 1_040;
+    let mut s = net.status(true);
+    while now < 400_000 && !(s.state == crate::pmtu::State::Error && s.retry_deadline.is_some()) {
+        now += 250;
+        net.service(true, now);
+        // Every PROBE is lost (a black hole with no ICMP); nothing answers.
+        net.take(false);
+        s = net.status(true);
+    }
+    assert_eq!(s.state, crate::pmtu::State::Error, "{:?}", s);
+    let retry = s.retry_deadline.expect("a retry");
+    let to_b = net.endpoint_of(true);
+    let pre = net.owner(true, |o| o.hint_counters());
+    net.report(true, vec![errqueue::ptb_record(to_b, 928, &[])], now + 1);
+    assert_eq!(
+        validated(&net.outcomes(true)[0]),
+        (900, HintGrade::FlowOnly(IdentityLimit::Short))
+    );
+    let s = net.status(true);
+    assert_eq!(
+        (s.state, s.retry_deadline, s.operational),
+        (crate::pmtu::State::Error, Some(retry), None)
+    );
+    let hc = net.owner(true, |o| o.hint_counters());
+    assert_eq!(
+        (
+            hc.applied(),
+            hc.ignored_total(),
+            hc.identity(IdentityLimit::Short)
+        ),
+        (
+            pre.applied() + 1,
+            pre.ignored_total(),
+            pre.identity(IdentityLimit::Short) + 1
+        )
+    );
+    net.report(true, vec![errqueue::ptb_record(to_b, 575, &[])], now + 2);
+    assert_eq!(validated(&net.outcomes(true)[0]).0, 547);
+    let hc2 = net.owner(true, |o| o.hint_counters());
+    assert_eq!(hc2.below_min(), hc.below_min() + 1);
+    assert_eq!(net.status(true).retry_deadline, Some(retry));
+}
+
+#[test]
+fn device_hints_stopped_d1() {
+    // A latched-stopped owner presented to classification: Rejected
+    // `inactive` (D1 -> R0), counted, no observation, nothing else.
+    let (net, t) = hint_pair(true, true);
+    let to_b = net.endpoint_of(true);
+    net.owner(true, |o| o.fail_closed(MonotonicMillis(t), "test_stop"));
+    let before = net.status(true);
+    net.report(true, vec![errqueue::ptb_record(to_b, 1300, &[])], t + 10);
+    assert_eq!(
+        rejected(&net.outcomes(true)[0]),
+        HintRejectionReason::Inactive
+    );
+    let hc = net.owner(true, |o| o.hint_counters());
+    assert_eq!(
+        (hc.applied(), hc.ignored(HintRejectionReason::Inactive)),
+        (0, 1)
+    );
+    let s = net.status(true);
+    assert_eq!(
+        (s.os_hint, s.search_bound, s.state),
+        (None, before.search_bound, before.state)
+    );
+    assert!(
+        !wants_hints(&net.a.peer.lock()),
+        "a stopped owner asks no option"
+    );
+}
+
+#[test]
+fn device_hints_entry_fault_no_accounting() {
+    // A fresh entry fault: the PROBE's acceptance time (the clock read after
+    // the send) is ahead of the next entry's time, so the report's entry
+    // regresses the controller clock and is refused before classification:
+    // no applied, ignored or identity accounting at all.
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    net.hint_owner(true, hint_settings(Policy::Preferred), true, None);
+    connect_hinted(&net, true, true);
+    bring_up(&net, 1_000, 1_040);
+    net.take(false);
+    {
+        let end = &net.a;
+        let at = net.at(2_000);
+        let clock = || MonotonicMillis(2_060);
+        let env = net.env(end, &clock);
+        service(&mut end.peer.lock(), &env, at);
+    }
+    assert!(net.owner(true, |o| o.output_accepted(Class::Initiated)));
+    let to_b = net.endpoint_of(true);
+    net.report(true, vec![errqueue::ptb_record(to_b, 1100, &[])], 2_010);
+    assert_eq!(net.outcomes(true), vec![None]);
+    assert_eq!(net.counters(true).hint_entry_faults, 1);
+    assert_eq!(net.owner(true, |o| o.hint_counters()), Default::default());
+    assert_eq!(net.status(true).os_hint, None);
+}
+
+#[test]
+fn pmtu_kernel_cached_pmtu_diagnostic_only() {
+    // The kernel's cached path MTU is reported as a diagnostic and sizes
+    // nothing: the local ceiling comes from the route's link MTU, and caps
+    // and evidence are the controller's alone.
+    let (net, t) = hint_pair(true, true);
+    let cached = {
+        let p = net.a.peer.lock();
+        let ep = p.endpoint();
+        let v = pmtu_socket::cached_path_mtu(ep.conn.as_ref().unwrap(), false).unwrap();
+        v
+    };
+    let l = net.lines(true, t);
+    assert_eq!(l["pmtu_kernel_cached_mtu"], cached.to_string());
+    let s = net.status(true);
+    let op = s.operational.unwrap().get();
+    assert_ne!(op, cached - 28, "the cache is not the cap");
+    assert!(op <= 1472);
+    // A route whose link is narrower than the cache bounds the host cap;
+    // the cache (larger) never raises it.
+    let to_b = net.endpoint_of(true);
+    test_routes::script(
+        to_b,
+        Some(pmtu_socket::RouteFacts {
+            local: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ifindex: 1,
+            if_mtu: 1400,
+        }),
+    );
+    net.a.peer.lock().shutdown_endpoint();
+    connect_hinted(&net, true, true);
+    net.service(true, t + 10);
+    let (host, route) = net.owner(true, |o| o.host_cap());
+    assert_eq!(route.map(|r| r.if_mtu), Some(1400));
+    assert_eq!(host, 1400 - 28);
+    let cached2 = {
+        let p = net.a.peer.lock();
+        let ep = p.endpoint();
+        let v = pmtu_socket::cached_path_mtu(ep.conn.as_ref().unwrap(), false).unwrap();
+        v
+    };
+    assert!(cached2 > 1400, "loopback cache {}", cached2);
+}
+
+// ---------------------------------------------------------------- effects (§11.3 rows)
+
+#[test]
+fn task7_l_matched_black_hole_recovers() {
+    // HE-1 (S1): a matched report below C recovers to the base with a bound;
+    // the ordinary scheduler re-earns delivery at or below the bound, with
+    // no contradiction and no PROBE above it.
+    let (net, t) = hint_pair(true, true);
+    let to_b = net.endpoint_of(true);
+    assert!(net.status(true).confirmed.unwrap().get() > 1300);
+    let d = ordinary(&net, 1264, t);
+    let probes = net.owner(true, |o| o.emitted.len());
+    net.report(
+        true,
+        vec![errqueue::ptb_record(to_b, 1300, &d[..64])],
+        t + 10,
+    );
+    let s = net.status(true);
+    assert_eq!(
+        (s.state, s.confirmed),
+        (crate::pmtu::State::Base, None),
+        "{:?}",
+        s
+    );
+    assert_eq!(s.operational.map(|u| u.get()), Some(1200));
+    assert_eq!(s.search_bound.map(|u| u.get()), Some(1272));
+    assert_eq!(s.reason, crate::pmtu::Reason::OsHint);
+    let mut now = t + 10;
+    while now < t + 60_000 {
+        now += 250;
+        {
+            net.write(true, &ipv4(208, true), now);
+        }
+        net.tick(now);
+    }
+    let s = net.status(true);
+    let c = s
+        .confirmed
+        .unwrap_or_else(|| panic!("delivery not re-earned: {:?} {:?}", s, net.counters(true)))
+        .get();
+    assert!((1200..=1272).contains(&c), "{}", c);
+    assert_eq!(s.hint_contradicted, 0);
+    assert_eq!(s.search_bound.map(|u| u.get()), Some(1272));
+    net.owner(true, |o| {
+        assert!(
+            o.emitted[probes..]
+                .iter()
+                .all(|(k, len)| *k != Kind::Probe || *len <= 1272),
+            "{:?}",
+            &o.emitted[probes..]
+        );
+    });
+}
+
+/// Drive A until its upward candidate of U 1472 is fully Sent, dropping it
+/// (so it stays pending); its bytes and the time reached.
+fn candidate_pending(net: &Net, from: u64) -> (Vec<u8>, u64) {
+    let mut now = from;
+    let mut captured = None;
+    while captured.is_none() && now < from + 60_000 {
+        now += 250;
+        {
+            net.write(true, &ipv4(208, true), now);
+        }
+        step_with(net, now, &mut |to_a, data, _| {
+            if !to_a && data.len() == 1472 {
+                captured = Some(data.clone());
+                return false;
+            }
+            true
+        });
+    }
+    let c = captured.expect("an upward candidate");
+    assert!(net.owner(true, |o| o.output_accepted(Class::Initiated)));
+    (c, now)
+}
+
+#[test]
+fn task7_l_matched_candidate_bound() {
+    // HE-2 (S2): a matched report on the live candidate below its size
+    // cancels it locally and bounds the search; the next candidate is at or
+    // below the bound and its delivery at the bound is no contradiction.
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    net.hint_owner(true, hint_settings(Policy::Preferred), true, None);
+    connect_hinted(&net, true, true);
+    net.write(true, &ipv4(208, true), 0);
+    let (cand, now) = candidate_pending(&net, 0);
+    let c = net.status(true).confirmed.expect("C").get();
+    assert!(c < 1440, "{}", c);
+    let to_b = net.endpoint_of(true);
+    let timeouts = net.status(true).network_timeouts;
+    let probes = net.owner(true, |o| o.emitted.len());
+    net.report(
+        true,
+        vec![errqueue::ptb_record(to_b, 1468, &cand[..64])],
+        now + 1,
+    );
+    let (v, g) = validated(&net.outcomes(true)[0]);
+    assert!(matches!(g, HintGrade::Matched(m) if m.size.get() == 1472));
+    assert_eq!(v, 1440);
+    let s = net.status(true);
+    assert_eq!(s.search_bound.map(|u| u.get()), Some(1440));
+    assert_eq!(s.confirmed.map(|u| u.get()), Some(c), "C kept");
+    assert_eq!(
+        s.network_timeouts, timeouts,
+        "a local cancel, not a failure"
+    );
+    let mut t = now + 1;
+    while t < now + 60_000 && net.status(true).confirmed.map(|u| u.get()) != Some(1440) {
+        t += 250;
+        {
+            net.write(true, &ipv4(208, true), t);
+        }
+        net.tick(t);
+    }
+    let s = net.status(true);
+    assert_eq!(s.confirmed.map(|u| u.get()), Some(1440), "{:?}", s);
+    assert_eq!(s.hint_contradicted, 0);
+    net.owner(true, |o| {
+        assert!(o.emitted[probes..]
+            .iter()
+            .all(|(k, len)| *k != Kind::Probe || *len <= 1440));
+    });
+}
+
+#[test]
+fn task7_l_below_min_observation_only() {
+    // HE-4 (M0): a matched report below the family floor is observation
+    // only: below_min +1, C/op kept, no bound; its entry is consumed.
+    let (net, t) = hint_pair(true, true);
+    let to_b = net.endpoint_of(true);
+    let before = net.status(true);
+    let d = ordinary(&net, 1264, t);
+    net.report(
+        true,
+        vec![errqueue::ptb_record(to_b, 520, &d[..64])],
+        t + 10,
+    );
+    assert_eq!(validated(&net.outcomes(true)[0]).0, 492);
+    let s = net.status(true);
+    assert_eq!(
+        (s.confirmed, s.operational, s.search_bound),
+        (before.confirmed, before.operational, None)
+    );
+    assert_eq!(net.owner(true, |o| o.hint_counters().below_min()), 1);
+    net.report(
+        true,
+        vec![errqueue::ptb_record(to_b, 520, &d[..64])],
+        t + 11,
+    );
+    assert_eq!(
+        rejected(&net.outcomes(true)[0]),
+        HintRejectionReason::Duplicate
+    );
+}
+
+#[test]
+fn task7_l_shaped_prefix_short_quote_flow_only() {
+    // HE-27 (B3): with a 64-byte S4 prefix the 64 prefix bytes alone cover
+    // no window: FlowOnly `insufficient`, observation only, Base kept; an
+    // empty quote is FlowOnly `short`, likewise.
+    let net = Net::with(
+        Some(Policy::Preferred),
+        Some(Policy::Preferred),
+        AmneziaConfig::new(0, 0, 0, 64),
+        false,
+    );
+    net.hint_owner(true, hint_settings(Policy::Preferred), true, None);
+    connect_hinted(&net, true, true);
+    bring_up(&net, 1_000, 1_040);
+    let base = sent_probe(&net, 2_000, 1200);
+    let to_b = net.endpoint_of(true);
+    let handle = net.owner(true, |o| o.output_internal(Class::Initiated));
+    net.report(
+        true,
+        vec![errqueue::ptb_record(to_b, 576, &base[..64])],
+        2_010,
+    );
+    assert_eq!(
+        validated(&net.outcomes(true)[0]),
+        (548, HintGrade::FlowOnly(IdentityLimit::Insufficient))
+    );
+    net.report(true, vec![errqueue::ptb_record(to_b, 576, &[])], 2_020);
+    assert_eq!(
+        validated(&net.outcomes(true)[0]),
+        (548, HintGrade::FlowOnly(IdentityLimit::Short))
+    );
+    let s = net.status(true);
+    assert_eq!((s.state, s.search_bound), (crate::pmtu::State::Base, None));
+    assert_eq!(
+        net.owner(true, |o| o.output_internal(Class::Initiated)),
+        handle,
+        "Base kept"
+    );
+    assert!(net.owner(true, |o| o.output_accepted(Class::Initiated)));
+    // The full window (W + 32 = 96 bytes) does match the same Base.
+    net.report(
+        true,
+        vec![errqueue::ptb_record(to_b, 1128, &base[..96])],
+        2_030,
+    );
+    assert!(matches!(
+        validated(&net.outcomes(true)[0]).1,
+        HintGrade::Matched(m) if m.size.get() == 1200
+    ));
+}
+
+#[test]
+fn task7_l_flow_only_schedules_once() {
+    // HE-6/HE-21 (S3): a short report below C pulls the confirmation due to
+    // now, once per lease; a second report observes only; one confirmation
+    // is issued through the ordinary scheduler.
+    let (net, t) = hint_pair(true, true);
+    let to_b = net.endpoint_of(true);
+    let s = net.status(true);
+    let c = s.confirmed.unwrap().get();
+    let due = s.confirmation_due.unwrap().0;
+    let expiry = s.evidence_expiry;
+    assert!(due > t + 10);
+    net.take(false);
+    let before = net.owner(true, |o| o.initiations());
+    net.report(true, vec![errqueue::ptb_record(to_b, 1300, &[])], t + 10);
+    let s = net.status(true);
+    assert_eq!(
+        s.confirmation_due,
+        Some(MonotonicMillis(t + 10)),
+        "pulled once"
+    );
+    assert_eq!(
+        (s.evidence_expiry, s.confirmed.map(|u| u.get())),
+        (expiry, Some(c))
+    );
+    net.report(true, vec![errqueue::ptb_record(to_b, 1328, &[])], t + 110);
+    let s = net.status(true);
+    assert_eq!(
+        s.confirmation_due,
+        Some(MonotonicMillis(t + 10)),
+        "no second pull"
+    );
+    assert_eq!(
+        s.os_hint.map(|o| (o.value.get(), o.age_ms)),
+        Some((1300, 0))
+    );
+    for now in (t + 200..=t + 3_000).step_by(100) {
+        net.service(true, now);
+        net.take(false);
+    }
+    assert_eq!(
+        net.owner(true, |o| o.initiations()),
+        before + 1,
+        "one confirmation"
+    );
+    assert_eq!(
+        net.status(true).evidence_expiry,
+        expiry,
+        "no refresh from a report"
+    );
+}
+
+#[test]
+fn task7_l_sent_candidate_allows_due_pull_without_new_request() {
+    // HE-6.candidate (contract §11.6, D12-R1) on one qualified connected
+    // IPv4 E owner, at the trace's absolute times, with zero lease jitter.
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    net.hint_owner(
+        true,
+        hint_settings(Policy::Preferred),
+        true,
+        Some(zero_jitter_nonce()),
+    );
+    connect_hinted(&net, true, true);
+    // Demand and CAP at 188950, its ACK at 189000.
+    bring_up(&net, 188_950, 189_000);
+    // The real Base 1200 offer at 189950, fully Sent, matched ACK at 190000.
+    net.take(false);
+    let before = net.owner(true, |o| o.initiations());
+    net.service(true, 189_950);
+    assert_eq!(net.owner(true, |o| o.initiations()), before + 1);
+    assert_eq!(
+        net.owner(true, |o| o.emitted.last().copied()),
+        Some((Kind::Probe, 1200))
+    );
+    assert_eq!(
+        net.owner(true, |o| o.initiated_network_deadline()),
+        Some(205_950)
+    );
+    net.deliver(false, 189_950);
+    net.service(false, 189_950);
+    net.deliver(true, 190_000);
+    let s = net.status(true);
+    assert_eq!(s.state, crate::pmtu::State::Search, "{:?}", s);
+    assert_eq!(
+        (s.confirmed.map(|u| u.get()), s.operational.map(|u| u.get())),
+        (Some(1200), Some(1200))
+    );
+    assert_eq!(s.evidence_age_ms, Some(0), "success 190000");
+    assert_eq!(s.confirmation_due, Some(MonotonicMillis(220_000)));
+    assert_eq!(s.evidence_expiry, Some(MonotonicMillis(268_000)));
+    assert_eq!(s.readiness_deadline, Some(MonotonicMillis(206_000)));
+    // Ordinary traffic at 199000; the upward candidate 1472 fully Sent.
+    net.take(false);
+    net.write(true, &ipv4(208, true), 199_000);
+    let s = net.status(true);
+    assert_eq!(s.idle_deadline, Some(MonotonicMillis(229_000)));
+    assert_eq!(s.readiness_deadline, None);
+    assert_eq!(
+        net.owner(true, |o| o.emitted.last().copied()),
+        Some((Kind::Probe, 1472))
+    );
+    assert_eq!(
+        net.owner(true, |o| o.initiated_network_deadline()),
+        Some(215_000)
+    );
+    let hu = net.owner(true, |o| o.output_internal(Class::Initiated));
+    let initiations = net.owner(true, |o| o.initiations());
+    net.take(false);
+    let snapshot = |net: &Net, now: u64| {
+        let s = net.status(true);
+        assert_eq!(
+            (s.confirmed.map(|u| u.get()), s.operational.map(|u| u.get())),
+            (Some(1200), Some(1200))
+        );
+        assert_eq!(s.evidence_age_ms, Some(now - 190_000), "success 190000");
+        assert_eq!(s.evidence_expiry, Some(MonotonicMillis(268_000)));
+        assert_eq!(s.raise_deadline, None);
+        assert_eq!(
+            net.owner(true, |o| o.output_internal(Class::Initiated)),
+            hu,
+            "the same hU"
+        );
+        assert_eq!(
+            net.owner(true, |o| o.initiated_network_deadline()),
+            Some(215_000)
+        );
+        assert_eq!(
+            net.owner(true, |o| o.initiations()),
+            initiations,
+            "no new initiation"
+        );
+        s
+    };
+    let to_b = net.endpoint_of(true);
+    // 200000: short report MTU 1100 -> FlowOnly 1072, S3 pulls due once.
+    net.report(true, vec![errqueue::ptb_record(to_b, 1100, &[])], 200_000);
+    assert_eq!(
+        validated(&net.outcomes(true)[0]),
+        (1072, HintGrade::FlowOnly(IdentityLimit::Short))
+    );
+    let s = snapshot(&net, 200_000);
+    assert_eq!(s.confirmation_due, Some(MonotonicMillis(200_000)));
+    // 200100: MTU 1128 -> FlowOnly 1100, observation only.
+    net.report(true, vec![errqueue::ptb_record(to_b, 1128, &[])], 200_100);
+    assert_eq!(
+        validated(&net.outcomes(true)[0]),
+        (1100, HintGrade::FlowOnly(IdentityLimit::Short))
+    );
+    let s = snapshot(&net, 200_100);
+    assert_eq!(s.confirmation_due, Some(MonotonicMillis(200_000)));
+    assert_eq!(
+        s.os_hint.map(|o| (o.value.get(), o.age_ms)),
+        Some((1100, 0))
+    );
+    assert_eq!(net.take(false).len(), 0, "nothing sent by either report");
+}
+
+#[test]
+fn task7_l_hints_never_confirm() {
+    // No report confirms, refreshes evidence, counts an attempt or raises:
+    // from a pending Base (no C) every grade leaves C absent and the
+    // attempts as they were; from Complete, expiry and C never move up.
+    let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+    net.hint_owner(true, hint_settings(Policy::Preferred), true, None);
+    connect_hinted(&net, true, true);
+    bring_up(&net, 1_000, 1_040);
+    let base = sent_probe(&net, 2_000, 1200);
+    let to_b = net.endpoint_of(true);
+    let s0 = net.status(true);
+    for (i, quote) in [&base[..0], &base[..31], &base[..64]]
+        .into_iter()
+        .enumerate()
+    {
+        net.report(
+            true,
+            vec![errqueue::ptb_record(to_b, 1500, quote)],
+            2_010 + i as u64,
+        );
+        let s = net.status(true);
+        assert_eq!(
+            (s.confirmed, s.evidence_age_ms, s.accepted_attempts),
+            (None, None, s0.accepted_attempts)
+        );
+    }
+    drop(net);
+    let (net, t) = hint_pair(true, true);
+    let s0 = net.status(true);
+    let d = ordinary(&net, 1264, t);
+    let to_b = net.endpoint_of(true);
+    for (i, &(mtu, quote)) in [(1328u32, &d[..0]), (1500, &d[..0]), (1310, &d[..64])]
+        .into_iter()
+        .enumerate()
+    {
+        net.report(
+            true,
+            vec![errqueue::ptb_record(to_b, mtu, quote)],
+            t + 10 + i as u64,
+        );
+        let s = net.status(true);
+        assert!(s.confirmed <= s0.confirmed);
+        assert!(s.evidence_expiry <= s0.evidence_expiry);
+        assert!(s.operational <= s0.operational);
+    }
+}
