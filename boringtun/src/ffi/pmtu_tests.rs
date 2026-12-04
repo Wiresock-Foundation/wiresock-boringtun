@@ -6037,6 +6037,11 @@ mod independent_v6 {
     /// [`padded_pair`] up to B's rekey response, unread: A holds its 1200
     /// data output; the response's completing keepalive is still to come.
     fn padded_pair_until_response() -> (Peer, Peer, wgp_result_v1, Vec<u8>) {
+        padded_pair_until_response_with(0)
+    }
+
+    /// [`padded_pair_until_response`] with A configured with `fallback_u`.
+    fn padded_pair_until_response_with(fallback_u: u32) -> (Peer, Peer, wgp_result_v1, Vec<u8>) {
         setup();
         let mut a = peer_padding(41, 79, false, 1000);
         let b = peer(79, 41, false);
@@ -6060,6 +6065,7 @@ mod independent_v6 {
             hdr: h::<wgp_config_v1>(),
             policy: 1,
             family: 4,
+            fallback_u,
             host_features: 7,
             profile_id: 1,
             ..Default::default()
@@ -6111,12 +6117,16 @@ mod independent_v6 {
         let mut x = wgp_rx_v1 {
             hdr: h::<wgp_rx_v1>(),
             candidate_path: cand,
-            source_family: 6,
+            source_family: cand.family,
             source_port: 51820,
             original_u: b.len() as u32,
             ..Default::default()
         };
-        x.source_address = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
+        if cand.family == 6 {
+            x.source_address = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
+        } else {
+            x.source_address[..4].copy_from_slice(&[198, 51, 100, 77]);
+        }
         let l = wgp_limits_v1 {
             transport_u: t,
             control_u: t,
@@ -6139,6 +6149,81 @@ mod independent_v6 {
         };
         d.truncate(r.output_len as usize);
         (rc, r, d)
+    }
+
+    /// PR126 R2 follow-up: the answer of a move is budgeted on the ordinary
+    /// cap the candidate has once adopted, which the controller's own policy
+    /// decides -- on an unqualified IPv4 candidate (no cache bypass), Error
+    /// and so the bootstrap cap U548 without a fallback, or a configured
+    /// Preferred fallback U900 -- not on the U1200 configured initial size.
+    /// A's current cap is U1200 (its 1200-byte data) and the old path's
+    /// padded answer is U1032 (positive control). On the move: a mandatory
+    /// budget one below the minimal answer is refused before the commit and
+    /// the same response is then answered; the answer's bytes fit the cap the
+    /// status shows after adoption; the result names the adopted path and
+    /// Sent succeeds; the minimal answer fits exactly; the unqualified path
+    /// runs no discovery (the R1 controls).
+    #[test]
+    fn pr126_r2_unqualified_move_answers_within_the_policy_cap() {
+        let (_a, _b, _data, answer) = padded_pair();
+        assert_eq!(answer.output_len, 1032, "the old path pads to 1032");
+        let unqualified = wgp_path_v1 {
+            qualification_bits: 31 & !4,
+            ..facts(2)
+        };
+        for (label, fallback, cap, operational) in [
+            ("error, bootstrap", 0u32, 548u32, 0u32),
+            ("preferred fallback", 900, 900, 900),
+        ] {
+            let (a, _b, data, response) = padded_pair_until_response_with(fallback);
+            assert_eq!(
+                status_at(&a, 1000).operational_u,
+                1200,
+                "{}: a large cap",
+                label
+            );
+            assert_eq!(sent(&a, &data), 0);
+            // An insufficient mandatory budget: refused before the commit.
+            let (rc, r, _) = read_moving(&a, &response, unqualified, 31);
+            assert!(!(rc == 0 && r.kind == 1), "{}: no answer", label);
+            assert_eq!(r.event_flags & 4, 0, "{}: nothing adopted", label);
+            assert_eq!(status_at(&a, 1000).path_generation.get(), 1, "{}", label);
+            // The same response, retried with room.
+            let (rc, r, bytes) = read_moving(&a, &response, unqualified, 1472);
+            assert_eq!((rc, r.kind), (0, 1), "{}: answered", label);
+            assert_ne!(r.event_flags & 4, 0, "{}: adopted", label);
+            let s = status_at(&a, 1000);
+            assert_eq!(s.path_generation.get(), 2, "{}", label);
+            assert_eq!(s.operational_u, operational, "{}: the adopted cap", label);
+            assert!(
+                bytes.len() <= cap as usize && bytes.len() > 32,
+                "{}: {} bytes within U{} (padding shrank)",
+                label,
+                bytes.len(),
+                cap
+            );
+            assert_eq!(r.path_generation.get(), 2, "{}: the adopted path", label);
+            assert_eq!(sent(&a, &r), 0, "{}: Sent", label);
+            let (q, negotiating, ready, queued, _, _) = owner(&a, |o| o.codec_state());
+            assert_eq!(
+                (q, negotiating, ready, queued),
+                (false, false, false, false),
+                "{}: no discovery on the unqualified path",
+                label
+            );
+            // Exact fit: the minimal answer under a budget of exactly it.
+            let (a, _b, data, response) = padded_pair_until_response_with(fallback);
+            assert_eq!(sent(&a, &data), 0);
+            let (rc, r, bytes) = read_moving(&a, &response, unqualified, 32);
+            assert_eq!(
+                (rc, r.kind, bytes.len()),
+                (0, 1, 32),
+                "{}: exact fit",
+                label
+            );
+            assert_ne!(r.event_flags & 4, 0, "{}", label);
+            assert_eq!(sent(&a, &r), 0, "{}", label);
+        }
     }
 
     /// The valid IPv6 candidate of the review: 400 header bytes, hard U1092,

@@ -1386,16 +1386,28 @@ impl Owner {
 
     /// Whether `facts` could become this owner's path: what `adopt` and
     /// `path_change` need, checked without changing anything.
-    /// The cap U a path starts at once adopted: the initial size of the
-    /// very controller configuration adoption installs, under that
-    /// configuration's ceilings. `None` when it has none (adoption refuses).
+    /// The ordinary cap U a path has once adopted: the very controller
+    /// configuration adoption installs, put through the controller's own
+    /// fresh-path policy on a scratch controller (nothing of this owner
+    /// changes) -- its operational size (the initial size under the
+    /// configuration's ceilings, or a configured fallback the policy selects
+    /// on an unqualified path), else, with no operational size (Error), that
+    /// path's bootstrap cap; never above the path's hard ceiling, as
+    /// [`Self::base_cap`] will compute it. `None` when adoption would refuse.
     fn starting_cap(&self, facts: &PathFacts) -> Option<u32> {
         let c = controller_config(&self.settings, &self.mandatory, self.cap.token, facts).ok()?;
+        // Any nonzero epoch: the scratch controller is dropped unused.
+        let scratch = Controller::new(c, [1; 16]).ok()?;
+        let bootstrap = self
+            .settings
+            .bootstrap(facts.family, facts.ip_header_bytes)
+            .unwrap_or(548);
         Some(
-            c.initial
-                .get()
-                .min(c.configured_max.get())
-                .min(c.local_max.get())
+            scratch
+                .status()
+                .operational
+                .map_or(bootstrap, UdpPayloadBytes::get)
+                .min(facts.hard_u)
                 .min(MAX_U),
         )
     }
