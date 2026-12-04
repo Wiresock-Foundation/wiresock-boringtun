@@ -58,6 +58,17 @@ def u_or_none(v):
     return int(v) if v not in (None, "none", "") and str(v).isdigit() else None
 
 
+# ICMP error types (destination unreachable, time exceeded, parameter
+# problem; ICMPv6 also packet too big): never echo, neighbor discovery or MLD.
+ICMP4_ERRORS = {3, 11, 12}
+ICMP6_ERRORS = {1, 2, 3, 4}
+
+
+def icmp_errors(pkts):
+    return [p for p in pkts if "icmp_type" in p and p["icmp_type"] in
+            (ICMP4_ERRORS if p.get("family") == 4 else ICMP6_ERRORS)]
+
+
 def deltas(before, after):
     """Numeric after - before of two status summaries (nested one level)."""
     out = {}
@@ -164,6 +175,14 @@ class Cell7(task6_lab.Cell):
                 self.ifname["b2"], check=False)
         self.ex("b", "ip", "addr", "add", self.inner4["b2"] + "/32", "dev", self.ifname["b2"])
         return p
+
+    def stop(self):
+        # A capture's last packets may still sit in the socket buffer when a
+        # short cell ends: give tcpdump time to write them before SIGINT, so
+        # a complete capture holds every packet the cell caused.
+        if any(p.poll() is None for p, _ in self.caps.values()):
+            time.sleep(2.0)
+        super().stop()
 
     def uapi_on(self, sock, text):
         saved = self.socks.get("x")
@@ -516,7 +535,7 @@ class Lab7(task6_lab.Lab):
         finally:
             c.stop()
         ra = self.wire(c, "ra")
-        obs.update(icmp_to_a=len([p for p in ra if "icmp_type" in p]),
+        obs.update(icmp_to_a=len(icmp_errors(ra)),
                    hard_max_probes=len([p for p in ra if p.get("sport") == WG_A
                                         and p.get("u") == 1472]),
                    delivered_b=self.delivered(c))
