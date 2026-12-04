@@ -1378,10 +1378,13 @@ SNAPSHOT = "node /var/run/wireguard absent\nnode /var/run/amneziawg absent\n"
 
 
 def write_cleanup(ev, before=SNAPSHOT, after=SNAPSHOT, host="unchanged", record=True,
-                  completed=True, results_sha=None):
+                  completed=True, results_sha=None, matrix_exit=0, harness_exit=None,
+                  exits=True):
     """The wrapper's final host check of the run in `ev`: synthetic before
     and after snapshots (`None`: that file absent) and its record bound to
-    the run's results.json (`record=False`: none, as an interrupted run)."""
+    the run's results.json (`record=False`: none, as an interrupted run),
+    with the matrix's and the wrapper's exits (`exits=False`: neither; the
+    wrapper's defaults to the matrix's, or 3 for a changed host)."""
     for name, text in (("host-state-before.txt", before), ("host-state-after.txt", after)):
         if text is not None:
             with open(os.path.join(ev, name), "w", encoding="utf-8") as f:
@@ -1395,11 +1398,14 @@ def write_cleanup(ev, before=SNAPSHOT, after=SNAPSHOT, host="unchanged", record=
                 return hashlib.sha256(f.read()).hexdigest()
         except OSError:
             return None
-    rec = {"schema": 1, "completed": completed, "host_state": host, "matrix_exit": 0,
-           "harness_exit": 0 if host == "unchanged" else 3,
+    if harness_exit is None:
+        harness_exit = matrix_exit if host == "unchanged" else 3
+    rec = {"schema": 1, "completed": completed, "host_state": host,
            "results_sha256": results_sha or digest("results.json"),
            "before_sha256": digest("host-state-before.txt"),
            "after_sha256": digest("host-state-after.txt")}
+    if exits:
+        rec.update({"matrix_exit": matrix_exit, "harness_exit": harness_exit})
     with open(os.path.join(ev, m.CLEANUP_RECORD), "w", encoding="utf-8") as f:
         json.dump(rec, f)
 
@@ -1440,8 +1446,17 @@ class BoundDiagnostics(unittest.TestCase):
         with open(os.path.join(ev, "results.json"), "wb") as f:
             f.write(raw if raw is not None else json.dumps(data).encode())
         if cleanup:
-            write_cleanup(ev)
+            write_cleanup(ev, matrix_exit=self.cells_exit(data))
         return ev
+
+    @staticmethod
+    def cells_exit(data):
+        """The exit the matrix returns for `data`'s cells (0 when unreadable)."""
+        try:
+            return m.verdict(data["results"], data["meta"].get("platform", "linux"),
+                             data["sources"])[1]
+        except Exception:
+            return 0
 
     def evaluate(self, ev, scenarios=MANIFEST, mod=None):
         """(native exit, stdout) of `--evaluate` through main(); a traceback
@@ -1527,6 +1542,39 @@ class FinalCleanupQualification(BoundDiagnostics):
         self.assertEqual(code, 1, out)
         self.assertNotIn(PASS_LINE, out)
 
+    def test_pr126_r9_offline_verdict_requires_consistent_exits(self):
+        # C3: a full PASS needs both exits 0 with passing cells; a failed
+        # cell stays 1 only with the failed run's own exits (1, 1); missing,
+        # abnormal, contradictory or disagreeing exits are INCOMPLETE (3).
+        # (A comment, not a docstring: `unittest -v` then names the case.)
+        passing, failing = self.results(self.good), self.results(self.good, source_failed=True)
+        for label, results, kw, want, why in (
+            ("passing cells, exits (1, 1)", passing, {"matrix_exit": 1}, 3, "contradicts"),
+            ("passing cells, exits (3, 3)", passing, {"matrix_exit": 3}, 3, "contradicts"),
+            ("passing cells, exits (137, 137)", passing, {"matrix_exit": 137}, 3,
+             "did not end normally"),
+            ("passing cells, exits (0, 1)", passing, {"harness_exit": 1}, 3, "disagree"),
+            ("passing cells, exits (1, 0)", passing, {"matrix_exit": 1, "harness_exit": 0}, 3,
+             "disagree"),
+            ("passing cells, no exits", passing, {"exits": False}, 3, "no valid matrix and harness"),
+            ("passing cells, exits (0, 0)", passing, {}, 0, None),
+            ("failing cells, exits (1, 1)", failing, {"matrix_exit": 1}, 1, None),
+            ("failing cells, exits (0, 0)", failing, {}, 3, "contradicts"),
+            ("failing cells, exits (1, 3), host unchanged", failing,
+             {"matrix_exit": 1, "harness_exit": 3}, 3, "disagree"),
+        ):
+            ev = self.evidence(results, cleanup=False)
+            write_cleanup(ev, **kw)
+            for code, out in (self.evaluate(ev), self.cli(ev)):
+                self.assertEqual(code, want, (label, out[-600:]))
+                self.assertEqual(PASS_LINE in out, want == 0, label)
+                if why:
+                    self.assertIn(why, out, label)
+        # A changed host is still 3, whatever the exits.
+        ev = self.evidence(passing, cleanup=False)
+        write_cleanup(ev, after=SNAPSHOT + "node /run/x dir 1:3 0:0 755\n", host="changed")
+        self.incomplete(ev, "the host state changed during the run")
+
     def test_pr126_r9_wrapper_records_its_final_disposition(self):
         bash = shutil.which("bash")
         if bash is None or not sys.platform.startswith("linux"):
@@ -1534,14 +1582,18 @@ class FinalCleanupQualification(BoundDiagnostics):
         funcs = ('eval "$(sed -n "/^host_verdict() {/,/^}/p;/^final_disposition() {/,/^}/p" '
                  '"$1")"; shift; final_disposition "$@"')
         changed = SNAPSHOT.replace("wireguard absent", "wireguard dir 1:2 0:0 755")
-        for label, matrix, after, want, line in (
-            ("clean", 0, SNAPSHOT, 0, "QUALIFICATION: PASS"),
-            ("changed host", 0, changed, 3, "QUALIFICATION: no full PASS"),
-            ("failing cell", 1, SNAPSHOT, 1, "QUALIFICATION: no full PASS"),
+        # (label, matrix exit, failing cells, after snapshot, wrapper exit,
+        #  wrapper line, offline exit)
+        for label, matrix, failed, after, want, line, offline in (
+            ("clean", 0, False, SNAPSHOT, 0, "QUALIFICATION: PASS", 0),
+            ("changed host", 0, False, changed, 3, "QUALIFICATION: no full PASS", 3),
+            ("failing cell", 1, True, SNAPSHOT, 1, "QUALIFICATION: no full PASS", 1),
+            ("passing cells, matrix exit 1", 1, False, SNAPSHOT, 1,
+             "QUALIFICATION: no full PASS", 3),
+            ("passing cells, matrix killed (137)", 137, False, SNAPSHOT, 137,
+             "QUALIFICATION: no full PASS", 3),
         ):
-            # The record the matrix wrote for that exit: a proven failure
-            # where it exited 1.
-            results = self.results(self.good, source_failed=matrix == 1)
+            results = self.results(self.good, source_failed=failed)
             ev = self.evidence(results, cleanup=False)
             write_cleanup(ev, after=after, record=False)
             p = subprocess.run([bash, "-c", funcs, "_", MATRIX_SH, ev, str(matrix)],
@@ -1552,11 +1604,12 @@ class FinalCleanupQualification(BoundDiagnostics):
                 rec = json.load(f)
             self.assertEqual(rec["completed"], True, label)
             self.assertEqual(rec["host_state"], "unchanged" if after == SNAPSHOT else "changed")
-            self.assertEqual(rec["harness_exit"], want, label)
-            # The offline evaluator agrees with the wrapper's disposition.
-            code, out = self.evaluate(ev)
-            self.assertEqual(code, want, (label, out))
-            self.assertEqual(PASS_LINE in out, want == 0, label)
+            self.assertEqual((rec["matrix_exit"], rec["harness_exit"]), (matrix, want), label)
+            # The real offline CLI on the wrapper's own record: a full PASS
+            # only where the wrapper's was one too.
+            for code, out in (self.evaluate(ev), self.cli(ev)):
+                self.assertEqual(code, offline, (label, out[-600:]))
+                self.assertEqual(PASS_LINE in out, offline == 0, label)
 
 
 class RecordedIdentityStructure(BoundDiagnostics):
@@ -2867,7 +2920,7 @@ class FailClosed(unittest.TestCase):
                 json.dump(full_record(meta, replace=[rec], sources={
                     "task6_mtu_matrix": self.run_record(
                         [GOOD_01], passed=0, failed=1, exit_code=101)}), f)
-            write_cleanup(ev)
+            write_cleanup(ev, matrix_exit=1)
             with contextlib.redirect_stdout(io.StringIO()):
                 code = m.main(["--evaluate", "--scenarios", MANIFEST, "--evidence-dir", ev,
                                "--candidate", sha, "--repo", repo])

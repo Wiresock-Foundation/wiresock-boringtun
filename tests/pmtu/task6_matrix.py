@@ -1305,11 +1305,13 @@ def candidate_tree(repo, candidate):
 CLEANUP_RECORD = "final-cleanup.json"
 
 
-def cleanup_record_errors(ev):
+def cleanup_record_errors(ev, code=None):
     """Why `ev` holds no completed, successful final host check of this very
     run ([] when it does): the wrapper's record, its binding to this run's
     results.json, both snapshot files, their recorded hashes, and that they
-    are equal -- recomputed here, never taken on trust."""
+    are equal -- recomputed here, never taken on trust. With `code`, the
+    exit the recorded cells give, the run's terminal exits must also be
+    present, normal and consistent (`terminal_exit_errors`)."""
     def digest(name):
         try:
             with open(os.path.join(ev, name), "rb") as f:
@@ -1347,6 +1349,33 @@ def cleanup_record_errors(ev):
     if rec.get("host_state") != "unchanged":
         errors.append("the wrapper's final host verdict is %r, not 'unchanged'"
                       % rec.get("host_state"))
+    if code is not None:
+        errors += terminal_exit_errors(rec, code)
+    return errors
+
+
+def terminal_exit_errors(rec, code):
+    """Why the run's recorded terminal exits are not those of a completed run
+    whose cells give exit `code` ([] when they are): the matrix's own exit
+    and the wrapper's final exit must both be recorded integers; the matrix
+    must have ended normally (0, 1 or 3) and with the verdict its recorded
+    cells give -- a run that wrote its cells and then failed (a summary it
+    could not write, a crash, a signal) did not complete; and the wrapper's
+    exit must be the matrix's, or 3 for a changed host."""
+    m, h = rec.get("matrix_exit"), rec.get("harness_exit")
+    if not all(isinstance(x, int) and not isinstance(x, bool) for x in (m, h)):
+        return ["the record holds no valid matrix and harness exits (%r, %r): unsupported or "
+                "older terminal evidence" % (m, h)]
+    errors = []
+    if m not in (0, 1, 3):
+        errors.append("the matrix did not end normally (exit %d)" % m)
+    elif m != code:
+        errors.append("the matrix exit %d contradicts the verdict of the cells it recorded "
+                      "(exit %d): it did not complete as recorded" % (m, code))
+    expected = m if rec.get("host_state") == "unchanged" else 3
+    if h != expected:
+        errors.append("the recorded exits disagree: matrix %d, harness %d (expected %d)"
+                      % (m, h, expected))
     return errors
 
 
@@ -1361,10 +1390,12 @@ def evaluate_only(args):
     manifest classifies it. Otherwise exit 3 with the reason.
 
     A full PASS also needs the wrapper's completed final host check of this
-    same run (`cleanup_record_errors`); without it -- an interrupted run,
-    a changed host, older evidence -- the evaluation is INCOMPLETE (3) and
-    no PASS is printed. A proven cell failure stays 1 when that check
-    holds."""
+    same run with terminal exits consistent with the recorded cells
+    (`cleanup_record_errors`, `terminal_exit_errors`): both exits 0 and a
+    passing verdict. Without it -- an interrupted or abnormally ended run,
+    contradictory or missing exits, a changed host, older evidence -- the
+    evaluation is INCOMPLETE (3) and no PASS is printed. A proven cell
+    failure stays 1 when the record shows that same failed run (exits 1, 1)."""
     manifest, unreadable = read_selected_manifest(args.scenarios)
     if unreadable:
         print("INCOMPLETE:", unreadable)
@@ -1425,7 +1456,7 @@ def evaluate_only(args):
         for name, where in sorted(unrecorded_sources(manifest, sources, platform).items()):
             print("INCOMPLETE: sources: no run is recorded for %s, the source of mandatory "
                   "cell %s" % (name, where))
-    cleanup = cleanup_record_errors(args.evidence_dir)
+    cleanup = cleanup_record_errors(args.evidence_dir, code)
     if cleanup:
         for e in cleanup:
             print("INCOMPLETE: cleanup:", e)
