@@ -86,7 +86,7 @@ Kernel contract measured on Ubuntu 24.04.4 LTS on WSL2, kernel `6.18.33.2-micros
 | Q-L5 | Under PROBE a datagram above the local link MTU fails with `EMSGSIZE`, nothing is sent, and the socket gets a LOCAL-origin entry with the link MTU in `ee_info` (and, on this kernel, the destination in `msg_name`). |
 | Q-L6 | Setting the error option changes no qualification read-back, and the wire keeps DF and whole datagrams. |
 | Q-L7 | A PTB updates the route cache (`IP_MTU`/`IPV6_MTU` report it), but a PROBE send above it still leaves whole with DF. |
-| Q-L8 | In a reuse-port group an ICMP error goes to the member the quoted tuple selects, not to the sender (4 of 6 rounds elsewhere), and a connected member with that tuple receives errors for the unconnected sender's datagrams. Shared sockets are therefore excluded. |
+| Q-L8 | In a reuse-port group an ICMP error goes to the member the quoted tuple selects, not necessarily to the sender (how many of the six rounds land elsewhere varies with the boot's hash secret), and a connected member with that tuple receives errors for the unconnected sender's datagrams. Shared sockets are therefore excluded. |
 
 ## Operating guidance
 
