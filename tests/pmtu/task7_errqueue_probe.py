@@ -780,13 +780,22 @@ def answers(obs, kernel):
         receivers = [[sid for sid, n in v.items() if n] for v in unconnected.values()]
         not_sender = sum(1 for r in receivers if r and r != ["u1"])
         conn = rounds.get("connected", {})
-        a["Q-L8"] = {"status": "ANSWERED",
+        # Each unconnected round delivers its one error to exactly one member;
+        # the connected round delivers it to the connected member alone (not
+        # to the sender u1). How many unconnected rounds miss the sender
+        # depends on the boot's hash secret, so it is reported, not required.
+        ok = (len(receivers) == 6
+              and all(sum(v.values()) == 1 for v in unconnected.values())
+              and conn.get("c") == 1
+              and all(conn.get(u) == 0 for u in ("u1", "u2", "u3", "u4")))
+        a["Q-L8"] = {"status": "ANSWERED" if ok else "UNRESOLVED",
                      "finding": "an ICMP error for a reuse-port group is delivered by the quoted "
                                 "4-tuple, not to the sending socket: %d of %d unconnected rounds "
                                 "landed on a member other than the sender, and a connected member "
-                                "matching the tuple received the error for a send from the "
-                                "unconnected sender (%s). Shared sockets stay excluded."
-                                % (not_sender, len(receivers), conn.get("c")),
+                                "matching the tuple alone received the error for a send from the "
+                                "unconnected sender. Shared sockets stay excluded."
+                                % (not_sender, len(receivers)) if ok else "see rounds",
+                     "not_sender_rounds": not_sender,
                      "rounds": rounds}
     else:
         a["Q-L8"] = {"status": "INCOMPLETE"}

@@ -44,29 +44,29 @@ NARROW = 1300
 PROBE = os.path.join(HERE, "task7_errqueue_probe.py")
 
 
-def parse_counters(line):
-    """`a:1,b:2` -> {"a": 1, "b": 2}; missing or malformed -> {}."""
-    out = {}
-    for field in (line or "").split(","):
-        k, _, v = field.partition(":")
-        if k and v.isdigit():
-            out[k] = int(v)
-    return out
-
-
 HINT_COUNTERS = ("applied", "ignored", "short", "insufficient", "ambiguous",
                  "below_min", "contradicted")
+# The classifier's 16 rejection reasons, in the Device's status order.
+HINT_REASONS = ("inactive", "hints_disabled", "shared_socket", "unqualified_family",
+                "other_errno", "local_origin", "no_mtu", "mtu_invalid", "impossible_age",
+                "too_old", "nonmatching_quote", "duplicate", "stale_socket", "wrong_flow",
+                "endpoint_unknown", "not_smaller")
+HINT_DEVICE = ("drained", "malformed", "entry_faults", "preempted_sends")
 
 
-def parse_hint_counters(line):
-    """The `pmtu_hints` line: exactly the seven counters, in order, as
+def parse_exact_counters(key, line, names):
+    """A counter status line that must be exactly `names`, in order, each as
     `name:digits`. Anything else (absent, reordered, padded, extra or
     missing fields) raises, so a cell never reads a missing counter as 0."""
     fields = [f.partition(":") for f in (line or "").split(",")]
-    if line is None or tuple(k for k, _, _ in fields) != HINT_COUNTERS or \
-            not all(v.isdigit() for _, _, v in fields):
-        raise ValueError("malformed pmtu_hints status line: %r" % (line,))
+    if line is None or tuple(k for k, _, _ in fields) != tuple(names) or             not all(v.isdigit() for _, _, v in fields):
+        raise ValueError("malformed %s status line: %r" % (key, line))
     return {k: int(v) for k, _, v in fields}
+
+
+def parse_hint_counters(line):
+    """The `pmtu_hints` line: exactly the seven counters, in order."""
+    return parse_exact_counters("pmtu_hints", line, HINT_COUNTERS)
 
 
 def u_or_none(v):
@@ -254,8 +254,9 @@ class Cell7(task6_lab.Cell):
 def summarize_status(st):
     """The hint-relevant fields of one status read, as numbers."""
     hints = parse_hint_counters(st.get("pmtu_hints"))
-    ignored = parse_counters(st.get("pmtu_hints_ignored"))
-    device = parse_counters(st.get("pmtu_hint_device"))
+    ignored = parse_exact_counters("pmtu_hints_ignored", st.get("pmtu_hints_ignored"),
+                                   HINT_REASONS)
+    device = parse_exact_counters("pmtu_hint_device", st.get("pmtu_hint_device"), HINT_DEVICE)
     return {
         "state": st.get("pmtu_state"),
         "os_hints": st.get("pmtu_os_hints"),
@@ -276,9 +277,10 @@ def summarize_status(st):
         "below_min": hints["below_min"],
         "contradicted": hints["contradicted"],
         "ignored_by_reason": ignored,
-        "drained": device.get("drained", 0),
-        "malformed": device.get("malformed", 0),
-        "preempted_sends": device.get("preempted_sends", 0),
+        "drained": device["drained"],
+        "malformed": device["malformed"],
+        "entry_faults": device["entry_faults"],
+        "preempted_sends": device["preempted_sends"],
     }
 
 

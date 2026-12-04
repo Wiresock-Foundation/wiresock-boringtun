@@ -374,6 +374,33 @@ class ProbeHelperTests(unittest.TestCase):
         for q in matrix.QUESTIONS:
             self.assertEqual(ans[q]["status"], "INCOMPLETE", q)
 
+    @staticmethod
+    def reuseport(landing, connected):
+        steps = []
+        for i, who in enumerate(landing):
+            for sid in ("u1", "u2", "u3", "u4"):
+                n = 1 if sid == who else 0
+                steps.append({"step": {"op": "drain", "id": sid, "round": i}, "entries": [{}] * n})
+        for sid in ("u1", "u2", "u3", "u4", "c"):
+            steps.append({"step": {"op": "drain", "id": sid, "round": "connected"},
+                          "entries": [{}] * connected.get(sid, 0)})
+        return {"reuseport": {"result": {"steps": steps}}}
+
+    def test_q_l8_answered_only_when_tuple_delivery_is_shown(self):
+        ok = probe.answers(self.reuseport(["u3", "u1", "u4", "u1", "u2", "u1"], {"c": 1}), {})
+        self.assertEqual(ok["Q-L8"]["status"], "ANSWERED")
+        self.assertEqual(ok["Q-L8"]["not_sender_rounds"], 3)
+        # Every round on the sender still shows tuple delivery via the
+        # connected member; the count is reported, not required.
+        same = probe.answers(self.reuseport(["u1"] * 6, {"c": 1}), {})
+        self.assertEqual(same["Q-L8"]["status"], "ANSWERED")
+        self.assertEqual(same["Q-L8"]["not_sender_rounds"], 0)
+        for landing, connected in ((["u1"] * 6, {"u1": 1}), (["u1"] * 6, {"c": 1, "u2": 1}),
+                                   (["u1"] * 6, {}), (["u1"] * 5, {"c": 1}),
+                                   ([None] + ["u1"] * 5, {"c": 1})):
+            bad = probe.answers(self.reuseport(landing, connected), {})
+            self.assertEqual(bad["Q-L8"]["status"], "UNRESOLVED", (landing, connected))
+
 
 class StatusParserTests(unittest.TestCase):
     LINE = "applied:1,ignored:2,short:3,insufficient:4,ambiguous:5,below_min:6,contradicted:7"
@@ -391,12 +418,20 @@ class StatusParserTests(unittest.TestCase):
                 lab.parse_hint_counters(bad)
 
     def test_summary_carries_every_hint_counter(self):
-        st = {"pmtu_hints": self.LINE, "pmtu_hints_ignored": "", "pmtu_hint_device": ""}
+        ignored = ",".join("%s:%d" % (r, i) for i, r in enumerate(lab.HINT_REASONS))
+        device = "drained:9,malformed:8,entry_faults:7,preempted_sends:6"
+        st = {"pmtu_hints": self.LINE, "pmtu_hints_ignored": ignored, "pmtu_hint_device": device}
         sm = lab.summarize_status(st)
         for i, name in enumerate(lab.HINT_COUNTERS, 1):
             self.assertEqual(sm[name], i, name)
-        with self.assertRaises(ValueError):
-            lab.summarize_status({})
+        self.assertEqual(sm["ignored_by_reason"], {r: i for i, r in enumerate(lab.HINT_REASONS)})
+        self.assertEqual((sm["drained"], sm["malformed"], sm["entry_faults"], sm["preempted_sends"]),
+                         (9, 8, 7, 6))
+        for key in st:
+            for bad in (None, "", st[key] + ",extra:0", st[key].replace(",", ", ", 1)):
+                broken = dict(st, **{key: bad})
+                with self.assertRaises(ValueError, msg=(key, bad)):
+                    lab.summarize_status(broken)
 
 
 if __name__ == "__main__":
