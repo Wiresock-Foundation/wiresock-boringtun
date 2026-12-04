@@ -187,12 +187,22 @@ impl<K: Copy + Eq + Hash> InitQueue<K> {
                     self.lane(urgent).remove(i);
                     continue;
                 }
-                if idle >= INIT_STALE_MS && rotations > 0 {
-                    rotations -= 1;
-                    self.rotated += 1;
-                    let lane = self.lane(urgent);
-                    lane.remove(i);
-                    lane.push_back(o);
+                if idle >= INIT_STALE_MS {
+                    // A stale waiter gives its turn away for the rest of this
+                    // pass: to the back of its lane once, and when it comes
+                    // around again it is passed over -- it takes no window
+                    // place and no precedence (its due retry does not hold
+                    // younger callers back), so a single stale entry cannot
+                    // block its lane or the next one until it is dropped.
+                    if rotations > 0 {
+                        rotations -= 1;
+                        self.rotated += 1;
+                        let lane = self.lane(urgent);
+                        lane.remove(i);
+                        lane.push_back(o);
+                    } else {
+                        i += 1;
+                    }
                     continue;
                 }
                 if o == owner {
@@ -422,6 +432,68 @@ mod tests {
     /// id spaces never collide; the first [`INIT_WINDOW`] waiting
     /// initiators of either surface may ask and the next waits; leaving
     /// moves it up; the test bypass lets everyone ask and is undone.
+    /// PR126 R7: one urgent owner asked, was deferred with a retry that has
+    /// come due, and is then left unserviced while a normal owner keeps
+    /// asking (the production queue, a deterministic clock). Until 2000 ms
+    /// the urgent entry keeps its precedence; at 2000 ms it is stale and
+    /// the normal owner may ask (and the shared budget has credit for it).
+    /// An urgent owner that asks again is live and takes precedence again;
+    /// the stale entry is dropped at 30000 ms; a window of live normal
+    /// owners keeps its FIFO order with a stale entry in it.
+    #[test]
+    fn pr126_r7_stale_urgent_turn_released_at_two_seconds() {
+        let (u, n) = (1u64, 2u64);
+        let mut q = InitQueue::default();
+        assert!(q.turn(u, true, 0), "the urgent owner asks first");
+        q.deferred(u, Some(100));
+        for t in [100, 150, 1_000, 1_999] {
+            assert!(
+                !q.turn(n, false, t),
+                "{} ms: the due urgent retry goes first",
+                t
+            );
+        }
+        assert!(
+            q.turn(n, false, 2_000),
+            "2000 ms: the stale urgent turn is given away"
+        );
+        assert!(q.turn(n, false, 3_000));
+        assert!(q.rotated >= 1);
+        // Credit is there for it: the budget refilled long ago.
+        let mut budget = crate::noise::pmtu_control::SharedAdmission::new();
+        budget.exhaust_initiation(MonotonicMillis(0));
+        assert_eq!(budget.initiation_check(MonotonicMillis(2_000), 160), Ok(()));
+        // A live urgent caller (asking again) is first again.
+        assert!(q.turn(u, true, 3_100));
+        assert!(!q.turn(n, false, 3_100), "live urgent precedence is kept");
+        // Unserviced again: given away 2000 ms after its last call, dropped
+        // 30000 ms after it.
+        assert!(!q.turn(n, false, 5_099));
+        assert!(q.turn(n, false, 5_100));
+        assert_eq!(q.dropped, 0);
+        assert!(q.turn(n, false, 33_100));
+        assert_eq!((q.dropped, q.len()), (1, 1), "dropped at 30000 ms");
+        // FIFO within the window, a stale urgent entry in front of it.
+        let mut q = InitQueue::default();
+        assert!(q.turn(100, true, 0));
+        q.deferred(100, Some(0));
+        for o in 0..INIT_WINDOW as u64 {
+            assert!(!q.turn(o, false, 10), "{}: behind the live urgent retry", o);
+        }
+        assert!(!q.turn(INIT_WINDOW as u64, false, 10), "outside the window");
+        for o in 0..INIT_WINDOW as u64 {
+            assert!(
+                q.turn(o, false, 2_000),
+                "{}: in the window once it is stale",
+                o
+            );
+        }
+        assert!(
+            !q.turn(INIT_WINDOW as u64, false, 2_000),
+            "the window still holds exactly INIT_WINDOW live owners"
+        );
+    }
+
     #[test]
     fn t6_f3_one_queue_orders_device_owners_and_contexts() {
         let a = Accounting::new();

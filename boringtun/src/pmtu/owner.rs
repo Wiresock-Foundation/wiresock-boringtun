@@ -65,7 +65,7 @@ use crate::noise::op_report::PacketKind;
 use crate::noise::pmtu_control::{
     AnswerHold, AnswerRefusal, Completion, ControlConfig, ControlEntropy, ControlSizes,
     Disposition as Control, EncodeInput, Ingress, Limits, MandatoryRefusal, MandatorySizes,
-    OsEntropy, PmtuControl, Refusal, MAX_U, SUPPORTED_V1,
+    OsEntropy, PathCodec, PmtuControl, Refusal, MAX_U, SUPPORTED_V1,
 };
 use crate::noise::{Tunn, TunnResult};
 
@@ -574,6 +574,10 @@ enum Notice {
 struct Retained {
     cursor: Ipv4Fragmenter,
     reserved: usize,
+    /// The final piece is out and not yet terminal: the original and its
+    /// reservation stay until its Sent (released) or its cancellation or
+    /// failure (one partial drop, with eligible feedback).
+    final_out: bool,
 }
 
 /// Bounded local counters; counts only.
@@ -1165,6 +1169,35 @@ impl Owner {
         (self.path.facts.path_generation, self.path.facts.hard_u)
     }
 
+    /// The retained original: (fragments emitted, fragment count, final
+    /// piece out, bytes reserved).
+    #[cfg(test)]
+    pub(crate) fn retained_state(&self) -> Option<(u32, u32, bool, usize)> {
+        self.retained.as_ref().map(|r| {
+            (
+                r.cursor.emitted(),
+                r.cursor.fragment_count(),
+                r.final_out,
+                r.reserved,
+            )
+        })
+    }
+
+    /// The codec's discovery state: (path qualified, inbound negotiation,
+    /// inbound ready, response queued, unqualified control consumed, the
+    /// codec's local send bound).
+    #[cfg(test)]
+    pub(crate) fn codec_state(&self) -> (bool, bool, bool, bool, u64, u32) {
+        (
+            self.ctx.qualified(),
+            self.ctx.has_inbound_negotiation(),
+            self.ctx.inbound_ready(),
+            self.ctx.response_pending(),
+            self.ctx.diagnostics().unqualified,
+            self.ctx.sizes().local_max_u,
+        )
+    }
+
     /// The host time of the Activate whose handshake cycle is still owed.
     #[cfg(all(test, feature = "mock-instant"))]
     pub(crate) fn activation_pending(&self) -> Option<u64> {
@@ -1232,9 +1265,14 @@ impl Owner {
     /// that admit a mandatory WG answer to 1, so the tunnel refuses such a
     /// reading before any handshake state moves. `extra_hard` is a tentative
     /// candidate path's ceiling, which only ever lowers the caps.
-    fn limits(&self, host: Limits, busy_response: bool, extra_hard: Option<u32>) -> Limits {
-        let hard = extra_hard.map_or(self.path.facts.hard_u, |h| h.min(self.path.facts.hard_u));
-        let base = self.base_cap().min(hard);
+    fn limits(&self, host: Limits, busy_response: bool, candidate: Option<&PathFacts>) -> Limits {
+        let hard = candidate.map_or(self.path.facts.hard_u, |c| {
+            c.hard_u.min(self.path.facts.hard_u)
+        });
+        // A read that may move to `candidate` is answered on it: its answer
+        // also fits the cap that path starts at once adopted.
+        let start = candidate.map_or(MAX_U, |c| self.starting_cap(c).unwrap_or(1));
+        let base = self.base_cap().min(hard).min(start);
         let (t, c, k) = host.parts();
         let transport = base.min(t).max(1);
         let control = base.min(c).max(1);
@@ -1348,6 +1386,20 @@ impl Owner {
 
     /// Whether `facts` could become this owner's path: what `adopt` and
     /// `path_change` need, checked without changing anything.
+    /// The cap U a path starts at once adopted: the initial size of the
+    /// very controller configuration adoption installs, under that
+    /// configuration's ceilings. `None` when it has none (adoption refuses).
+    fn starting_cap(&self, facts: &PathFacts) -> Option<u32> {
+        let c = controller_config(&self.settings, &self.mandatory, self.cap.token, facts).ok()?;
+        Some(
+            c.initial
+                .get()
+                .min(c.configured_max.get())
+                .min(c.local_max.get())
+                .min(MAX_U),
+        )
+    }
+
     fn adoption_plan(&self, facts: &PathFacts) -> Result<(), OwnerError> {
         bootstrap_fits(&self.settings, &self.mandatory, facts)?;
         controller_config(&self.settings, &self.mandatory, self.cap.token, facts)?;
@@ -1408,6 +1460,17 @@ impl Owner {
             .on_event(MonotonicMillis(now), Event::Disable);
         self.absorb(now, a);
         self.stopped = Some(reason);
+    }
+
+    /// A path's codec sizes and whether it carries every qualification E
+    /// needs (`None`: its sizes are invalid; reconfiguration fails closed).
+    fn path_codec(&self, facts: &PathFacts) -> Option<PathCodec> {
+        codec_sizes(&self.settings, &self.mandatory, facts)
+            .ok()
+            .map(|sizes| PathCodec {
+                sizes,
+                qualified: facts.qualification_bits == QUAL_ALL,
+            })
     }
 
     fn reconfigure_codec(&mut self, now: u64) {
@@ -1685,7 +1748,11 @@ impl Owner {
         let Some(mut r) = self.retained.take() else {
             return;
         };
-        let original = r.cursor.cancel().map(|c| c.into_original());
+        let original = r
+            .cursor
+            .cancel()
+            .map(|c| c.into_original())
+            .or_else(|| r.cursor.take_completed());
         self.accounting.release(r.reserved);
         if partial {
             self.partial_drop(original);
@@ -1956,11 +2023,14 @@ impl Owner {
                 if !self.accounting.reserve(src.len()) {
                     return self.outcome(Ok(CallDisposition::Backpressure));
                 }
-                match Ipv4Fragmenter::new(src.to_vec(), mps, self.path.internal) {
+                match Ipv4Fragmenter::new(src.to_vec(), mps, self.path.internal)
+                    .map(Ipv4Fragmenter::hold_until_taken)
+                {
                     Ok(cursor) => {
                         self.retained = Some(Retained {
                             cursor,
                             reserved: src.len(),
+                            final_out: false,
                         });
                         self.inner_facts = *inner;
                         self.last_inner = Some(mps);
@@ -2069,7 +2139,9 @@ impl Owner {
         dst: &mut [u8],
         need: &mut usize,
     ) -> Option<CallOutcome> {
-        if self.retained.is_none() || !self.can_allocate(Class::Ordinary) {
+        if self.retained.as_ref().map_or(true, |r| r.final_out)
+            || !self.can_allocate(Class::Ordinary)
+        {
             return None;
         }
         let inner = match (self.data_permitted(), self.inner_mps(tunnel, host)) {
@@ -2102,11 +2174,10 @@ impl Owner {
                     TunnResult::WriteToNetwork(w) => Some((offset_of(base, w.as_ptr()), w.len())),
                     _ => None,
                 };
-                if info.final_piece {
-                    self.accounting.release(r.reserved);
-                } else {
-                    self.retained = Some(r);
-                }
+                // The final piece keeps the original until its own terminal
+                // completion (`final_out`); an earlier one keeps draining.
+                r.final_out = info.final_piece;
+                self.retained = Some(r);
                 match produced {
                     Some((off, len)) => {
                         let len = place(dst, off, len);
@@ -2275,7 +2346,7 @@ impl Owner {
         // current session the unsent initiated request; either queues a
         // record that bars the answer's handle until the host polls it.
         let busy = !self.can_allocate(Class::Response);
-        let limits = self.limits(host, busy, tentative.then_some(cand.hard_u));
+        let limits = self.limits(host, busy, tentative.then_some(&cand));
         // Whether the candidate could be adopted at all, decided now: the
         // adoption that follows a mandatory-answer commit must not fail.
         let adoptable = match tentative {
@@ -2297,6 +2368,9 @@ impl Owner {
             source: Some(rx.source),
             limits,
             now: MonotonicMillis(now),
+            // Adopting the candidate binds its sizes and qualification
+            // before this very packet is dispatched.
+            candidate: tentative.then(|| self.path_codec(&cand)).flatten(),
         };
         let window = tentative.then(|| tunnel.begin_new_path());
         let base = dst.as_ptr();
@@ -2467,7 +2541,10 @@ impl Owner {
         };
         o.input_consumed = true;
         o.event_flags |= event_flags;
-        if self.ctx.response_pending() || self.pending_probe.is_some() || self.retained.is_some() {
+        if self.ctx.response_pending()
+            || self.pending_probe.is_some()
+            || self.retained.as_ref().is_some_and(|r| !r.final_out)
+        {
             o.event_flags |= flags::MORE_WORK;
         }
         o
@@ -2549,7 +2626,9 @@ impl Owner {
         // Tokens at or below the new current one are stale from now on; a
         // newer candidate keeps its binding.
         self.candidates.retain(|&(t, _)| t > facts.path_generation);
-        self.ctx.path_changed(internal);
+        // The codec moves with the new path's sizes and qualification (an
+        // adoption already moved it, with the same ones).
+        self.ctx.path_changed_to(internal, self.path_codec(&facts));
         for class in Class::ALL {
             if self.outputs[class.index()]
                 .as_ref()
@@ -3252,6 +3331,10 @@ impl Owner {
                 self.outputs[class.index()] = None;
             }
             _ => self.outputs[class.index()] = None,
+        }
+        if out.kind == Kind::Fragment && self.retained.as_ref().is_some_and(|r| r.final_out) {
+            // The whole original is on the wire: released, nothing dropped.
+            self.drop_retained(now, false);
         }
     }
 

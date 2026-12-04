@@ -340,6 +340,18 @@ impl Net {
         params: Option<wireguard_awg_params>,
         acct: Arc<Accounting>,
     ) -> Net {
+        Net::shared_awg_at(policy_a, policy_b, hard, params, acct, 1_000)
+    }
+
+    /// [`Net::shared_awg`] with both hosts' clocks starting at `start`.
+    fn shared_awg_at(
+        policy_a: u32,
+        policy_b: u32,
+        hard: u32,
+        params: Option<wireguard_awg_params>,
+        acct: Arc<Accounting>,
+        start: u64,
+    ) -> Net {
         install(&acct);
         let (ka, kb) = (keys(), keys());
         let (ta, tb) = match params {
@@ -348,8 +360,8 @@ impl Net {
         };
         let pa = path(10, 100, hard);
         let pb = path(20, 200, hard);
-        let (ra, ca) = create(ta, &config(policy_a), &pa, 1_000);
-        let (rb, cb) = create(tb, &config(policy_b), &pb, 1_000);
+        let (ra, ca) = create(ta, &config(policy_a), &pa, start);
+        let (rb, cb) = create(tb, &config(policy_b), &pb, start);
         assert_eq!((ra, rb), (0, 0), "both contexts attach");
         let side = |tunnel, ctx, path, addr: &str, local| Side {
             tunnel,
@@ -365,7 +377,7 @@ impl Net {
         Net {
             a: side(ta, ca, pa, "192.0.2.1:51820", Ipv4Addr::new(10, 9, 0, 1)),
             b: side(tb, cb, pb, "192.0.2.2:51821", Ipv4Addr::new(10, 9, 0, 2)),
-            now: 1_000,
+            now: start,
             acct,
             bottleneck: u32::MAX,
             lost: 0,
@@ -6016,6 +6028,15 @@ mod independent_v6 {
     /// The v6 sequence up to the refusal: A holds independent data (1200)
     /// and a padded completing keepalive (1032) while the old session lives.
     fn padded_pair() -> (Peer, Peer, wgp_result_v1, wgp_result_v1) {
+        let (a, b, data, response) = padded_pair_until_response();
+        let (rc, answer, bytes) = read(&a, &response, 1);
+        assert_eq!((rc, answer.kind, bytes.len()), (0, 1, 1032));
+        (a, b, data, answer)
+    }
+
+    /// [`padded_pair`] up to B's rekey response, unread: A holds its 1200
+    /// data output; the response's completing keepalive is still to come.
+    fn padded_pair_until_response() -> (Peer, Peer, wgp_result_v1, Vec<u8>) {
         setup();
         let mut a = peer_padding(41, 79, false, 1000);
         let b = peer(79, 41, false);
@@ -6081,9 +6102,107 @@ mod independent_v6 {
         };
         assert_eq!((rc, data.kind, data.output_len), (0, 1, 1200));
         let response = legacy_read(&b, &rekey);
-        let (rc, answer, bytes) = read(&a, &response, 1);
-        assert_eq!((rc, answer.kind, bytes.len()), (0, 1, 1032));
-        (a, b, data, answer)
+        (a, b, data, response)
+    }
+
+    /// A read on tentative candidate `cand` from an IPv6 source, under a
+    /// call limit of `t` for transport and control.
+    fn read_moving(p: &Peer, b: &[u8], cand: wgp_path_v1, t: u32) -> (i32, wgp_result_v1, Vec<u8>) {
+        let mut x = wgp_rx_v1 {
+            hdr: h::<wgp_rx_v1>(),
+            candidate_path: cand,
+            source_family: 6,
+            source_port: 51820,
+            original_u: b.len() as u32,
+            ..Default::default()
+        };
+        x.source_address = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
+        let l = wgp_limits_v1 {
+            transport_u: t,
+            control_u: t,
+            ..lim(1472)
+        };
+        let mut d = vec![0; 4096];
+        let mut r = rec();
+        let rc = unsafe {
+            wireguard_pmtu_read_v1(
+                p.c,
+                b.as_ptr(),
+                b.len() as u32,
+                &x,
+                &l,
+                wgp_u64::new(1000),
+                d.as_mut_ptr(),
+                d.len() as u32,
+                &mut r,
+            )
+        };
+        d.truncate(r.output_len as usize);
+        (rc, r, d)
+    }
+
+    /// The valid IPv6 candidate of the review: 400 header bytes, hard U1092,
+    /// so it starts at U872 (1280 - 400 - 8).
+    fn v6_candidate(token: u64) -> wgp_path_v1 {
+        wgp_path_v1 {
+            family: 6,
+            ip_header_bytes: 400,
+            hard_u: 1092,
+            ..facts(token)
+        }
+    }
+
+    /// PR126 R2: a mandatory handshake answer that moves A to a valid IPv6
+    /// candidate is budgeted on that candidate's starting cap (U872), not
+    /// only on the current operational cap (U1200) and the hard ceilings
+    /// (U1092). The old path's positive control produces a U1032 padded
+    /// completing keepalive from the same response; on the move its
+    /// optional padding shrinks, the bytes fit U872, the result names the
+    /// adopted path and Sent succeeds on that handle. Exact fit: a call
+    /// limit of exactly the minimal answer is admitted at that size. Too
+    /// small by one: refused before the commit (no adoption, no session),
+    /// and the same response is then answered validly.
+    #[test]
+    fn pr126_r2_moving_answer_fits_the_candidate_starting_cap() {
+        // Positive control on the old path.
+        let (_a, _b, _data, answer) = padded_pair();
+        assert_eq!(answer.output_len, 1032, "the old path pads to 1032");
+        // The move, under an open call limit.
+        let (a, _b, data, response) = padded_pair_until_response();
+        // The unsent data would hold an adopting answer (R2 is not about
+        // that hold): it is sent first.
+        assert_eq!(sent(&a, &data), 0);
+        let (rc, r, bytes) = read_moving(&a, &response, v6_candidate(2), 1472);
+        assert_eq!((rc, r.kind), (0, 1), "answered");
+        assert_ne!(r.event_flags & 4, 0, "adopted");
+        assert!(bytes.len() <= 872, "fits the starting cap: {}", bytes.len());
+        assert_eq!(r.path_generation.get(), 2, "bound to the adopted path");
+        assert_eq!(sent(&a, &r), 0, "Sent on the adopted handle");
+        let min = 32;
+        // Exact fit.
+        let (a, _b, data, response) = padded_pair_until_response();
+        // The unsent data would hold an adopting answer (R2 is not about
+        // that hold): it is sent first.
+        assert_eq!(sent(&a, &data), 0);
+        let (rc, r, bytes) = read_moving(&a, &response, v6_candidate(2), min);
+        assert_eq!((rc, r.kind, bytes.len()), (0, 1, min as usize), "exact fit");
+        assert_ne!(r.event_flags & 4, 0);
+        assert_eq!(sent(&a, &r), 0);
+        // One byte too small: refused before the commit, then a valid retry.
+        let (a, _b, data, response) = padded_pair_until_response();
+        // The unsent data would hold an adopting answer (R2 is not about
+        // that hold): it is sent first.
+        assert_eq!(sent(&a, &data), 0);
+        let path_before = status_at(&a, 1000).path_generation.get();
+        let (rc, r, _) = read_moving(&a, &response, v6_candidate(2), min - 1);
+        assert!(!(rc == 0 && r.kind == 1), "no answer over the budget");
+        assert_eq!(r.event_flags & 4, 0, "nothing adopted");
+        assert_eq!(status_at(&a, 1000).path_generation.get(), path_before);
+        let (rc, r, bytes) = read_moving(&a, &response, v6_candidate(2), 1472);
+        assert_eq!((rc, r.kind), (0, 1), "the same response retried");
+        assert!(bytes.len() <= 872);
+        assert_eq!(r.path_generation.get(), 2);
+        assert_eq!(sent(&a, &r), 0);
     }
 
     #[test]
@@ -7045,4 +7164,506 @@ fn pmtu_ffi_candidate_refusal_keeps_active_path() {
         tunnel_free(f.tb);
         tunnel_free(f.x);
     }
+}
+
+/// PR126 R8 at the owner boundary: two FFI hosts whose clocks start at 0
+/// share an accounting authority whose clock reads 5000 ms when both shared
+/// classes are depleted and 10000 ms when the hosts next call. The CAP_REQ
+/// (initiation) and the CAP_ACK (response) are admitted from host time 0 on
+/// the credit the accounting clock earned; afterwards the shared balance on
+/// the accounting clock is that credit minus exactly these two grants. A
+/// later independent owner sees that balance, and a deferral it meets names
+/// its retry on its own host clock.
+#[test]
+fn pr126_r8_owner_credit_from_hosts_starting_at_zero() {
+    let acct = Arc::new(Accounting::with_manual_clock(5_000));
+    let mut x = Net::shared_awg_at(1, 1, 1472, None, Arc::clone(&acct), 0);
+    x.handshake_by_hand();
+    acct.admission()
+        .exhaust_initiation(crate::pmtu::MonotonicMillis(5_000));
+    acct.admission()
+        .exhaust_response(crate::pmtu::MonotonicMillis(5_000));
+    acct.set_manual(10_000);
+    assert_eq!(
+        acct.admission()
+            .packets_at(crate::pmtu::MonotonicMillis(10_000)),
+        (10, 100),
+        "the direct refill on the accounting clock"
+    );
+    let (r, req) = x
+        .take_len(A, 160)
+        .expect("the CAP_REQ is admitted at host time 0");
+    assert_eq!(x.sent(A, &r, req.len()), 0);
+    let (ret, r, out) = x.read(B, &req);
+    // B runs E too: its own CAP_REQ may come first (an initiation grant);
+    // the CAP_ACK is the response grant.
+    let mut pending = (ret == 0 && r.kind == 1).then_some((r, out));
+    let mut b_requests = 0;
+    let mut acked = false;
+    for _ in 0..4 {
+        let Some((r, bytes)) = pending.take().or_else(|| x.take(B)) else {
+            break;
+        };
+        assert_eq!(x.sent(B, &r, bytes.len()), 0);
+        if is_cap_req(&r, &bytes, 0) {
+            b_requests += 1;
+        } else {
+            acked = true;
+            break;
+        }
+    }
+    assert!(acked, "the CAP_ACK is admitted at host time 0");
+    assert_eq!(
+        acct.admission()
+            .packets_at(crate::pmtu::MonotonicMillis(10_000)),
+        (10 - 1 - b_requests, 99),
+        "both classes keep their credit, minus exactly the grants made"
+    );
+    // A later independent owner, its host clock also at 0.
+    let mut y = Net::shared_awg_at(1, 1, 1472, None, Arc::clone(&acct), 0);
+    y.handshake_by_hand();
+    let before = acct
+        .admission()
+        .packets_at(crate::pmtu::MonotonicMillis(10_000))
+        .0;
+    assert!(y.take_len(A, 160).is_some(), "it sees the shared balance");
+    assert_eq!(
+        acct.admission()
+            .packets_at(crate::pmtu::MonotonicMillis(10_000))
+            .0,
+        before - 1
+    );
+    let mut z = Net::shared_awg_at(1, 1, 1472, None, Arc::clone(&acct), 0);
+    z.handshake_by_hand();
+    acct.admission()
+        .exhaust_initiation(crate::pmtu::MonotonicMillis(10_000));
+    let mut polled = z.poll(A);
+    for _ in 0..8 {
+        let (ret, r, ref bytes) = polled;
+        if ret != 0 {
+            break;
+        }
+        assert!(!is_cap_req(&r, bytes, 0), "no CAP_REQ without credit");
+        if r.kind == 1 {
+            assert_eq!(z.sent(A, &r, bytes.len()), 0);
+        }
+        polled = z.poll(A);
+    }
+    let (ret, r, _) = polled;
+    assert_eq!(ret, 1, "deferred");
+    assert!(
+        r.next_deadline_ms.get() <= 100,
+        "the retry is on the host clock (0 + 100 ms), not the accounting clock: {}",
+        r.next_deadline_ms.get()
+    );
+}
+
+// ------------------------------------------------------------------ PR126 R1/R3
+
+use crate::pmtu::owner::{QUAL_ALL, QUAL_CACHE_BYPASS};
+
+/// `path` with the given qualification bits.
+fn qpath(generation: u64, profile: u64, hard_u: u32, bits: u32) -> wgp_path_v1 {
+    wgp_path_v1 {
+        qualification_bits: bits,
+        ..path(generation, profile, hard_u)
+    }
+}
+
+/// A's codec: (qualified, inbound negotiation, inbound ready, response
+/// queued, unqualified control consumed, local send bound).
+fn codec(net: &mut Net, which: bool) -> (bool, bool, bool, bool, u64, u32) {
+    unsafe { seams::owner(net.side(which).ctx, |o| o.codec_state()) }
+}
+
+/// A required, B preferred: B's discovery has made A's inbound side ready,
+/// so B's data reaches A's TUN.
+fn ready_pair() -> Net {
+    let mut net = Net::new(2, 1);
+    net.handshake_by_hand();
+    let pkt = net.app(B, 120);
+    net.send_app(B, &pkt);
+    assert!(
+        net.run_until(60_000, 100, |n| codec(n, A).2),
+        "A's inbound side ready"
+    );
+    net
+}
+
+/// B moves to a fresh trusted path of its own, so it negotiates again; its
+/// next CAP_REQ is reported Sent and returned undelivered.
+fn renegotiating_cap_req(net: &mut Net, generation: u64) -> (wgp_result_v1, Vec<u8>) {
+    let p = path(generation, 200, 1472);
+    assert_eq!(unsafe { wireguard_pmtu_path_v1(net.b.ctx, &p, net.t()) }, 0);
+    net.b.path = p;
+    for _ in 0..40 {
+        if let Some((r, bytes)) = net.take(B) {
+            if is_cap_req(&r, &bytes, 0) {
+                assert_eq!(net.sent(B, &r, bytes.len()), 0);
+                return (r, bytes);
+            }
+            assert_eq!(net.sent(B, &r, bytes.len()), 0);
+        }
+        net.advance(100);
+    }
+    panic!("B never asked again");
+}
+
+/// One B data datagram read by A: whether it reached A's TUN.
+fn b_data_delivered(net: &mut Net) -> bool {
+    let d = net.data_sent(B, 100);
+    let (ret, r, _) = net.read(A, &d);
+    ret == 0 && r.kind == 2
+}
+
+/// An E datagram: a PROBE, or control of at least the 160-byte CAP_REQ
+/// size (CAP_REQ, CAP_ACK, PROBE_ACK) -- not a 32-byte keepalive.
+fn is_e_output(len: u32, flags: u32) -> bool {
+    flags & 64 != 0 || (flags & 128 != 0 && len >= 160)
+}
+
+/// The E outputs (CAP_ACK, PROBE_ACK, CAP_REQ, PROBE) A emitted since
+/// `mark` in the Net's record.
+fn a_control_since(net: &Net, mark: usize) -> usize {
+    net.outputs[mark..]
+        .iter()
+        .filter(|(side, len, flags, _)| *side == A && is_e_output(*len, *flags))
+        .count()
+}
+
+/// PR126 R1: losing any one transport qualification bit -- by a trusted path
+/// change or by authenticated adoption -- turns discovery off on that path
+/// before anything received on it is dispatched, the adopting CAP_REQ
+/// included: no CAP_ACK, no inbound negotiation or observation, a queued
+/// answer and the old negotiation discarded, and required-mode inbound
+/// delivery stays closed while ordinary WireGuard keeps working. A fresh,
+/// fully qualified path -- through the same route -- restores discovery,
+/// and delivery reopens only after fresh negotiation and base evidence.
+#[test]
+fn pr126_r1_unqualified_path_suppresses_discovery_until_fresh_qualified_path() {
+    for adopt in [false, true] {
+        let route = if adopt { "adoption" } else { "trusted" };
+        for bit in [1u32, 2, 4, 8, 16] {
+            let label = format!("{} without bit {}", route, bit);
+            let mut net = ready_pair();
+            assert!(
+                b_data_delivered(&mut net),
+                "{}: delivery open before",
+                label
+            );
+            let unqualified = qpath(40, 100, 1472, QUAL_ALL & !bit);
+            if !adopt {
+                assert_eq!(
+                    unsafe { wireguard_pmtu_path_v1(net.a.ctx, &unqualified, net.t()) },
+                    0,
+                    "{}",
+                    label
+                );
+                net.a.path = unqualified;
+            }
+            let state = codec(&mut net, A);
+            if !adopt {
+                assert_eq!(
+                    (state.0, state.1, state.2, state.3),
+                    (false, false, false, false),
+                    "{}: the old negotiation is gone",
+                    label
+                );
+            }
+            let mark = net.outputs.len();
+            let (_, req) = renegotiating_cap_req(&mut net, 50);
+            let (ret, r, _) = if adopt {
+                let roamed: SocketAddr = "198.51.100.40:40400".parse().unwrap();
+                let got = net.read_as(A, &req, &rx(&unqualified, roamed, req.len()));
+                assert_eq!(got.1.event_flags & 4, 4, "{}: adopted", label);
+                net.a.path = unqualified;
+                net.b.addr = roamed;
+                got
+            } else {
+                net.read(A, &req)
+            };
+            assert!(
+                !(ret == 0 && r.kind == 1),
+                "{}: the CAP_REQ is not answered",
+                label
+            );
+            let (q, negotiating, ready, queued, consumed, _) = codec(&mut net, A);
+            assert_eq!(
+                (q, negotiating, ready, queued),
+                (false, false, false, false),
+                "{}: nothing negotiated or queued",
+                label
+            );
+            assert!(consumed >= 1, "{}: consumed unanswered", label);
+            // Ordinary WireGuard goes on; the required inbound gate stays shut.
+            assert!(!b_data_delivered(&mut net), "{}: delivery closed", label);
+            net.run_until(20_000, 100, |_| false);
+            let e_out: Vec<_> = net.outputs[mark..]
+                .iter()
+                .filter(|(side, len, flags, _)| *side == A && is_e_output(*len, *flags))
+                .map(|(_, len, flags, _)| (*len, *flags))
+                .collect();
+            assert_eq!(e_out, vec![], "{}: no E output", label);
+            assert!(!codec(&mut net, A).1, "{}: still no negotiation", label);
+            assert!(!b_data_delivered(&mut net), "{}: still closed", label);
+            // Restoration on a fresh qualified path, through the same route.
+            let fresh = qpath(60, 100, 1472, QUAL_ALL);
+            if adopt {
+                net.a.path = fresh;
+                net.b.addr = "198.51.100.60:40600".parse().unwrap();
+                let d = net.data_sent(B, 100);
+                let (_, r, _) = net.read(A, &d);
+                assert_eq!(r.event_flags & 4, 4, "{}: fresh path adopted", label);
+                assert_ne!(r.kind, 2, "{}: not yet delivered", label);
+            } else {
+                assert_eq!(
+                    unsafe { wireguard_pmtu_path_v1(net.a.ctx, &fresh, net.t()) },
+                    0
+                );
+                net.a.path = fresh;
+                assert!(
+                    !b_data_delivered(&mut net),
+                    "{}: closed until negotiated",
+                    label
+                );
+            }
+            assert!(codec(&mut net, A).0, "{}: qualified again", label);
+            let pkt = net.app(B, 120);
+            net.send_app(B, &pkt);
+            assert!(
+                net.run_until(120_000, 100, |n| codec(n, A).2),
+                "{}: fresh negotiation and base evidence",
+                label
+            );
+            assert!(
+                a_control_since(&net, mark) > 0,
+                "{}: A answers again",
+                label
+            );
+            assert!(b_data_delivered(&mut net), "{}: delivery reopened", label);
+        }
+    }
+}
+
+/// PR126 R3: a roaming CAP_REQ adopts a candidate whose effective codec
+/// sizes differ from the current path's. The adopted sizes are the codec's
+/// before the CAP_REQ is dispatched, so this first request creates the
+/// inbound negotiation, its CAP_ACK is returned or queued and reaches B,
+/// and B goes on (its first PROBE) without asking again. Controls: the
+/// same sizes, the old binding invalidated (the old token is retired), and
+/// an unqualified candidate whose adopting CAP_REQ R1 suppresses instead.
+#[test]
+fn pr126_r3_roaming_cap_req_answered_under_adopted_sizes() {
+    for (label, hard, bits) in [
+        ("smaller ceiling", 1300u32, QUAL_ALL),
+        ("same sizes", 1472, QUAL_ALL),
+        ("unqualified", 1300, QUAL_ALL & !QUAL_CACHE_BYPASS),
+    ] {
+        let mut net = ready_pair();
+        let before = codec(&mut net, A).5;
+        let old = net.a.path;
+        let (_, req) = renegotiating_cap_req(&mut net, 50);
+        let cand = qpath(70, 100, hard, bits);
+        let roamed: SocketAddr = "198.51.100.70:40700".parse().unwrap();
+        let (ret, r, out) = net.read_as(A, &req, &rx(&cand, roamed, req.len()));
+        assert_eq!(r.event_flags & 4, 4, "{}: adopted", label);
+        net.a.path = cand;
+        net.b.addr = roamed;
+        let (q, negotiating, _, queued, _, local) = codec(&mut net, A);
+        if bits != QUAL_ALL {
+            assert!(!q && !negotiating && !queued, "{}: suppressed (R1)", label);
+            assert!(!(ret == 0 && r.kind == 1), "{}: no answer", label);
+            continue;
+        }
+        if hard != old.hard_u {
+            assert_ne!(local, before, "{}: the sizes differ", label);
+        }
+        assert!(negotiating, "{}: this first CAP_REQ negotiates", label);
+        // The CAP_ACK, returned by the read or queued for A's poll.
+        let ack = if ret == 0 && r.kind == 1 {
+            Some((r, out))
+        } else {
+            assert!(queued, "{}: the CAP_ACK is queued", label);
+            net.take(A)
+        };
+        let (r, ack) = ack.expect("the CAP_ACK");
+        assert_ne!(r.event_flags & 128, 0, "{}: a control output", label);
+        assert_eq!(net.sent(A, &r, ack.len()), 0);
+        let (ret, r, out) = net.read(B, &ack);
+        net.act(B, ret, &r, out);
+        // B goes on to confirm before its CAP_REQ could time out (16 s) and
+        // be sent again: this first request was enough.
+        assert!(
+            net.run_until(15_000, 100, |n| n.confirmed(B)),
+            "{}: B confirms on the first CAP_REQ",
+            label
+        );
+        // The old binding is invalidated: its token is retired.
+        let d = net.data_sent(B, 100);
+        let (ret, r, _) = net.read_as(A, &d, &rx(&old, roamed, d.len()));
+        assert_eq!(
+            (ret, r.input_consumed, r.event_flags & 3),
+            (1, 1, 0),
+            "{}",
+            label
+        );
+    }
+}
+
+// ------------------------------------------------------------------ PR126 R4
+
+/// A's retained original: (emitted, count, final piece out, reserved).
+fn retained(net: &mut Net) -> Option<(u32, u32, bool, usize)> {
+    unsafe { seams::owner(net.a.ctx, |o| o.retained_state()) }
+}
+
+/// A writes a non-DF 3000-byte inner packet and sends its fragments until
+/// `stop` fragments are out; the last one is returned unsent (Ready).
+fn fragments_until(net: &mut Net, stop: Option<u32>) -> (wgp_result_v1, usize) {
+    net.handshake_by_hand();
+    net.settle();
+    let (ret, mut f, fb) = net.write(A, &ipv4(net.a.local, net.b.local, 3000, false));
+    assert_eq!((ret, f.kind, f.input_consumed), (0, 1, 1), "first fragment");
+    let mut len = fb.len();
+    loop {
+        let (emitted, count, final_out, _) = retained(net).expect("retained");
+        assert!(count >= 3, "{} fragments", count);
+        if Some(emitted) == stop || final_out {
+            return (f, len);
+        }
+        assert_eq!(net.sent(A, &f, len), 0);
+        let mut next = None;
+        for _ in 0..8 {
+            let (r, b) = net.take(A).expect("an output");
+            if r.event_flags & 256 != 0 {
+                next = Some((r, b.len()));
+                break;
+            }
+            assert_eq!(net.sent(A, &r, b.len()), 0, "other output sent");
+        }
+        let (r, l) = next.expect("the next fragment");
+        f = r;
+        len = l;
+    }
+}
+
+/// Every record A's polls give until it has none: (kind, handle, reason),
+/// network outputs reported sent.
+fn drain_records(net: &mut Net) -> Vec<(u32, u64, u32)> {
+    let mut v = Vec::new();
+    for _ in 0..16 {
+        let (ret, r, b) = net.poll(A);
+        if ret != 0 {
+            break;
+        }
+        if r.kind == 1 {
+            assert_eq!(r.event_flags & 256, 0, "no fragment replayed");
+            assert_eq!(net.sent(A, &r, b.len()), 0);
+        }
+        v.push((r.kind, r.handle.get(), r.reason));
+    }
+    v
+}
+
+/// PR126 R4: the final IPv4 fragment of a retained original is held Ready
+/// or WouldBlock and then canceled -- by a trusted path change or by a
+/// lowered host cap -- after earlier fragments went out. The host gets the
+/// kind-6 cancellation and exactly one terminal reason-18 partial drop (as
+/// feedback when eligible, else a status), the stale handle is refused, no
+/// fragment is replayed, and the retained reservation is released exactly
+/// once. A successful final Sent releases it with no drop; a middle
+/// fragment's cancellation is the comparison.
+#[test]
+fn pr126_r4_final_fragment_cancel_reports_one_partial_drop() {
+    for (label, blocked, by_cap) in [
+        ("ready, path change", false, false),
+        ("would-block, path change", true, false),
+        ("ready, cap reduction", false, true),
+        ("would-block, cap reduction", true, true),
+    ] {
+        let mut net = Net::new(1, 1);
+        let (fin, len) = fragments_until(&mut net, None);
+        let reserved = retained(&mut net).unwrap().3;
+        assert!(
+            reserved > 0 && net.acct.pool_used() >= reserved,
+            "{}",
+            label
+        );
+        if blocked {
+            assert_eq!(net.simple(A, 2, &fin), 0, "{}: WouldBlock", label);
+        }
+        if by_cap {
+            net.lim = limits(len as u32 - 1, 1472, 1472);
+        } else {
+            let p = path(11, 100, 1472);
+            assert_eq!(unsafe { wireguard_pmtu_path_v1(net.a.ctx, &p, net.t()) }, 0);
+            net.a.path = p;
+        }
+        let records = drain_records(&mut net);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r.0 == 6 && r.1 == fin.handle.get())
+                .count(),
+            1,
+            "{}: one cancellation: {:?}",
+            label,
+            records
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| (r.0 == 4 || r.0 == 5) && r.2 == 18)
+                .count(),
+            1,
+            "{}: exactly one partial drop: {:?}",
+            label,
+            records
+        );
+        assert_eq!(
+            net.sent_at(A, &fin, len as u32, net.now),
+            -7,
+            "{}: stale",
+            label
+        );
+        assert!(retained(&mut net).is_none(), "{}", label);
+        assert_eq!(net.acct.pool_used(), 0, "{}: released once", label);
+        assert!(
+            drain_records(&mut net).is_empty(),
+            "{}: nothing more",
+            label
+        );
+    }
+    // The final piece Sent: released, no drop.
+    let mut net = Net::new(1, 1);
+    let (fin, len) = fragments_until(&mut net, None);
+    assert_eq!(net.sent(A, &fin, len), 0);
+    assert!(retained(&mut net).is_none());
+    assert_eq!(net.acct.pool_used(), 0, "released at the final Sent");
+    let records = drain_records(&mut net);
+    assert!(
+        records.iter().all(|r| r.2 != 18),
+        "no partial drop: {:?}",
+        records
+    );
+    // A middle fragment canceled: the same one drop, from the draining cursor.
+    let mut net = Net::new(1, 1);
+    let (mid, _) = fragments_until(&mut net, Some(1));
+    let p = path(11, 100, 1472);
+    assert_eq!(unsafe { wireguard_pmtu_path_v1(net.a.ctx, &p, net.t()) }, 0);
+    let records = drain_records(&mut net);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.0 == 6 && r.1 == mid.handle.get())
+            .count(),
+        1
+    );
+    assert_eq!(
+        records.iter().filter(|r| r.2 == 18).count(),
+        1,
+        "{:?}",
+        records
+    );
+    assert_eq!(net.acct.pool_used(), 0);
 }

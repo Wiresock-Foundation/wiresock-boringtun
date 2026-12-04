@@ -5202,3 +5202,352 @@ fn ipv4_checksum(b: &[u8]) -> u16 {
     }
     !(s as u16)
 }
+
+// ---------------------------------------------------------------- PR126 R5
+
+/// Two AWG-padded Preferred ends; A searched up to at least U1400 while
+/// application-active. Returns the net, the time and A's evidence expiry.
+fn padded_searched(padding: u32) -> (Net, u64, u64) {
+    let amnezia = AmneziaConfig::default().with_content_padding_addition(padding, padding, 1420);
+    let net = Net::with(
+        Some(Policy::Preferred),
+        Some(Policy::Preferred),
+        amnezia,
+        false,
+    );
+    let mut t = net.establish(&ipv4(200, true));
+    while net.status(true).operational.map_or(0, |u| u.get()) < 1400 && t < 200_000 {
+        if t % 2_000 == 0 {
+            net.write(true, &ipv4(200, true), t);
+        }
+        net.tick(t);
+        t += 250;
+    }
+    let s = net.status(true);
+    assert!(s.operational.map_or(0, |u| u.get()) >= 1400, "{:?}", s);
+    let expiry = s.evidence_expiry.expect("an evidence lease").0;
+    (net, t, expiry)
+}
+
+/// PR126 R5: every held output is rechecked against the byte cap of its
+/// kind before writable resends its retained bytes.
+///
+/// Over the cap: A's padded passive keepalive -- a transport output with no
+/// data permission, which the old retry never rechecked -- is serialized
+/// under A's searched cap (above U1200), held on WouldBlock, and kept on
+/// the same path and session while A's evidence lease ends and its cap
+/// falls below the retained length (within the output's own deadline).
+/// Writable sends none of those bytes. A WG answer cannot be held above
+/// that cap on the Device: the completing keepalive is serialized after
+/// its own handshake's session change has already lowered the cap (the
+/// report records this), so the WG answer is the fitting case here: held
+/// on WouldBlock and then sent once, with its original bytes.
+#[test]
+fn pr126_r5_writable_rechecks_held_outputs_against_the_current_cap() {
+    // Over the cap: the held padded keepalive across the lease's end (the
+    // tunnel's keepalive timer runs on the mock clock).
+    #[cfg(feature = "mock-instant")]
+    pr126_r5_over_the_cap();
+    pr126_r5_fitting_answer();
+}
+
+#[cfg(feature = "mock-instant")]
+fn pr126_r5_over_the_cap() {
+    let (net, t, _) = padded_searched(1300);
+    let s = net.status(true);
+    // A's cap falls when its activity window ends (no confirmation is
+    // renewed while every send to B would block).
+    let end = s
+        .idle_deadline
+        .or(s.evidence_expiry)
+        .expect("a deadline that ends the lease")
+        .0;
+    let at = end.saturating_sub(4_000).max(t + 250);
+    net.service(true, at);
+    fail_sends_to(&net, net.b.addr, vec![Step::Fail(libc::EAGAIN); 4096]);
+    // A persistent keepalive (the tunnel's timers run on the mock clock),
+    // serialized under A's searched cap and held on WouldBlock.
+    net.a.peer.lock().tunnel.set_persistent_keepalive(Some(1));
+    mock_instant::thread_local::MockClock::advance(std::time::Duration::from_secs(2));
+    let mark = net.owner(true, |o| o.emitted.len());
+    let mut now = at;
+    let mut held = None;
+    while now < at + 3_000 {
+        now += 250;
+        net.service(true, now);
+        let timer = net.owner(true, |o| {
+            o.emitted[mark..].iter().any(|(k, _)| *k == Kind::Timer)
+                && o.output_blocked(Class::Ordinary)
+        });
+        if timer {
+            held = Some(net.owner(true, |o| o.output_bytes(Class::Ordinary).unwrap().to_vec()));
+            break;
+        }
+    }
+    let held = held.expect("A's padded keepalive, held");
+    net.a.peer.lock().tunnel.set_persistent_keepalive(None);
+    let cap_then = net.owner(true, |o| o.ordinary_cap_now());
+    assert!(
+        held.len() > 1200 && held.len() <= cap_then as usize,
+        "{} / {}",
+        held.len(),
+        cap_then
+    );
+    let path = net.owner(true, |o| o.path_generation());
+    let session = net.a.peer.lock().tunnel.pmtu_current_session();
+    let served = now;
+    while net.owner(true, |o| o.ordinary_cap_now()) as usize >= held.len() && now < served + 12_000
+    {
+        now += 250;
+        net.service(true, now);
+    }
+    let cap = net.owner(true, |o| o.ordinary_cap_now());
+    assert!(
+        (cap as usize) < held.len(),
+        "the cap fell: {} < {}",
+        cap,
+        held.len()
+    );
+    // The recheck may already have dropped it at this entry (a cap that no
+    // longer holds it); either way, its bytes must never go.
+    if !net.owner(true, |o| o.output_blocked(Class::Ordinary)) {
+        let c = net.owner(true, |o| o.last_cancel()).expect("canceled");
+        assert_eq!((c.class, c.reason), (Class::Ordinary, Cause::CapReduced));
+    }
+    assert_eq!(net.owner(true, |o| o.path_generation()), path, "same path");
+    let same = net.a.peer.lock().tunnel.pmtu_current_session();
+    assert_eq!(same, session, "same session");
+    net.diag.plan(vec![]);
+    net.take(false);
+    net.writable(true, now);
+    let to_b = net.take(false);
+    assert!(
+        to_b.iter()
+            .all(|(d, _, _)| *d != held && d.len() <= cap as usize),
+        "none of the held bytes, nothing above cap {}: {:?}",
+        cap,
+        to_b.iter().map(|(d, _, _)| d.len()).collect::<Vec<_>>()
+    );
+    assert!(
+        !net.owner(true, |o| o.output_blocked(Class::Ordinary)),
+        "canceled"
+    );
+}
+
+/// The fitting WG answer: A's padded completing keepalive, held and then
+/// sent once, unchanged.
+fn pr126_r5_fitting_answer() {
+    let (net, t, _) = padded_searched(1000);
+    let at = t + 250;
+    let init = initiation_from(&net, true);
+    net.ingress(false, &init, net.a.addr, false, at);
+    let resp = net
+        .take(true)
+        .into_iter()
+        .find(|(d, _, _)| d[0] == 2)
+        .expect("B's handshake response");
+    fail_sends_to(&net, net.b.addr, vec![Step::Fail(libc::EAGAIN); 4096]);
+    net.ingress(true, &resp.0, resp.1, false, at);
+    assert!(
+        net.owner(true, |o| o.output_blocked(Class::Response)),
+        "held"
+    );
+    let answer = net.owner(true, |o| o.output_bytes(Class::Response).unwrap().to_vec());
+    assert!(answer.len() >= 1032, "padded: {}", answer.len());
+    assert!(net.owner(true, |o| o.ordinary_cap_now()) as usize >= answer.len());
+    net.service(true, at + 2_000);
+    net.diag.plan(vec![]);
+    net.take(false);
+    net.writable(true, at + 2_000);
+    let sent = net
+        .take(false)
+        .into_iter()
+        .filter(|(d, _, _)| *d == answer)
+        .count();
+    assert_eq!(sent, 1, "a fitting held answer goes once, with its bytes");
+}
+
+// ---------------------------------------------------------------- PR126 R6
+
+/// Route facts toward a move's new source with link MTU `if_mtu`.
+fn egress(if_mtu: u32) -> pmtu_socket::RouteFacts {
+    pmtu_socket::RouteFacts {
+        local: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ifindex: 90 + (if_mtu % 7),
+        if_mtu,
+    }
+}
+
+/// PR126 R6: a move's route is observed by the authentication preflight
+/// and again by the final pre-commit admission; adoption then uses exactly
+/// that final observation (its route, socket and ceiling), with no further
+/// lookup. Scripted observations distinguish the three: a final admission
+/// whose ceiling is too small refuses before the commit (the preflight's
+/// larger one does not decide); a final admission that fits exactly is the
+/// adopted route even though a later lookup would have found a lower one;
+/// an unavailable final lookup is adopted as unknown (the family floor),
+/// not replaced by a later observation. The response goes to the new
+/// source once, under the adopted facts.
+#[test]
+fn pr126_r6_device_adopts_the_route_admitted_on() {
+    use super::pmtu::test_routes;
+    // The answer size, on the current source (no lookup).
+    let net = Net::new(Some(Policy::Preferred), None);
+    let t = net.establish(&ipv4(200, true));
+    net.take(true);
+    net.ingress(true, &initiation_from(&net, false), net.b.addr, false, t);
+    let size = net
+        .take(false)
+        .into_iter()
+        .find(|(d, _, _)| d[0] == 2)
+        .expect("the response")
+        .0
+        .len() as u32;
+    drop(net);
+    for (label, final_facts, post, want_cap) in [
+        (
+            "final admission too small",
+            Some(egress(size + 27)),
+            Some(egress(1500)),
+            None,
+        ),
+        (
+            "final admission fits exactly, a later lookup lower",
+            Some(egress(size + 28)),
+            Some(egress(size + 18)),
+            Some(size),
+        ),
+        (
+            "final lookup unavailable",
+            None,
+            Some(egress(1500)),
+            Some(548),
+        ),
+        (
+            "final admission 1500, a later lookup unavailable",
+            Some(egress(1500)),
+            None,
+            Some(1472),
+        ),
+    ] {
+        let net = Net::new(Some(Policy::Preferred), None);
+        let t = net.establish(&ipv4(200, true));
+        net.take(true);
+        let roamed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        roamed.set_nonblocking(true).unwrap();
+        let new_from = roamed.local_addr().unwrap();
+        // preflight (authenticate), final admission (commit), and what an
+        // unintended post-commit lookup would see.
+        test_routes::script_sequence(new_from, vec![Some(egress(1500)), final_facts, post]);
+        let looked = test_routes::seen().len();
+        let before = net.counters(true);
+        let responses = wg_responses(&net, true);
+        net.ingress(true, &initiation_from(&net, false), new_from, false, t + 1);
+        let lookups = test_routes::seen()[looked..]
+            .iter()
+            .filter(|(to, _, _)| *to == new_from)
+            .count();
+        assert_eq!(lookups, 2, "{}: preflight and final admission only", label);
+        let mut buf = [0u8; 2048];
+        match want_cap {
+            None => {
+                assert_eq!(
+                    net.counters(true).response_refused,
+                    before.response_refused + 1,
+                    "{}: refused before the commit",
+                    label
+                );
+                assert_eq!(
+                    net.a.peer.lock().endpoint().addr,
+                    Some(net.b.addr),
+                    "{}",
+                    label
+                );
+                assert!(
+                    roamed.recv_from(&mut buf).is_err(),
+                    "{}: nothing sent",
+                    label
+                );
+            }
+            Some(cap) => {
+                assert_eq!(
+                    net.a.peer.lock().endpoint().addr,
+                    Some(new_from),
+                    "{}",
+                    label
+                );
+                let (host, route) = net.owner(true, |o| o.host_cap());
+                assert_eq!(
+                    route, final_facts,
+                    "{}: the admitted route is adopted",
+                    label
+                );
+                assert_eq!(host, cap, "{}: its ceiling", label);
+                assert_eq!(wg_responses(&net, true), responses + 1, "{}", label);
+                let (n, _) = roamed.recv_from(&mut buf).expect("the response");
+                assert_eq!((n as u32, buf[0]), (size, 2), "{}", label);
+                assert_eq!(net.counters(true).response_dropped, 0, "{}", label);
+            }
+        }
+    }
+}
+
+/// PR126 R3 on the Device: a roaming CAP_REQ moves B to a new source whose
+/// route gives different effective codec sizes (a 1300 link against the
+/// loopback). The adopted sizes bind before the CAP_REQ is dispatched, so
+/// this first request makes the inbound negotiation and its CAP_ACK goes to
+/// the new source. Control: a new source with the same sizes.
+#[test]
+fn pr126_r3_device_roaming_cap_req_answered_under_adopted_sizes() {
+    use super::pmtu::test_routes;
+    // Each case its own source: scripted routes persist on the thread.
+    for (label, if_mtu, roamed) in [
+        ("smaller ceiling", Some(1300u32), "127.0.0.3:40405"),
+        ("same sizes", None, "127.0.0.4:40406"),
+    ] {
+        let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+        net.write(true, &ipv4(200, true), 0);
+        let roamed: SocketAddr = roamed.parse().unwrap();
+        if let Some(mtu) = if_mtu {
+            test_routes::script(roamed, Some(egress(mtu)));
+        }
+        let mut seen = None;
+        let mut t = 0;
+        while t <= 1_000 && seen.is_none() {
+            step_with(&net, t, &mut |to_a, data, _| {
+                if !to_a && data.len() == CAP_REQ_U && seen.is_none() {
+                    let path = net.owner(false, |o| o.path_generation());
+                    let local = net.owner(false, |o| o.codec().sizes().local_max_u);
+                    net.ingress(false, data, roamed, false, t);
+                    let moved = net.owner(false, |o| o.path_generation()) > path;
+                    let after = net.owner(false, |o| o.codec().sizes().local_max_u);
+                    let inbound = net.owner(false, |o| o.codec().has_inbound_negotiation());
+                    let answered = !attempts_to(&net, roamed).is_empty()
+                        || net.owner(false, |o| {
+                            o.codec().response_pending() || o.output_ids()[1].is_some()
+                        });
+                    seen = Some((moved, (local, after), inbound, answered));
+                    return false;
+                }
+                true
+            });
+            t += 250;
+        }
+        let (moved, (local, after), inbound, answered) = seen.expect("B's roaming CAP_REQ");
+        assert!(moved, "{}: adopted", label);
+        assert_eq!(
+            local != after,
+            if_mtu.is_some(),
+            "{}: sizes {} -> {}",
+            label,
+            local,
+            after
+        );
+        assert!(inbound, "{}: this first CAP_REQ negotiates", label);
+        assert!(
+            answered,
+            "{}: its CAP_ACK is owned for the new source",
+            label
+        );
+    }
+}

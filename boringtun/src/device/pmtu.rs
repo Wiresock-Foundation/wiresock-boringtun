@@ -79,7 +79,8 @@ use crate::noise::budget::transport_plaintext_room;
 use crate::noise::errors::WireGuardError;
 use crate::noise::pmtu_control::{
     mandatory_sizes, Completion, ControlConfig, ControlSizes, Disposition, EncodeInput, Ingress,
-    Limits, MandatoryRefusal, MandatorySizes, OsEntropy, PmtuControl, ReadReport, Refusal, MAX_U,
+    Limits, MandatoryRefusal, MandatorySizes, OsEntropy, PathCodec, PmtuControl, ReadReport,
+    Refusal, MAX_U,
 };
 use crate::noise::{Authenticated, Packet, TunnResult};
 use crate::pmtu::inner::{
@@ -1037,17 +1038,26 @@ fn route_from(pin: &Pin, from: FlowSource) -> Option<RouteFacts> {
 pub(super) mod test_routes {
     use super::{FlowSource, RouteFacts};
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::net::SocketAddr;
+
+    type Answers = HashMap<SocketAddr, VecDeque<Option<RouteFacts>>>;
 
     thread_local! {
         static ROUTES: RefCell<HashMap<SocketAddr, Option<RouteFacts>>> = RefCell::new(HashMap::new());
+        static SEQUENCE: RefCell<Answers> = RefCell::new(HashMap::new());
         static SEEN: RefCell<Vec<(SocketAddr, Option<u32>, FlowSource)>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Answer lookups toward `to` with `facts` (`None`: the lookup fails).
     pub(in crate::device) fn script(to: SocketAddr, facts: Option<RouteFacts>) {
         ROUTES.with(|r| r.borrow_mut().insert(to, facts));
+    }
+
+    /// Answer the next lookups toward `to` with `answers`, one each, in
+    /// order, before any [`script`]ed answer.
+    pub(in crate::device) fn script_sequence(to: SocketAddr, answers: Vec<Option<RouteFacts>>) {
+        SEQUENCE.with(|q| q.borrow_mut().insert(to, answers.into()));
     }
 
     /// Every lookup made on this thread, in order, with its inputs.
@@ -1061,7 +1071,8 @@ pub(super) mod test_routes {
         from: FlowSource,
     ) -> Option<Option<RouteFacts>> {
         SEEN.with(|s| s.borrow_mut().push((to, fwmark, from)));
-        ROUTES.with(|r| r.borrow().get(&to).copied())
+        let next = SEQUENCE.with(|q| q.borrow_mut().get_mut(&to).and_then(VecDeque::pop_front));
+        next.or_else(|| ROUTES.with(|r| r.borrow().get(&to).copied()))
     }
 }
 
@@ -1622,7 +1633,14 @@ impl PeerPmtu {
         if !moves || current == Some(from) {
             return self.limits(busy_response);
         }
-        let pin = path.shared(from).map(|shared| {
+        self.move_limits(self.candidate_pin(from, path), from, busy_response)
+    }
+
+    /// The pin [`Self::desired_pin`] makes once the endpoint has moved to
+    /// `from` (the qualified shared socket of its family; a move closes any
+    /// connected socket), with its route facts observed now.
+    fn candidate_pin(&self, from: SocketAddr, path: &PathFacts) -> Option<Pin> {
+        path.shared(from).map(|shared| {
             let mut pin = Pin {
                 to: from,
                 socket: PmtuSocket::Shared {
@@ -1635,20 +1653,45 @@ impl PeerPmtu {
             };
             pin.route = route_from(&pin, FlowSource::of(&shared.sock));
             pin
-        });
-        let family = family_of(Some(from));
+        })
+    }
+
+    /// The host cap U a pin on a path of `family` gives (see [`Self::host_u`]).
+    fn pin_host_u(&self, pin: Option<Pin>, family: Family) -> u32 {
         let headers = headers_of(family);
-        let host = self
-            .settings
+        self.settings
             .max_outer
             .saturating_sub(headers + pmtu_socket::UDP_HEADER)
             .min(local_u(pin, family, headers))
-            .min(MAX_U);
+            .min(MAX_U)
+    }
+
+    /// The admission limits of a move to `pin` (toward `from`).
+    fn move_limits(&self, pin: Option<Pin>, from: SocketAddr, busy_response: bool) -> Limits {
+        let family = family_of(Some(from));
+        let host = self.pin_host_u(pin, family);
         let initial = match family {
             Family::Ipv4 => 1200,
-            Family::Ipv6 => family_base(family, headers).unwrap_or(1232),
+            Family::Ipv6 => family_base(family, headers_of(family)).unwrap_or(1232),
         };
         self.limits_on(host, Some(initial), busy_response)
+    }
+
+    /// The codec sizes and qualification of a path pinned to `pin` -- what
+    /// [`Self::reconfigure_codec`] will compute once it is current.
+    fn pin_codec(&self, pin: Option<Pin>, family: Family) -> Option<PathCodec> {
+        codec_sizes(
+            &self.settings,
+            &self.mandatory,
+            family,
+            headers_of(family),
+            self.pin_host_u(pin, family),
+        )
+        .ok()
+        .map(|sizes| PathCodec {
+            sizes,
+            qualified: pin.is_some_and(|p| p.qualified),
+        })
     }
 
     // ------------------------------------------------------------ path
@@ -1727,7 +1770,10 @@ impl PeerPmtu {
         };
         self.pin = pin;
         self.path_gen = gen;
-        self.ctx.path_changed(gen);
+        // The codec moves with the new path's sizes and qualification (an
+        // adoption already moved it, with the same ones).
+        let codec = self.pin_codec(pin, family_of(pin.map(|p| p.to)));
+        self.ctx.path_changed_to(gen, codec);
         for class in [Class::Initiated, Class::Response, Class::Ordinary] {
             if self.outputs[class.index()]
                 .as_ref()
@@ -2081,10 +2127,14 @@ impl PeerPmtu {
 
     /// Why an unaccepted output may no longer be sent, if it may not: the
     /// facts it was bound to at serialization -- path, profile, the session
-    /// whose keys sealed it, and for application data the directional
-    /// permission and the cap -- rechecked against the current ones. A WG
-    /// handshake or junk datagram has no session or permission binding: it
-    /// bootstraps the session that data needs.
+    /// whose keys sealed it, for application data the directional
+    /// permission, and for every kind the byte cap that kind is sent under
+    /// (a PROBE its candidate budget, everything else -- WG answers, keepalives,
+    /// control, data -- the ordinary cap) -- rechecked against the current
+    /// ones, so retained bytes are never sent above a cap that has since
+    /// fallen (a lease expiry, a lower route). A WG handshake or junk
+    /// datagram has no session or permission binding: it bootstraps the
+    /// session that data needs.
     fn output_invalid(&self, peer: &Peer, class: Class) -> Option<Cause> {
         let out = self.outputs[class.index()].as_ref()?;
         if matches!(out.state, OutState::Accepted { .. }) {
@@ -2101,15 +2151,27 @@ impl PeerPmtu {
                 return Some(Cause::SessionChanged);
             }
         }
-        if out.data {
-            if !self.data_permitted() {
-                return Some(Cause::PermissionRevoked);
-            }
-            if out.bytes.len() > self.ordinary_cap() as usize {
-                return Some(Cause::CapReduced);
-            }
+        if out.data && !self.data_permitted() {
+            return Some(Cause::PermissionRevoked);
+        }
+        let cap = match out.kind {
+            Kind::Probe => self.probe_cap(),
+            _ => self.ordinary_cap(),
+        };
+        if out.bytes.len() > cap as usize {
+            return Some(Cause::CapReduced);
         }
         None
+    }
+
+    /// The finite candidate budget a PROBE is sent under (see [`Self::limits`]).
+    fn probe_cap(&self) -> u32 {
+        self.controller
+            .status()
+            .hard_max
+            .get()
+            .min(self.host_u().max(1))
+            .max(1)
     }
 
     /// Expire outputs whose local deadline passed (`now >= deadline`) or
@@ -3044,16 +3106,21 @@ impl PeerPmtu {
         result: TunnResult<'_>,
         report: ReadReport,
         owns: &dyn Fn(IpAddr) -> bool,
-        adopted: Option<(SocketAddr, u64)>,
+        adopted: Option<(SocketAddr, u64, Option<Option<Pin>>)>,
         now: u64,
     ) -> Followup {
         let mut follow = Followup::default();
         // The old path's identities die before any evidence from this read
         // reaches the controller (the codec already invalidated its own).
-        if let (true, Some((from, candidate))) = (report.path_adopted, adopted) {
+        // A move admitted against an observed candidate adopts exactly that
+        // pin -- its route, socket and ceiling -- not a later observation.
+        if let (true, Some((from, candidate, admitted))) = (report.path_adopted, adopted) {
             peer.tunnel.discard_imitation_hint();
             peer.adopt_endpoint(from);
-            let pin = self.pin_now(peer, env);
+            let pin = match admitted {
+                Some(pin) => pin,
+                None => self.pin_now(peer, env),
+            };
             self.new_path(pin, now, Some(candidate));
         }
         match result {
@@ -4029,14 +4096,15 @@ pub(super) fn commit_shared(
         // A move is admitted under the previewed limits of the path it
         // moves to, before anything is committed: a refused answer leaves
         // the endpoint, the old path and the handshake as they were.
+        // The route observed here is the one admission and adoption both
+        // use: one candidate pin, kept through the commit.
         let busy = !o.response_admissible();
-        let limits = o.admission_limits(
-            p.endpoint().addr,
-            packet.moves_endpoint(),
-            from,
-            &env.path(),
-            busy,
-        );
+        let admitted = new_source.then(|| o.candidate_pin(from, &env.path()));
+        let limits = match admitted {
+            Some(pin) => o.move_limits(pin, from, busy),
+            None => o.limits(busy),
+        };
+        let codec = admitted.and_then(|pin| o.pin_codec(pin, family_of(Some(from))));
         let ingress = Ingress {
             original_u: datagram.len() as u32,
             truncated: datagram.len() >= super::MAX_UDP_SIZE,
@@ -4045,6 +4113,7 @@ pub(super) fn commit_shared(
             source: Some(from),
             limits,
             now: MonotonicMillis(now),
+            candidate: codec,
         };
         let (result, report) = p.tunnel.pmtu_commit_authenticated(
             &mut o.ctx,
@@ -4060,7 +4129,15 @@ pub(super) fn commit_shared(
                 p.tunnel.restore_udp_window(window);
             }
         }
-        let f = o.finish_read(p, env, result, report, owns, Some((from, candidate)), now);
+        let f = o.finish_read(
+            p,
+            env,
+            result,
+            report,
+            owns,
+            Some((from, candidate, admitted)),
+            now,
+        );
         o.finish(f)
     })
     .unwrap_or_default()
@@ -4091,6 +4168,7 @@ pub(super) fn ingress_connected(
             source: Some(from),
             limits: o.limits(busy),
             now: MonotonicMillis(now),
+            candidate: None,
         };
         let (result, report) =
             p.tunnel
@@ -4475,6 +4553,12 @@ impl PeerPmtu {
             |p| p.socket,
         );
         self.complete(class, socket, outcome, now, now)
+    }
+
+    /// The ordinary byte cap now (what a held non-PROBE output must fit).
+    #[cfg(test)]
+    pub(super) fn ordinary_cap_now(&self) -> u32 {
+        self.ordinary_cap()
     }
 
     pub(super) fn output_blocked(&self, class: Class) -> bool {

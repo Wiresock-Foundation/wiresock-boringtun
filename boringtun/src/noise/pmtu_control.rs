@@ -588,9 +588,14 @@ impl SharedAdmission {
     /// These budgets as seen from another clock domain, for an owner whose
     /// call clock is not the accounting clock (`pmtu::shared`): `from` is the
     /// accounting clock's reading and `to` the owner's, taken together. Every
-    /// refill reference moves by `to - from`, so a refill at `to` earns what
-    /// the accounting clock elapsed, and a retry instant comes back in the
-    /// owner's domain. `rebased(to, from)` moves them back.
+    /// bucket -- both classes, whichever the call uses -- is first refilled
+    /// to `from` on its own clock, so the credit it earned there is settled
+    /// before the move; then every refill reference moves by `to - from`
+    /// (now exactly `from` to `to`, nothing saturates however young the
+    /// owner's clock is), a refill at `to` earns nothing more, and a retry
+    /// instant comes back in the owner's domain. `rebased(to, from)` moves
+    /// them back the same way. A jump of the owner's clock alone earns
+    /// nothing: only accounting-clock time does.
     #[cfg(feature = "ffi-bindings")]
     pub(crate) fn rebased(&self, from: MonotonicMillis, to: MonotonicMillis) -> Self {
         let mut s = self.clone();
@@ -600,6 +605,7 @@ impl SharedAdmission {
             &mut s.resp_packets,
             &mut s.resp_bytes,
         ] {
+            b.refill(from.0);
             b.rebase(from.0, to.0);
         }
         s
@@ -607,10 +613,39 @@ impl SharedAdmission {
 
     /// Spend every initiation packet token at `now`, as other peers'
     /// initiations would: the next one is admitted only after the refill.
-    #[cfg(all(test, any(feature = "device", feature = "ffi-bindings")))]
+    #[cfg(test)]
     pub(crate) fn exhaust_initiation(&mut self, now: MonotonicMillis) {
         self.init_packets.refill(now.0);
         self.init_packets.scaled = 0;
+    }
+
+    /// Spend every response packet token at `now`.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn exhaust_response(&mut self, now: MonotonicMillis) {
+        self.resp_packets.refill(now.0);
+        self.resp_packets.scaled = 0;
+    }
+
+    /// Whole initiation and response packet tokens available at `now` on
+    /// this value's clock (a refill of a copy; nothing is changed).
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn packets_at(&self, now: MonotonicMillis) -> (u64, u64) {
+        let (mut i, mut r) = (self.init_packets, self.resp_packets);
+        i.refill(now.0);
+        r.refill(now.0);
+        (i.scaled / Bucket::SCALE, r.scaled / Bucket::SCALE)
+    }
+
+    /// Whether an initiation of `u` bytes is admitted at `now`, and else
+    /// the instant it will be (this value's clock).
+    #[cfg(test)]
+    pub(crate) fn initiation_check(&self, now: MonotonicMillis, u: u64) -> Result<(), Option<u64>> {
+        let (mut p, mut b) = (self.init_packets, self.init_bytes);
+        p.refill(now.0);
+        b.refill(now.0);
+        later(p.check(now.0, 1), b.check(now.0, u))
     }
 }
 
@@ -912,6 +947,8 @@ pub(crate) struct AnswerHold {
 /// Bounded, saturating local diagnostics. Counts only; no bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Diagnostics {
+    /// Authenticated control received on an unqualified path.
+    pub(crate) unqualified: u64,
     pub(crate) malformed: u64,
     pub(crate) unknown_envelope: u64,
     pub(crate) ignored: u64,
@@ -1001,6 +1038,9 @@ pub(crate) struct Ingress {
     pub(crate) source: Option<std::net::SocketAddr>,
     pub(crate) limits: Limits,
     pub(crate) now: MonotonicMillis,
+    /// The candidate path's sizes and qualification, applied when this read
+    /// adopts it, before its own dispatch (`None`: keep the current ones).
+    pub(crate) candidate: Option<PathCodec>,
 }
 
 /// The one initiated request. It occupies the slot until its lifecycle ends:
@@ -1103,6 +1143,20 @@ pub(crate) struct PmtuControl {
     last_initiation: Option<u64>,
     response_bucket: Bucket,
     diagnostics: Diagnostics,
+    /// Whether the current path carries every transport qualification E
+    /// needs. On an unqualified path discovery is off: authenticated
+    /// control is consumed without an answer or an observation, and nothing
+    /// is emitted, so the peer never gets size evidence from it.
+    qualified: bool,
+}
+
+/// What a path change brings to the codec: that path's sizes and whether
+/// it is qualified for E. Applied with the path itself, before anything
+/// received on it is dispatched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PathCodec {
+    pub(crate) sizes: ControlSizes,
+    pub(crate) qualified: bool,
 }
 
 impl fmt::Debug for PmtuControl {
@@ -1120,6 +1174,7 @@ impl fmt::Debug for PmtuControl {
                 &self.response.map(|r| (r.handle, r.header.kind)),
             )
             .field("diagnostics", &self.diagnostics)
+            .field("qualified", &self.qualified)
             .finish()
     }
 }
@@ -1147,6 +1202,7 @@ impl PmtuControl {
             last_initiation: None,
             response_bucket: Bucket::new(2, 2),
             diagnostics: Diagnostics::default(),
+            qualified: true,
         })
     }
 
@@ -1228,12 +1284,35 @@ impl PmtuControl {
     /// A trusted host route/socket change, or an adopted authenticated source:
     /// the old path's identities, negotiations and response die first.
     pub(crate) fn path_changed(&mut self, path: u64) -> bool {
+        self.path_changed_to(path, None)
+    }
+
+    /// [`Self::path_changed`], also taking the new path's sizes and
+    /// qualification (`None`: unchanged) with it, so whatever is received
+    /// on the new path -- the adopting packet first -- is dispatched under
+    /// them, and a later reconfiguration to the same sizes keeps what it
+    /// started. Sizes this context cannot hold are left as they were (the
+    /// owner's own reconfiguration then fails closed).
+    pub(crate) fn path_changed_to(&mut self, path: u64, codec: Option<PathCodec>) -> bool {
         if path <= self.path {
             return false;
         }
         self.clear_discovery();
         self.path = path;
+        if let Some(c) = codec {
+            let next = self.config.with_sizes(c.sizes);
+            if next.valid() {
+                self.config = next;
+            }
+            self.qualified = c.qualified;
+        }
         true
+    }
+
+    /// Whether the current path is qualified for E.
+    #[cfg(test)]
+    pub(crate) fn qualified(&self) -> bool {
+        self.qualified
     }
 
     pub(crate) fn profile_changed(&mut self, profile: u64) -> bool {
@@ -1570,6 +1649,7 @@ pub(crate) struct ReadHook<'c> {
     wire_len: usize,
     exact: bool,
     candidate_path: u64,
+    candidate: Option<PathCodec>,
     now: u64,
     hold: AnswerHold,
 }
@@ -1730,7 +1810,7 @@ impl Tunn {
     ) -> Result<Encoded<'a>, Refusal> {
         let now = input.now.0;
         let r = *input.request;
-        if !ctx.config.enabled {
+        if !ctx.config.enabled || !ctx.qualified {
             return Err(Refusal::Disabled);
         }
         ctx.advance(now)?;
@@ -1922,6 +2002,7 @@ impl Tunn {
             wire_len: datagram.len(),
             exact,
             candidate_path: ingress.candidate_path,
+            candidate: ingress.candidate,
             now: now.0,
             hold,
         };
@@ -1985,7 +2066,10 @@ impl Tunn {
             }
         }
         if adopting {
-            hook.ctx.path_changed(hook.candidate_path);
+            // The candidate's sizes and qualification are the new path's
+            // from here on: this packet is dispatched under them.
+            hook.ctx
+                .path_changed_to(hook.candidate_path, hook.candidate);
             hook.report.path_adopted = true;
         }
         if held {
@@ -2054,6 +2138,13 @@ impl Tunn {
             s4,
             now: hook.now,
         };
+        if !hook.ctx.qualified {
+            // An unqualified path takes no part in discovery: the frame's
+            // replay and session effects above stand, but it is neither
+            // answered nor observed.
+            bump(&mut hook.ctx.diagnostics.unqualified);
+            return;
+        }
         let disposition = match parse(&dst[..len]) {
             Err(ParseError::UnknownEnvelope) => {
                 bump(&mut hook.ctx.diagnostics.unknown_envelope);
@@ -2085,7 +2176,7 @@ impl Tunn {
         now: MonotonicMillis,
         dst: &'a mut [u8],
     ) -> Result<ResponseOutput<'a>, Refusal> {
-        if !ctx.config.enabled {
+        if !ctx.config.enabled || !ctx.qualified {
             return Err(Refusal::Disabled);
         }
         ctx.advance(now.0)?;
@@ -2582,6 +2673,7 @@ impl Tunn {
             wire_len: datagram.len(),
             exact,
             candidate_path: ingress.candidate_path,
+            candidate: ingress.candidate,
             now: now.0,
             hold: AnswerHold::default(),
         };

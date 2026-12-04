@@ -970,6 +970,8 @@ pub(crate) struct Ipv4Fragmenter {
     sent: usize,
     emitted: u32,
     count: u32,
+    /// Keep the original after the final piece until `take_completed`.
+    hold: bool,
 }
 
 impl fmt::Debug for Ipv4Fragmenter {
@@ -1026,6 +1028,7 @@ impl Ipv4Fragmenter {
             sent: 0,
             emitted: 0,
             count,
+            hold: false,
         })
     }
 
@@ -1092,9 +1095,33 @@ impl Ipv4Fragmenter {
         self.emitted += 1;
         if final_piece {
             self.state = CursorState::Complete;
-            self.packet = Vec::new();
+            if !self.hold {
+                self.packet = Vec::new();
+            }
         }
         Ok(FragmentStep::Fragment(info))
+    }
+
+    /// Keep the original after the final piece is written, for an owner
+    /// whose final piece may still be canceled before it is sent -- a
+    /// partial drop whose feedback quotes it ([`Self::take_completed`]).
+    /// Without this, completion releases it at once.
+    #[cfg_attr(not(feature = "ffi-bindings"), allow(dead_code))]
+    pub(crate) fn hold_until_taken(mut self) -> Self {
+        self.hold = true;
+        self
+    }
+
+    /// The original of a cursor whose final piece was written (held by
+    /// [`Self::hold_until_taken`]), once.
+    #[cfg_attr(not(feature = "ffi-bindings"), allow(dead_code))]
+    pub(crate) fn take_completed(&mut self) -> Option<Vec<u8>> {
+        match self.state {
+            CursorState::Complete if !self.packet.is_empty() => {
+                Some(std::mem::take(&mut self.packet))
+            }
+            _ => None,
+        }
     }
 
     /// Cancel a draining cursor, returning the original exactly once.
