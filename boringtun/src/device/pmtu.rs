@@ -791,10 +791,14 @@ struct Output {
     /// Application data (data, fragment, drain): it also needs the current
     /// directional permission and must fit the current ordinary cap.
     data: bool,
-    /// The S4 prefix length W this transport-data frame was framed with
-    /// (`None`: not transport data -- handshake, cookie, junk, imitation or
-    /// a timer output -- which is never a correlation record).
+    /// The S4 prefix length W this transport frame was framed with (`None`:
+    /// not transport -- handshake, cookie, junk or imitation -- which is
+    /// never a correlation record).
     prefix: Option<u16>,
+    /// How the producer framed these bytes (`emit`'s `produced`), for tests
+    /// that check the window rule end to end.
+    #[cfg(test)]
+    produced: Option<PacketKind>,
     bytes: Vec<u8>,
     state: OutState,
     /// Local deadline: `now >= deadline` expires an unaccepted output.
@@ -986,10 +990,11 @@ pub(super) struct PeerPmtu {
     /// whether it was stored.
     #[cfg(test)]
     pub(super) hint_records: Vec<(Kind, bool)>,
-    /// The same offers: kind, whether the output carries a correlation
-    /// window (its producer framed it as transport) and its U.
+    /// The same offers: kind, how its producer framed it (`None` for an
+    /// output whose kind alone decides), whether it carries a correlation
+    /// window and its U.
     #[cfg(test)]
-    pub(super) hint_offers: Vec<(Kind, bool, usize)>,
+    pub(super) hint_offers: Vec<(Kind, Option<PacketKind>, bool, usize)>,
     /// Every classifier outcome of a drained report (`None`: entry fault).
     #[cfg(test)]
     pub(super) hint_outcomes: Vec<Option<crate::pmtu::hints::HintOutcome>>,
@@ -2615,6 +2620,8 @@ impl PeerPmtu {
             session,
             data,
             prefix,
+            #[cfg(test)]
+            produced,
             bytes,
             state: OutState::Ready,
             deadline,
@@ -2720,8 +2727,12 @@ impl PeerPmtu {
         #[cfg(test)]
         if let Some(out) = self.outputs[class.index()].as_ref() {
             self.hint_records.push((out.kind, recorded));
-            self.hint_offers
-                .push((out.kind, out.prefix.is_some(), out.bytes.len()));
+            self.hint_offers.push((
+                out.kind,
+                out.produced,
+                out.prefix.is_some(),
+                out.bytes.len(),
+            ));
         }
         let _ = recorded;
     }

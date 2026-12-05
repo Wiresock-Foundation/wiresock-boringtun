@@ -6373,6 +6373,19 @@ fn device_hints_ring_records_send_time_w_and_window() {
     }
 }
 
+/// `initiation_from` under a Jc profile: the tunnel sends its junk first,
+/// so take outputs until one is framed as the initiation itself.
+fn initiation_past_junk(net: &Net, a: bool) -> Vec<u8> {
+    use crate::noise::op_report::PacketKind;
+    for _ in 0..16 {
+        let d = initiation_from(net, a);
+        if net.end(a).peer.lock().tunnel.last_output_kind() == PacketKind::HandshakeInitiation {
+            return d;
+        }
+    }
+    panic!("no initiation after 16 outputs");
+}
+
 #[test]
 fn device_hints_ring_skips_handshake_cookie_junk() {
     // Handshake, junk and imitation datagrams carry no correlation window
@@ -6381,8 +6394,9 @@ fn device_hints_ring_skips_handshake_cookie_junk() {
     // it, not by its producer class: with no padding its transport
     // keepalives (exactly 32 bytes at W = 0) carry a window but stay below
     // the ring's floor + 8, and every other datagram here (initiations,
-    // A's genuine handshake response, 600..1400-byte junk) carries none. The
-    // cookie reply's rule is `device_hints_window_only_for_framed_transport`.
+    // A's genuine handshake response, junk) carries none. The cookie
+    // reply's rule is `device_hints_window_only_for_framed_transport`.
+    use crate::noise::op_report::PacketKind as P;
     let net = Net::with(
         Some(Policy::Preferred),
         Some(Policy::Preferred),
@@ -6393,43 +6407,53 @@ fn device_hints_ring_skips_handshake_cookie_junk() {
     connect_hinted(&net, true, true);
     net.establish(&ipv4(200, true));
     // A genuine handshake response from A: B initiates.
-    let from_b = initiation_from(&net, false);
+    let from_b = initiation_past_junk(&net, false);
     net.ingress(true, &from_b, net.b.addr, false, 6_000);
     net.run(6_000, 7_000, 250);
     net.owner(true, |o| {
-        assert!(
+        // Each datagram is named by how its producer framed it, never by its
+        // length: the Device's control budget clamps ordinary junk (Jmin
+        // 600) down to whatever it allows at that moment.
+        let framed = |p: P| {
             o.hint_offers
                 .iter()
-                .any(|(k, w, u)| matches!(k, Kind::Handshake | Kind::Timer) && *u == 148 && !w),
+                .filter(move |(_, f, _, _)| *f == Some(p))
+                .collect::<Vec<_>>()
+        };
+        let init = framed(P::HandshakeInitiation);
+        assert!(
+            init.iter()
+                .any(|(k, _, w, u)| matches!(k, Kind::Handshake | Kind::Timer) && *u == 148 && !w),
             "an initiation: {:?}",
             o.hint_offers
         );
         assert!(
-            o.hint_offers
+            framed(P::HandshakeResponse)
                 .iter()
-                .any(|(k, _, u)| *k == Kind::WgResponse && *u == 92),
+                .any(|(k, _, w, u)| *k == Kind::WgResponse && *u == 92 && !w),
             "A's handshake response: {:?}",
             o.hint_offers
         );
+        let junk = framed(P::Junk);
         assert!(
-            o.hint_offers
-                .iter()
-                .any(|(k, w, u)| *k != Kind::Data && *u >= 600 && !w),
+            junk.iter()
+                .any(|(k, _, _, _)| matches!(k, Kind::Handshake | Kind::Timer)),
             "junk: {:?}",
             o.hint_offers
         );
         assert!(
-            o.hint_offers
+            framed(P::TransportKeepalive)
                 .iter()
-                .any(|(k, w, u)| *k == Kind::WgResponse && *u == 32 && *w),
+                .any(|(k, _, w, u)| *k == Kind::WgResponse && *u == 32 && *w),
             "the completing keepalive is framed as transport: {:?}",
             o.hint_offers
         );
-        for ((k, window, u), (k2, stored)) in o.hint_offers.iter().zip(&o.hint_records) {
+        for ((k, f, window, u), (k2, stored)) in o.hint_offers.iter().zip(&o.hint_records) {
             assert_eq!(k, k2);
             if matches!(k, Kind::Handshake | Kind::Timer | Kind::WgResponse) {
-                assert_eq!(*window, *u == 32, "{:?} of U {}", k, u);
-                assert!(!stored, "{:?} of U {} was recorded", k, u);
+                let transport = matches!(f, Some(P::TransportKeepalive | P::TransportData));
+                assert_eq!(*window, transport, "{:?} framed {:?} of U {}", k, f, u);
+                assert!(!stored, "{:?} framed {:?} of U {} was recorded", k, f, u);
             }
         }
         assert!(
@@ -6439,7 +6463,8 @@ fn device_hints_ring_skips_handshake_cookie_junk() {
         );
     });
     // A long quote of a handshake initiation matches no stored entry.
-    let init = initiation_from(&net, true);
+    let init = initiation_past_junk(&net, true);
+    assert_eq!(init.len(), 148);
     let to_b = net.endpoint_of(true);
     net.report(
         true,
@@ -6581,11 +6606,16 @@ fn release_held(net: &Net, class: Class, kind: Kind, held: &[u8], mark: usize, n
     net.owner(true, |o| {
         let offered: Vec<_> = o.hint_offers[mark..]
             .iter()
-            .filter(|(k, _, _)| *k == kind)
+            .filter(|(k, _, _, _)| *k == kind)
             .collect();
         assert_eq!(
             offered,
-            vec![&(kind, true, held.len())],
+            vec![&(
+                kind,
+                Some(crate::noise::op_report::PacketKind::TransportKeepalive),
+                true,
+                held.len()
+            )],
             "{:?}",
             o.hint_offers
         );
