@@ -77,6 +77,7 @@ use super::udp_diagnostics::{self, DeviceUdpDiagnostics, ListenerId, PmtuSocket,
 use crate::noise::amnezia::AmneziaConfig;
 use crate::noise::budget::transport_plaintext_room;
 use crate::noise::errors::WireGuardError;
+use crate::noise::op_report::PacketKind;
 use crate::noise::pmtu_control::{
     mandatory_sizes, Completion, ControlConfig, ControlSizes, Disposition, EncodeInput, Ingress,
     Limits, MandatoryRefusal, MandatorySizes, OsEntropy, PathCodec, PmtuControl, ReadReport,
@@ -985,6 +986,10 @@ pub(super) struct PeerPmtu {
     /// whether it was stored.
     #[cfg(test)]
     pub(super) hint_records: Vec<(Kind, bool)>,
+    /// The same offers: kind, whether the output carries a correlation
+    /// window (its producer framed it as transport) and its U.
+    #[cfg(test)]
+    pub(super) hint_offers: Vec<(Kind, bool, usize)>,
     /// Every classifier outcome of a drained report (`None`: entry fault).
     #[cfg(test)]
     pub(super) hint_outcomes: Vec<Option<crate::pmtu::hints::HintOutcome>>,
@@ -1056,6 +1061,29 @@ pub(super) mod test_nonces {
 }
 
 /// The family floor U for `headers` actual outer IP header bytes.
+/// Whether an output of `kind` is a transport-data datagram, which alone
+/// carries a correlation window (contract §10.3). E control and data are
+/// transport by their producer. A timer output or a WG answer is transport
+/// only when the producing site recorded it so as it framed it (`produced`,
+/// `Tunn::last_output_kind`): a keepalive, padded or not, or a queued data
+/// frame -- never a handshake, cookie reply, junk or imitation datagram, and
+/// never when nothing was recorded.
+pub(super) fn carries_window(kind: Kind, produced: Option<PacketKind>) -> bool {
+    match kind {
+        Kind::CapReq
+        | Kind::Probe
+        | Kind::ControlAck
+        | Kind::Data
+        | Kind::Fragment
+        | Kind::Drain => true,
+        Kind::WgResponse | Kind::Timer => matches!(
+            produced,
+            Some(PacketKind::TransportKeepalive | PacketKind::TransportData)
+        ),
+        Kind::Handshake => false,
+    }
+}
+
 fn family_base(family: Family, headers: u32) -> Option<u32> {
     match family {
         Family::Ipv4 => Some(548),
@@ -1358,6 +1386,8 @@ impl PeerPmtu {
             draws: Vec::new(),
             #[cfg(test)]
             hint_records: Vec::new(),
+            #[cfg(test)]
+            hint_offers: Vec::new(),
             #[cfg(test)]
             hint_outcomes: Vec::new(),
         })
@@ -2526,6 +2556,11 @@ impl PeerPmtu {
     }
 
     /// Store owned ciphertext in a reserved class and send it once.
+    /// `produced` is, for a timer output or a WG answer, the kind the
+    /// producing site recorded when it framed these bytes
+    /// (`Tunn::last_output_kind`, read right after the producer returned):
+    /// only a transport keepalive or data frame among them carries a
+    /// correlation window. Every other kind is known by its producer here.
     #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
@@ -2539,6 +2574,7 @@ impl PeerPmtu {
         bytes: Vec<u8>,
         deadline: Option<u64>,
         now: u64,
+        produced: Option<PacketKind>,
     ) -> Followup {
         // An initiated output keeps its request's local deadline; every
         // other output gets one captured T from now.
@@ -2559,15 +2595,15 @@ impl PeerPmtu {
         };
         // W is the profile's S4 prefix at framing time; an output framed
         // under an older profile is canceled before it is ever sent, so this
-        // is also the W of the datagram the kernel sees.
-        let prefix = match kind {
-            Kind::CapReq
-            | Kind::Probe
-            | Kind::ControlAck
-            | Kind::Data
-            | Kind::Fragment
-            | Kind::Drain => u16::try_from(Self::s4_overhead(peer).saturating_sub(32)).ok(),
-            Kind::WgResponse | Kind::Timer | Kind::Handshake => None,
+        // is also the W of the datagram the kernel sees. A timer output or a
+        // WG answer has one only when its producer framed it as transport (a
+        // keepalive, padded or not); a handshake, cookie reply, junk or
+        // imitation datagram has none. Neither its length nor its first byte
+        // decides that.
+        let prefix = if carries_window(kind, produced) {
+            u16::try_from(Self::s4_overhead(peer).saturating_sub(32)).ok()
+        } else {
+            None
         };
         self.outputs[class.index()] = Some(Output {
             id,
@@ -2676,12 +2712,16 @@ impl PeerPmtu {
     /// Record a fully Sent transport-data datagram on the hints socket in
     /// the correlation ring, through the 7.0 controller entry: its actual
     /// bytes, send-time W, U, handle and class, binding, socket, endpoint
-    /// and acceptance time. Nothing else is ever recorded.
+    /// and acceptance time. A timer output or WG answer qualifies only when
+    /// its producer framed it as transport (`emit`). Nothing else is ever
+    /// recorded.
     fn record_hint(&mut self, class: Class, socket: PmtuSocket, accepted_at: u64) {
         let recorded = self.try_record_hint(class, socket, accepted_at);
         #[cfg(test)]
         if let Some(out) = self.outputs[class.index()].as_ref() {
             self.hint_records.push((out.kind, recorded));
+            self.hint_offers
+                .push((out.kind, out.prefix.is_some(), out.bytes.len()));
         }
         let _ = recorded;
     }
@@ -2894,6 +2934,9 @@ impl PeerPmtu {
             }
             _ => return follow,
         };
+        // How the timer site framed these bytes, read before anything else
+        // can produce output.
+        let produced = Some(peer.tunnel.last_output_kind());
         follow.merge(self.emit(
             peer,
             env,
@@ -2905,6 +2948,7 @@ impl PeerPmtu {
             bytes,
             None,
             now,
+            produced,
         ));
         follow
     }
@@ -2985,6 +3029,7 @@ impl PeerPmtu {
                     dst,
                     Some(request.local_deadline.0),
                     now,
+                    None,
                 )
             }
             Err(Refusal::Deferred { retry_at }) => {
@@ -3049,6 +3094,7 @@ impl PeerPmtu {
                     dst,
                     None,
                     now,
+                    None,
                 )
             }
             Err(Refusal::Deferred { retry_at }) => {
@@ -3142,6 +3188,7 @@ impl PeerPmtu {
             bytes,
             None,
             now,
+            None,
         )
     }
 
@@ -3216,6 +3263,7 @@ impl PeerPmtu {
                     bytes,
                     None,
                     now,
+                    None,
                 )
             }
             Ok(InnerDisposition::Ipv4FragmentationRequired { .. }) => {
@@ -3365,6 +3413,7 @@ impl PeerPmtu {
                                 bytes,
                                 None,
                                 now,
+                                None,
                             ),
                             None => {
                                 self.drop_retained(Cause::PartialDrop, now);
@@ -3420,6 +3469,7 @@ impl PeerPmtu {
             bytes,
             None,
             now,
+            None,
         )
     }
 
@@ -3438,6 +3488,10 @@ impl PeerPmtu {
         now: u64,
     ) -> Followup {
         let mut follow = Followup::default();
+        // How the receive's producer framed a WG answer, read before the
+        // adoption below touches the tunnel.
+        let produced =
+            matches!(result, TunnResult::WriteToNetwork(_)).then(|| peer.tunnel.last_output_kind());
         // The old path's identities die before any evidence from this read
         // reaches the controller (the codec already invalidated its own).
         // A move admitted against an observed candidate adopts exactly that
@@ -3492,6 +3546,7 @@ impl PeerPmtu {
                         bytes,
                         None,
                         now,
+                        produced,
                     )),
                     None => self.counters.response_dropped += 1,
                 }

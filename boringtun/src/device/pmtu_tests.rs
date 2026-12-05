@@ -5686,7 +5686,7 @@ fn pr126_r5_held_handshake_response_with_random_trailers() {
 // mints a validated hint.
 
 use super::pmtu::errqueue::{self, ErrRecord};
-use crate::pmtu::hints::{HintGrade, HintOutcome, HintRejectionReason, IdentityLimit};
+use crate::pmtu::hints::{HintGrade, HintOutcome, HintRejectionReason, IdentityLimit, SentClass};
 
 /// Owner settings with no fallback or local bound (the written traces).
 fn hint_settings(policy: Policy) -> PmtuSettings {
@@ -6375,38 +6375,61 @@ fn device_hints_ring_records_send_time_w_and_window() {
 
 #[test]
 fn device_hints_ring_skips_handshake_cookie_junk() {
-    // Handshake, cookie, junk and timer outputs are never records, however
-    // the classifier is later asked about them.
+    // Handshake, junk and imitation datagrams carry no correlation window
+    // and are never records, however the classifier is later asked about
+    // them. A timer output or WG answer is judged by how its producer framed
+    // it, not by its producer class: with no padding its transport
+    // keepalives (exactly 32 bytes at W = 0) carry a window but stay below
+    // the ring's floor + 8, and every other datagram here (initiations,
+    // A's genuine handshake response, 600..1400-byte junk) carries none. The
+    // cookie reply's rule is `device_hints_window_only_for_framed_transport`.
     let net = Net::with(
         Some(Policy::Preferred),
         Some(Policy::Preferred),
-        AmneziaConfig::new(0, 0, 0, 0),
+        AmneziaConfig::new(0, 0, 0, 0).with_pre_handshake_junk(3, 600, 1400, 0),
         false,
     );
     net.hint_owner(true, hint_settings(Policy::Preferred), true, None);
     connect_hinted(&net, true, true);
-    net.write(true, &ipv4(200, true), 0);
-    let first = net.take(false);
-    let init = first
-        .iter()
-        .map(|(d, _, _)| d.clone())
-        .find(|d| d.len() == 148)
-        .expect("handshake initiation");
-    for (d, from, connected) in &first {
-        net.ingress(false, d, *from, *connected, 0);
-    }
-    net.run(0, 6_000, 250);
+    net.establish(&ipv4(200, true));
+    // A genuine handshake response from A: B initiates.
+    let from_b = initiation_from(&net, false);
+    net.ingress(true, &from_b, net.b.addr, false, 6_000);
+    net.run(6_000, 7_000, 250);
     net.owner(true, |o| {
-        // Every full Sent was offered to the ring; only transport data was
-        // stored, and no handshake or timer output ever was.
         assert!(
-            o.hint_records.iter().any(|(k, _)| *k == Kind::Handshake),
-            "{:?}",
-            o.hint_records
+            o.hint_offers
+                .iter()
+                .any(|(k, w, u)| matches!(k, Kind::Handshake | Kind::Timer) && *u == 148 && !w),
+            "an initiation: {:?}",
+            o.hint_offers
         );
-        for (k, stored) in &o.hint_records {
+        assert!(
+            o.hint_offers
+                .iter()
+                .any(|(k, _, u)| *k == Kind::WgResponse && *u == 92),
+            "A's handshake response: {:?}",
+            o.hint_offers
+        );
+        assert!(
+            o.hint_offers
+                .iter()
+                .any(|(k, w, u)| *k != Kind::Data && *u >= 600 && !w),
+            "junk: {:?}",
+            o.hint_offers
+        );
+        assert!(
+            o.hint_offers
+                .iter()
+                .any(|(k, w, u)| *k == Kind::WgResponse && *u == 32 && *w),
+            "the completing keepalive is framed as transport: {:?}",
+            o.hint_offers
+        );
+        for ((k, window, u), (k2, stored)) in o.hint_offers.iter().zip(&o.hint_records) {
+            assert_eq!(k, k2);
             if matches!(k, Kind::Handshake | Kind::Timer | Kind::WgResponse) {
-                assert!(!stored, "{:?} was recorded", k);
+                assert_eq!(*window, *u == 32, "{:?} of U {}", k, u);
+                assert!(!stored, "{:?} of U {} was recorded", k, u);
             }
         }
         assert!(
@@ -6415,16 +6438,280 @@ fn device_hints_ring_skips_handshake_cookie_junk() {
             o.hint_records
         );
     });
+    // A long quote of a handshake initiation matches no stored entry.
+    let init = initiation_from(&net, true);
     let to_b = net.endpoint_of(true);
     net.report(
         true,
         vec![errqueue::ptb_record(to_b, 1000, &init[..64])],
-        6_010,
+        7_010,
     );
     assert_eq!(
         rejected(&net.outcomes(true)[0]),
         HintRejectionReason::NonmatchingQuote
     );
+}
+
+#[test]
+fn device_hints_window_only_for_framed_transport() {
+    // The rule `emit` applies: E control and data are transport by their
+    // producer; a timer output or WG answer only as its producer framed it.
+    use crate::noise::op_report::PacketKind as P;
+    let produced = [
+        None,
+        Some(P::None),
+        Some(P::HandshakeInitiation),
+        Some(P::HandshakeResponse),
+        Some(P::CookieReply),
+        Some(P::TransportData),
+        Some(P::TransportKeepalive),
+        Some(P::Junk),
+        Some(P::Imitation),
+    ];
+    for p in produced {
+        for k in [
+            Kind::CapReq,
+            Kind::Probe,
+            Kind::ControlAck,
+            Kind::Data,
+            Kind::Fragment,
+            Kind::Drain,
+        ] {
+            assert!(carries_window(k, p), "{:?} {:?}", k, p);
+        }
+        assert!(!carries_window(Kind::Handshake, p), "{:?}", p);
+        let transport = matches!(p, Some(P::TransportData | P::TransportKeepalive));
+        for k in [Kind::Timer, Kind::WgResponse] {
+            assert_eq!(carries_window(k, p), transport, "{:?} {:?}", k, p);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- keepalives (§10.3)
+
+/// The IPv4 ring threshold of an ordinary or response record: the family
+/// floor (U548) + 8.
+const V4_RING_MIN: usize = 548 + 8;
+
+/// Preferred ends with AWG content padding `padding` and S4 `s4`; A with
+/// hints on a qualified connected socket carrying the error option,
+/// searched to at least U1400 while application-active.
+fn hinted_padded(padding: u32, s4: u16) -> (Net, u64) {
+    let amnezia =
+        AmneziaConfig::new(0, 0, 0, s4).with_content_padding_addition(padding, padding, 1420);
+    let net = Net::with(
+        Some(Policy::Preferred),
+        Some(Policy::Preferred),
+        amnezia,
+        false,
+    );
+    net.hint_owner(true, hint_settings(Policy::Preferred), true, None);
+    connect_hinted(&net, true, true);
+    let mut t = net.establish(&ipv4(200, true));
+    while net.status(true).operational.map_or(0, |u| u.get()) < 1400 && t < 200_000 {
+        if t % 2_000 == 0 {
+            net.write(true, &ipv4(200, true), t);
+        }
+        net.tick(t);
+        t += 250;
+    }
+    let s = net.status(true);
+    assert!(s.operational.map_or(0, |u| u.get()) >= 1400, "{:?}", s);
+    assert!(recverr(&net, true));
+    (net, t)
+}
+
+/// A's next persistent keepalive, serviced from `from` while every send to
+/// B blocks: its held bytes and the time (the tunnel's timers run on the
+/// mock clock).
+#[cfg(feature = "mock-instant")]
+fn held_timer_keepalive(net: &Net, from: u64) -> (Vec<u8>, u64) {
+    fail_sends_to(net, net.b.addr, vec![Step::Fail(libc::EAGAIN); 4096]);
+    net.a.peer.lock().tunnel.set_persistent_keepalive(Some(1));
+    mock_instant::thread_local::MockClock::advance(std::time::Duration::from_secs(2));
+    let mark = net.owner(true, |o| o.emitted.len());
+    let mut now = from;
+    while now < from + 3_000 {
+        now += 250;
+        net.service(true, now);
+        let held = net.owner(true, |o| {
+            o.emitted[mark..].iter().any(|(k, _)| *k == Kind::Timer)
+                && o.output_blocked(Class::Ordinary)
+        });
+        if held {
+            net.a.peer.lock().tunnel.set_persistent_keepalive(None);
+            let bytes = net.owner(true, |o| o.output_bytes(Class::Ordinary).unwrap().to_vec());
+            return (bytes, now);
+        }
+    }
+    panic!("no held timer keepalive");
+}
+
+/// The held `kind` output of `class` is eligible for slots 1-3 (at least
+/// floor + 8, within the operational cap) and was not offered to the ring
+/// while held (`mark`: the offer count before it was produced). Writable at
+/// `now` sends it exactly once with its held bytes; that full Sent alone is
+/// offered, with a window, and stored.
+fn release_held(net: &Net, class: Class, kind: Kind, held: &[u8], mark: usize, now: u64) {
+    let op = net.status(true).operational.expect("operational").get() as usize;
+    assert!(
+        held.len() >= V4_RING_MIN && held.len() <= op,
+        "eligible: U{} within [{}, {}]",
+        held.len(),
+        V4_RING_MIN,
+        op
+    );
+    net.owner(true, |o| {
+        assert!(o.output_blocked(class), "held");
+        assert!(
+            o.hint_records[mark..].iter().all(|(k, _)| *k != kind),
+            "offered before its full Sent: {:?}",
+            o.hint_records
+        );
+    });
+    net.diag.plan(vec![]);
+    net.take(false);
+    net.writable(true, now);
+    let sent = net
+        .take(false)
+        .into_iter()
+        .filter(|(d, _, _)| d.as_slice() == held)
+        .count();
+    assert_eq!(sent, 1, "the held bytes go once, unchanged");
+    net.owner(true, |o| {
+        let offered: Vec<_> = o.hint_offers[mark..]
+            .iter()
+            .filter(|(k, _, _)| *k == kind)
+            .collect();
+        assert_eq!(
+            offered,
+            vec![&(kind, true, held.len())],
+            "{:?}",
+            o.hint_offers
+        );
+        let stored: Vec<_> = o.hint_records[mark..]
+            .iter()
+            .filter(|(k, _)| *k == kind)
+            .collect();
+        assert_eq!(stored, vec![&(kind, true)], "{:?}", o.hint_records);
+    });
+}
+
+/// A current, otherwise valid report quoting `held` from the UDP payload
+/// start through W + 32 is Matched to its own `class` record (never slot
+/// 0), with its U; it confirms nothing.
+fn assert_matched(net: &Net, held: &[u8], w: usize, class: SentClass, now: u64) {
+    let to_b = net.endpoint_of(true);
+    let u = held.len() as u32;
+    let before = net.status(true);
+    net.report(
+        true,
+        vec![errqueue::ptb_record(to_b, u - 100 + 28, &held[..w + 32])],
+        now,
+    );
+    let (v, g) = validated(&net.outcomes(true)[0]);
+    assert!(
+        matches!(g, HintGrade::Matched(m) if m.size.get() == u && m.class == class),
+        "W{} {:?}",
+        w,
+        g
+    );
+    assert_eq!(v, u - 100);
+    // A quote is no delivery: it never confirms a size. (Below C, a Matched
+    // hint may lower C, the black-hole row; it never raises or creates one.)
+    let after = net.status(true).confirmed;
+    assert!(
+        after.is_none() || (before.confirmed.is_some() && after <= before.confirmed),
+        "{:?} -> {:?}",
+        before.confirmed,
+        after
+    );
+}
+
+#[cfg(feature = "mock-instant")]
+#[test]
+fn device_hints_records_padded_timer_keepalive() {
+    // PR #126 R5's padded persistent keepalive on a hints socket: the timer
+    // site frames it as transport, so once fully Sent -- after a WouldBlock
+    // hold, with its original bytes -- it is an ordinary record at its
+    // send-time W (0, and 64 as the nonzero-W control).
+    for s4 in [0u16, 64] {
+        let (net, t) = hinted_padded(1000, s4);
+        let at = t + 250;
+        net.service(true, at);
+        let mark = net.owner(true, |o| o.hint_records.len());
+        let (held, now) = held_timer_keepalive(&net, at);
+        assert!(held.len() > 1000, "padded: {}", held.len());
+        release_held(&net, Class::Ordinary, Kind::Timer, &held, mark, now);
+        assert_matched(&net, &held, s4 as usize, SentClass::Ordinary, now + 10);
+    }
+}
+
+#[test]
+fn device_hints_records_padded_completing_keepalive() {
+    // PR #126 R5's fitting WG answer on a hints socket: A's padded
+    // handshake-completing keepalive, framed as transport by the receive
+    // site, held on WouldBlock and then fully Sent once with its bytes, is a
+    // response record at its send-time W (0, and 64).
+    for s4 in [0u16, 64] {
+        let (net, t) = hinted_padded(1000, s4);
+        let at = t + 250;
+        let init = initiation_from(&net, true);
+        net.ingress(false, &init, net.a.addr, false, at);
+        let resp = net
+            .take(true)
+            .into_iter()
+            .find(|(d, _, _)| d[0] == 2)
+            .expect("B's handshake response");
+        let mark = net.owner(true, |o| o.hint_records.len());
+        fail_sends_to(&net, net.b.addr, vec![Step::Fail(libc::EAGAIN); 4096]);
+        net.ingress(true, &resp.0, resp.1, false, at);
+        let held = net.owner(true, |o| o.output_bytes(Class::Response).unwrap().to_vec());
+        assert!(held.len() > 1000, "padded: {}", held.len());
+        net.service(true, at + 2_000);
+        release_held(
+            &net,
+            Class::Response,
+            Kind::WgResponse,
+            &held,
+            mark,
+            at + 2_000,
+        );
+        assert_matched(&net, &held, s4 as usize, SentClass::Response, at + 2_010);
+    }
+}
+
+#[cfg(feature = "mock-instant")]
+#[test]
+fn device_hints_canceled_keepalive_never_recorded() {
+    // An incomplete output is never a record: a padded keepalive held on
+    // WouldBlock and canceled by a path change is never offered, and its
+    // bytes never go.
+    let (net, t) = hinted_padded(1000, 0);
+    let at = t + 250;
+    net.service(true, at);
+    let mark = net.owner(true, |o| o.hint_records.len());
+    let (held, now) = held_timer_keepalive(&net, at);
+    net.a.peer.lock().shutdown_endpoint();
+    connect_hinted(&net, true, true);
+    net.service(true, now + 10);
+    net.diag.plan(vec![]);
+    net.take(false);
+    net.writable(true, now + 20);
+    assert!(
+        net.take(false).iter().all(|(d, _, _)| *d != held),
+        "the canceled bytes never go"
+    );
+    net.owner(true, |o| {
+        assert!(!o.output_blocked(Class::Ordinary));
+        assert!(
+            o.hint_records[mark..]
+                .iter()
+                .all(|(k, _)| *k != Kind::Timer),
+            "{:?}",
+            o.hint_records
+        );
+    });
 }
 
 #[test]
