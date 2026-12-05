@@ -20,9 +20,29 @@ named Rust tests of the candidate.
 Exit status: 0 every mandatory cell, question and named test passed; 1 an
 observation proved a failure; 3 coverage, prerequisites or input missing or
 invalid (INCOMPLETE). `--validate` alone exits 0 for a valid manifest and
-claims nothing about any network. An offline `--evaluate` needs the
-recorded run's own completed cleanup record (final-cleanup.json) bound to
-its results by hash, with a terminal exit consistent with the verdict.
+claims nothing about any network.
+
+Identity. A run and an offline `--evaluate` both resolve the candidate and
+its tree in `--repo`, and require the running harness files and the
+selected `--scenarios` bytes to be the candidate's committed blobs
+(`verify_identity`). The run records that identity, the candidate tree,
+the manifest digest, and the digest of every raw input a verdict is
+derived from (`INPUT_FILES`): the lab observations, the probe answers and
+the named-test log. It also records how each producer ended: the probe's
+exit, and the named-test build, listing, selection and exit. A producer
+that did not end normally leaves its rows INCOMPLETE, whatever it printed
+(`completion_errors`).
+
+An offline `--evaluate` repeats the identity check against the same
+repository, requires the run's recorded identity to equal it entry by
+entry, re-reads the raw inputs only if they are the bytes the run bound,
+recomputes every row from them and requires the recorded verdict to be
+exactly that. It then requires the run's own completed cleanup record
+(final-cleanup.json): a schema-1 record bound to these results by hash,
+identical before and after snapshots, and terminal exits that are JSON
+integers consistent with the verdict (`cleanup_record_errors`). Anything
+else is INCOMPLETE (3) and claims no qualification; a measured failure that
+the record shows as that same failed run stays 1.
 """
 
 import argparse
@@ -59,7 +79,55 @@ METHODS = {"real_kernel", "real_kernel_crafted_icmp", "real_kernel_and_crafted_i
 OBSERVATIONS = {"status", "capture", "application", "named_test", "probe"}
 IDENTITY_FILES = ("task7_matrix.py", "task7_lab.py", "task7_errqueue_probe.py",
                   "task7_matrix.sh", "task6_lab.py", "task6_pcap.py")
+# The selected --scenarios file is bound to this committed path.
+CANDIDATE_MANIFEST = "tests/pmtu/task7_scenarios.json"
+IDENTITY_ENTRIES = IDENTITY_FILES + ("manifest",)
+IDENTITY_FIELDS = ("running_sha256", "candidate_sha256")
+# The raw inputs a verdict is derived from, relative to the evidence
+# directory; each is bound to the run by its digest in results.json.
+INPUT_FILES = ("lab-observations.json", "probe/answers.json", "named-tests.log")
+# Every named Rust test the stage requires; a manifest may not drop one.
+REQUIRED_NAMED = (
+    "device::integration_tests::pmtu::task7_l_blocked_icmp_no_responder_unknown_delivery",
+    "device::pmtu_tests::device_hints_admitted_overflow_status",
+    "device::pmtu_tests::device_hints_entry_fault_no_accounting",
+    "device::pmtu_tests::device_hints_errqueue_record_to_report",
+    "device::pmtu_tests::device_hints_ipv6_unqualified_family_until_q_l3",
+    "device::pmtu_tests::device_hints_ordinary_core_path",
+    "device::pmtu_tests::device_hints_post_overflow_x1",
+    "device::pmtu_tests::device_hints_post_overflow_x1_keeps_live_old_triple",
+    "device::pmtu_tests::device_hints_quote_measured_from_udp_payload",
+    "device::pmtu_tests::device_hints_rejected_never_reaches_controller",
+    "device::pmtu_tests::device_hints_ring_records_send_time_w_and_window",
+    "device::pmtu_tests::device_hints_ring_skips_handshake_cookie_junk",
+    "device::pmtu_tests::device_hints_stopped_d1",
+    "device::pmtu_tests::device_hints_x1_retry_present_and_m0",
+    "device::pmtu_tests::pmtu_hints_all_off_unchanged",
+    "device::pmtu_tests::pmtu_hints_disable_drains_without_effect",
+    "device::pmtu_tests::pmtu_hints_mixed_peers_independent",
+    "device::pmtu_tests::pmtu_hints_new_peer_socket_has_option",
+    "device::pmtu_tests::pmtu_hints_opt_in_pending_until_connected_socket",
+    "device::pmtu_tests::pmtu_hints_option_read_back",
+    "device::pmtu_tests::pmtu_hints_preempted_send_is_terminal_refused",
+    "device::pmtu_tests::pmtu_hints_shared_socket_never_set",
+    "device::pmtu_tests::pmtu_hints_socket_replacement",
+    "device::pmtu_tests::pmtu_kernel_cached_pmtu_diagnostic_only",
+    "device::pmtu_tests::task7_l_below_min_observation_only",
+    "device::pmtu_tests::task7_l_flow_only_schedules_once",
+    "device::pmtu_tests::task7_l_hints_never_confirm",
+    "device::pmtu_tests::task7_l_matched_black_hole_recovers",
+    "device::pmtu_tests::task7_l_matched_candidate_bound",
+    "device::pmtu_tests::task7_l_sent_candidate_allows_due_pull_without_new_request",
+    "device::pmtu_tests::task7_l_shaped_prefix_short_quote_flow_only",
+)
 CLEANUP_RECORD = "final-cleanup.json"
+CLEANUP_FIELDS = {"schema", "completed", "host_state", "matrix_exit", "harness_exit",
+                  "results_sha256", "before_sha256", "after_sha256"}
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+# libtest's closing line for one run of the selected names.
+TEST_SUMMARY = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; "
+                          r"(\d+) ignored; (\d+) measured; (\d+) filtered out", re.M)
 MISSING = object()
 
 
@@ -104,6 +172,10 @@ def validate(manifest):
         errors.append("named_tests.names must be a non-empty list of unique names")
     elif any(not isinstance(n, str) or "::" not in n for n in names):
         errors.append("named_tests.names must be full harness names")
+    else:
+        for n in REQUIRED_NAMED:
+            if n not in names:
+                errors.append("required named test %s is missing" % n)
     if not isinstance(named.get("features"), str):
         errors.append("named_tests.features must be a feature list")
     cells = manifest.get("cells")
@@ -216,9 +288,18 @@ def evaluate_cell(cell, obs):
     return "PASS", []
 
 
-def evaluate(manifest, observations, probe, named):
+def evaluate(manifest, observations, probe, named, incomplete=None):
     """Every cell's status, the question rows, the named-test rows and the
-    overall exit (0/1/3)."""
+    overall exit (0/1/3). `incomplete` ({"probe"|"named": reason}, from
+    `completion_errors`) names a producer that did not end normally: its
+    output counts as not recorded, whatever it printed."""
+    incomplete = incomplete or {}
+    if incomplete.get("probe") or not isinstance(probe, dict):
+        probe = None
+    if incomplete.get("named") or not isinstance(named, dict):
+        named = None
+    if not isinstance(observations, dict):
+        observations = None
     cells = {}
     for c in manifest["cells"]:
         if c["method"] == "fault_injected_and_real_kernel_probe":
@@ -227,11 +308,14 @@ def evaluate(manifest, observations, probe, named):
                 obs = {"incomplete": "named tests or probe answers not recorded"}
         else:
             obs = (observations or {}).get(c["id"])
+        if obs is not None and not isinstance(obs, dict):
+            obs = {"incomplete": "the recorded observation is not a record"}
         st, why = evaluate_cell(c, obs)
         cells[c["id"]] = {"status": st, "details": why, "method": c["method"]}
     questions = {}
     for q in manifest["probe"]["questions"]:
-        st = (probe or {}).get(q, {}).get("status")
+        answer = (probe or {}).get(q)
+        st = answer.get("status") if isinstance(answer, dict) else None
         questions[q] = {"ANSWERED": "PASS", "UNRESOLVED": "FAIL"}.get(st, "INCOMPLETE")
     tests = {}
     for n in manifest["named_tests"]["names"]:
@@ -248,7 +332,7 @@ def evaluate(manifest, observations, probe, named):
     return {"cells": cells, "questions": questions, "named_tests": tests, "exit": code}
 
 
-# ---------------------------------------------------------------- run
+# ---------------------------------------------------------------- identity
 
 
 def sha256_file(path):
@@ -261,27 +345,137 @@ def git(repo, *args):
                           capture_output=True, check=True).stdout
 
 
-def harness_identity(here, repo, candidate):
-    """Each running harness file and whether it is the candidate's blob."""
-    out = {}
-    for name in IDENTITY_FILES:
-        rel = "tests/pmtu/" + name
-        running = sha256_file(os.path.join(here, name))
+def _kind(value, absent="absent", present=True):
+    """A short description of a recorded value for a refusal reason."""
+    if not present:
+        return absent
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "the boolean %s" % ("true" if value else "false")
+    if isinstance(value, str):
+        return "the string %s" % json.dumps(value[:80])
+    if isinstance(value, (int, float)):
+        return "the number %r" % value
+    if isinstance(value, dict):
+        return "a mapping" if value else "an empty mapping"
+    if isinstance(value, list):
+        return "a list" if value else "an empty list"
+    return "a %s" % type(value).__name__
+
+
+def _same_json(a, b):
+    """Whether two JSON values are equal; true is never 1, nor 1.0 an integer."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same_json(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _is_int(value):
+    return type(value) is int
+
+
+def resolve_candidate(repo, candidate):
+    """(tree, None) when `repo` holds the full commit id `candidate`, else
+    (None, why). Nothing else names the candidate: not the evidence, not a
+    path."""
+    if not isinstance(candidate, str) or not FULL_SHA.match(candidate):
+        return None, "the candidate %s is not a full commit id" % _kind(candidate)
+    if not isinstance(repo, str) or not os.path.isdir(repo):
+        return None, "the repository %s does not exist" % _kind(repo)
+    try:
+        commit = git(repo, "rev-parse", "--verify", "--quiet",
+                     candidate + "^{commit}").decode().strip()
+        tree = git(repo, "rev-parse", "--verify", "--quiet",
+                   candidate + "^{tree}").decode().strip()
+    except OSError as e:
+        return None, "git cannot be launched on %s: %s" % (repo, e)
+    except subprocess.CalledProcessError:
+        return None, "the repository %s does not hold commit %s" % (repo, candidate)
+    if commit != candidate or not FULL_SHA.match(tree):
+        return None, "the repository %s resolves %s to %r / %r" % (repo, candidate, commit, tree)
+    return tree, None
+
+
+def candidate_blob(repo, candidate, rel):
+    """The committed bytes of `rel` in `candidate`, or None."""
+    try:
+        return git(repo, "cat-file", "blob", "%s:%s" % (candidate, rel))
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def verify_identity(here, scenarios, repo, candidate):
+    """(identity, errors): each running harness file in `here` and the
+    selected manifest `scenarios`, against the candidate's committed bytes
+    read from `repo`. A missing or unequal entry is an error."""
+    ident, errors = {}, []
+    pairs = [(n, os.path.join(here, n), "tests/pmtu/" + n) for n in IDENTITY_FILES]
+    pairs.append(("manifest", os.path.abspath(scenarios), CANDIDATE_MANIFEST))
+    for name, running, rel in pairs:
         try:
-            blob = hashlib.sha256(git(repo, "show", "%s:%s" % (candidate, rel))).hexdigest()
-        except subprocess.CalledProcessError:
-            blob = None
-        out[name] = {"running_sha256": running, "candidate_sha256": blob}
-    return out
+            mine = sha256_file(running)
+        except OSError:
+            mine = None
+        blob = candidate_blob(repo, candidate, rel)
+        theirs = hashlib.sha256(blob).hexdigest() if blob is not None else None
+        ident[name] = {"running_path": running, "running_sha256": mine,
+                       "candidate_path": rel, "candidate_sha256": theirs}
+        if mine is None:
+            errors.append("%s: the running file %s cannot be read" % (name, running))
+        elif theirs is None:
+            errors.append("%s: %s is absent from candidate %s" % (name, rel, candidate))
+        elif mine != theirs:
+            errors.append("%s: %s (sha256 %s) is not the candidate's %s (sha256 %s)"
+                          % (name, running, mine, rel, theirs))
+    return ident, errors
 
 
-def identity_errors(identity):
-    return ["%s differs from the candidate's" % n for n, v in identity.items()
-            if v["running_sha256"] != v["candidate_sha256"]]
+def recorded_identity_errors(meta, live, candidate):
+    """Why the run's recorded identity is not exactly the one `live` (from
+    `verify_identity` now) shows for `candidate`; empty if it is."""
+    errors = []
+    if meta.get("identity_verified") is not True:
+        errors.append("the run recorded no verified identity (identity_verified is %s)"
+                      % _kind(meta.get("identity_verified"), "absent",
+                              "identity_verified" in meta))
+    if meta.get("identity_candidate") != candidate:
+        errors.append("the recorded identity is for candidate %s"
+                      % _kind(meta.get("identity_candidate"), "absent",
+                              "identity_candidate" in meta))
+    rec = meta.get("identity")
+    if not isinstance(rec, dict):
+        return errors + ["the run recorded no identity mapping (identity is %s)"
+                         % _kind(rec, "absent", "identity" in meta)]
+    for name in sorted(set(rec) - set(IDENTITY_ENTRIES)):
+        errors.append("%s: not an identity entry of this stage" % name)
+    for name in IDENTITY_ENTRIES:
+        want = live[name]["candidate_sha256"]
+        got = rec.get(name)
+        if not isinstance(got, dict):
+            errors.append("%s: the run recorded no identity entry (%s)"
+                          % (name, _kind(got, "absent", name in rec)))
+            continue
+        for field in IDENTITY_FIELDS:
+            value = got.get(field)
+            if not isinstance(value, str) or not SHA256_HEX.match(value):
+                errors.append("%s: the recorded %s is %s, not a sha256"
+                              % (name, field, _kind(value, "absent", field in got)))
+            elif value != want:
+                errors.append("%s: the run recorded %s %s, the candidate holds %s"
+                              % (name, field, value, want or "(no blob)"))
+    return errors
+
+
+# ---------------------------------------------------------------- producers
 
 
 def parse_named(text, names):
-    """{name: passed|failed} from libtest output, only for `names`."""
+    """{name: passed|failed|ignored} from libtest output, only for `names`."""
     out = {}
     for m in re.finditer(r"^test (\S+) \.\.\. (ok|FAILED|ignored)$", text, re.M):
         if m.group(1) in names:
@@ -289,8 +483,71 @@ def parse_named(text, names):
     return out
 
 
+def named_completion(info, names, text):
+    """Why the named-test run did not complete as one normal libtest run of
+    exactly `names` (None when it did): the build and the listing ended 0,
+    every name is listed, every name has one result row, the single libtest
+    summary agrees with the rows, and the exit is 0 for all passed or 101
+    for a measured failure. A child that printed rows and then aborted does
+    not qualify."""
+    if not isinstance(info, dict):
+        return "no named-test run is recorded"
+    if "error" in info:
+        return "the named-test build failed: %s" % info["error"]
+    for field in ("build_exit", "list_exit", "listed", "selected", "exit"):
+        if not _is_int(info.get(field)):
+            return "the named-test %s is %s, not an integer" % (
+                field, _kind(info.get(field), "absent", field in info))
+    if info["build_exit"] != 0 or info["list_exit"] != 0:
+        return "the named-test build or listing ended %d / %d" % (info["build_exit"],
+                                                                  info["list_exit"])
+    if info.get("absent") != []:
+        return "named tests absent from the candidate: %s" % _kind(info.get("absent"))
+    if info["listed"] < len(names):
+        return "the candidate lists %d tests, fewer than the %d named" % (info["listed"],
+                                                                          len(names))
+    if text is None:
+        return "the named-test log cannot be read"
+    rows = parse_named(text, set(names))
+    if len(rows) != len(names) or info["selected"] != len(names):
+        return "%d of %d named tests have a result row (recorded %d)" % (
+            len(rows), len(names), info["selected"])
+    passed = sum(1 for v in rows.values() if v == "passed")
+    failed = sum(1 for v in rows.values() if v == "failed")
+    if passed + failed != len(names):
+        return "a named test was not run (ignored)"
+    sums = TEST_SUMMARY.findall(text)
+    if len(sums) != 1:
+        return "the named-test log holds %d libtest summaries, not one" % len(sums)
+    word, s_passed, s_failed, s_ignored = sums[0][:4]
+    if (int(s_passed), int(s_failed), int(s_ignored)) != (passed, failed, 0):
+        return "the libtest summary (%s passed, %s failed, %s ignored) is not the rows'" % (
+            s_passed, s_failed, s_ignored)
+    expected = ("ok", 0) if failed == 0 else ("FAILED", 101)
+    if (word, info["exit"]) != expected:
+        return "the named-test run ended %s / exit %d, not %s / exit %d" % (
+            word, info["exit"], expected[0], expected[1])
+    return None
+
+
+def completion_errors(meta, manifest, named_text):
+    """{"probe"|"named": reason} for each producer that did not end
+    normally, from the run's recorded facts and its bound named-test log."""
+    out = {}
+    pe = meta.get("probe_exit")
+    if not _is_int(pe) or pe != 0:
+        out["probe"] = "the probe did not end normally (exit %s)" % _kind(
+            pe, "absent", "probe_exit" in meta)
+    why = named_completion(meta.get("named_tests"), manifest["named_tests"]["names"],
+                           named_text)
+    if why:
+        out["named"] = why
+    return out
+
+
 def run_named(src, target, features, names, log):
-    """Build the candidate's test binary and run exactly `names`."""
+    """Build the candidate's test binary and run exactly `names`; the log
+    holds the run's own output, its info how each step ended."""
     env = dict(os.environ, CARGO_TARGET_DIR=target)
     build = subprocess.run(["cargo", "+stable", "test", "--locked", "-p", "boringtun", "--lib",
                             "--no-default-features", "--features", features, "--no-run",
@@ -308,24 +565,62 @@ def run_named(src, target, features, names, log):
         if m.get("reason") == "compiler-artifact" and m.get("executable") and \
                 m.get("target", {}).get("name") == "boringtun":
             exe, fresh = m["executable"], m.get("fresh")
+    info = {"build_exit": build.returncode, "fresh": fresh}
     if build.returncode != 0 or not exe:
-        return None, {"error": "test build failed (exit %d)" % build.returncode}
-    listing = subprocess.run([exe, "--list"], capture_output=True, text=True).stdout
-    present = {l[:-len(": test")] for l in listing.splitlines() if l.endswith(": test")}
+        info["error"] = "test build failed (exit %d)" % build.returncode
+        return info
+    listing = subprocess.run([exe, "--list"], capture_output=True, text=True)
+    present = {l[:-len(": test")] for l in listing.stdout.splitlines() if l.endswith(": test")}
     absent = [n for n in names if n not in present]
     r = subprocess.run([exe, "--exact", "--test-threads=1"] + list(names),
                        capture_output=True, text=True)
     with open(log, "w") as f:
         f.write(r.stdout + r.stderr)
-    named = parse_named(r.stdout, set(names))
-    return named, {"exe": exe, "exe_sha256": sha256_file(exe), "fresh": fresh,
-                   "absent": absent, "exit": r.returncode, "selected": len(named)}
+    info.update({"exe": exe, "exe_sha256": sha256_file(exe), "list_exit": listing.returncode,
+                 "listed": len(present), "absent": absent, "exit": r.returncode,
+                 "selected": len(parse_named(r.stdout, set(names)))})
+    return info
 
 
 def export_candidate(repo, candidate, dest):
     os.makedirs(dest)
     tar = git(repo, "archive", "--format=tar", candidate)
     subprocess.run(["tar", "-xm", "-C", dest], input=tar, check=True)
+
+
+def input_path(ev, name):
+    return os.path.join(ev, *name.split("/"))
+
+
+def input_digests(ev):
+    """{input: sha256 or None} of every raw input in `ev`."""
+    out = {}
+    for name in INPUT_FILES:
+        try:
+            out[name] = sha256_file(input_path(ev, name))
+        except OSError:
+            out[name] = None
+    return out
+
+
+def read_inputs(ev, names):
+    """(cells, probe answers, named rows, named log text) from the bound
+    input files in `ev`; an unreadable or unparseable file reads as None."""
+    def obj(name):
+        try:
+            return load(input_path(ev, name))
+        except (OSError, ValueError):
+            return None
+    try:
+        with open(input_path(ev, "named-tests.log")) as f:
+            text = f.read()
+    except (OSError, ValueError):
+        text = None
+    named = parse_named(text, set(names)) if text is not None else None
+    return obj("lab-observations.json"), obj("probe/answers.json"), named, text
+
+
+# ---------------------------------------------------------------- run
 
 
 def run(args):
@@ -338,20 +633,25 @@ def run(args):
             "base": args.base, "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     if errors:
         meta["manifest_errors"] = errors
-        return finish(ev, manifest, meta, None, None, None, forced=3)
-    try:
-        tree = git(args.repo, "rev-parse", args.candidate + "^{tree}").decode().strip()
-        git(args.repo, "merge-base", "--is-ancestor", args.base, args.candidate)
-    except subprocess.CalledProcessError as e:
-        meta["input_error"] = "candidate/base: %s" % e
-        return finish(ev, manifest, meta, None, None, None, forced=3)
+        return finish(ev, manifest, meta, forced=3)
+    tree, why = resolve_candidate(args.repo, args.candidate)
+    if why is None:
+        try:
+            git(args.repo, "merge-base", "--is-ancestor", args.base, args.candidate)
+        except (OSError, subprocess.CalledProcessError) as e:
+            why = "the base %s is not an ancestor of the candidate: %s" % (args.base, e)
+    if why:
+        meta["input_error"] = why
+        return finish(ev, manifest, meta, forced=3)
     meta["candidate_tree"] = tree
-    meta["identity"] = harness_identity(here, args.repo, args.candidate)
+    ident, bad = verify_identity(here, args.scenarios, args.repo, args.candidate)
+    meta["identity"] = ident
+    meta["identity_candidate"] = args.candidate
+    meta["identity_verified"] = not bad
     meta["manifest_sha256"] = sha256_file(args.scenarios)
-    bad = identity_errors(meta["identity"])
     if bad:
         meta["identity_errors"] = bad
-        return finish(ev, manifest, meta, None, None, None, forced=3)
+        return finish(ev, manifest, meta, forced=3)
     src = os.path.join(work, "src")
     export_candidate(args.repo, args.candidate, src)
     ns_file = os.path.join(ev, "namespaces.txt")
@@ -363,14 +663,11 @@ def run(args):
     with open(os.path.join(ev, "probe.log"), "w") as f:
         f.write(pr.stdout + pr.stderr)
     meta["probe_exit"] = pr.returncode
-    probe = None
-    if os.path.exists(os.path.join(probe_ev, "answers.json")):
-        probe = load(os.path.join(probe_ev, "answers.json"))
     # Exactly named Rust tests of the candidate.
-    named, info = run_named(src, os.path.join(work, "target-tests"),
-                            manifest["named_tests"]["features"],
-                            manifest["named_tests"]["names"], os.path.join(ev, "named-tests.log"))
-    meta["named_tests"] = info
+    meta["named_tests"] = run_named(src, os.path.join(work, "target-tests"),
+                                    manifest["named_tests"]["features"],
+                                    manifest["named_tests"]["names"],
+                                    os.path.join(ev, "named-tests.log"))
     # The lab cells.
     sys.path.insert(0, os.path.join(src, "tests/pmtu"))
     import task7_lab  # the candidate's own copy, identity checked above
@@ -388,17 +685,27 @@ def run(args):
     meta["lab"] = lab.meta
     with open(os.path.join(ev, "lab-observations.json"), "w") as f:
         json.dump(cells, f, indent=1, sort_keys=True, default=task7_lab.default)
-    return finish(ev, manifest, meta, cells, probe, named)
+    return finish(ev, manifest, meta)
 
 
-def finish(ev, manifest, meta, cells, probe, named, forced=None):
-    result = evaluate(manifest, cells, probe, named) if forced is None else \
-        {"cells": {}, "questions": {}, "named_tests": {}, "exit": forced}
+def finish(ev, manifest, meta, forced=None):
+    """Bind the raw inputs to this run and derive the verdict from exactly
+    those bytes, as an offline evaluation will."""
+    meta["inputs"] = input_digests(ev)
+    if forced is None:
+        cells, probe, named, text = read_inputs(ev, manifest["named_tests"]["names"])
+        incomplete = completion_errors(meta, manifest, text)
+        meta["completion"] = incomplete
+        result = evaluate(manifest, cells, probe, named, incomplete)
+    else:
+        result = {"cells": {}, "questions": {}, "named_tests": {}, "exit": forced}
     result["meta"] = meta
     tmp = os.path.join(ev, "results.json.tmp")
     with open(tmp, "w") as f:
         json.dump(result, f, indent=1, sort_keys=True)
     os.replace(tmp, os.path.join(ev, "results.json"))
+    for why in sorted((meta.get("completion") or {}).values()):
+        print("INCOMPLETE: " + why)
     for cid, v in sorted(result["cells"].items()):
         print("%-44s %s %s" % (cid, v["status"], "; ".join(v["details"])[:300]))
     for q, v in sorted(result["questions"].items()):
@@ -413,70 +720,162 @@ def finish(ev, manifest, meta, cells, probe, named, forced=None):
 
 
 def cleanup_record_errors(ev, code):
-    """Why the recorded run's terminal cleanup record does not support an
-    offline verdict of `code` (empty when it does)."""
+    """Why `ev` holds no completed, successful final host check of this very
+    run supporting a verdict of `code` ([] when it does): the wrapper's
+    schema-1 record with exactly its fields, bound to this results.json,
+    both snapshot files with the recorded hashes and equal to each other --
+    all recomputed here -- and terminal exits that are JSON integers
+    consistent with `code` (`terminal_exit_errors`)."""
+    def digest(name):
+        try:
+            return sha256_file(os.path.join(ev, name))
+        except OSError:
+            return None
     path = os.path.join(ev, CLEANUP_RECORD)
     try:
         rec = load(path)
-    except (OSError, ValueError):
-        return ["no completed cleanup record (%s)" % CLEANUP_RECORD]
+    except (OSError, ValueError) as e:
+        return ["no readable completed cleanup record (%s): %s" % (CLEANUP_RECORD, e)]
+    if not isinstance(rec, dict):
+        return ["the cleanup record is %s, not a record" % _kind(rec)]
     errors = []
+    if set(rec) != CLEANUP_FIELDS:
+        errors.append("the cleanup record's fields are %s, not %s"
+                      % (sorted(rec), sorted(CLEANUP_FIELDS)))
+    if not _is_int(rec.get("schema")) or rec.get("schema") != 1:
+        errors.append("the cleanup record's schema is %s, not the integer 1"
+                      % _kind(rec.get("schema"), "absent", "schema" in rec))
     if rec.get("completed") is not True:
-        errors.append("cleanup not completed")
+        errors.append("cleanup not completed (completed is %s)"
+                      % _kind(rec.get("completed"), "absent", "completed" in rec))
     if rec.get("host_state") != "unchanged":
-        errors.append("host state %r" % rec.get("host_state"))
+        errors.append("the wrapper's host verdict is %s, not 'unchanged'"
+                      % _kind(rec.get("host_state"), "absent", "host_state" in rec))
+    files = {}
     for name, key in (("results.json", "results_sha256"),
                       ("host-state-before.txt", "before_sha256"),
                       ("host-state-after.txt", "after_sha256")):
-        try:
-            digest = sha256_file(os.path.join(ev, name))
-        except OSError:
-            digest = None
-        if digest is None or digest != rec.get(key):
+        files[name] = digest(name)
+        value = rec.get(key)
+        if not isinstance(value, str) or not SHA256_HEX.match(value):
+            errors.append("the recorded %s is %s, not a sha256"
+                          % (key, _kind(value, "absent", key in rec)))
+        elif files[name] is None or files[name] != value:
             errors.append("%s is not the one the cleanup record binds" % name)
-    if rec.get("matrix_exit") != code:
-        errors.append("recorded matrix exit %r, evaluated %d" % (rec.get("matrix_exit"), code))
-    if rec.get("harness_exit") != code:
-        errors.append("recorded harness exit %r, evaluated %d" % (rec.get("harness_exit"), code))
+    before, after = files["host-state-before.txt"], files["host-state-after.txt"]
+    if before is None or after is None:
+        errors.append("a host snapshot is missing")
+    elif before != after:
+        errors.append("the before and after host snapshots differ")
+    return errors + terminal_exit_errors(rec, code)
+
+
+def terminal_exit_errors(rec, code):
+    """Why the recorded terminal exits are not those of a completed run whose
+    inputs give exit `code` ([] when they are): both JSON integers (never a
+    boolean, float, string or null), the matrix's exit a normal 0, 1 or 3
+    equal to `code`, and the wrapper's exit equal to the matrix's (the
+    host was unchanged)."""
+    m, h = rec.get("matrix_exit"), rec.get("harness_exit")
+    if not (_is_int(m) and _is_int(h)):
+        return ["the recorded exits are %s / %s, not integers"
+                % (_kind(m, "absent", "matrix_exit" in rec),
+                   _kind(h, "absent", "harness_exit" in rec))]
+    errors = []
+    if m not in (0, 1, 3):
+        errors.append("the matrix did not end normally (exit %d)" % m)
+    elif m != code:
+        errors.append("the recorded matrix exit %d is not the verdict of its inputs (%d)"
+                      % (m, code))
+    if h != m:
+        errors.append("the recorded exits disagree: matrix %d, harness %d" % (m, h))
     return errors
 
 
+def replay_errors(args, manifest, old):
+    """(errors, result): why the recorded run is not this candidate's run
+    with these inputs, else the verdict recomputed from its bound inputs."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    meta = old["meta"]
+    if meta.get("candidate") != args.candidate:
+        return ["the record is of candidate %s" % _kind(meta.get("candidate"))], None
+    tree, why = resolve_candidate(args.repo, args.candidate)
+    if why:
+        return ["identity: " + why], None
+    errors = []
+    if meta.get("candidate_tree") != tree:
+        errors.append("identity: the run's candidate tree %s is not the candidate's %s"
+                      % (_kind(meta.get("candidate_tree")), tree))
+    live, bad = verify_identity(here, args.scenarios, args.repo, args.candidate)
+    errors += ["identity: " + e for e in bad]
+    errors += ["identity: " + e for e in recorded_identity_errors(meta, live, args.candidate)]
+    if meta.get("manifest_sha256") != live["manifest"]["running_sha256"]:
+        errors.append("identity: the run's manifest digest %s is not the selected manifest's"
+                      % _kind(meta.get("manifest_sha256")))
+    inputs = meta.get("inputs")
+    now = input_digests(args.evidence_dir)
+    if not isinstance(inputs, dict) or set(inputs) != set(INPUT_FILES):
+        errors.append("inputs: the run bound %s, not exactly %s"
+                      % (_kind(inputs, "absent", "inputs" in meta), ", ".join(INPUT_FILES)))
+    else:
+        for name in INPUT_FILES:
+            value = inputs[name]
+            if not isinstance(value, str) or not SHA256_HEX.match(value):
+                errors.append("inputs: the run recorded %s for %s, not a sha256"
+                              % (_kind(value), name))
+            elif now[name] != value:
+                errors.append("inputs: %s is not the file the run bound" % name)
+    if errors:
+        return errors, None
+    cells, probe, named, text = read_inputs(args.evidence_dir, manifest["named_tests"]["names"])
+    incomplete = completion_errors(meta, manifest, text)
+    res = evaluate(manifest, cells, probe, named, incomplete)
+    for key in ("cells", "questions", "named_tests", "exit"):
+        if key not in old or not _same_json(res[key], old[key]):
+            errors.append("verdict: the recorded %s is not what the bound inputs give" % key)
+    return errors, res
+
+
 def evaluate_only(args):
-    manifest = load(args.scenarios)
+    """Re-evaluate a finished run from its bound inputs (no new runs)."""
+    try:
+        manifest = load(args.scenarios)
+    except (OSError, ValueError) as e:
+        print("INCOMPLETE: the selected manifest cannot be read: %s" % e)
+        return 3
     errors = validate(manifest)
     if errors:
         for e in errors:
             print("INVALID: " + e)
         return 3
-    ev = args.evidence_dir
     try:
-        old = load(os.path.join(ev, "results.json"))
+        old = load(os.path.join(args.evidence_dir, "results.json"))
     except (OSError, ValueError):
-        print("INCOMPLETE: no results.json")
+        print("INCOMPLETE: no readable results.json")
         return 3
-    meta = old.get("meta", {})
-    if meta.get("candidate") != args.candidate:
-        print("INCOMPLETE: the record is of candidate %r" % meta.get("candidate"))
+    if not isinstance(old, dict) or not isinstance(old.get("meta"), dict):
+        print("INCOMPLETE: results.json is not a record with meta")
         return 3
-    if identity_errors(meta.get("identity") or {}) or not meta.get("identity"):
-        print("INCOMPLETE: the recorded harness identity does not match its candidate")
+    errors, res = replay_errors(args, manifest, old)
+    if errors:
+        for e in errors:
+            print("INCOMPLETE: " + e)
+        print("INCOMPLETE: not a qualification evaluation of this candidate")
         return 3
-    try:
-        cells = load(os.path.join(ev, "lab-observations.json"))
-        probe = load(os.path.join(ev, "probe", "answers.json"))
-        with open(os.path.join(ev, "named-tests.log")) as f:
-            named = parse_named(f.read(), set(manifest["named_tests"]["names"]))
-    except (OSError, ValueError) as e:
-        print("INCOMPLETE: %s" % e)
-        return 3
-    res = evaluate(manifest, cells, probe, named)
     code = res["exit"]
+    for why in sorted(completion_errors(old["meta"], manifest,
+                                        read_inputs(args.evidence_dir, [])[3]).values()):
+        print("INCOMPLETE: " + why)
     for cid, v in sorted(res["cells"].items()):
         print("%-44s %s" % (cid, v["status"]))
-    errs = cleanup_record_errors(ev, code)
+    for q, v in sorted(res["questions"].items()):
+        print("%-44s %s" % (q, v))
+    errs = cleanup_record_errors(args.evidence_dir, code)
     if errs:
         for e in errs:
-            print("INCOMPLETE: " + e)
+            print("INCOMPLETE: cleanup: " + e)
+        print("INCOMPLETE: the inputs' verdict was exit %d; without a completed, consistent "
+              "final host check of this run it qualifies nothing" % code)
         return 3
     print("offline evaluation exit %d" % code)
     return code
@@ -511,11 +910,19 @@ def main(argv=None):
         if a.stage != "hints" or any(not getattr(a, k) for k in need):
             print("INVALID: --run needs --stage hints and every input")
             return 3
-        return run(a)
+        try:
+            return run(a)
+        except Exception as e:  # never a verdict: an aborted run qualifies nothing
+            print("INCOMPLETE: the run aborted: %s: %s" % (type(e).__name__, e))
+            return 3
     if not (a.candidate and a.repo and a.evidence_dir):
         print("INVALID: --evaluate needs --candidate, --repo and --evidence-dir")
         return 3
-    return evaluate_only(a)
+    try:
+        return evaluate_only(a)
+    except Exception as e:  # malformed evidence is INCOMPLETE, never a crash or a PASS
+        print("INCOMPLETE: the evidence cannot be evaluated: %s: %s" % (type(e).__name__, e))
+        return 3
 
 
 if __name__ == "__main__":

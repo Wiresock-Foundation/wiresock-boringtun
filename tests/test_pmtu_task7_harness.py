@@ -5,6 +5,7 @@
     python3 -B -m unittest discover -s tests -p 'test_pmtu_task7_harness.py'
 """
 
+import atexit
 import contextlib
 import copy
 import hashlib
@@ -14,6 +15,7 @@ import os
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -89,32 +91,91 @@ def sha(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
-class Recorded:
-    """A complete synthetic recorded run on disk, as the wrapper leaves it."""
+# The evaluator under test, run as a real CLI. MATRIX_CLI may name another
+# copy (RED: the f4f086c evaluator) without changing what is expected.
+MATRIX_CLI = os.environ.get("T7_MATRIX_CLI") or os.path.join(PMTU, "task7_matrix.py")
+GIT = ["git", "-c", "safe.directory=*", "-c", "core.autocrlf=false",
+       "-c", "user.name=t7-harness-test", "-c", "user.email=t7-harness-test@invalid",
+       "-c", "commit.gpgsign=false"]
+_CANDIDATE = []
 
-    def __init__(self, test):
+
+def git_out(repo, *args):
+    return subprocess.run(GIT + ["-C", repo] + list(args), capture_output=True,
+                          check=True).stdout.decode().strip()
+
+
+def candidate_repo():
+    """(repo, commit, tree): a disposable Git repository, built once, whose
+    one commit holds the running harness files and the committed manifest
+    byte for byte -- a candidate the evaluator can resolve and verify
+    without touching any sealed evidence or the product checkout."""
+    if not _CANDIDATE:
+        d = tempfile.mkdtemp(prefix="t7h-repo-")
+        atexit.register(shutil.rmtree, d, True)
+        pm = os.path.join(d, "tests", "pmtu")
+        os.makedirs(pm)
+        for n in matrix.IDENTITY_FILES:
+            shutil.copyfile(os.path.join(PMTU, n), os.path.join(pm, n))
+        shutil.copyfile(MANIFEST, os.path.join(d, *matrix.CANDIDATE_MANIFEST.split("/")))
+        subprocess.run(GIT + ["init", "-q", d], check=True)
+        subprocess.run(GIT + ["-C", d, "add", "-A"], check=True)
+        subprocess.run(GIT + ["-C", d, "commit", "-q", "-m", "candidate"], check=True)
+        _CANDIDATE.append((d, git_out(d, "rev-parse", "HEAD"),
+                           git_out(d, "rev-parse", "HEAD^{tree}")))
+    return _CANDIDATE[0]
+
+
+def named_log(names, failed=(), summary=True):
+    rows = "".join("test %s ... %s\n" % (n, "FAILED" if n in failed else "ok") for n in names)
+    if not summary:
+        return "\nrunning %d tests\n%s" % (len(names), rows)
+    word = "FAILED" if failed else "ok"
+    return ("\nrunning %d tests\n%s\ntest result: %s. %d passed; %d failed; 0 ignored; "
+            "0 measured; 1500 filtered out; finished in 1.00s\n\n"
+            % (len(names), rows, word, len(names) - len(failed), len(failed)))
+
+
+def named_info(n, exit_code=0):
+    return {"build_exit": 0, "fresh": False, "exe": "/t7/boringtun-test", "exe_sha256": "e" * 64,
+            "list_exit": 0, "listed": n + 1500, "absent": [], "exit": exit_code, "selected": n}
+
+
+class Recorded:
+    """A complete synthetic run on disk, recorded by the matrix's own
+    `finish` and sealed as the wrapper seals it, for the disposable
+    candidate of `candidate_repo`."""
+
+    def __init__(self, test, failed_cell=None, failed_named=()):
+        self.repo, self.candidate, self.tree = candidate_repo()
         self.dir = tempfile.mkdtemp(prefix="t7h-")
         test.addCleanup(shutil.rmtree, self.dir, True)
         m = manifest()
-        cells, answers, named = passing_inputs(m)
-        identity = {n: {"running_sha256": "a" * 64, "candidate_sha256": "a" * 64}
-                    for n in matrix.IDENTITY_FILES}
-        res = matrix.evaluate(m, cells, answers, named)
-        res["meta"] = {"candidate": CANDIDATE, "identity": identity}
-        self.write("results.json", res)
+        cells, answers, _ = passing_inputs(m)
+        if failed_cell:
+            cells[failed_cell[0]].update(failed_cell[1])
         self.write("lab-observations.json", cells)
         os.makedirs(os.path.join(self.dir, "probe"))
         self.write("probe/answers.json", answers)
-        log = "".join("test %s ... ok\n" % n for n in m["named_tests"]["names"])
-        with open(os.path.join(self.dir, "named-tests.log"), "w") as f:
-            f.write(log)
+        names = m["named_tests"]["names"]
+        with open(self.path("named-tests.log"), "w") as f:
+            f.write(named_log(names, failed_named))
         for n in ("host-state-before.txt", "host-state-after.txt"):
-            with open(os.path.join(self.dir, n), "w") as f:
+            with open(self.path(n), "w") as f:
                 f.write("same host\n")
-        self.seal(0, 0)
+        ident, bad = matrix.verify_identity(PMTU, MANIFEST, self.repo, self.candidate)
+        test.assertEqual(bad, [])
+        meta = {"harness": matrix.HARNESS_VERSION, "stage": matrix.STAGE,
+                "candidate": self.candidate, "base": "b" * 40, "candidate_tree": self.tree,
+                "identity": ident, "identity_candidate": self.candidate,
+                "identity_verified": True, "manifest_sha256": sha(MANIFEST), "probe_exit": 0,
+                "named_tests": named_info(len(names), 101 if failed_named else 0)}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.code = matrix.finish(self.dir, m, meta)
+        self.seal(self.code, self.code)
 
     def path(self, name):
-        return os.path.join(self.dir, name)
+        return os.path.join(self.dir, *name.split("/"))
 
     def write(self, name, obj):
         with open(self.path(name), "w") as f:
@@ -124,20 +185,42 @@ class Recorded:
         with open(self.path(name)) as f:
             return json.load(f)
 
-    def seal(self, matrix_exit, harness_exit):
+    def seal(self, matrix_exit, harness_exit, override=None):
         rec = {"schema": 1, "completed": True, "host_state": "unchanged",
                "matrix_exit": matrix_exit, "harness_exit": harness_exit,
                "results_sha256": sha(self.path("results.json")),
                "before_sha256": sha(self.path("host-state-before.txt")),
                "after_sha256": sha(self.path("host-state-after.txt"))}
+        rec.update(override or {})
         self.write(matrix.CLEANUP_RECORD, rec)
 
-    def evaluate(self, candidate=CANDIDATE):
+    def rebind(self, edit=None, exits=None):
+        """Re-record results.json as a run that bound the current input files
+        (an edit applied to it first) and seal it with `exits` (default: the
+        recorded exit twice). The verdict stays the one recorded."""
+        res = self.read("results.json")
+        res["meta"]["inputs"] = matrix.input_digests(self.dir)
+        if edit:
+            edit(res)
+        self.write("results.json", res)
+        code = res.get("exit") if exits is None else exits[0]
+        self.seal(*(exits or (code, code)))
+
+    def evaluate(self, candidate=None, repo=None, scenarios=MANIFEST):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = matrix.main(["--evaluate", "--scenarios", MANIFEST, "--candidate", candidate,
-                                "--repo", self.dir, "--evidence-dir", self.dir])
+            code = matrix.main(["--evaluate", "--scenarios", scenarios,
+                                "--candidate", candidate or self.candidate,
+                                "--repo", repo or self.repo, "--evidence-dir", self.dir])
         return code, out.getvalue()
+
+    def cli(self, candidate=None, repo=None, scenarios=MANIFEST):
+        """The production CLI in a child process: (exit, output)."""
+        p = subprocess.run([sys.executable, "-B", MATRIX_CLI, "--evaluate",
+                            "--scenarios", scenarios, "--candidate", candidate or self.candidate,
+                            "--repo", repo or self.repo, "--evidence-dir", self.dir],
+                           capture_output=True, text=True)
+        return p.returncode, p.stdout + p.stderr
 
 
 class ManifestTests(unittest.TestCase):
@@ -269,7 +352,7 @@ class OmissionRestorationTests(unittest.TestCase):
             saved["probe/answers.json"] = f.read()
         damage(rec)
         code, out = rec.evaluate()
-        self.assertNotEqual(code, 0, out)
+        self.assertEqual(code, 3, out)
         for name, data in saved.items():
             with open(rec.path(name), "wb") as f:
                 f.write(data)
@@ -306,7 +389,7 @@ class OmissionRestorationTests(unittest.TestCase):
             with open(rec.path("named-tests.log")) as f:
                 lines = f.readlines()
             with open(rec.path("named-tests.log"), "w") as f:
-                f.writelines(lines[1:])
+                f.writelines(lines[:2] + lines[3:])
         self.roundtrip(damage)
 
     def test_omit_probe_question(self):
@@ -337,16 +420,198 @@ class OmissionRestorationTests(unittest.TestCase):
 
     def test_other_candidate(self):
         rec = Recorded(self)
-        self.assertNotEqual(rec.evaluate(candidate="d" * 40)[0], 0)
+        self.assertEqual(rec.evaluate(candidate="d" * 40)[0], 3)
         self.assertEqual(rec.evaluate()[0], 0)
 
     def test_failed_cell_is_one_with_a_consistent_record(self):
-        rec = Recorded(self)
-        cells = rec.read("lab-observations.json")
-        cells["t7-l-ptb-v4-connected-matched"]["hard_max_probes"] = 3
-        rec.write("lab-observations.json", cells)
-        rec.seal(1, 1)
+        rec = Recorded(self, failed_cell=("t7-l-ptb-v4-connected-matched",
+                                          {"hard_max_probes": 3}))
+        self.assertEqual(rec.code, 1)
         self.assertEqual(rec.evaluate()[0], 1)
+
+
+class CandidateBindingCliTests(unittest.TestCase):
+    """R2: the production CLI binds an offline verdict to the candidate
+    resolved in --repo, the harness and manifest bytes it holds, and the
+    raw inputs of the same run. Every invalid or incomplete case is 3 and
+    prints no full qualification; a measured failure stays 1."""
+
+    def assert_incomplete(self, rec, **kw):
+        code, out = rec.cli(**kw)
+        self.assertEqual(code, 3, out)
+        self.assertNotIn("offline evaluation exit 0", out)
+        return out
+
+    def test_untouched_positive_control(self):
+        rec = Recorded(self)
+        self.assertEqual(rec.code, 0)
+        code, out = rec.cli()
+        self.assertEqual(code, 0, out)
+        self.assertIn("offline evaluation exit 0", out)
+
+    def test_missing_repository(self):
+        rec = Recorded(self)
+        self.assert_incomplete(rec, repo=os.path.join(rec.dir, "no-such-repo"))
+
+    def test_repository_without_the_candidate(self):
+        rec = Recorded(self)
+        other = tempfile.mkdtemp(prefix="t7h-empty-")
+        self.addCleanup(shutil.rmtree, other, True)
+        subprocess.run(GIT + ["init", "-q", other], check=True)
+        self.assert_incomplete(rec, repo=other)
+
+    def test_wrong_tree(self):
+        rec = Recorded(self)
+        rec.rebind(lambda r: r["meta"].update(candidate_tree="f" * 40))
+        self.assert_incomplete(rec)
+
+    def test_missing_identity_entry(self):
+        for name in ("manifest", "task7_lab.py"):
+            rec = Recorded(self)
+            rec.rebind(lambda r: r["meta"]["identity"].pop(name))
+            self.assert_incomplete(rec)
+
+    def test_unverified_or_foreign_identity_record(self):
+        for field, value in (("identity_verified", False), ("identity_candidate", "d" * 40)):
+            rec = Recorded(self)
+            rec.rebind(lambda r: r["meta"].update({field: value}))
+            self.assert_incomplete(rec)
+
+    def test_altered_manifest_selecting_two_named_tests(self):
+        rec = Recorded(self)
+        m = manifest()
+        keep = "device::pmtu_tests::pmtu_hints_preempted_send_is_terminal_refused"
+        m["named_tests"]["names"] = [keep] + [n for n in m["named_tests"]["names"]
+                                              if n != keep][:1]
+        path = os.path.join(rec.dir, "two.json")
+        with open(path, "w") as f:
+            json.dump(m, f)
+        self.assert_incomplete(rec, scenarios=path)
+
+    def test_altered_manifest_that_still_validates(self):
+        rec = Recorded(self)
+        m = manifest()
+        m["cells"][0]["checks"] = m["cells"][0]["checks"][:1]
+        self.assertEqual(matrix.validate(m), [])
+        path = os.path.join(rec.dir, "weaker.json")
+        with open(path, "w") as f:
+            json.dump(m, f, indent=1)
+        self.assert_incomplete(rec, scenarios=path)
+
+    def test_altered_recorded_inventory(self):
+        name = manifest()["named_tests"]["names"][5]
+        for edit in (lambda r: r["named_tests"].pop(name),
+                     lambda r: r["cells"].pop("t7-l-preempted-send"),
+                     lambda r: r["questions"].update({"Q-L9": "PASS"})):
+            rec = Recorded(self)
+            rec.rebind(edit)
+            self.assert_incomplete(rec)
+
+    def test_swapped_or_missing_observation_files(self):
+        rec = Recorded(self)
+        os.replace(rec.path("lab-observations.json"), rec.path("swap.tmp"))
+        shutil.copyfile(rec.path("probe/answers.json"), rec.path("lab-observations.json"))
+        self.assert_incomplete(rec)
+        for name in matrix.INPUT_FILES:
+            rec = Recorded(self)
+            os.remove(rec.path(name))
+            self.assert_incomplete(rec)
+
+    def test_abnormal_named_test_exit_with_passing_rows(self):
+        rec = Recorded(self)
+        names = manifest()["named_tests"]["names"]
+        with open(rec.path("named-tests.log"), "w") as f:
+            f.write(named_log(names, summary=False) + "thread 'main' panicked\n")
+        rec.rebind(lambda r: r["meta"]["named_tests"].update(exit=-6), exits=(0, 0))
+        self.assert_incomplete(rec)
+        # Recorded as the repaired run records it: every named row INCOMPLETE.
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = rec.read("results.json")
+            code = matrix.finish(rec.dir, manifest(), res["meta"])
+        self.assertEqual(code, 3)
+        rec.seal(3, 3)
+        self.assert_incomplete(rec)
+
+    def test_abnormal_probe_exit_with_answered_rows(self):
+        rec = Recorded(self)
+        rec.rebind(lambda r: r["meta"].update(probe_exit=3), exits=(0, 0))
+        self.assert_incomplete(rec)
+
+    def test_failed_build_or_absent_test(self):
+        for change in ({"build_exit": 101}, {"absent": ["device::pmtu_tests::x"]},
+                       {"exit": True}, {"selected": 2}):
+            rec = Recorded(self)
+            rec.rebind(lambda r: r["meta"]["named_tests"].update(change), exits=(0, 0))
+            self.assert_incomplete(rec)
+
+    def test_measured_failure_stays_one(self):
+        for kw in ({"failed_cell": ("t7-l-ptb-v4-connected-matched", {"hard_max_probes": 3})},
+                   {"failed_named": (manifest()["named_tests"]["names"][0],)}):
+            rec = Recorded(self, **kw)
+            self.assertEqual(rec.code, 1, kw)
+            code, out = rec.cli()
+            self.assertEqual(code, 1, out)
+
+
+class CleanupRecordCliTests(unittest.TestCase):
+    """R3: the cleanup record must be the wrapper's schema-1 record, bound
+    to these results, with equal before and after snapshots and integer
+    terminal exits consistent with the verdict."""
+
+    def test_clean_pass_with_integer_zero_exits(self):
+        rec = Recorded(self)
+        self.assertEqual(rec.cli()[0], 0)
+
+    def test_failed_cell_with_integer_one_exits(self):
+        rec = Recorded(self, failed_cell=("t7-l-ptb-v4-connected-matched",
+                                          {"hard_max_probes": 3}))
+        self.assertEqual(rec.code, 1)
+        code, out = rec.cli()
+        self.assertEqual(code, 1, out)
+
+    def test_changed_snapshots_whose_own_hashes_match(self):
+        rec = Recorded(self)
+        with open(rec.path("host-state-after.txt"), "a") as f:
+            f.write("a new route\n")
+        rec.seal(0, 0)  # each recorded hash matches its own file
+        code, out = rec.cli()
+        self.assertEqual(code, 3, out)
+        self.assertIn("snapshots differ", out)
+
+    def test_malformed_or_contradictory_exits(self):
+        bad = [False, True, 0.0, None, "0", 2, -6, 130]
+        cases = [{"matrix_exit": v} for v in bad] + [{"harness_exit": v} for v in bad]
+        cases += [{"matrix_exit": 0, "harness_exit": 3}, {"matrix_exit": 1, "harness_exit": 1},
+                  {"matrix_exit": 3, "harness_exit": 3}]
+        for override in cases:
+            rec = Recorded(self)
+            rec.seal(0, 0, override)
+            code, out = rec.cli()
+            self.assertEqual(code, 3, (override, out))
+            self.assertNotIn("Traceback", out)
+
+    def test_missing_exit_fields_and_malformed_records(self):
+        for drop in ("matrix_exit", "harness_exit", "schema", "completed"):
+            rec = Recorded(self)
+            r = rec.read(matrix.CLEANUP_RECORD)
+            r.pop(drop)
+            rec.write(matrix.CLEANUP_RECORD, r)
+            self.assertEqual(rec.cli()[0], 3, drop)
+        for override in ({"schema": True}, {"schema": 1.0}, {"schema": "1"}, {"completed": 1},
+                         {"host_state": "changed"}, {"extra": 0},
+                         {"before_sha256": None}, {"results_sha256": 5}):
+            rec = Recorded(self)
+            rec.seal(0, 0, override)
+            code, out = rec.cli()
+            self.assertEqual(code, 3, (override, out))
+            self.assertNotIn("Traceback", out)
+        for content in ("[]", "null", '"x"', "{"):
+            rec = Recorded(self)
+            with open(rec.path(matrix.CLEANUP_RECORD), "w") as f:
+                f.write(content)
+            code, out = rec.cli()
+            self.assertEqual(code, 3, (content, out))
+            self.assertNotIn("Traceback", out)
 
 
 class ProbeHelperTests(unittest.TestCase):
