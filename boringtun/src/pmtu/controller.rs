@@ -108,7 +108,7 @@ enum Change {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RetiredSecondaryEpoch {
+pub(crate) struct RetiredSecondaryEpoch {
     pub binding: Binding,
     pub target: TargetId,
     pub expires: MonotonicMillis,
@@ -263,11 +263,15 @@ impl Config {
 pub(super) struct TestTiers(pub(super) &'static [Tier]);
 
 #[cfg(test)]
-pub(super) const TEST_ONLY_TIERS: TestTiers = TestTiers(&[Tier::I, Tier::R]);
+pub(super) const TEST_ONLY_TIERS: TestTiers = TestTiers(&[Tier::R]);
+
+/// Secondary tiers the public constructor and doors accept (contract
+/// section 14.1): I from stage 7.I. R stays test-only until 7.R.
+const PUBLIC_TIERS: &[Tier] = &[Tier::I];
 
 impl Controller {
     pub fn new(config: Config, epoch_nonce: [u8; 16]) -> Result<Self, ConfigError> {
-        Self::construct(config, epoch_nonce, &[])
+        Self::construct(config, epoch_nonce, PUBLIC_TIERS)
     }
 
     #[cfg(test)]
@@ -279,7 +283,9 @@ impl Controller {
         assert!(config
             .secondary
             .map_or(true, |secondary| allowed.0.contains(&secondary.tier)));
-        Self::construct(config, epoch_nonce, allowed.0)
+        // The bypass adds its tiers to the public ones: a test controller may
+        // later be updated to a publicly accepted tier as well.
+        Self::construct(config, epoch_nonce, &[Tier::I, Tier::R])
     }
 
     fn construct(
@@ -1083,8 +1089,9 @@ impl Controller {
         })
     }
 
-    #[allow(dead_code)] // The secondary adapters will own the wire discriminators.
-    pub(super) fn retained_secondary_epoch(&self) -> Option<RetiredSecondaryEpoch> {
+    /// The previous adapter epoch, claim-only until its expiry (section 6.2):
+    /// the echo adapter keeps that epoch's discriminator reserved meanwhile.
+    pub(crate) fn retained_secondary_epoch(&self) -> Option<RetiredSecondaryEpoch> {
         self.retired_secondary_epoch
             .filter(|epoch| self.now.is_some_and(|now| now < epoch.expires.0))
     }
