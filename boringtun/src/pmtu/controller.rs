@@ -183,6 +183,15 @@ impl Config {
         self.secondary?.sizes(s4).map(|(_, ready)| ready)
     }
 
+    /// Whether this configuration's secondary (if any) is accepted by the
+    /// public doors: an enabled tier, not required, SZ-ACCEPT. The Device
+    /// uses it to stop a secondary a live profile or path change made
+    /// unsupportable (contract section 4.4) instead of refusing E.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    pub(crate) fn secondary_accepted(self) -> bool {
+        self.validate_secondary(PUBLIC_TIERS).is_ok()
+    }
+
     fn validate_secondary(self, available: &[Tier]) -> Result<(), ConfigError> {
         let Some(secondary) = self.secondary else {
             return Ok(());
@@ -1087,6 +1096,34 @@ impl Controller {
             id: c.target,
             generation: self.secondary_generation,
         })
+    }
+
+    /// The echo adapter's stop on AllowedIPs drift (contract section 7.1):
+    /// the secondary is removed by the same one same-path transition as a
+    /// committed disable (section 9.4b, SU-D/SU-E -- E restarts, nothing is
+    /// raised), and the status reason is `target_not_routed` unless a policy
+    /// outcome takes precedence. Rejected like any update (SU-F).
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    pub(crate) fn secondary_not_routed(
+        &mut self,
+        now: MonotonicMillis,
+        epoch_nonce: [u8; 16],
+    ) -> Actions {
+        let config = Config {
+            secondary: None,
+            ..self.config
+        };
+        let a = self.on_event(
+            now,
+            Event::SecondaryChanged {
+                config,
+                epoch_nonce,
+            },
+        );
+        if a.error.is_none() && self.reason == Reason::Config {
+            self.reason = Reason::TargetNotRouted;
+        }
+        a
     }
 
     /// The previous adapter epoch, claim-only until its expiry (section 6.2):

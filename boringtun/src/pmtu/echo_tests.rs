@@ -147,12 +147,7 @@ fn rx() -> EchoReceive {
 }
 
 fn filter(flow: EchoFlow) -> ClaimFilter {
-    ClaimFilter {
-        flow,
-        current: IDENT,
-        previous: None,
-        sink: None,
-    }
+    ClaimFilter::current(flow, IDENT)
 }
 
 /// I-V1 (IPv4, U 1200, S4 0), I-V2 (IPv4, U 1200, S4 64) and I-V3 (IPv6,
@@ -688,13 +683,25 @@ fn echo_ipv4_fragment_claim_rule() {
 fn echo_previous_epoch_retention_bound() {
     let (pkt, _) = request(flow4(), 100);
     let old = reply_for(&pkt);
-    let f = ClaimFilter {
-        current: 0x7777,
-        previous: Some((IDENT, 20_000)),
-        ..filter(flow4())
-    };
+    let mut f = ClaimFilter::current(flow4(), 0x7777);
+    f.reserved[1] = Some(Reservation {
+        flow: flow4(),
+        identifier: IDENT,
+        expires: Some(20_000),
+    });
     assert_eq!(pre_claim(&old, &f, 19_999), Some(Claim::Reply));
     assert_eq!(pre_claim(&old, &f, 20_000), None);
+    // A previous epoch of another target is reserved with its own flow.
+    let other = EchoFlow::new(SRC4.into(), Ipv4Addr::new(10, 77, 9, 9).into()).unwrap();
+    let mut g = ClaimFilter::current(other, 0x7777);
+    g.reserved[1] = f.reserved[1];
+    assert_eq!(pre_claim(&old, &g, 0), Some(Claim::Reply));
+    g.reserved[1] = None;
+    assert_eq!(
+        pre_claim(&old, &g, 0),
+        None,
+        "the new target's flow differs"
+    );
     // The controller's retention bound: a request whose network deadline is
     // 117015, an update at 101030, retained until min(117015, 117030).
     let u = |v| UdpPayloadBytes::new(v).unwrap();

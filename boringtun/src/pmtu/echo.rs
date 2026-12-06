@@ -87,10 +87,12 @@ impl EchoFlow {
             .then_some(Self { source, target })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn source(self) -> IpAddr {
         self.source
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn target(self) -> IpAddr {
         self.target
     }
@@ -328,23 +330,45 @@ pub(crate) struct FragmentSink {
     pub(crate) expires: u64,
 }
 
-/// The reserved discriminator of a configured echo: the flow, the current
-/// and at most one retained previous identifier, and the fragment sink.
+/// One reserved discriminator: an epoch's flow and identifier. The current
+/// epoch's has no expiry; a retained previous epoch's is claim-only until
+/// its absolute expiry (section 6.2), which may belong to an old target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ClaimFilter {
+pub(crate) struct Reservation {
     pub(crate) flow: EchoFlow,
-    pub(crate) current: u16,
-    /// A previous epoch's identifier, claim-only, until its absolute expiry.
-    pub(crate) previous: Option<(u16, u64)>,
+    pub(crate) identifier: u16,
+    pub(crate) expires: Option<u64>,
+}
+
+impl Reservation {
+    fn live(&self, now: u64) -> bool {
+        self.expires.map_or(true, |e| now < e)
+    }
+}
+
+/// The reserved discriminators of a configured echo -- the current epoch's
+/// and at most one retained previous epoch's -- and the fragment sink.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClaimFilter {
+    pub(crate) reserved: [Option<Reservation>; 2],
     pub(crate) sink: Option<FragmentSink>,
 }
 
 impl ClaimFilter {
-    fn reserves(&self, identifier: u16, now: u64) -> bool {
-        identifier == self.current
-            || self
-                .previous
-                .is_some_and(|(id, expires)| id == identifier && now < expires)
+    /// A filter reserving only `flow` with `identifier` (the current epoch).
+    #[cfg(test)]
+    pub(crate) fn current(flow: EchoFlow, identifier: u16) -> Self {
+        Self {
+            reserved: [
+                Some(Reservation {
+                    flow,
+                    identifier,
+                    expires: None,
+                }),
+                None,
+            ],
+            sink: None,
+        }
     }
 
     fn sink_matches(
@@ -381,12 +405,77 @@ pub(crate) enum Claim {
     Fragment,
 }
 
-fn icmp_discriminator(icmp: &[u8], reply_type: u8, filter: &ClaimFilter, now: u64) -> bool {
+fn icmp_discriminator(icmp: &[u8], reply_type: u8, identifier: u16) -> bool {
     icmp.len() >= ICMP_HEADER + MAGIC.len()
         && icmp[0] == reply_type
         && icmp[1] == 0
-        && filter.reserves(u16::from_be_bytes([icmp[4], icmp[5]]), now)
+        && u16::from_be_bytes([icmp[4], icmp[5]]) == identifier
         && icmp[ICMP_HEADER..ICMP_HEADER + MAGIC.len()] == MAGIC
+}
+
+/// The addresses, protocol, fragment identification, offset and More flag
+/// of `x`, and where its ICMP header starts when it is an unfragmented or
+/// first fragment carrying ICMP/ICMPv6 directly (after one Fragment header
+/// for IPv6). `None` for anything else, including other extension headers.
+struct Shape {
+    source: IpAddr,
+    destination: IpAddr,
+    protocol: u8,
+    id: u32,
+    offset: u16,
+    more: bool,
+    icmp: usize,
+}
+
+fn shape(x: &[u8]) -> Option<Shape> {
+    match x.first()? >> 4 {
+        4 if x.len() >= V4_HEADER && x[9] == ICMP => {
+            let frag = u16::from_be_bytes([x[6], x[7]]);
+            let ihl = usize::from(x[0] & 0x0f) * 4;
+            (ihl >= V4_HEADER).then(|| Shape {
+                source: IpAddr::from([x[12], x[13], x[14], x[15]]),
+                destination: IpAddr::from([x[16], x[17], x[18], x[19]]),
+                protocol: ICMP,
+                id: u32::from(u16::from_be_bytes([x[4], x[5]])),
+                offset: frag & 0x1fff,
+                more: frag & 0x2000 != 0,
+                icmp: ihl,
+            })
+        }
+        6 if x.len() >= V6_HEADER => {
+            let source = IpAddr::from(<[u8; 16]>::try_from(&x[8..24]).ok()?);
+            let destination = IpAddr::from(<[u8; 16]>::try_from(&x[24..40]).ok()?);
+            match x[6] {
+                ICMPV6 => Some(Shape {
+                    source,
+                    destination,
+                    protocol: ICMPV6,
+                    id: 0,
+                    offset: 0,
+                    more: false,
+                    icmp: V6_HEADER,
+                }),
+                IPV6_FRAGMENT => {
+                    let f = x.get(V6_HEADER..V6_HEADER + FRAGMENT_HEADER)?;
+                    (f[0] == ICMPV6)
+                        .then(|| Shape {
+                            source,
+                            destination,
+                            protocol: ICMPV6,
+                            id: u32::from_be_bytes([f[4], f[5], f[6], f[7]]),
+                            offset: u16::from_be_bytes([f[2], f[3]]) >> 3,
+                            // A Fragment header with offset 0 and M clear is
+                            // never an unfragmented reply.
+                            more: f[3] & 1 != 0,
+                            icmp: V6_HEADER + FRAGMENT_HEADER,
+                        })
+                        .filter(|s| s.offset != 0 || s.more)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// The structural claim predicate over a delimited inner packet `x`
@@ -394,80 +483,36 @@ fn icmp_discriminator(icmp: &[u8], reply_type: u8, filter: &ClaimFilter, now: u6
 /// time. Anything it does not reserve -- user pings, requests from the
 /// target, other extension headers -- stays ordinary data.
 pub(crate) fn pre_claim(x: &[u8], filter: &ClaimFilter, now: u64) -> Option<Claim> {
-    let (want_src, want_dst) = (filter.flow.target, filter.flow.source);
-    match (want_src, want_dst) {
-        (IpAddr::V4(t), IpAddr::V4(s)) => {
-            if x.len() < V4_HEADER || x[0] >> 4 != 4 || x[9] != ICMP {
-                return None;
-            }
-            let src = IpAddr::from([x[12], x[13], x[14], x[15]]);
-            let dst = IpAddr::from([x[16], x[17], x[18], x[19]]);
-            if src != IpAddr::V4(t) || dst != IpAddr::V4(s) {
-                return None;
-            }
-            let ihl = usize::from(x[0] & 0x0f) * 4;
-            let frag = u16::from_be_bytes([x[6], x[7]]);
-            let offset = frag & 0x1fff;
-            let more = frag & 0x2000 != 0;
-            let id = u32::from(u16::from_be_bytes([x[4], x[5]]));
-            if offset != 0 {
-                return filter
-                    .sink_matches(src, dst, ICMP, id, now)
-                    .then_some(Claim::Fragment);
-            }
-            if ihl < V4_HEADER || !icmp_discriminator(x.get(ihl..)?, 0, filter, now) {
-                return None;
-            }
-            Some(match more {
-                true => Claim::FirstFragment {
-                    source: src,
-                    destination: dst,
-                    protocol: ICMP,
-                    id,
-                },
-                false => Claim::Reply,
-            })
-        }
-        (IpAddr::V6(t), IpAddr::V6(s)) => {
-            if x.len() < V6_HEADER || x[0] >> 4 != 6 {
-                return None;
-            }
-            let src = IpAddr::from(<[u8; 16]>::try_from(&x[8..24]).ok()?);
-            let dst = IpAddr::from(<[u8; 16]>::try_from(&x[24..40]).ok()?);
-            if src != IpAddr::V6(t) || dst != IpAddr::V6(s) {
-                return None;
-            }
-            match x[6] {
-                ICMPV6 => {
-                    icmp_discriminator(&x[V6_HEADER..], 129, filter, now).then_some(Claim::Reply)
-                }
-                IPV6_FRAGMENT => {
-                    let f = x.get(V6_HEADER..V6_HEADER + FRAGMENT_HEADER)?;
-                    let offset = u16::from_be_bytes([f[2], f[3]]) >> 3;
-                    let more = f[3] & 1 != 0;
-                    let id = u32::from_be_bytes([f[4], f[5], f[6], f[7]]);
-                    if f[0] != ICMPV6 {
-                        return None;
-                    }
-                    if offset != 0 {
-                        return filter
-                            .sink_matches(src, dst, ICMPV6, id, now)
-                            .then_some(Claim::Fragment);
-                    }
-                    (more
-                        && icmp_discriminator(&x[V6_HEADER + FRAGMENT_HEADER..], 129, filter, now))
-                    .then_some(Claim::FirstFragment {
-                        source: src,
-                        destination: dst,
-                        protocol: ICMPV6,
-                        id,
-                    })
-                }
-                _ => None,
-            }
-        }
-        _ => None,
+    let s = shape(x)?;
+    if s.offset != 0 {
+        return filter
+            .sink_matches(s.source, s.destination, s.protocol, s.id, now)
+            .then_some(Claim::Fragment);
     }
+    let reply_type = match s.protocol {
+        ICMP => 0,
+        _ => 129,
+    };
+    let fragmented = s.more || (s.protocol == ICMPV6 && s.icmp != V6_HEADER);
+    filter
+        .reserved
+        .iter()
+        .flatten()
+        .filter(|r| r.live(now))
+        .find(|r| {
+            r.flow.target == s.source
+                && r.flow.source == s.destination
+                && icmp_discriminator(&x[s.icmp..], reply_type, r.identifier)
+        })
+        .map(|_| match fragmented {
+            true => Claim::FirstFragment {
+                source: s.source,
+                destination: s.destination,
+                protocol: s.protocol,
+                id: s.id,
+            },
+            false => Claim::Reply,
+        })
 }
 
 /// Why a claimed packet produced no evidence. Each is counted as

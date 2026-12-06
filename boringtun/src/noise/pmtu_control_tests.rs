@@ -4646,12 +4646,7 @@ mod echo_rx {
     }
 
     fn filter(v6: bool) -> ClaimFilter {
-        ClaimFilter {
-            flow: flow(v6),
-            current: IDENT,
-            previous: None,
-            sink: None,
-        }
+        ClaimFilter::current(flow(v6), IDENT)
     }
 
     fn echo_request(kind: RequestKind, seq: u64, target: u32, now: u64) -> ProbeRequest {
