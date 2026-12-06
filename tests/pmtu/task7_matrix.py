@@ -501,12 +501,17 @@ def libtest_report(text):
 
     libtest writes blank lines, its heading `running N tests`, then the
     result list -- one result row per line, in run order, ended by the
-    first blank line -- then any failure sections (each failed test's
-    captured output and the list of failures), and last its summary line.
-    Only rows inside that result list are results. Text before the
-    heading, failure sections and captured output are diagnostics, whatever
-    their wording; anything after the summary means this is not one
-    complete report. report = {"heading": N, "rows": [(name, verdict)],
+    first blank line -- then, only when a test failed, its failure sections,
+    and last its summary line. Between the list and the summary a passing
+    report holds nothing but blank separators. A failing report holds
+    exactly libtest's failure sections there: they open with `failures:`
+    and close with libtest's own `failures:` list naming, sorted, exactly
+    the failed rows; the captured output between those is diagnostics and
+    is not read. Only rows inside the result list are results; text before
+    the heading, anything after the summary, or anything else between the
+    list and the summary (a second report, an earlier summary, a stray
+    row) means this is not one complete report.
+    report = {"heading": N, "rows": [(name, verdict)],
     "summary": (word, passed, failed, ignored, measured, filtered)}."""
     if text is None:
         return None, "the named-test stdout cannot be read"
@@ -538,8 +543,47 @@ def libtest_report(text):
         return None, ("the named-test stdout does not end with libtest's summary after its "
                       "result list (its last line is %s)" % json.dumps(lines[last][:160]))
     word, *counts = summary.groups()
+    between = [(n, lines[n]) for n in range(i, last) if lines[n].strip()]
+    failed = sorted(name for name, verdict in rows if verdict == "failed")
+    if word == "ok" or not failed:
+        if between:
+            n, line = between[0]
+            return None, ("between libtest's result list and its summary a passing report "
+                          "holds only blank lines, but line %d is %s"
+                          % (n + 1, json.dumps(line[:160])))
+    else:
+        why = _failure_sections_error(lines, i, last, between, failed)
+        if why:
+            return None, why
     return {"heading": int(head.group(1)), "rows": rows,
             "summary": (word,) + tuple(int(c) for c in counts)}, None
+
+
+def _failure_sections_error(lines, start, summary_at, between, failed):
+    """Why lines[start:summary_at] are not libtest's failure sections for
+    the `failed` rows (None when they are): `failures:` first, then the
+    captured output (not read), and last libtest's closing `failures:` list
+    -- one `    name` line per failed row, sorted -- before blank lines."""
+    if not between or between[0][1] != "failures:":
+        n, line = between[0] if between else (summary_at, lines[summary_at])
+        return ("a failing report's failure sections must open with 'failures:', but line %d "
+                "is %s" % (n + 1, json.dumps(line[:160])))
+    n = summary_at - 1
+    while n >= start and not lines[n].strip():
+        n -= 1
+    listed = []
+    while n >= start and lines[n].startswith("    "):
+        listed.append(lines[n][4:])
+        n -= 1
+    listed.reverse()
+    if n < start or lines[n] != "failures:" or n == between[0][0]:
+        return ("a failing report must close its failure sections with libtest's own "
+                "'failures:' list before the summary (line %d is %s)"
+                % (n + 1, json.dumps(lines[n][:160]) if n >= start else "missing"))
+    if listed != failed:
+        return ("libtest's closing failures list names %s, not the failed rows %s"
+                % (", ".join(listed) or "nothing", ", ".join(failed)))
+    return None
 
 
 def named_result_rows(text):

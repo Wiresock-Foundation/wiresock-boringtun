@@ -131,9 +131,12 @@ def named_log(names, failed=(), summary=True):
     if not summary:
         return "\nrunning %d tests\n%s" % (len(names), rows)
     word = "FAILED" if failed else "ok"
-    return ("\nrunning %d tests\n%s\ntest result: %s. %d passed; %d failed; 0 ignored; "
+    # libtest's failure sections when no failed test captured output.
+    sections = ("\nfailures:\n\nfailures:\n%s" % "".join("    %s\n" % n for n in sorted(failed))
+                if failed else "")
+    return ("\nrunning %d tests\n%s%s\ntest result: %s. %d passed; %d failed; 0 ignored; "
             "0 measured; 1500 filtered out; finished in 1.00s\n\n"
-            % (len(names), rows, word, len(names) - len(failed), len(failed)))
+            % (len(names), rows, sections, word, len(names) - len(failed), len(failed)))
 
 
 def named_info(n, exit_code=0, listed=None):
@@ -366,6 +369,7 @@ class EvaluationTests(unittest.TestCase):
 
     def test_parse_named_counts_only_listed_names(self):
         text = ("\nrunning 3 tests\ntest a::b ... ok\ntest a::c ... FAILED\ntest a::d ... ok\n"
+                "\nfailures:\n\nfailures:\n    a::c\n"
                 "\ntest result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered "
                 "out; finished in 0.01s\n\n")
         self.assertEqual(matrix.parse_named(text, {"a::b", "a::c"}),
@@ -873,6 +877,67 @@ class LibtestStructureTests(unittest.TestCase):
                              set(matrix.INPUT_FILES))
             self.assertIn(matrix.NAMED_STDERR, matrix.INPUT_FILES)
             code, cli = rec.cli()
+            self.assertEqual((rec.code, code), (want, want), (case, rec.live_out, cli))
+
+
+
+class SingleLibtestReportTests(unittest.TestCase):
+    """R2.3: the named-test stdout is one libtest report -- one heading,
+    one complete result list and that list's own summary. A passing report
+    has nothing but libtest's blank separators between its list and its
+    summary; a failing one has exactly libtest's failure sections there
+    (`failures:` first, and last the sorted `failures:` list of the failed
+    rows), whose captured output stays diagnostics (R2.2). Inputs are
+    written before `finish` records the run, then replayed by the real
+    CLI."""
+
+    run_case = LibtestStructureTests.run_case
+    assert_incomplete_for = LibtestStructureTests.assert_incomplete_for
+
+    def test_two_complete_passing_reports(self):
+        out, err, meta = capture("pass")
+        why = self.assert_incomplete_for("passing", out + out, err, meta)
+        self.assertIn("test result: ok.", why)  # the first report's own summary
+
+    def test_failed_row_between_the_list_and_a_passing_summary(self):
+        out, err, meta = capture("pass")
+        names = manifest()["named_tests"]["names"]
+        extra = "test %s ... FAILED" % names[6]
+        self.assertEqual(out.count("\n\ntest result: ok."), 1)
+        self.assert_incomplete_for(
+            names[6], out.replace("\n\ntest result: ok.", "\n\n%s\ntest result: ok." % extra),
+            err, meta)
+
+    def test_earlier_summary_before_the_passing_summary(self):
+        out, err, meta = capture("pass")
+        summary = [l for l in out.split("\n") if l.startswith("test result: ")][0]
+        self.assert_incomplete_for(
+            "test result", out.replace("\n\n" + summary, "\n\n%s\n\n%s" % (summary, summary)),
+            err, meta)
+
+    def test_libtest_blank_separators_are_allowed(self):
+        out, err, meta = capture("pass")
+        rec, code, cli = self.run_case(
+            out.replace("\n\ntest result: ok.", "\n\n\n\ntest result: ok."), err, meta)
+        self.assertEqual((rec.code, code), (0, 0), (rec.live_out, cli))
+
+    def test_failing_report_needs_libtest_failure_sections(self):
+        out, err, meta = capture("failure")
+        failing = meta["failing_test"]
+        block = "\nfailures:\n    %s\n" % failing
+        self.assertEqual(out.count(block), 1)
+        # The closing failures list does not name the failed row.
+        self.assert_incomplete_for(
+            failing, out.replace(block, "\nfailures:\n    %s\n" % UNSELECTED), err, meta)
+        # Something other than libtest's failure sections follows the list.
+        self.assert_incomplete_for(
+            "failures:", out.replace("\n\nfailures:\n\n", "\n\nnot libtest\nfailures:\n\n", 1),
+            err, meta)
+
+    def test_committed_real_captures_stay_controls(self):
+        for case, want in (("pass", 0), ("failure", 1)):
+            out, err, meta = capture(case)
+            rec, code, cli = self.run_case(out, err, meta)
             self.assertEqual((rec.code, code), (want, want), (case, rec.live_out, cli))
 
 
