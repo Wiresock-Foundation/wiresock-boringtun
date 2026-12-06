@@ -1089,3 +1089,323 @@ class StatusParserTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ================================================================ stage 7.I
+
+import task7_echo as echo_stage  # noqa: E402
+import task7_echo_lab as echo_lab  # noqa: E402
+
+_ECHO_CANDIDATE = []
+
+
+def echo_candidate_repo():
+    """A disposable candidate holding every 7.I identity file and the
+    manifest byte for byte."""
+    if not _ECHO_CANDIDATE:
+        d = tempfile.mkdtemp(prefix="t7i-repo-")
+        atexit.register(shutil.rmtree, d, True)
+        pm = os.path.join(d, "tests", "pmtu")
+        os.makedirs(pm)
+        for n in echo_stage.IDENTITY_FILES:
+            shutil.copyfile(os.path.join(PMTU, n), os.path.join(pm, n))
+        shutil.copyfile(MANIFEST, os.path.join(d, *matrix.CANDIDATE_MANIFEST.split("/")))
+        subprocess.run(GIT + ["init", "-q", d], check=True)
+        subprocess.run(GIT + ["-C", d, "add", "-A"], check=True)
+        subprocess.run(GIT + ["-C", d, "commit", "-q", "-m", "candidate"], check=True)
+        _ECHO_CANDIDATE.append((d, git_out(d, "rev-parse", "HEAD"),
+                                git_out(d, "rev-parse", "HEAD^{tree}")))
+    return _ECHO_CANDIDATE[0]
+
+
+def echo_section():
+    return echo_stage.section(manifest())
+
+
+def echo_satisfying(cell):
+    """A synthetic observation meeting every check of an echo cell: plain
+    metrics first, then metrics bounded by another metric (`ref`)."""
+    obs = {}
+    plain = [c for c in cell["checks"] if "value" in c]
+    by_metric = {}
+    for ch in plain:
+        by_metric.setdefault(ch["metric"], []).append(ch)
+    for metric, chs in by_metric.items():
+        eq = [c for c in chs if c["op"] == "=="]
+        if eq:
+            value = eq[0]["value"]
+        else:
+            lo = [c["value"] + (1 if c["op"] == ">" else 0) for c in chs if c["op"] in (">=", ">")]
+            hi = [c["value"] - (1 if c["op"] == "<" else 0) for c in chs if c["op"] in ("<=", "<")]
+            value = max(lo) if lo else min(hi)
+        set_path(obs, metric, value)
+    for ch in cell["checks"]:
+        if "ref" in ch:
+            set_path(obs, ch["metric"], matrix.lookup(obs, ch["ref"]))
+    return obs
+
+
+class EchoRecorded:
+    """A complete synthetic 7.I run, recorded by the stage's own `finish`
+    and sealed as the wrapper seals it."""
+
+    def __init__(self, test, cell_edit=None, failed_named=()):
+        self.repo, self.candidate, self.tree = echo_candidate_repo()
+        self.dir = tempfile.mkdtemp(prefix="t7i-")
+        test.addCleanup(shutil.rmtree, self.dir, True)
+        sec = echo_section()
+        cells = {c["id"]: echo_satisfying(c) for c in sec["cells"]}
+        if cell_edit:
+            cell_edit(cells)
+        with open(os.path.join(self.dir, "lab-observations.json"), "w") as f:
+            json.dump(cells, f, indent=1, sort_keys=True)
+        names = sec["named_tests"]["names"]
+        write_named(self.dir, named_log(names, failed_named), "")
+        for n in ("host-state-before.txt", "host-state-after.txt"):
+            with open(os.path.join(self.dir, n), "w") as f:
+                f.write("same host\n")
+        ident, bad = echo_stage.verify_identity(MANIFEST, self.repo, self.candidate)
+        test.assertEqual(bad, [])
+        meta = {"harness": echo_stage.HARNESS_VERSION, "stage": echo_stage.STAGE,
+                "candidate": self.candidate, "base": "b" * 40, "candidate_tree": self.tree,
+                "identity": ident, "identity_candidate": self.candidate,
+                "identity_verified": True, "manifest_sha256": sha(MANIFEST),
+                "named_tests": named_info(len(names), 101 if failed_named else 0)}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.code = echo_stage.finish(self.dir, sec, meta)
+        self.seal(self.code, self.code)
+
+    def path(self, name):
+        return os.path.join(self.dir, *name.split("/"))
+
+    def seal(self, matrix_exit, harness_exit):
+        rec = {"schema": 1, "completed": True, "host_state": "unchanged",
+               "matrix_exit": matrix_exit, "harness_exit": harness_exit,
+               "results_sha256": sha(self.path("results.json")),
+               "before_sha256": sha(self.path("host-state-before.txt")),
+               "after_sha256": sha(self.path("host-state-after.txt"))}
+        with open(self.path(matrix.CLEANUP_RECORD), "w") as f:
+            json.dump(rec, f, indent=1, sort_keys=True)
+
+    def cli(self, candidate=None, stage="echo"):
+        cmd = [sys.executable, "-B", MATRIX_CLI, "--evaluate", "--scenarios", MANIFEST,
+               "--candidate", candidate or self.candidate, "--repo", self.repo,
+               "--evidence-dir", self.dir]
+        if stage:
+            cmd += ["--stage", stage]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return r.returncode, r.stdout
+
+
+class EchoManifestTests(unittest.TestCase):
+    def test_echo_section_valid_and_complete(self):
+        self.assertEqual(echo_stage.validate(manifest()), [])
+        ids = [c["id"] for c in echo_section()["cells"]]
+        self.assertEqual(sorted(ids), sorted(echo_stage.MANDATORY_CELLS + echo_stage.DIAGNOSTIC_CELLS))
+        self.assertEqual(tuple(echo_lab.MANDATORY), echo_stage.MANDATORY_CELLS)
+        for n in echo_stage.REQUIRED_NAMED:
+            self.assertIn(n, echo_section()["named_tests"]["names"])
+
+    def test_hints_stage_unchanged_by_the_echo_section(self):
+        self.assertEqual(matrix.validate(manifest()), [])
+        self.assertEqual(matrix.STAGE, "7.L")
+
+    def test_invalid_echo_sections(self):
+        for edit, why in (
+            (lambda s: s.pop("cells"), "cells"),
+            (lambda s: s["cells"].pop(0), "missing"),
+            (lambda s: s["named_tests"]["names"].pop(0), "required named"),
+            (lambda s: s["cells"][0].update(mandatory=False), "mandatory"),
+            (lambda s: s["cells"][-1].update(mandatory=True), "mandatory"),
+            (lambda s: s["cells"][0].update(observations=["status"]), "observations"),
+            (lambda s: s["cells"][0]["checks"].append({"metric": "x", "op": "~", "value": 1}), "op"),
+            (lambda s: s["cells"][0].update(expected_status="PASS"), "outcome key"),
+            (lambda s: s.update(stage="7.L"), "7.I"),
+        ):
+            m = manifest()
+            edit(m["echo"])
+            errors = echo_stage.validate(m)
+            self.assertTrue(any(why in e for e in errors), (why, errors))
+
+
+class EchoEvaluationTests(unittest.TestCase):
+    def test_all_pass(self):
+        sec = echo_section()
+        cells = {c["id"]: echo_satisfying(c) for c in sec["cells"]}
+        named = {n: "passed" for n in sec["named_tests"]["names"]}
+        self.assertEqual(echo_stage.evaluate(sec, cells, named)["exit"], 0)
+
+    def test_failure_incomplete_and_diagnostic(self):
+        sec = echo_section()
+        named = {n: "passed" for n in sec["named_tests"]["names"]}
+        base = {c["id"]: echo_satisfying(c) for c in sec["cells"]}
+        cells = copy.deepcopy(base)
+        cells["t7-i-tunnel-host-v4-asym-a"]["final"]["confirmed_u"] = 1300
+        self.assertEqual(echo_stage.evaluate(sec, cells, named)["exit"], 1)
+        cells = copy.deepcopy(base)
+        cells["t7-i-ipv6-inner"] = {"incomplete": "setup: no peer"}
+        self.assertEqual(echo_stage.evaluate(sec, cells, named)["exit"], 3)
+        cells = copy.deepcopy(base)
+        del cells["t7-i-remote-handshake-observation"]
+        res = echo_stage.evaluate(sec, cells, named)
+        self.assertEqual(res["exit"], 0, "the diagnostic cell never gates")
+        self.assertEqual(res["cells"]["t7-i-remote-handshake-observation"]["status"], "INCOMPLETE")
+        failed = dict(named)
+        failed[echo_stage.REQUIRED_NAMED[0]] = "failed"
+        self.assertEqual(echo_stage.evaluate(sec, base, failed)["exit"], 1)
+        self.assertEqual(echo_stage.evaluate(sec, base, None)["exit"], 3)
+
+    def test_status_parser_is_exact(self):
+        st = {"pmtu_secondary_claims": "requests:3,claimed:2,verified:1,unowned:0",
+              "pmtu_claimed_unmatched": ",".join("%s:0" % n for n in echo_lab.UNMATCHED)}
+        self.assertEqual(echo_lab.summarize(st)["claims"]["verified"], 1)
+        for bad in ("requests:3,claimed:2,verified:1", "requests:3,claimed:2,unowned:0,verified:1",
+                    "requests:x,claimed:2,verified:1,unowned:0"):
+            with self.assertRaises(echo_lab.SetupError):
+                echo_lab.summarize(dict(st, pmtu_secondary_claims=bad))
+        with self.assertRaises(echo_lab.SetupError):
+            echo_lab.summarize({})
+
+    def test_oracle_judges_layout_and_replies(self):
+        import task7_vectors as vec
+        req = vec.request(516, 4)
+        rep = vec.reply(req)
+        self.assertTrue(echo_lab.echo_fields(req)["df"])
+        f = echo_lab.echo_fields(rep)
+        self.assertEqual((f["type"], f["src"]), ("reply", "10.77.0.1"))
+        self.assertEqual(echo_lab.mapping([{"sport": 51820, "u": 548}], [516], 0)["mapped"], True)
+        self.assertEqual(echo_lab.mapping([{"sport": 51820, "u": 548}], [516], 64)["mapped"], False)
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def write_text(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def append_text(path, text):
+    with open(path, "a") as f:
+        f.write(text)
+
+
+class EchoOmissionRestorationTests(unittest.TestCase):
+    """At least ten omissions of 7.I qualification evidence, each through the
+    real CLI: each loses PASS (3, or 1 for a proven failure), and the exact
+    restoration returns 0."""
+
+    def run_case(self, damage, want):
+        rec = EchoRecorded(self)
+        self.assertEqual(rec.code, 0)
+        self.assertEqual(rec.cli()[0], 0, "the untouched run passes")
+        restore = damage(rec)
+        code, out = rec.cli()
+        self.assertEqual(code, want, out)
+        restore()
+        code, out = rec.cli()
+        self.assertEqual(code, 0, out)
+
+    def file_edit(self, rec, name, edit):
+        path = rec.path(name)
+        original = read_bytes(path)
+        edit(path)
+
+        def restore():
+            with open(path, "wb") as f:
+                f.write(original)
+        return restore
+
+    def json_edit(self, rec, name, fn):
+        def edit(path):
+            with open(path) as f:
+                obj = json.load(f)
+            fn(obj)
+            with open(path, "w") as f:
+                json.dump(obj, f, indent=1, sort_keys=True)
+        return self.file_edit(rec, name, edit)
+
+    def test_omit_mandatory_cell(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "lab-observations.json", lambda o: o.pop("t7-i-awg-s4-64")), 3)
+
+    def test_omit_capture_mapping(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "lab-observations.json",
+            lambda o: o["t7-i-tunnel-host-v4-asym-a"].pop("mapping")), 3)
+
+    def test_omit_oracle_identity(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "lab-observations.json", lambda o: o["t7-i-ipv6-inner"].pop("oracle")), 3)
+
+    def test_omit_named_test_row(self):
+        name = echo_stage.REQUIRED_NAMED[3]
+
+        def damage(r):
+            return self.file_edit(r, matrix.NAMED_STDOUT, lambda p: write_text(p, named_log(
+                [n for n in echo_section()["named_tests"]["names"] if n != name])))
+        self.run_case(damage, 3)
+
+    def test_omit_named_stderr(self):
+        def damage(r):
+            original = read_bytes(r.path(matrix.NAMED_STDERR))
+            os.remove(r.path(matrix.NAMED_STDERR))
+
+            def restore():
+                with open(r.path(matrix.NAMED_STDERR), "wb") as f:
+                    f.write(original)
+            return restore
+        self.run_case(damage, 3)
+
+    def test_omit_cleanup_record(self):
+        def damage(r):
+            original = read_bytes(r.path(matrix.CLEANUP_RECORD))
+            os.remove(r.path(matrix.CLEANUP_RECORD))
+
+            def restore():
+                with open(r.path(matrix.CLEANUP_RECORD), "wb") as f:
+                    f.write(original)
+            return restore
+        self.run_case(damage, 3)
+
+    def test_host_inventory_changed(self):
+        self.run_case(lambda r: self.file_edit(
+            r, "host-state-after.txt", lambda p: open(p, "a").write("t7i0-a\n")), 3)
+
+    def test_executable_identity_stage_mismatch(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "results.json", lambda o: o["meta"].update(stage="7.L")), 3)
+
+    def test_candidate_identity_entry(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "results.json",
+            lambda o: o["meta"]["identity"]["task7_echo_lab.py"].update(candidate_sha256="0" * 64)), 3)
+
+    def test_recorded_verdict_tampered(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "results.json", lambda o: o.update(exit=1)), 3)
+
+    def test_terminal_exit_disagrees(self):
+        def damage(r):
+            restore = self.json_edit(r, matrix.CLEANUP_RECORD, lambda o: o.update(harness_exit=3))
+            return restore
+        self.run_case(damage, 3)
+
+    def test_proven_cell_failure_is_one(self):
+        def damage(r):
+            original = {n: read_bytes(r.path(n)) for n in
+                        ("lab-observations.json", "results.json", matrix.CLEANUP_RECORD)}
+            failing = EchoRecorded(self, cell_edit=lambda c: c["t7-i-tunnel-host-v4-asym-b"]
+                                   ["final"].update(confirmed_u=1300))
+            self.assertEqual(failing.code, 1)
+            for n in original:
+                shutil.copyfile(failing.path(n), r.path(n))
+
+            def restore():
+                for n, b in original.items():
+                    with open(r.path(n), "wb") as f:
+                        f.write(b)
+            return restore
+        self.run_case(damage, 1)

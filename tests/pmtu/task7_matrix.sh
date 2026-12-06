@@ -2,7 +2,9 @@
 # Copyright (c) 2026 Vadim Smirnov (doing business as WireSock). All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# DPLPMTUD stage 7.L (Linux OS hints) matrix, Linux lab wrapper.
+# DPLPMTUD stage 7.L (Linux OS hints) and stage 7.I (configured inner echo)
+# matrix, Linux lab wrapper. Stage 7.I adds the unchanged peers:
+#   --stage echo ... --awg-go AWG_GO --awg31-go AWG31_GO --old-boringtun OLD_BT_CLI
 #
 #   sudo -E bash tests/pmtu/task7_matrix.sh --stage hints --candidate FULL_SHA #        --base BASE_SHA --repo REPO --scenarios tests/pmtu/task7_scenarios.json #        --evidence-dir ABS_DIR --work-dir ABS_DIR
 #
@@ -181,7 +183,7 @@ host_state > "$evidence/host-state-before.txt"
   echo "tcpdump=$(tcpdump --version 2>&1 | head -1)"
   echo "python=$(python3 --version 2>&1)"
   echo "work_fs=$(stat -f -c %T "$work")"
-  echo "harness_sha256=$(sha256sum "$here/task7_matrix.py" "$here/task7_lab.py" "$here/task7_errqueue_probe.py" "$here/task7_matrix.sh" "$here/task6_lab.py" "$here/task6_pcap.py" | tr '\n' ' ')"
+  echo "harness_sha256=$(sha256sum "$here/task7_matrix.py" "$here/task7_lab.py" "$here/task7_errqueue_probe.py" "$here/task7_echo.py" "$here/task7_echo_lab.py" "$here/task7_matrix.sh" "$here/task6_lab.py" "$here/task6_pcap.py" | tr '\n' ' ')"
 } | tee "$evidence/environment.txt"
 
 python3 -B "$here/task7_matrix.py" --run "${args[@]}"
