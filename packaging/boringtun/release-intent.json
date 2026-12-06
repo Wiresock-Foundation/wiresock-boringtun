@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "bump": "minor",
-  "base_version": "0.9.0",
-  "version": "0.10.0",
-  "reason": "Ship stage 7.L as a new feature on top of the published 0.9.0: opt-in Linux Device OS size hints (per-peer pmtu_os_hints, default off). On qualified connected sockets of opted-in peers, kernel ICMP size reports are drained, correlated with sent transport data and applied as bounded hints that can constrain the search but never confirm delivery; IPv6 reports are rejected and shared sockets are excluded. New status lines are added. Defaults, the v1 C ABI, the public Rust API, the wire protocol and dependency resolution are unchanged."
+  "base_version": "0.10.0",
+  "version": "0.11.0",
+  "reason": "Stage 7.I adds a new opt-in Linux Device feature on top of the published 0.10.0: a configured inner ICMP echo (per-peer pmtu_secondary=echo with one operator-named target, default none) used under endpoint_preferred only after E fails, with authenticated claimed replies, request/response evidence at the asserted scope and new status lines, plus the direct zeroize dependency (one lock edge). The package versions, the 0.11.0 notes and the lock version lines are not changed here: they await a separate owner decision."
 }
