@@ -510,7 +510,7 @@ impl Device {
                 #[cfg(target_os = "linux")]
                 if !d.pmtu.owners.is_empty() {
                     if let Ok(name) = d.iface.name() {
-                        *d.pmtu.tun.lock() = super::pmtu::tun_facts_for(Some(&name));
+                        d.pmtu.refresh_tun(&name);
                     }
                 }
 

@@ -1098,6 +1098,13 @@ impl Controller {
         })
     }
 
+    /// The configuration in force: what a same-path secondary update must
+    /// repeat in every non-secondary field (section 9.4b part C).
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    pub(crate) fn config(&self) -> Config {
+        self.config
+    }
+
     /// The echo adapter's stop on AllowedIPs drift (contract section 7.1):
     /// the secondary is removed by the same one same-path transition as a
     /// committed disable (section 9.4b, SU-D/SU-E -- E restarts, nothing is
@@ -2368,7 +2375,7 @@ impl Controller {
         self.search_bound
             .map(|b| (b.raw.get(), b.grid.get(), b.expiry))
     }
-    pub(super) fn test_recovery_cap(&self) -> UdpPayloadBytes {
+    pub(crate) fn test_recovery_cap(&self) -> UdpPayloadBytes {
         self.recovery_cap
     }
     pub(super) fn test_ring_slot(&self, slot: usize) -> Option<(hints::MatchedHint, bool)> {

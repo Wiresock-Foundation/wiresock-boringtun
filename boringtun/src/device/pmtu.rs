@@ -1163,6 +1163,17 @@ impl EchoAdapter {
     }
 }
 
+/// The ICMP sequence of a claimed unfragmented reply `x`.
+fn reply_sequence(x: &[u8]) -> Option<u16> {
+    let icmp = match x.first().map(|b| b >> 4) {
+        Some(4) if x.len() >= 20 => usize::from(x[0] & 0x0f) * 4,
+        Some(6) => 40,
+        _ => return None,
+    };
+    x.get(icmp + 6..icmp + 8)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+}
+
 /// The source address and ICMP identifier of a claimed packet `x`, when it
 /// carries an ICMP header (not a non-initial fragment).
 fn reply_fields(x: &[u8]) -> (Option<IpAddr>, Option<u16>) {
@@ -2299,6 +2310,15 @@ impl PeerPmtu {
             local_u.max(1),
             self.pin.is_some_and(|p| p.qualified),
         )?;
+        if secondary_only {
+            // A same-path secondary update repeats the configuration in
+            // force in every other field (section 9.4b part C), including a
+            // local maximum the controller has since lowered.
+            config = Config {
+                secondary: config.secondary,
+                ..self.controller.config()
+            };
+        }
         let mut secondary_dropped = false;
         if config.secondary.is_some() && !config.secondary_accepted() {
             if strict {
@@ -2375,7 +2395,7 @@ impl PeerPmtu {
     ) -> Result<PreparedProfile, ConfigRefusal> {
         let mut p = self.prepare_profile(self.settings, amnezia, true, endpoint)?;
         let headers = self.headers();
-        let mut config = controller_config(
+        let config = controller_config(
             &self.settings,
             &p.mandatory,
             self.id,
@@ -2387,7 +2407,10 @@ impl PeerPmtu {
         if config.secondary.is_some() && !config.secondary_accepted() {
             return Err(ConfigRefusal::Invalid);
         }
-        config.policy = p.config.policy;
+        let config = Config {
+            secondary: config.secondary,
+            ..self.controller.config()
+        };
         Controller::new(config, p.nonce).map_err(|_| ConfigRefusal::Invalid)?;
         p.config = config;
         p.gen = self.profile_gen;
@@ -3667,34 +3690,42 @@ impl PeerPmtu {
             a.counters.count(Unmatched::Late);
             return;
         };
-        let verified = echo::match_echo_reply(
-            &track.pending,
-            epoch,
-            x,
-            EchoReceive {
-                decrypt_session: rx.facts.decrypt_session,
-                exact: rx.facts.exact,
-                arrived_at: rx.facts.arrived_at,
-            },
-        );
-        let reply = match verified {
+        let receive = EchoReceive {
+            decrypt_session: rx.facts.decrypt_session,
+            exact: rx.facts.exact,
+            arrived_at: rx.facts.arrived_at,
+        };
+        if track.consumed {
+            // Evidence was produced: an identical reply is a duplicate.
+            a.counters.count(
+                match echo::match_echo_reply(&track.pending, epoch, x, receive) {
+                    Ok(_) => Unmatched::Duplicate,
+                    Err(why) => why,
+                },
+            );
+            return;
+        }
+        // A reply to no live request: the tracked one was retired, its
+        // network deadline passed (`now >= deadline`, deadlines first), or
+        // it answers an earlier attempt (section 6.3).
+        let deadline = track
+            .accepted_at
+            .map(|at| at + (track.pending.probe.local_deadline.0 - track.emitted));
+        let sequence = reply_sequence(x);
+        if track.retired
+            || deadline.is_some_and(|d| rx.facts.arrived_at.0 >= d)
+            || sequence.is_some_and(|q| q != track.pending.request.sequence as u16)
+        {
+            a.counters.count(Unmatched::Late);
+            return;
+        }
+        let reply = match echo::match_echo_reply(&track.pending, epoch, x, receive) {
             Err(why) => {
                 a.counters.count(why);
                 return;
             }
-            Ok(_) if track.consumed => {
-                a.counters.count(Unmatched::Duplicate);
-                return;
-            }
             Ok(v) => v,
         };
-        let deadline = track
-            .accepted_at
-            .map(|at| at + (track.pending.probe.local_deadline.0 - track.emitted));
-        if track.retired || deadline.is_some_and(|d| rx.facts.arrived_at.0 >= d) {
-            a.counters.count(Unmatched::Late);
-            return;
-        }
         track.consumed = true;
         a.counters.verified = a.counters.verified.saturating_add(1);
         self.event(now, Event::EchoReply(reply));
@@ -4281,6 +4312,10 @@ pub(super) struct DevicePmtu {
     /// Validated echo settings of disabled peers, stored inert (D-SEL3), by
     /// public key. No owner, socket, request or claim exists for them.
     pub(super) inert: Mutex<HashMap<[u8; 32], EchoSettings>>,
+    /// Test seam: the TUN facts of a socketpair TUN, which has no interface
+    /// to read them from. A refresh installs these instead.
+    #[cfg(test)]
+    pub(super) tun_override: Mutex<Option<TunFacts>>,
     /// Coalesced per-owner wakeups.
     pub(super) due: Mutex<DueQueue>,
     /// Writable waits, one registration per socket identity.
@@ -4383,11 +4418,23 @@ impl DevicePmtu {
             owners: BTreeMap::new(),
             tun: Mutex::new(TunFacts::default()),
             inert: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            tun_override: Mutex::new(None),
             due: Mutex::new(DueQueue::default()),
             waits: Mutex::new(WritableWaits::default()),
             #[cfg(test)]
             received: Default::default(),
         }
+    }
+
+    /// Re-read the TUN facts of interface `name`.
+    pub(super) fn refresh_tun(&self, name: &str) {
+        #[cfg(test)]
+        if let Some(facts) = self.tun_override.lock().clone() {
+            *self.tun.lock() = facts;
+            return;
+        }
+        *self.tun.lock() = tun_facts_for(Some(name));
     }
 
     /// Arrange `p`'s next wakeup from its owner's next due time, no earlier
@@ -5003,7 +5050,7 @@ impl super::Device {
                 }
                 self.pmtu.owners.insert(id, Arc::clone(&peer));
                 if let Ok(name) = self.iface.name() {
-                    *self.pmtu.tun.lock() = tun_facts_for(Some(&name));
+                    self.pmtu.refresh_tun(&name);
                 }
             }
             Plan::Update(prepared, activate) => {
@@ -6121,6 +6168,38 @@ impl PeerPmtu {
             OutState::Accepted { network_deadline } => Some(network_deadline),
             _ => None,
         }
+    }
+
+    /// The echo adapter's retained state: (epochs, sink, tracked request,
+    /// stop, counters), or `None` without an adapter.
+    pub(super) fn echo_state(
+        &self,
+    ) -> Option<(usize, bool, bool, Option<&'static str>, EchoCounters)> {
+        self.echo.as_ref().map(|a| {
+            (
+                a.epochs.len(),
+                a.sink.is_some(),
+                a.pending.is_some(),
+                a.stopped,
+                a.counters,
+            )
+        })
+    }
+
+    /// Deliver one controller event as the owner does (tests inject an
+    /// event the Device has no producer for, such as `LocalBound`).
+    pub(super) fn test_event(&mut self, now: u64, event: Event) {
+        self.event(now, event);
+    }
+
+    /// The controller's recovery target (CAP-CARRY checks).
+    pub(super) fn test_recovery_cap(&self) -> u32 {
+        self.controller.test_recovery_cap().get()
+    }
+
+    /// The current claim filter installed in the codec.
+    pub(super) fn claim_filter(&self) -> Option<ClaimFilter> {
+        self.ctx.claim()
     }
 
     /// Initiated requests serialized so far (CAP_REQ and PROBE).
