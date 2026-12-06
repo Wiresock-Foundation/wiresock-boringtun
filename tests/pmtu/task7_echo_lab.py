@@ -413,8 +413,10 @@ class Lab7I(task6_lab.Lab):
         unapproved) every rekey (about 120 s) restarts E, so a search is
         observed over a window rather than required to complete:
         `window` runs the whole window; `confirm` stops `linger` seconds
-        after I has confirmed `goal` or more; `fallback` and `ready` stop
-        at local fallback or secondary readiness."""
+        after I has confirmed `goal` or more; `fallback` stops at the local
+        fallback that follows an unreachable secondary (not the fallback A
+        reports before its transport qualifies) and `ready` at secondary
+        readiness."""
         trace, last = [], {}
         seen = {"i_confirmed_max": None, "scopes_seen": set(), "states_seen": set(),
                 "secondary_ready_seen": False, "session_generations": set(),
@@ -443,7 +445,8 @@ class Lab7I(task6_lab.Lab):
                 seen["operational_max"] = max(seen["operational_max"] or 0, s["operational_u"])
             cond = {"window": seen["i_confirmed_max"] is not None,
                     "confirm": (seen["i_confirmed_max"] or 0) >= goal,
-                    "fallback": s["state"] == "local_fallback",
+                    "fallback": (s["state"] == "local_fallback"
+                                 and s["secondary_state"] == "unreachable"),
                     "ready": s["secondary_state"] == "ready"}[until]
             if cond and not met:
                 met = True
