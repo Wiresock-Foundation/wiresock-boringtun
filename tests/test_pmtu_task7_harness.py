@@ -1132,8 +1132,11 @@ def echo_satisfying(cell):
         by_metric.setdefault(ch["metric"], []).append(ch)
     for metric, chs in by_metric.items():
         eq = [c for c in chs if c["op"] == "=="]
+        contains = [c["value"] for c in chs if c["op"] == "contains"]
         if eq:
             value = eq[0]["value"]
+        elif contains:
+            value = contains
         else:
             lo = [c["value"] + (1 if c["op"] == ">" else 0) for c in chs if c["op"] in (">=", ">")]
             hi = [c["value"] - (1 if c["op"] == "<" else 0) for c in chs if c["op"] in ("<=", "<")]
@@ -1240,7 +1243,7 @@ class EchoEvaluationTests(unittest.TestCase):
         named = {n: "passed" for n in sec["named_tests"]["names"]}
         base = {c["id"]: echo_satisfying(c) for c in sec["cells"]}
         cells = copy.deepcopy(base)
-        cells["t7-i-tunnel-host-v4-asym-a"]["final"]["confirmed_u"] = 1300
+        cells["t7-i-tunnel-host-v4-asym-a"]["observed"]["i_confirmed_max"] = 1300
         self.assertEqual(echo_stage.evaluate(sec, cells, named)["exit"], 1)
         cells = copy.deepcopy(base)
         cells["t7-i-ipv6-inner"] = {"incomplete": "setup: no peer"}
@@ -1398,7 +1401,7 @@ class EchoOmissionRestorationTests(unittest.TestCase):
             original = {n: read_bytes(r.path(n)) for n in
                         ("lab-observations.json", "results.json", matrix.CLEANUP_RECORD)}
             failing = EchoRecorded(self, cell_edit=lambda c: c["t7-i-tunnel-host-v4-asym-b"]
-                                   ["final"].update(confirmed_u=1300))
+                                   ["observed"].update(i_confirmed_max=1300))
             self.assertEqual(failing.code, 1)
             for n in original:
                 shutil.copyfile(failing.path(n), r.path(n))

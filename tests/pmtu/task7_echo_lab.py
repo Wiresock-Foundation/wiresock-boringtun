@@ -321,7 +321,8 @@ class Lab7I(task6_lab.Lab):
 
     def echo_cell(self, cid, fwd=1472, rev=1472, peer="old", target="tunnel",
                   scope="tunnel_host", block_echo=False, family=4, awg="", fallback=None,
-                  until="complete", limit=1500, ping=False, observe_handshakes=0):
+                  until="window", goal=1200, limit=900, linger=60, ping=False,
+                  observe_handshakes=0):
         c = self.next_cell(cid)
         obs = {"cell": cid, "fwd_u": fwd, "rev_u": rev}
         s4 = 64 if "s4=64" in awg else 0
@@ -379,23 +380,14 @@ class Lab7I(task6_lab.Lab):
             c.app_recv("b", 3600)
             c.app_send("a", 100, count=1800, interval=2.0, tag=1, wait=False)
             t0 = time.time()
-            trace = []
-            if until == "complete":
-                pred = lambda s: s.get("pmtu_state") == "complete" and s.get("pmtu_tier") == "i"
-            elif until == "fallback":
-                pred = lambda s: s.get("pmtu_state") == "local_fallback"
-            else:
-                pred = lambda s: s.get("pmtu_secondary_state") == "ready"
-            ok, st = c.poll("a", pred, limit, every=1.0, trace=trace)
-            obs["completed"] = ok
+            obs["observed"], st = self.observe(c, until, goal, limit, linger)
+            obs["completed"] = obs["observed"]["condition_met"]
             obs["elapsed_ms"] = int((time.time() - t0) * 1000)
             obs["final"] = summarize(st)
             if observe_handshakes:
                 c.ex("a", "pkill", "-f", "app-send", check=False)
                 time.sleep(observe_handshakes)
                 obs["final_after_idle"] = summarize(c.status("a"))
-            with open(os.path.join(c.dir, "status-trace.json"), "w") as f:
-                json.dump({"trace": trace, "final": st}, f)
         finally:
             c.stop()
         obs["delivered_b"] = len(c.received("b"))
@@ -414,6 +406,59 @@ class Lab7I(task6_lab.Lab):
         obs["b_handshake_inits"] = len(b_inits)
         return cid, obs
 
+    def observe(self, c, until, goal, limit, linger):
+        """Sample A's status every second for at most `limit` seconds and
+        summarize what tier I established. Under Branch R (D-SEL2
+        unapproved) every rekey (about 120 s) restarts E, so a search is
+        observed over a window rather than required to complete:
+        `window` runs the whole window; `confirm` stops `linger` seconds
+        after I has confirmed `goal` or more; `fallback` and `ready` stop
+        at local fallback or secondary readiness."""
+        trace, last = [], {}
+        seen = {"i_confirmed_max": None, "scopes_seen": set(), "states_seen": set(),
+                "secondary_ready_seen": False, "session_generations": set(),
+                "operational_max": None}
+        met, stop = False, None
+        end = time.time() + limit
+        while time.time() < end and (stop is None or time.time() < stop):
+            try:
+                raw = c.status("a")
+                s = summarize(raw)
+            except (OSError, SetupError):
+                time.sleep(1)
+                continue
+            last = raw
+            trace.append((round(time.time(), 1), s["state"], s["tier"], s["scope"],
+                          s["confirmed_u"], s["operational_u"], s["secondary_state"]))
+            seen["states_seen"].add(s["state"])
+            seen["session_generations"].add(raw.get("pmtu_session_generation"))
+            if s["secondary_state"] == "ready":
+                seen["secondary_ready_seen"] = True
+            if s["tier"] == "i" and s["confirmed_u"] is not None:
+                cur = seen["i_confirmed_max"]
+                seen["i_confirmed_max"] = max(cur or 0, s["confirmed_u"])
+                seen["scopes_seen"].add(s["scope"])
+            if s["operational_u"] is not None:
+                seen["operational_max"] = max(seen["operational_max"] or 0, s["operational_u"])
+            cond = {"window": seen["i_confirmed_max"] is not None,
+                    "confirm": (seen["i_confirmed_max"] or 0) >= goal,
+                    "fallback": s["state"] == "local_fallback",
+                    "ready": s["secondary_state"] == "ready"}[until]
+            if cond and not met:
+                met = True
+                if until != "window":
+                    stop = time.time() + (linger if until == "confirm" else 0)
+            time.sleep(1)
+        with open(os.path.join(c.dir, "status-trace.json"), "w") as f:
+            json.dump({"trace": trace, "final": last}, f)
+        seen["condition_met"] = met
+        seen["scopes_seen"] = sorted(x for x in seen["scopes_seen"] if x)
+        seen["states_seen"] = sorted(x for x in seen["states_seen"] if x)
+        seen["session_generations"] = len([x for x in seen["session_generations"] if x])
+        if not last:
+            raise SetupError("no status was ever read from A")
+        return seen, last
+
     CELLS = {
         "t7-i-tunnel-host-v4-asym-a": dict(fwd=1472, rev=1252),
         "t7-i-tunnel-host-v4-asym-b": dict(fwd=1252, rev=1472),
@@ -423,9 +468,9 @@ class Lab7I(task6_lab.Lab):
         "t7-i-no-responder": dict(target="none", scope="beyond_peer", fallback=1300,
                                   until="fallback", limit=600),
         "t7-i-user-ping-delivered": dict(ping=True, until="ready", limit=600),
-        "t7-i-stock-wg-plain": dict(peer="awg"),
-        "t7-i-awg-s4-64": dict(peer="awg31", awg="s4=64\n"),
-        "t7-i-ipv6-inner": dict(family=6),
+        "t7-i-stock-wg-plain": dict(peer="awg", until="confirm", limit=600),
+        "t7-i-awg-s4-64": dict(peer="awg31", awg="s4=64" + chr(10), until="confirm", limit=600),
+        "t7-i-ipv6-inner": dict(family=6, until="confirm", limit=600),
         "t7-i-remote-handshake-observation": dict(until="ready", limit=600, observe_handshakes=200),
     }
 

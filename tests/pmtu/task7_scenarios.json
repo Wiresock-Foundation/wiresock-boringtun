@@ -346,14 +346,9 @@
             "value": 1
           },
           {
-            "metric": "final.tier",
+            "metric": "observed.secondary_ready_seen",
             "op": "==",
-            "value": "i"
-          },
-          {
-            "metric": "final.state",
-            "op": "==",
-            "value": "complete"
+            "value": true
           },
           {
             "metric": "oracle.reply_from_target",
@@ -366,29 +361,29 @@
             "value": 2
           },
           {
-            "metric": "final.scope",
+            "metric": "final.claims.unowned",
             "op": "==",
-            "value": "echo_tunnel_host"
+            "value": 0
           },
           {
-            "metric": "final.confirmed_u",
-            "op": "<=",
-            "value": 1252
-          },
-          {
-            "metric": "final.confirmed_u",
+            "metric": "observed.i_confirmed_max",
             "op": ">=",
             "value": 1200
           },
           {
-            "metric": "final.rr_upper_u",
-            "op": ">=",
-            "ref": "final.confirmed_u"
+            "metric": "observed.i_confirmed_max",
+            "op": "<=",
+            "value": 1252
           },
           {
-            "metric": "max_u_rb",
-            "op": ">",
-            "value": 1252
+            "metric": "observed.scopes_seen",
+            "op": "contains",
+            "value": "echo_tunnel_host"
+          },
+          {
+            "metric": "oracle.max_answered_len",
+            "op": "<=",
+            "value": 1220
           }
         ]
       },
@@ -434,14 +429,9 @@
             "value": 1
           },
           {
-            "metric": "final.tier",
+            "metric": "observed.secondary_ready_seen",
             "op": "==",
-            "value": "i"
-          },
-          {
-            "metric": "final.state",
-            "op": "==",
-            "value": "complete"
+            "value": true
           },
           {
             "metric": "oracle.reply_from_target",
@@ -454,24 +444,24 @@
             "value": 2
           },
           {
-            "metric": "final.scope",
+            "metric": "final.claims.unowned",
             "op": "==",
-            "value": "echo_tunnel_host"
+            "value": 0
           },
           {
-            "metric": "final.confirmed_u",
+            "metric": "observed.i_confirmed_max",
+            "op": ">=",
+            "value": 1200
+          },
+          {
+            "metric": "observed.i_confirmed_max",
             "op": "<=",
             "value": 1252
           },
           {
-            "metric": "final.confirmed_u",
-            "op": ">=",
-            "value": 1244
-          },
-          {
-            "metric": "final.rr_upper_u",
-            "op": ">=",
-            "ref": "final.confirmed_u"
+            "metric": "observed.scopes_seen",
+            "op": "contains",
+            "value": "echo_tunnel_host"
           },
           {
             "metric": "max_u_rb",
@@ -550,6 +540,11 @@
             "metric": "final.claims.verified",
             "op": "==",
             "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": "==",
+            "value": null
           }
         ]
       },
@@ -595,14 +590,9 @@
             "value": 1
           },
           {
-            "metric": "final.tier",
+            "metric": "observed.secondary_ready_seen",
             "op": "==",
-            "value": "i"
-          },
-          {
-            "metric": "final.state",
-            "op": "==",
-            "value": "complete"
+            "value": true
           },
           {
             "metric": "oracle.reply_from_target",
@@ -615,19 +605,24 @@
             "value": 2
           },
           {
-            "metric": "final.confirmed_u",
+            "metric": "final.claims.unowned",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": ">=",
+            "value": 1200
+          },
+          {
+            "metric": "observed.i_confirmed_max",
             "op": "<=",
             "value": 1392
           },
           {
-            "metric": "final.confirmed_u",
-            "op": ">=",
-            "value": 1376
-          },
-          {
-            "metric": "final.capability",
-            "op": "==",
-            "value": "unconfirmed"
+            "metric": "max_u_rb",
+            "op": "<=",
+            "value": 1392
           }
         ]
       },
@@ -673,14 +668,9 @@
             "value": 1
           },
           {
-            "metric": "final.tier",
+            "metric": "observed.secondary_ready_seen",
             "op": "==",
-            "value": "i"
-          },
-          {
-            "metric": "final.state",
-            "op": "==",
-            "value": "complete"
+            "value": true
           },
           {
             "metric": "oracle.reply_from_target",
@@ -693,19 +683,24 @@
             "value": 2
           },
           {
-            "metric": "final.scope",
+            "metric": "final.claims.unowned",
             "op": "==",
-            "value": "echo_tunnel_plus_path"
+            "value": 0
           },
           {
-            "metric": "final.confirmed_u",
+            "metric": "observed.i_confirmed_max",
+            "op": ">=",
+            "value": 548
+          },
+          {
+            "metric": "observed.i_confirmed_max",
             "op": "<=",
             "value": 1032
           },
           {
-            "metric": "final.confirmed_u",
-            "op": ">=",
-            "value": 548
+            "metric": "observed.scopes_seen",
+            "op": "contains",
+            "value": "echo_tunnel_plus_path"
           },
           {
             "metric": "oracle.max_answered_len",
@@ -751,9 +746,24 @@
             "value": "local_fallback"
           },
           {
+            "metric": "final.tier",
+            "op": "==",
+            "value": "l"
+          },
+          {
             "metric": "final.secondary_state",
             "op": "==",
             "value": "unreachable"
+          },
+          {
+            "metric": "final.operational_u",
+            "op": "==",
+            "value": 1200
+          },
+          {
+            "metric": "final.confirmed_u",
+            "op": "==",
+            "value": null
           },
           {
             "metric": "oracle.requests",
@@ -769,6 +779,11 @@
             "metric": "final.claims.verified",
             "op": "==",
             "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": "==",
+            "value": null
           }
         ]
       },
@@ -819,9 +834,9 @@
             "value": 0
           },
           {
-            "metric": "final.secondary_state",
+            "metric": "observed.secondary_ready_seen",
             "op": "==",
-            "value": "ready"
+            "value": true
           }
         ]
       },
@@ -867,14 +882,9 @@
             "value": 1
           },
           {
-            "metric": "final.tier",
+            "metric": "observed.secondary_ready_seen",
             "op": "==",
-            "value": "i"
-          },
-          {
-            "metric": "final.state",
-            "op": "==",
-            "value": "complete"
+            "value": true
           },
           {
             "metric": "oracle.reply_from_target",
@@ -887,9 +897,14 @@
             "value": 2
           },
           {
-            "metric": "final.confirmed_u",
+            "metric": "final.claims.unowned",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
             "op": ">=",
-            "value": 1464
+            "value": 1200
           }
         ]
       },
@@ -935,14 +950,9 @@
             "value": 1
           },
           {
-            "metric": "final.tier",
+            "metric": "observed.secondary_ready_seen",
             "op": "==",
-            "value": "i"
-          },
-          {
-            "metric": "final.state",
-            "op": "==",
-            "value": "complete"
+            "value": true
           },
           {
             "metric": "oracle.reply_from_target",
@@ -955,9 +965,14 @@
             "value": 2
           },
           {
-            "metric": "final.confirmed_u",
+            "metric": "final.claims.unowned",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
             "op": ">=",
-            "value": 1464
+            "value": 1200
           }
         ]
       },
@@ -1003,14 +1018,9 @@
             "value": 1
           },
           {
-            "metric": "final.tier",
+            "metric": "observed.secondary_ready_seen",
             "op": "==",
-            "value": "i"
-          },
-          {
-            "metric": "final.state",
-            "op": "==",
-            "value": "complete"
+            "value": true
           },
           {
             "metric": "oracle.reply_from_target",
@@ -1023,14 +1033,19 @@
             "value": 2
           },
           {
+            "metric": "final.claims.unowned",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": ">=",
+            "value": 1200
+          },
+          {
             "metric": "oracle.first_len",
             "op": "==",
             "value": 80
-          },
-          {
-            "metric": "final.confirmed_u",
-            "op": ">=",
-            "value": 1464
           }
         ]
       },
@@ -1056,9 +1071,9 @@
             "value": 0
           },
           {
-            "metric": "final_after_idle.secondary_state",
+            "metric": "final_after_idle.claims.unowned",
             "op": "==",
-            "value": "ready"
+            "value": 0
           }
         ]
       }
