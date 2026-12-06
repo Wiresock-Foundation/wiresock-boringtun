@@ -15,7 +15,8 @@ Operator documentation for each surface: [Linux Device](DPLPMTUD_DEVICE.md), [ow
 | SOCKS, TCP, relays, UDP GSO/GRO, jumbograms, receiver reassembly | **Unsupported for E.** A transport that fragments, splits or reassembles cannot qualify; the qualified socket factory refuses such settings | T6-09 negative controls |
 | Linux OS size hints (`pmtu_os_hints=on`), IPv4, qualified connected sockets | **Stage 7.L**: measured only by the stage runner's record for one exact candidate (see *Stage 7.L* below); bounded hints, never delivery evidence | `tests/pmtu/task7_matrix.sh --stage hints` |
 | Linux OS size hints over IPv6; shared sockets; C host hint reports | **Rejected / excluded**: IPv6 reports are `unqualified_family` until a 7.0 amendment; shared sockets never carry the option; the C host route is stage 7.F | stage 7.L cells and Device tests |
-| R and I tiers (one-sided responders, inner echo) | **Deferred** to later Task 7 stages | Task 6 `DEFERRED_TASK7` cells (unchanged) |
+| Linux configured inner echo (`pmtu_secondary=echo`), inner IPv4 and IPv6, outer IPv4 | **Stage 7.I**: measured only by the stage runner's record for one exact candidate (see *Stage 7.I* below); request/response evidence at the operator-asserted scope, never a forward ceiling | `tests/pmtu/task7_matrix.sh --stage echo` |
+| R tier (configured responder); C host echo route | **Deferred** to stages 7.R and 7.F | Task 6 `DEFERRED_TASK7` cells (unchanged) |
 | JNI | Guards only: attached tunnels refuse JNI driving (error 20); driving an attached tunnel from Java is unsupported | `tests/pmtu/task5_jni_guard.sh` |
 
 The matrix exits 0 only when every mandatory initial-Linux cell passes. Its per-platform table always lists Windows and macOS as unqualified, whatever Linux shows.
@@ -29,7 +30,7 @@ The matrix exits 0 only when every mandatory initial-Linux cell passes. Its per-
 | Task 5 C-host conformance (`task5_ffi_conformance.sh`, retained in the matrix) | The C API over qualified UDP sockets, including one AWG S4 = 64 profile (row R20, IPv4, unconnected) | AWG qualification of the Linux CLI |
 | Legacy and interoperability suites | An unmodified older BoringTun and a pinned amneziawg-go v3.1.20260828, both with a plain profile, as legacy peers; the existing AWG, header-protection and AWG 3.1 interoperability scripts (DPLPMTUD disabled) | E over arbitrary AWG sockets or profiles |
 
-Windows and macOS host networking remain unqualified. The R and I tiers remain later Task 7 stages; OS hint ingestion is stage 7.L (below), IPv4 connected sockets only. Defaults are unchanged by any of this.
+Windows and macOS host networking remain unqualified. The R tier remains a later Task 7 stage; OS hint ingestion is stage 7.L (below), IPv4 connected sockets only; the configured echo is stage 7.I (below). Defaults are unchanged by any of this.
 
 ## How the matrix runs
 
@@ -89,6 +90,12 @@ Kernel contract measured on Ubuntu 24.04.4 LTS on WSL2, kernel `6.18.33.2-micros
 | Q-L6 | Setting the error option changes no qualification read-back, and the wire keeps DF and whole datagrams. |
 | Q-L7 | A PTB updates the route cache (`IP_MTU`/`IPV6_MTU` report it), but a PROBE send above it still leaves whole with DF. |
 | Q-L8 | In a reuse-port group an ICMP error goes to the member the quoted tuple selects, not necessarily to the sender (how many of the six rounds land elsewhere varies with the boot's hash secret), and a connected member with that tuple receives errors for the unconnected sender's datagrams. Shared sockets are therefore excluded. |
+
+## Stage 7.I: configured inner echo
+
+`tests/pmtu/task7_matrix.sh --stage echo` runs, for one exact candidate, in the same disposable namespaces (A candidate, R outer router with every outer ICMP dropped, B an unchanged peer with ordinary kernel echo, X and S an inner segment and target beyond B): the exactly named Rust tests of the stage, then the real-kernel cells, each judged from A's status, captures on both sides of R and on the tunnel interfaces decoded by `task6_pcap.py`, and an independent stdlib oracle of the echo bytes. Cells: forward 1500 / reverse 1280 and the reverse case (`t7-i-tunnel-host-v4-asym-a`, `-b`), echo blocked, PTB blocked with echo allowed, a beyond-peer target behind a smaller inner segment, no responder, a user ping delivered unchanged, an unchanged plain WireGuard peer and an AWG S4 = 64 peer, inner IPv6, and the remote's handshake behavior while only replies return (`t7-i-remote-handshake-observation`, diagnostic, U-9). Exits are 0 PASS, 1 a demonstrated failure, 3 incomplete; the identity, replay and cleanup rules are those of stage 7.L.
+
+What it establishes: a confirmed echo size is a forward lower bound at the asserted scope, limited by the reverse direction (the reply must return); a failure is never a forward ceiling (`rr_upper` only); readiness proves readiness only. Inner IPv6 is covered by its own cell, independently of the 7.L outer-IPv4-only hint qualification.
 
 ## Operating guidance
 
