@@ -4588,3 +4588,108 @@ fn task6_sparse_accepted_writes() {
         task6_sparse_accepted_writes_body,
     );
 }
+
+// ---------------------------------------------------------------- stage 7.L
+
+/// T7.L blocked ICMP, no responder: two whole Devices on connected sockets,
+/// A opted in to OS hints over UAPI before any socket exists, the relay a
+/// silent black hole above the ceiling (no ICMP, nothing answers). No
+/// report can arrive: E alone decides, so the result equals the hints-off
+/// run -- the same confirmed size within the ceiling, nothing above it
+/// confirmed (unknown delivery stays unknown) -- and the status shows the
+/// option live on the connected socket, no observation and zero hint
+/// accounting. The UAPI key takes only `on` and `off`.
+#[cfg(feature = "mock-instant")]
+fn task7_l_blocked_icmp_no_responder_unknown_delivery_body() {
+    let ceiling = ceiling_u(false, 1328);
+    let mut confirmed = Vec::new();
+    for hints in [true, false] {
+        let a = Side::policy("endpoint_preferred").activated();
+        let a = if hints { a.with("pmtu_os_hints=on") } else { a };
+        let mut pair = Pair::new(false, true, a, Side::policy("endpoint_preferred"));
+        pair.relay.set_max(Dir::AtoB, ceiling);
+        pair.relay.set_max(Dir::BtoA, ceiling);
+        pair.a_sends(SMALL_INNER, false);
+        let found = search(&mut pair, 40 * 60_000);
+        let s = &found.status;
+        let c = s.u("pmtu_confirmed_u").expect("a confirmed U") as usize;
+        assert!(
+            c <= ceiling && ceiling - c <= 7,
+            "hints={} {}",
+            hints,
+            s.summary()
+        );
+        assert!(
+            s.u("pmtu_operational_u").expect("an operational U") as usize <= ceiling,
+            "hints={}",
+            hints
+        );
+        pair.oversize_drops_are_probes(Dir::AtoB, 3);
+        assert!(
+            s.is("pmtu_os_hints", if hints { "on" } else { "off" }),
+            "hints={} {}",
+            hints,
+            s.summary()
+        );
+        assert!(s.is("pmtu_os_hint_u", "none"), "{}", s.summary());
+        assert!(s.is("pmtu_search_bound_u", "none"), "{}", s.summary());
+        assert_eq!(
+            s.get("pmtu_hints"),
+            Some(
+                "applied:0,ignored:0,short:0,insufficient:0,ambiguous:0,below_min:0,contradicted:0"
+            ),
+            "hints={} {}",
+            hints,
+            s.summary()
+        );
+        for name in ["drained", "malformed", "entry_faults", "preempted_sends"] {
+            assert_eq!(
+                s.counter("pmtu_hint_device", name),
+                0,
+                "{} {}",
+                name,
+                s.summary()
+            );
+        }
+        if hints {
+            let peer = encode(pair.b.public.as_bytes());
+            let bad = format!("public_key={}\npmtu_os_hints=maybe", peer);
+            assert_ne!(pair.a.set(&bad), UAPI_OK, "only on/off");
+            let off = format!("public_key={}\npmtu_os_hints=off", peer);
+            assert_eq!(pair.a.set(&off), UAPI_OK);
+            assert!(pair.a_status().is("pmtu_os_hints", "off"));
+        }
+        confirmed.push(c);
+        observe(
+            "T7-L",
+            if hints {
+                "blocked-icmp-hints-on"
+            } else {
+                "blocked-icmp-hints-off"
+            },
+            &[
+                ("ceiling_u", ceiling.to_string()),
+                ("confirmed_u", c.to_string()),
+                (
+                    "os_hints",
+                    s.get("pmtu_os_hints").unwrap_or("absent").to_owned(),
+                ),
+            ],
+        );
+    }
+    assert_eq!(
+        confirmed[0], confirmed[1],
+        "hints change nothing without reports"
+    );
+}
+
+#[test]
+#[cfg(feature = "mock-instant")]
+fn task7_l_blocked_icmp_no_responder_unknown_delivery() {
+    isolated(
+        module_path!(),
+        "task7_l_blocked_icmp_no_responder_unknown_delivery",
+        SCENARIO_LIMIT,
+        task7_l_blocked_icmp_no_responder_unknown_delivery_body,
+    );
+}

@@ -292,6 +292,19 @@ impl Peer {
         fwmark: Option<u32>,
         qualified: bool,
     ) -> Result<socket2::Socket, Error> {
+        self.connect_endpoint_hinted(port, fwmark, qualified, false)
+    }
+
+    /// [`Self::connect_endpoint_with`]; a qualified socket also gets the
+    /// family's extended-error option at creation when `hints` (DPLPMTUD OS
+    /// hints, Linux only), read back before the bind and connect.
+    pub(crate) fn connect_endpoint_hinted(
+        &self,
+        port: u16,
+        fwmark: Option<u32>,
+        qualified: bool,
+        hints: bool,
+    ) -> Result<socket2::Socket, Error> {
         let mut endpoint = self.endpoint.write();
 
         if endpoint.conn.is_some() {
@@ -344,9 +357,12 @@ impl Peer {
                     "qualified connected socket read-back failed",
                 )));
             }
+            if hints {
+                super::pmtu_socket::enable_recverr(&udp_conn, addr.is_ipv6())?;
+            }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = qualified;
+        let _ = (qualified, hints);
 
         udp_conn.bind(&bind_addr)?;
         udp_conn.connect(&addr.into())?;

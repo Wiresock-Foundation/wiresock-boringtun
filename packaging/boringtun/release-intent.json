@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "bump": "minor",
-  "base_version": "0.8.0",
-  "version": "0.9.0",
-  "reason": "Add opt-in DPLPMTUD with the Rust controller, authenticated E control, inner packet feedback and fragmentation, a Linux Device owner, and an owning v1 C API with the pmtu::PmtuTunnel wrapper. Legacy mutators on attached tunnels return error 20. Task 7.0 adds the pure Rust secondary evidence model and correlated size-report classifier while keeping the public secondary doors closed. Event, State, RequestKind, Scope, Reason and OwnerReason are non-exhaustive to allow future variants. Downstream matches need a wildcard arm. Config and Status remain exhaustive, so callers can use struct literals and patterns that account for the new fields. Existing v1 records and numeric values are preserved. The unpublished 0.9.0 minor includes this Rust API change."
+  "base_version": "0.9.0",
+  "version": "0.10.0",
+  "reason": "Ship stage 7.L as a new feature on top of the published 0.9.0: opt-in Linux Device OS size hints (per-peer pmtu_os_hints, default off). On qualified connected sockets of opted-in peers, kernel ICMP size reports are drained, correlated with sent transport data and applied as bounded hints that can constrain the search but never confirm delivery; IPv6 reports are rejected and shared sockets are excluded. New status lines are added. Defaults, the v1 C ABI, the public Rust API, the wire protocol and dependency resolution are unchanged."
 }

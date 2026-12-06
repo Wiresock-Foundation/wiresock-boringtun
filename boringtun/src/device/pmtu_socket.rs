@@ -206,6 +206,53 @@ pub(crate) fn readback(sock: &Socket, ipv6: bool) -> io::Result<Readback> {
     })
 }
 
+/// The family's extended-error option (`IP_RECVERR` / `IPV6_RECVERR`).
+fn recverr_option(ipv6: bool) -> (libc::c_int, libc::c_int) {
+    if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_RECVERR)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_RECVERR)
+    }
+}
+
+/// Turn on the family's extended-error queue on a qualified socket that is
+/// about to be bound and connected for one peer (stage 7.L OS hints), and
+/// read it back. Only at creation: nothing toggles it later, and a shared
+/// or wildcard socket never gets it (Q-L8: a reuse-port group delivers an
+/// ICMP error by the quoted tuple, not to the sender). An error, or a
+/// read-back that differs, fails the creation like any other qualification
+/// option. Lab Q-L6: the option changes no qualification read-back.
+pub(crate) fn enable_recverr(sock: &Socket, ipv6: bool) -> io::Result<()> {
+    let (level, name) = recverr_option(ipv6);
+    setsockopt_int(sock, level, name, 1)?;
+    if !recverr_enabled(sock, ipv6)? {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "extended-error option read-back failed",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `sock` carries the family's extended-error option.
+pub(crate) fn recverr_enabled(sock: &Socket, ipv6: bool) -> io::Result<bool> {
+    let (level, name) = recverr_option(ipv6);
+    Ok(getsockopt_int(sock, level, name)? == 1)
+}
+
+/// The kernel's cached path MTU of a connected socket (`IP_MTU` /
+/// `IPV6_MTU`): a diagnostic only. Nothing sizes a datagram from it -- it
+/// has no age, a PTB updates it without validation, and a PROBE socket
+/// ignores it (lab Q-L7).
+pub(crate) fn cached_path_mtu(sock: &Socket, ipv6: bool) -> io::Result<u32> {
+    let v = if ipv6 {
+        getsockopt_int(sock, libc::IPPROTO_IPV6, libc::IPV6_MTU)?
+    } else {
+        getsockopt_int(sock, libc::IPPROTO_IP, libc::IP_MTU)?
+    };
+    u32::try_from(v).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+}
+
 /// A new qualified, unconnected socket bound to `port` in the listener's
 /// reuse-port group, with `fwmark` applied before the bind. Not published
 /// unless every read-back holds.

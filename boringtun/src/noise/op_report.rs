@@ -302,7 +302,7 @@ impl Tunn {
     /// produced it (`note_output`), whichever entry point produced it. The
     /// DPLPMTUD owner reads it right after a producer returned network output,
     /// to bound a timer output or WG answer by the right host cap.
-    #[cfg(feature = "ffi-bindings")]
+    #[cfg(any(feature = "ffi-bindings", feature = "device"))]
     pub(crate) fn last_output_kind(&self) -> PacketKind {
         self.meta.output_kind
     }

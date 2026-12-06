@@ -2348,7 +2348,13 @@ impl Device {
                         // peer per address, never one per datagram.
                         // An enabled peer's connected socket is created with
                         // the qualified policy, read back before publication.
-                        let upgrade = p.connect_endpoint_with(d.listen_port, d.fwmark, enabled);
+                        // Its OS-hint option is set only here, at creation.
+                        #[cfg(target_os = "linux")]
+                        let hints = pmtu::wants_hints(&p);
+                        #[cfg(not(target_os = "linux"))]
+                        let hints = false;
+                        let upgrade =
+                            p.connect_endpoint_hinted(d.listen_port, d.fwmark, enabled, hints);
                         if let Err(ref e) = upgrade {
                             if !matches!(e, Error::Connect(_)) {
                                 let first = if is_upgrade_exhaustion(e) {
@@ -2471,6 +2477,11 @@ impl Device {
                 // peer gets the same ip, it will be ignored until the socket does not expire.
                 let iface = &t.iface;
                 let mut iter = MAX_ITR;
+
+                // An enabled peer's error queue first: at most 16 entries per
+                // readiness, before any ordinary receive (DPLPMTUD OS hints).
+                #[cfg(target_os = "linux")]
+                d.pmtu_errqueue_ready(&peer, &udp, endpoint, &lifetime, &**iface);
 
                 // Safety: the `recv_from` implementation promises not to write uninitialised
                 // bytes to the buffer, so this casting is safe.

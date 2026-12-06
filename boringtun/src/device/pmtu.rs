@@ -71,18 +71,22 @@ use crate::sleepyinstant::Instant;
 use mock_instant::thread_local::Instant;
 
 use super::inner_mtu::{inject_feedback, FeedbackSink, Injection};
-use super::peer::Peer;
+use super::peer::{ConnLifetime, Peer};
 use super::pmtu_socket::{self, FlowSource, Readback, RouteFacts};
 use super::udp_diagnostics::{self, DeviceUdpDiagnostics, ListenerId, PmtuSocket, SendOutcome};
 use crate::noise::amnezia::AmneziaConfig;
 use crate::noise::budget::transport_plaintext_room;
 use crate::noise::errors::WireGuardError;
+use crate::noise::op_report::PacketKind;
 use crate::noise::pmtu_control::{
     mandatory_sizes, Completion, ControlConfig, ControlSizes, Disposition, EncodeInput, Ingress,
     Limits, MandatoryRefusal, MandatorySizes, OsEntropy, PathCodec, PmtuControl, ReadReport,
     Refusal, MAX_U,
 };
 use crate::noise::{Authenticated, Packet, TunnResult};
+use crate::pmtu::hints::{
+    HintFlow, HintGrade, HintRejectionReason, IdentityLimit, SentClass, SentDatagram,
+};
 use crate::pmtu::inner::{
     classify_inner, make_feedback, FeedbackContext, FeedbackLimiter, FeedbackOutcome, FragmentStep,
     InnerDisposition, Ipv4Fragmenter, LinkLayer,
@@ -95,6 +99,10 @@ use crate::pmtu::{
     InnerIpBytes, IpPacketBytes, LocalFailure, MonotonicMillis, Policy, ProbeRequest,
     Qualification, Reason, RequestKind, SendHandle, State, Tier, UdpPayloadBytes,
 };
+
+/// Linux error-queue acquisition for OS hints (stage 7.L).
+#[path = "pmtu_hints.rs"]
+pub(super) mod errqueue;
 
 /// The period of a Device's due-time tick.
 pub(super) const DUE_TICK_MS: u64 = 10;
@@ -163,6 +171,9 @@ pub(super) struct PmtuUpdate {
     pub(super) receive_max_u: Option<u32>,
     pub(super) local_ipv4: Option<Option<Ipv4Addr>>,
     pub(super) local_ipv6: Option<Option<Ipv6Addr>>,
+    /// `pmtu_os_hints`: not a profile setting -- it changes no controller
+    /// configuration and makes no profile transition (stage 7.L, H-LIFE).
+    pub(super) os_hints: Option<bool>,
     pub(super) activate: bool,
 }
 
@@ -214,6 +225,12 @@ impl PmtuUpdate {
                 IpAddr::V4(_) => None,
             })
             .map(|v| self.local_ipv6 = Some(v))),
+            "pmtu_os_hints" => ok(match val {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            }
+            .map(|v| self.os_hints = Some(v))),
             "pmtu_activate" => ok((val == "true").then(|| self.activate = true)),
             _ => None,
         }
@@ -774,6 +791,14 @@ struct Output {
     /// Application data (data, fragment, drain): it also needs the current
     /// directional permission and must fit the current ordinary cap.
     data: bool,
+    /// The S4 prefix length W this transport frame was framed with (`None`:
+    /// not transport -- handshake, cookie, junk or imitation -- which is
+    /// never a correlation record).
+    prefix: Option<u16>,
+    /// How the producer framed these bytes (`emit`'s `produced`), for tests
+    /// that check the window rule end to end.
+    #[cfg(test)]
+    produced: Option<PacketKind>,
     bytes: Vec<u8>,
     state: OutState,
     /// Local deadline: `now >= deadline` expires an unaccepted output.
@@ -870,6 +895,17 @@ pub(super) struct Counters {
     /// Mandatory WG responses refused before their handshake commit: no
     /// response class or identity to own them (the reading can be retried).
     pub(super) response_refused: u64,
+    /// Error-queue entries drained (stage 7.L), whatever their outcome.
+    pub(super) hint_drained: u64,
+    /// Entries that made no report: truncated control, no extended error,
+    /// another family, an unknown origin or no destination.
+    pub(super) hint_malformed: u64,
+    /// Reports the controller refused at entry (time regression or a fresh
+    /// entry overflow), before classification: no report accounting.
+    pub(super) hint_entry_faults: u64,
+    /// Sends that failed on a queued asynchronous error (D-H6): terminal
+    /// local refusals, never loss and never resent.
+    pub(super) send_preempted: u64,
 }
 
 /// The egress path every producer of this peer uses now.
@@ -930,6 +966,12 @@ pub(super) struct PeerPmtu {
     /// The terminal stop that disabled this owner's codec and controller,
     /// latched until an explicit `pmtu_policy=disabled` and a fresh opt-in.
     stopped: Option<&'static str>,
+    /// `pmtu_os_hints`: whether OS reports may be applied, and whether the
+    /// next qualified connected socket is created with the error option.
+    os_hints: bool,
+    /// The connected socket last checked for the error option: its semantic
+    /// identity and whether it carries the option (read back, never set).
+    hint_socket: Option<(u64, bool)>,
     /// A one-shot preparation failure the next profile preparation reports.
     #[cfg(test)]
     inject_failure: Mutex<Option<ConfigRefusal>>,
@@ -944,6 +986,18 @@ pub(super) struct PeerPmtu {
     /// instant, for the cancellation-priority tests.
     #[cfg(test)]
     draws: Vec<(Option<u64>, usize)>,
+    /// Every full Sent offered to the correlation ring, by output kind, and
+    /// whether it was stored.
+    #[cfg(test)]
+    pub(super) hint_records: Vec<(Kind, bool)>,
+    /// The same offers: kind, how its producer framed it (`None` for an
+    /// output whose kind alone decides), whether it carries a correlation
+    /// window and its U.
+    #[cfg(test)]
+    pub(super) hint_offers: Vec<(Kind, Option<PacketKind>, bool, usize)>,
+    /// Every classifier outcome of a drained report (`None`: entry fault).
+    #[cfg(test)]
+    pub(super) hint_outcomes: Vec<Option<crate::pmtu::hints::HintOutcome>>,
 }
 
 impl std::fmt::Debug for PeerPmtu {
@@ -983,10 +1037,58 @@ pub(super) enum ConfigRefusal {
 }
 
 fn fresh_nonce(entropy: &mut OsEntropy) -> Option<[u8; 16]> {
+    #[cfg(test)]
+    if let Some(n) = test_nonces::take() {
+        return Some(n);
+    }
     crate::noise::pmtu_control::fresh_nonce(entropy).ok()
 }
 
+/// A test seam for the owner's epoch nonces: queued values are used, in
+/// order, before the OS generator (a trace that needs a known controller
+/// jitter seed queues it for the owner's construction).
+#[cfg(test)]
+pub(super) mod test_nonces {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    thread_local! {
+        static QUEUE: RefCell<VecDeque<[u8; 16]>> = const { RefCell::new(VecDeque::new()) };
+    }
+
+    pub(in crate::device) fn push(n: [u8; 16]) {
+        QUEUE.with(|q| q.borrow_mut().push_back(n));
+    }
+
+    pub(super) fn take() -> Option<[u8; 16]> {
+        QUEUE.with(|q| q.borrow_mut().pop_front())
+    }
+}
+
 /// The family floor U for `headers` actual outer IP header bytes.
+/// Whether an output of `kind` is a transport-data datagram, which alone
+/// carries a correlation window (contract §10.3). E control and data are
+/// transport by their producer. A timer output or a WG answer is transport
+/// only when the producing site recorded it so as it framed it (`produced`,
+/// `Tunn::last_output_kind`): a keepalive, padded or not, or a queued data
+/// frame -- never a handshake, cookie reply, junk or imitation datagram, and
+/// never when nothing was recorded.
+pub(super) fn carries_window(kind: Kind, produced: Option<PacketKind>) -> bool {
+    match kind {
+        Kind::CapReq
+        | Kind::Probe
+        | Kind::ControlAck
+        | Kind::Data
+        | Kind::Fragment
+        | Kind::Drain => true,
+        Kind::WgResponse | Kind::Timer => matches!(
+            produced,
+            Some(PacketKind::TransportKeepalive | PacketKind::TransportData)
+        ),
+        Kind::Handshake => false,
+    }
+}
+
 fn family_base(family: Family, headers: u32) -> Option<u32> {
     match family {
         Family::Ipv4 => Some(548),
@@ -1277,6 +1379,8 @@ impl PeerPmtu {
             wants_handshake: false,
             connection_expired: false,
             stopped: None,
+            os_hints: false,
+            hint_socket: None,
             #[cfg(test)]
             inject_failure: Mutex::new(None),
             #[cfg(test)]
@@ -1285,6 +1389,12 @@ impl PeerPmtu {
             emitted: Vec::new(),
             #[cfg(test)]
             draws: Vec::new(),
+            #[cfg(test)]
+            hint_records: Vec::new(),
+            #[cfg(test)]
+            hint_offers: Vec::new(),
+            #[cfg(test)]
+            hint_outcomes: Vec::new(),
         })
     }
 
@@ -1770,6 +1880,9 @@ impl PeerPmtu {
         };
         self.pin = pin;
         self.path_gen = gen;
+        // A new physical path clears the OS-hint observation (§11.4); the
+        // ring and bound follow the controller's own path change.
+        self.controller.clear_hint_observation();
         // The codec moves with the new path's sizes and qualification (an
         // adoption already moved it, with the same ones).
         let codec = self.pin_codec(pin, family_of(pin.map(|p| p.to)));
@@ -2238,7 +2351,55 @@ impl PeerPmtu {
         let outcome =
             udp_diagnostics::pmtu_send_step(env.diag, peer, pin.socket, shared, pin.to, &out.bytes);
         let accepted_at = (env.clock)().0.max(now);
-        self.complete(class, pin.socket, outcome, accepted_at, now)
+        // D-H6: a send that failed while the hints socket's error queue held
+        // an asynchronous error was preempted by it (lab Q-L4: the kernel
+        // reports the queued error to the send and transmits nothing). The
+        // queue is drained, the output released once as a terminal local
+        // refusal -- never a loss, never resent -- and the drained entries
+        // classified. A definite WouldBlock keeps its same-bytes retry.
+        let drained = match outcome {
+            SendOutcome::Failed {
+                kind,
+                errno: Some(_),
+            } if kind != io::ErrorKind::WouldBlock => self.drain_on_failure(peer, pin),
+            _ => None,
+        };
+        let follow = match &drained {
+            Some((records, _)) if records.iter().any(errqueue::is_remote) => {
+                self.counters.send_preempted += 1;
+                self.last_reason = Some("send_preempted_by_async_error");
+                let (internal, binding) = self.outputs[class.index()]
+                    .as_ref()
+                    .map_or((None, None), |o| (o.internal, o.binding));
+                self.terminal(class, internal, binding, LocalFailure::Refused, now);
+                Followup::default()
+            }
+            _ => self.complete(class, pin.socket, outcome, accepted_at, now),
+        };
+        if let Some((records, sem)) = drained {
+            self.ingest_records(peer, &records, sem, now);
+        }
+        follow
+    }
+
+    /// The entries queued on the pinned hints socket after a failed send,
+    /// with the socket's identity; `None` when the pin is not a connected
+    /// socket carrying the error option (nothing can be queued there).
+    fn drain_on_failure(
+        &mut self,
+        peer: &Peer,
+        pin: Pin,
+    ) -> Option<(Vec<errqueue::ErrRecord>, u64)> {
+        let PmtuSocket::Connected { sem, .. } = pin.socket else {
+            return None;
+        };
+        if self.connected_hint_socket(peer) != Some((sem, true)) {
+            return None;
+        }
+        let endpoint = peer.endpoint();
+        let conn = endpoint.conn.as_ref()?;
+        let records = errqueue::read_errqueue(conn, pin.to.is_ipv6(), errqueue::DRAIN_LIMIT);
+        Some((records, sem))
     }
 
     /// The owner's interpretation of one actual attempt's result; the only
@@ -2260,6 +2421,9 @@ impl PeerPmtu {
         match outcome {
             SendOutcome::Accepted(n) if n == len => {
                 self.counters.sent += 1;
+                // Correlation bytes come only from a full local Sent, before
+                // the ciphertext is released.
+                self.record_hint(class, socket, accepted_at);
                 match (class, internal, binding) {
                     (Class::Initiated, Some(h), Some(b)) => {
                         let bytes = len as u32;
@@ -2397,6 +2561,11 @@ impl PeerPmtu {
     }
 
     /// Store owned ciphertext in a reserved class and send it once.
+    /// `produced` is, for a timer output or a WG answer, the kind the
+    /// producing site recorded when it framed these bytes
+    /// (`Tunn::last_output_kind`, read right after the producer returned):
+    /// only a transport keepalive or data frame among them carries a
+    /// correlation window. Every other kind is known by its producer here.
     #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
@@ -2410,6 +2579,7 @@ impl PeerPmtu {
         bytes: Vec<u8>,
         deadline: Option<u64>,
         now: u64,
+        produced: Option<PacketKind>,
     ) -> Followup {
         // An initiated output keeps its request's local deadline; every
         // other output gets one captured T from now.
@@ -2428,6 +2598,18 @@ impl PeerPmtu {
             }
             _ => None,
         };
+        // W is the profile's S4 prefix at framing time; an output framed
+        // under an older profile is canceled before it is ever sent, so this
+        // is also the W of the datagram the kernel sees. A timer output or a
+        // WG answer has one only when its producer framed it as transport (a
+        // keepalive, padded or not); a handshake, cookie reply, junk or
+        // imitation datagram has none. Neither its length nor its first byte
+        // decides that.
+        let prefix = if carries_window(kind, produced) {
+            u16::try_from(Self::s4_overhead(peer).saturating_sub(32)).ok()
+        } else {
+            None
+        };
         self.outputs[class.index()] = Some(Output {
             id,
             kind,
@@ -2437,11 +2619,205 @@ impl PeerPmtu {
             profile: self.profile_gen,
             session,
             data,
+            prefix,
+            #[cfg(test)]
+            produced,
             bytes,
             state: OutState::Ready,
             deadline,
         });
         self.transmit(peer, env, class, now)
+    }
+}
+
+// ---------------------------------------------------------------- OS hints
+
+/// The value the controller never sees as a socket identity of a report: a
+/// flow with no current connected socket compares unequal to a retired
+/// socket's reports, which carry 0 (semantic identities start at 1).
+const NO_CONNECTED_SOCKET: u64 = u64::MAX;
+
+impl PeerPmtu {
+    /// Whether OS hints are requested for this owner (`pmtu_os_hints=on`).
+    #[cfg(test)]
+    pub(super) fn os_hints(&self) -> bool {
+        self.os_hints
+    }
+
+    /// `pmtu_os_hints`: turning hints on affects only the next qualified
+    /// connected socket's creation (no socket is replaced, no path change);
+    /// turning them off is immediate for effects -- entries are still
+    /// drained and counted `hints_disabled` -- and clears the diagnostic
+    /// observation. Bounds keep their own release rules (contract §11.4).
+    pub(super) fn set_os_hints(&mut self, on: bool) {
+        if self.os_hints && !on {
+            self.controller.clear_hint_observation();
+        }
+        self.os_hints = on;
+    }
+
+    /// The current qualified connected socket's identity and whether it
+    /// carries the error option, read back once per socket.
+    fn connected_hint_socket(&mut self, peer: &Peer) -> Option<(u64, bool)> {
+        let sem = peer.assigned_connected_semantic()?;
+        if !peer.connected_qualified() {
+            return Some((sem, false));
+        }
+        if let Some(known) = self.hint_socket.filter(|&(s, _)| s == sem) {
+            return Some(known);
+        }
+        let endpoint = peer.endpoint();
+        let conn = endpoint.conn.as_ref()?;
+        let ipv6 = endpoint.addr.is_some_and(|a| a.is_ipv6());
+        let has = pmtu_socket::recverr_enabled(conn, ipv6).unwrap_or(false);
+        self.hint_socket = Some((sem, has));
+        Some((sem, has))
+    }
+
+    /// The status word of `pmtu_os_hints`.
+    fn os_hints_state(&mut self, peer: &Peer) -> &'static str {
+        if !self.os_hints {
+            return "off";
+        }
+        match self.connected_hint_socket(peer) {
+            None => "unavailable_no_connected_socket",
+            Some((_, false)) => "pending",
+            Some((_, true)) => "on",
+        }
+    }
+
+    /// The peer-side facts of the classifier's flow: the current connected
+    /// socket (or none), the endpoint, the owner's state and hint setting.
+    /// The controller supplies path, family, headers, operational and floor.
+    fn hint_flow(&self) -> HintFlow {
+        let (socket, endpoint) = match self.pin {
+            Some(Pin {
+                socket: PmtuSocket::Connected { sem, .. },
+                to,
+                ..
+            }) => (sem, Some(to)),
+            Some(pin) => (NO_CONNECTED_SOCKET, Some(pin.to)),
+            None => (NO_CONNECTED_SOCKET, None),
+        };
+        HintFlow {
+            active: self.stopped.is_none(),
+            hints_enabled: self.os_hints,
+            // Only a connected socket ever carries the option (H-LIFE).
+            shared_socket: false,
+            family: self.family,
+            ip_headers: self.headers(),
+            path: self.path_gen,
+            socket,
+            endpoint,
+            operational: None,
+            floor: UdpPayloadBytes::new(family_base(self.family, self.headers()).unwrap_or(548))
+                .expect("a family floor is a valid U"),
+            window_ms: T_START_MS,
+        }
+    }
+
+    /// Record a fully Sent transport-data datagram on the hints socket in
+    /// the correlation ring, through the 7.0 controller entry: its actual
+    /// bytes, send-time W, U, handle and class, binding, socket, endpoint
+    /// and acceptance time. A timer output or WG answer qualifies only when
+    /// its producer framed it as transport (`emit`). Nothing else is ever
+    /// recorded.
+    fn record_hint(&mut self, class: Class, socket: PmtuSocket, accepted_at: u64) {
+        let recorded = self.try_record_hint(class, socket, accepted_at);
+        #[cfg(test)]
+        if let Some(out) = self.outputs[class.index()].as_ref() {
+            self.hint_records.push((out.kind, recorded));
+            self.hint_offers.push((
+                out.kind,
+                out.produced,
+                out.prefix.is_some(),
+                out.bytes.len(),
+            ));
+        }
+        let _ = recorded;
+    }
+
+    fn try_record_hint(&mut self, class: Class, socket: PmtuSocket, accepted_at: u64) -> bool {
+        let PmtuSocket::Connected { sem, .. } = socket else {
+            return false;
+        };
+        if !self.os_hints || self.stopped.is_some() || self.hint_socket != Some((sem, true)) {
+            return false;
+        }
+        let Some(to) = self.pin.map(|p| p.to) else {
+            return false;
+        };
+        let flow = HintFlow {
+            socket: sem,
+            endpoint: Some(to),
+            ..self.hint_flow()
+        };
+        let current = self.controller.status().binding;
+        let Some(out) = self.outputs[class.index()].as_ref() else {
+            return false;
+        };
+        let Some(prefix_len) = out.prefix else {
+            return false;
+        };
+        let (handle, class) = match class {
+            Class::Initiated => match out.internal {
+                Some(h) => (h, SentClass::Initiated),
+                None => return false,
+            },
+            Class::Response => (SendHandle(out.id), SentClass::Response),
+            Class::Ordinary => (SendHandle(out.id), SentClass::Ordinary),
+        };
+        let sent = SentDatagram {
+            handle,
+            class,
+            transport_data: true,
+            accepted_bytes: out.bytes.len() as u32,
+            payload: &out.bytes,
+            prefix_len,
+            binding: out.binding.unwrap_or(current),
+            socket: sem,
+            endpoint: to,
+            sent_at: MonotonicMillis(accepted_at),
+        };
+        self.controller.record_hint_sent(sent, flow)
+    }
+
+    /// Adapt and classify drained entries, received at `now` on the socket
+    /// whose identity is `socket` (0: a retired socket), through the 7.0
+    /// controller entry; the controller's actions go through the ordinary
+    /// owner absorption. Grades, duplicates and report counters are the
+    /// classifier's; this counts only what never became a report.
+    fn ingest_records(
+        &mut self,
+        _peer: &Peer,
+        records: &[errqueue::ErrRecord],
+        socket: u64,
+        now: u64,
+    ) {
+        for rec in records {
+            self.counters.hint_drained += 1;
+            let report = match errqueue::adapt(rec, socket, MonotonicMillis(now)) {
+                Ok(report) => report,
+                Err(_) => {
+                    self.counters.hint_malformed += 1;
+                    continue;
+                }
+            };
+            let flow = self.hint_flow();
+            let (outcome, actions) =
+                self.controller
+                    .ingest_hint(MonotonicMillis(now), flow, report);
+            if outcome.is_none() {
+                self.counters.hint_entry_faults += 1;
+            }
+            #[cfg(test)]
+            self.hint_outcomes.push(outcome);
+            // A stopped owner's controller stays disabled: its reports are
+            // classified (`inactive`) and nothing else happens.
+            if self.stopped.is_none() {
+                self.absorb(now, actions);
+            }
+        }
     }
 }
 
@@ -2491,6 +2867,9 @@ impl PeerPmtu {
         let now = now.max(self.last_now);
         self.fragment_dispatched = false;
         self.refresh_path(peer, env, now);
+        // Whether the pinned connected socket carries the error option: read
+        // back once per socket, before anything is sent on it.
+        let _ = self.connected_hint_socket(peer);
         self.advance(peer, now)
     }
 
@@ -2566,6 +2945,9 @@ impl PeerPmtu {
             }
             _ => return follow,
         };
+        // How the timer site framed these bytes, read before anything else
+        // can produce output.
+        let produced = Some(peer.tunnel.last_output_kind());
         follow.merge(self.emit(
             peer,
             env,
@@ -2577,6 +2959,7 @@ impl PeerPmtu {
             bytes,
             None,
             now,
+            produced,
         ));
         follow
     }
@@ -2657,6 +3040,7 @@ impl PeerPmtu {
                     dst,
                     Some(request.local_deadline.0),
                     now,
+                    None,
                 )
             }
             Err(Refusal::Deferred { retry_at }) => {
@@ -2721,6 +3105,7 @@ impl PeerPmtu {
                     dst,
                     None,
                     now,
+                    None,
                 )
             }
             Err(Refusal::Deferred { retry_at }) => {
@@ -2814,6 +3199,7 @@ impl PeerPmtu {
             bytes,
             None,
             now,
+            None,
         )
     }
 
@@ -2888,6 +3274,7 @@ impl PeerPmtu {
                     bytes,
                     None,
                     now,
+                    None,
                 )
             }
             Ok(InnerDisposition::Ipv4FragmentationRequired { .. }) => {
@@ -3037,6 +3424,7 @@ impl PeerPmtu {
                                 bytes,
                                 None,
                                 now,
+                                None,
                             ),
                             None => {
                                 self.drop_retained(Cause::PartialDrop, now);
@@ -3092,6 +3480,7 @@ impl PeerPmtu {
             bytes,
             None,
             now,
+            None,
         )
     }
 
@@ -3110,6 +3499,10 @@ impl PeerPmtu {
         now: u64,
     ) -> Followup {
         let mut follow = Followup::default();
+        // How the receive's producer framed a WG answer, read before the
+        // adoption below touches the tunnel.
+        let produced =
+            matches!(result, TunnResult::WriteToNetwork(_)).then(|| peer.tunnel.last_output_kind());
         // The old path's identities die before any evidence from this read
         // reaches the controller (the codec already invalidated its own).
         // A move admitted against an observed candidate adopts exactly that
@@ -3164,6 +3557,7 @@ impl PeerPmtu {
                         bytes,
                         None,
                         now,
+                        produced,
                     )),
                     None => self.counters.response_dropped += 1,
                 }
@@ -3508,6 +3902,48 @@ impl super::Device {
         Ok(())
     }
 
+    /// Readiness of an enabled peer's connected socket: drain at most
+    /// [`errqueue::DRAIN_LIMIT`] error-queue entries before any ordinary
+    /// receive, so a queued error can neither fill the queue nor keep the
+    /// level-triggered poller busy, and classify them. A current socket
+    /// without the option has nothing queued and costs no call; a retired
+    /// socket's entries are classified as from identity 0 (stale).
+    pub(super) fn pmtu_errqueue_ready(
+        &self,
+        peer: &Arc<Mutex<Peer>>,
+        udp: &Socket,
+        endpoint: SocketAddr,
+        lifetime: &ConnLifetime,
+        sink: &dyn FeedbackSink,
+    ) {
+        let mut p = peer.lock();
+        if p.pmtu.is_none() {
+            return;
+        }
+        let current = p.is_current_connection(lifetime, endpoint);
+        let socket = if current {
+            let known = with_owner(&mut p, |o, p| o.connected_hint_socket(p)).flatten();
+            match known {
+                Some((sem, true)) => sem,
+                _ => return,
+            }
+        } else {
+            0
+        };
+        let records = errqueue::read_errqueue(udp, endpoint.is_ipv6(), errqueue::DRAIN_LIMIT);
+        if records.is_empty() {
+            return;
+        }
+        let tun = self.pmtu.tun.lock().clone();
+        let process = &self.pmtu.process;
+        let clock = || process.now();
+        let env = self
+            .pmtu
+            .env(&self.udp_diag, self.fwmark, sink, &tun, &clock);
+        let f = hint_records(&mut p, &env, &records, socket, process.now());
+        self.pmtu_followup(peer, &mut p, f);
+    }
+
     /// Act on an owner call's follow-up, still under the peer lock, and
     /// arrange the owner's next wakeup.
     pub(super) fn pmtu_followup(&self, peer: &Arc<Mutex<Peer>>, p: &mut Peer, f: Followup) {
@@ -3791,6 +4227,15 @@ impl super::Device {
 
     /// Apply a prepared plan; infallible.
     pub(super) fn pmtu_apply(&mut self, key: &crate::x25519::PublicKey, plan: Plan) {
+        if let Plan::Hints(inner, on) = plan {
+            self.pmtu_apply(key, *inner);
+            if let Some(peer) = self.peers.get(key).cloned() {
+                if let Some(o) = peer.lock().pmtu.as_mut() {
+                    o.set_os_hints(on);
+                }
+            }
+            return;
+        }
         let Some(peer) = self.peers.get(key).cloned() else {
             return;
         };
@@ -3850,6 +4295,7 @@ impl super::Device {
                     o.activate(now);
                 }
             }
+            Plan::Hints(..) => unreachable!("applied above"),
         }
         self.pmtu.note(&p, now);
         drop(p);
@@ -3929,6 +4375,9 @@ pub(super) enum Plan {
     Disable,
     /// Only an explicit activation.
     Activate,
+    /// `pmtu_os_hints` for the owner the inner plan leaves: applied after
+    /// it, never a profile transition (stage 7.L).
+    Hints(Box<Plan>, bool),
 }
 
 /// Resolve `update` against a peer's current owner settings, building any
@@ -3943,6 +4392,43 @@ pub(super) enum Plan {
 /// for a first opt-in; it runs only after the new owner's configuration
 /// validated, and before an owner identity is spent.
 pub(super) fn prepare(
+    process: &Arc<ProcessPmtu>,
+    current: Option<&PeerPmtu>,
+    update: &PmtuUpdate,
+    amnezia: &AmneziaConfig,
+    endpoint: Option<SocketAddr>,
+    ordinary: bool,
+    ensure: &mut dyn FnMut() -> Result<(), ConfigRefusal>,
+) -> Result<Plan, ConfigRefusal> {
+    // `pmtu_os_hints` is resolved apart from the profile settings: a change
+    // of it alone makes no profile transition.
+    let profile = PmtuUpdate {
+        os_hints: None,
+        ..*update
+    };
+    let plan = prepare_profile_plan(
+        process, current, &profile, amnezia, endpoint, ordinary, ensure,
+    )?;
+    let Some(on) = update.os_hints else {
+        return Ok(plan);
+    };
+    let owner_after = match plan {
+        Plan::Disable => false,
+        Plan::Attach(..) => true,
+        _ => current.is_some(),
+    };
+    if !owner_after {
+        // No owner keeps it, as for every other `pmtu_*` key of a peer
+        // that is (or becomes) disabled.
+        return Ok(plan);
+    }
+    if current.is_some_and(|o| o.stopped.is_some() && o.os_hints != on) {
+        return Err(ConfigRefusal::RestartRequired);
+    }
+    Ok(Plan::Hints(Box::new(plan), on))
+}
+
+fn prepare_profile_plan(
     process: &Arc<ProcessPmtu>,
     current: Option<&PeerPmtu>,
     update: &PmtuUpdate,
@@ -4177,6 +4663,34 @@ pub(super) fn ingress_connected(
         o.finish(f)
     })
     .unwrap_or_default()
+}
+
+/// Error-queue entries drained from an enabled peer's connected socket
+/// (identity `socket`, 0 when retired) at `now`: one owner entry that
+/// classifies each through the 7.0 controller and then lets the ordinary
+/// scheduler run, as after any other event.
+pub(super) fn hint_records(
+    peer: &mut Peer,
+    env: &Env,
+    records: &[errqueue::ErrRecord],
+    socket: u64,
+    now: MonotonicMillis,
+) -> Followup {
+    with_owner(peer, |o, p| {
+        let now = o.enter(p, env, now.0);
+        o.ingest_records(p, records, socket, now);
+        let f = o.pump(p, env, now);
+        o.finish(f)
+    })
+    .unwrap_or_default()
+}
+
+/// Whether a qualified connected socket for this peer is created with the
+/// error option: an enabled, unstopped owner with `pmtu_os_hints=on`.
+pub(super) fn wants_hints(peer: &Peer) -> bool {
+    peer.pmtu
+        .as_ref()
+        .is_some_and(|o| o.os_hints && o.stopped.is_none())
 }
 
 /// One packet read from the TUN for an enabled peer.
@@ -4531,7 +5045,140 @@ pub(super) fn write_status(peer: &mut Peer, now: MonotonicMillis, w: &mut impl i
              controller_errors:{}",
             c.encode_refused, c.response_dropped, c.response_refused, c.controller_errors
         );
+        write_hint_status(o, p, &s, now, w);
     });
+}
+
+fn hint_reason_name(r: HintRejectionReason) -> &'static str {
+    use HintRejectionReason::*;
+    match r {
+        Inactive => "inactive",
+        HintsDisabled => "hints_disabled",
+        SharedSocket => "shared_socket",
+        UnqualifiedFamily => "unqualified_family",
+        OtherErrno => "other_errno",
+        LocalOrigin => "local_origin",
+        NoMtu => "no_mtu",
+        MtuInvalid => "mtu_invalid",
+        ImpossibleAge => "impossible_age",
+        TooOld => "too_old",
+        NonmatchingQuote => "nonmatching_quote",
+        Duplicate => "duplicate",
+        StaleSocket => "stale_socket",
+        WrongFlow => "wrong_flow",
+        EndpointUnknown => "endpoint_unknown",
+        NotSmaller => "not_smaller",
+    }
+}
+
+/// Every rejection reason, in the classifier's evaluation order.
+pub(super) const HINT_REASONS: [HintRejectionReason; 16] = [
+    HintRejectionReason::Inactive,
+    HintRejectionReason::HintsDisabled,
+    HintRejectionReason::SharedSocket,
+    HintRejectionReason::UnqualifiedFamily,
+    HintRejectionReason::OtherErrno,
+    HintRejectionReason::LocalOrigin,
+    HintRejectionReason::NoMtu,
+    HintRejectionReason::MtuInvalid,
+    HintRejectionReason::ImpossibleAge,
+    HintRejectionReason::TooOld,
+    HintRejectionReason::NonmatchingQuote,
+    HintRejectionReason::Duplicate,
+    HintRejectionReason::StaleSocket,
+    HintRejectionReason::WrongFlow,
+    HintRejectionReason::EndpointUnknown,
+    HintRejectionReason::NotSmaller,
+];
+
+/// The stage 7.L status lines (contract §12): the hint setting and socket
+/// state, the observation (value, grade, identity kind, age), the search
+/// bound with its expiry, the L-tier cap, the local bound, and the counters
+/// -- each its own line, apart from the confirmed and operational sizes.
+#[allow(unused_must_use)]
+fn write_hint_status(
+    o: &mut PeerPmtu,
+    p: &Peer,
+    s: &crate::pmtu::Status,
+    now: u64,
+    w: &mut impl io::Write,
+) {
+    writeln!(w, "pmtu_os_hints={}", o.os_hints_state(p));
+    let (value, grade, identity, age) = match s.os_hint {
+        Some(h) => {
+            let (grade, identity) = match h.grade {
+                HintGrade::Matched(_) => ("matched", "none"),
+                HintGrade::FlowOnly(IdentityLimit::Short) => ("flow_only", "short"),
+                HintGrade::FlowOnly(IdentityLimit::Insufficient) => ("flow_only", "insufficient"),
+                HintGrade::FlowOnly(IdentityLimit::Ambiguous) => ("flow_only", "ambiguous"),
+            };
+            (
+                h.value.get().to_string(),
+                grade,
+                identity,
+                h.age_ms.to_string(),
+            )
+        }
+        None => ("none".to_owned(), "none", "none", "none".to_owned()),
+    };
+    writeln!(w, "pmtu_os_hint_u={}", value);
+    writeln!(w, "pmtu_os_hint_grade={}", grade);
+    writeln!(w, "pmtu_os_hint_identity={}", identity);
+    writeln!(w, "pmtu_os_hint_age_ms={}", age);
+    writeln!(
+        w,
+        "pmtu_search_bound_u={}",
+        opt_u(s.search_bound.map(|u| u.get()))
+    );
+    writeln!(
+        w,
+        "pmtu_search_bound_expiry_in_ms={}",
+        rel_ms(s.search_bound_expiry, now)
+    );
+    writeln!(
+        w,
+        "pmtu_l_hint_cap_u={}",
+        opt_u(s.l_hint_cap.map(|u| u.get()))
+    );
+    writeln!(
+        w,
+        "pmtu_local_bound_u={}",
+        opt_u(s.local_bound.map(|u| u.get()))
+    );
+    let h = o.controller.hint_counters();
+    let c = o.counters;
+    writeln!(
+        w,
+        "pmtu_hints=applied:{},ignored:{},short:{},insufficient:{},ambiguous:{},below_min:{},\
+         contradicted:{}",
+        h.applied(),
+        h.ignored_total(),
+        h.identity(IdentityLimit::Short),
+        h.identity(IdentityLimit::Insufficient),
+        h.identity(IdentityLimit::Ambiguous),
+        h.below_min(),
+        s.hint_contradicted
+    );
+    let ignored: Vec<String> = HINT_REASONS
+        .iter()
+        .map(|&r| format!("{}:{}", hint_reason_name(r), h.ignored(r)))
+        .collect();
+    writeln!(w, "pmtu_hints_ignored={}", ignored.join(","));
+    writeln!(
+        w,
+        "pmtu_hint_device=drained:{},malformed:{},entry_faults:{},preempted_sends:{}",
+        c.hint_drained, c.hint_malformed, c.hint_entry_faults, c.send_preempted
+    );
+    // Diagnostic only: the kernel's cached path MTU of the connected
+    // socket. No cap, bound or evidence is ever derived from it.
+    let cached = {
+        let endpoint = p.endpoint();
+        match (endpoint.conn.as_ref(), endpoint.addr) {
+            (Some(conn), Some(to)) => pmtu_socket::cached_path_mtu(conn, to.is_ipv6()).ok(),
+            _ => None,
+        }
+    };
+    writeln!(w, "pmtu_kernel_cached_mtu={}", opt_u(cached));
 }
 
 #[cfg(test)]
@@ -4575,6 +5222,31 @@ impl PeerPmtu {
 
     pub(super) fn has_pending_probe(&self) -> bool {
         self.pending_probe.is_some()
+    }
+
+    /// The network deadline of a fully Sent initiated output.
+    pub(super) fn initiated_network_deadline(&self) -> Option<u64> {
+        match self.outputs[Class::Initiated.index()].as_ref()?.state {
+            OutState::Accepted { network_deadline } => Some(network_deadline),
+            _ => None,
+        }
+    }
+
+    /// Initiated requests serialized so far (CAP_REQ and PROBE).
+    pub(super) fn initiations(&self) -> usize {
+        self.emitted
+            .iter()
+            .filter(|(k, _)| matches!(k, Kind::CapReq | Kind::Probe))
+            .count()
+    }
+
+    /// The `pmtu_os_hints` status word.
+    pub(super) fn hints_word(&mut self, peer: &Peer) -> &'static str {
+        self.os_hints_state(peer)
+    }
+
+    pub(super) fn hint_counters(&self) -> crate::pmtu::hints::HintCounters {
+        self.controller.hint_counters()
     }
 
     pub(super) fn output_internal(&self, class: Class) -> Option<SendHandle> {
