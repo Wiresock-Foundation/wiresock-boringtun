@@ -381,9 +381,9 @@
             "value": "echo_tunnel_host"
           },
           {
-            "metric": "oracle.max_answered_len",
+            "metric": "max_u_ra",
             "op": "<=",
-            "value": 1220
+            "value": 1252
           }
         ]
       },

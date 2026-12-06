@@ -396,6 +396,7 @@ class Lab7I(task6_lab.Lab):
                                and p["family"] == 4 and p["proto"] == 1)
         obs["outer_fragments"] = sum(1 for p in ra if p["fragment"])
         obs["max_u_rb"] = max([p.get("u") or 0 for p in rb if p.get("sport") == WG_A] or [0])
+        obs["max_u_ra"] = max([p.get("u") or 0 for p in ra if p.get("sport") == WG_B] or [0])
         def form(addr):
             a = ipaddress.ip_address(addr)
             return a.packed.hex() if a.version == 6 else str(a)
