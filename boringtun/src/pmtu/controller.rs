@@ -1091,6 +1091,7 @@ impl Controller {
 
     /// The previous adapter epoch, claim-only until its expiry (section 6.2):
     /// the echo adapter keeps that epoch's discriminator reserved meanwhile.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub(crate) fn retained_secondary_epoch(&self) -> Option<RetiredSecondaryEpoch> {
         self.retired_secondary_epoch
             .filter(|epoch| self.now.is_some_and(|now| now < epoch.expires.0))

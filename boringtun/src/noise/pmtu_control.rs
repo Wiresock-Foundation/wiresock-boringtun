@@ -56,6 +56,7 @@ use super::timers::TimerName;
 use super::{
     Authenticated, AuthenticatedPacketKind, Tunn, TunnResult, DATA_OVERHEAD_SZ, N_SESSIONS,
 };
+use crate::pmtu::echo::{self, Claim, ClaimFilter};
 use crate::pmtu::{
     Binding, CapabilityConfirmed, Event, MonotonicMillis, ProbeId, ProbeRequest, Receipt,
     RequestKind, SendHandle, UdpPayloadBytes, VerifiedAck,
@@ -710,6 +711,9 @@ pub(crate) enum Refusal {
     RetiredInput,
     /// The frame was sealed (nonce consumed) but could not be framed.
     PostSeal,
+    /// A secondary request's fresh nonce could not be drawn, or its builder
+    /// refused the inner packet. Before the transport nonce and any budget.
+    EntropyFailure,
 }
 
 /// Context configuration, with every size already in U.
@@ -876,6 +880,36 @@ pub(crate) struct ReadReport {
     /// response's new session's. Never reused: what the owner does not use
     /// is discarded.
     pub(crate) nonces: [Option<[u8; 16]>; 2],
+    /// A claimed secondary reply (stage 7.I, contract section 5.1): its
+    /// inner packet is `dst[..ip_len]` for the rest of the call. Matching,
+    /// the AllowedIPs check and evidence are the owner's.
+    pub(crate) secondary: Option<SecondaryRx>,
+}
+
+/// The authenticated facts of one claimed secondary receive (contract
+/// section 5.2): `Copy`, no references, owned by the report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuthenticatedReceive {
+    /// The serial of the session that decrypted it, never the current one.
+    pub(crate) decrypt_session: Option<u64>,
+    pub(crate) counter: u64,
+    /// The received datagram's length: a reverse-envelope diagnostic only.
+    pub(crate) original_u: u32,
+    pub(crate) exact: bool,
+    pub(crate) arrived_at: MonotonicMillis,
+    pub(crate) path_generation: u64,
+    pub(crate) path_adopted: bool,
+}
+
+/// One claimed secondary packet: its facts, the carrier length `len` and
+/// the delimited inner length `ip_len` (section 5.1a), and what the claim
+/// predicate reserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SecondaryRx {
+    pub(crate) facts: AuthenticatedReceive,
+    pub(crate) len: usize,
+    pub(crate) ip_len: usize,
+    pub(crate) claim: Claim,
 }
 
 /// Every field, but the prepared epoch nonces only as present or absent
@@ -893,6 +927,7 @@ impl fmt::Debug for ReadReport {
             evidence,
             answer_refused,
             nonces,
+            secondary,
         } = self;
         f.debug_struct("ReadReport")
             .field("refused", refused)
@@ -903,6 +938,7 @@ impl fmt::Debug for ReadReport {
             .field("evidence", evidence)
             .field("answer_refused", answer_refused)
             .field("nonces", &nonces.map(|n| n.map(|_| Redacted)))
+            .field("secondary", secondary)
             .finish()
     }
 }
@@ -1148,6 +1184,10 @@ pub(crate) struct PmtuControl {
     /// control is consumed without an answer or an observation, and nothing
     /// is emitted, so the peer never gets size evidence from it.
     qualified: bool,
+    /// The configured secondary's reserved discriminator (contract section
+    /// 6), installed and kept current by the owner. `None`: nothing is
+    /// claimed and every inner packet takes the ordinary path.
+    claim: Option<ClaimFilter>,
 }
 
 /// What a path change brings to the codec: that path's sizes and whether
@@ -1203,7 +1243,17 @@ impl PmtuControl {
             response_bucket: Bucket::new(2, 2),
             diagnostics: Diagnostics::default(),
             qualified: true,
+            claim: None,
         })
+    }
+
+    /// Install, replace or remove the secondary claim filter.
+    pub(crate) fn set_claim(&mut self, claim: Option<ClaimFilter>) {
+        self.claim = claim;
+    }
+
+    pub(crate) fn claim(&self) -> Option<ClaimFilter> {
+        self.claim
     }
 
     pub(crate) fn path(&self) -> u64 {
@@ -1326,6 +1376,7 @@ impl PmtuControl {
 
     pub(crate) fn disable(&mut self) {
         self.clear_discovery();
+        self.claim = None;
         self.config.enabled = false;
     }
 
@@ -1946,6 +1997,114 @@ impl Tunn {
         })
     }
 
+    /// Serialize a secondary request (stage 7.I, contract sections 4.1 and
+    /// 4.5): `build` writes the one inner IP packet of exactly
+    /// `L = U - 32 - S4` bytes, which is sealed as one exact frame like an E
+    /// message -- no padding, rounding, window or trailer; S4, header
+    /// protection and imitation kept; only the packet-sent timer ticked.
+    ///
+    /// The checks are E's: an enabled, qualified context, a valid request on
+    /// the current binding and live session, the one initiated slot free.
+    /// Readiness is bounded by the control cap, a probe by the candidate cap
+    /// (no peer receive maximum: there is no capability). Every refusal
+    /// precedes `build`, the rate budgets and the transport nonce. `build`
+    /// refuses an L its family cannot carry with `SizeMismatch` before it
+    /// draws the request's nonce (`EntropyFailure` if that draw fails); a
+    /// refused budget then discards the built bytes and their nonce.
+    pub(crate) fn pmtu_seal_inner<'a>(
+        &mut self,
+        ctx: &mut PmtuControl,
+        shared: &mut SharedAdmission,
+        input: EncodeInput<'_>,
+        build: &mut dyn FnMut(&mut [u8]) -> Result<(), Refusal>,
+        dst: &'a mut [u8],
+    ) -> Result<Encoded<'a>, Refusal> {
+        let now = input.now.0;
+        let r = *input.request;
+        if !ctx.config.enabled || !ctx.qualified {
+            return Err(Refusal::Disabled);
+        }
+        ctx.advance(now)?;
+        ctx.sync_session(self.pmtu_current_session());
+        if !matches!(
+            r.kind,
+            RequestKind::SecondaryReadiness | RequestKind::SecondaryProbe
+        ) || nonzero(&r.receiver_nonce)
+            || r.handle.0 == 0
+            || r.id.sequence == 0
+            || !nonzero(&r.id.epoch_nonce)
+            || input.emitted_at.0 > now
+            || r.local_deadline.0 <= input.emitted_at.0
+            || now >= r.local_deadline.0
+        {
+            return Err(Refusal::InvalidRequest);
+        }
+        if r.handle.0 <= ctx.last_handle {
+            return Err(Refusal::AlreadySerialized);
+        }
+        if ctx.initiated.is_some() {
+            return Err(Refusal::InitiationBusy);
+        }
+        if r.binding.peer != ctx.config.peer
+            || r.binding.path != ctx.path
+            || r.binding.profile != ctx.profile
+        {
+            return Err(Refusal::StaleBinding);
+        }
+        let (slot, serial) = self.pmtu_live(ctx)?;
+        if r.binding.session != serial {
+            return Err(Refusal::StaleBinding);
+        }
+        let s4 = self.pmtu_s4();
+        let target = r.target.get();
+        let len = target
+            .checked_sub(OVERHEAD + s4)
+            .filter(|&len| len > 0 && control_u(len, s4) == Some(target))
+            .ok_or(Refusal::SizeMismatch)?;
+        let ceiling = match r.kind {
+            RequestKind::SecondaryReadiness => input.limits.control_u.min(ctx.config.local_max_u),
+            _ => input
+                .limits
+                .candidate_u
+                .min(ctx.config.local_max_u)
+                .min(MAX_U),
+        };
+        if target > ceiling {
+            return Err(Refusal::ExceedsLimit {
+                required: target,
+                allowed: ceiling,
+            });
+        }
+        if dst.len() < target as usize {
+            return Err(Refusal::DestinationTooSmall {
+                required: target,
+                allowed: dst.len().min(MAX_U as usize) as u32,
+            });
+        }
+        self.pmtu_representable()?;
+        let mut plaintext = vec![0u8; len as usize];
+        build(&mut plaintext)?;
+        ctx.admit_initiation(shared, now, target, input.srtt_ms)?;
+        let bytes = self.seal_pmtu(slot, &plaintext, dst)?;
+        ctx.last_handle = r.handle.0;
+        ctx.initiated = Some(Initiated {
+            request: r,
+            sent_u: target,
+            emitted_at: input.emitted_at.0,
+            timeout: r.local_deadline.0 - input.emitted_at.0,
+            accepted_at: None,
+            blocked: false,
+            evidence_at: None,
+        });
+        Ok(Encoded {
+            bytes,
+            handle: r.handle,
+            binding: r.binding,
+            actual: r.target,
+            kind: r.kind,
+        })
+    }
+
     /// Receive one datagram with E dispatch: authenticate, adopt an eligible
     /// new source (invalidating the old path first), then either dispatch
     /// authenticated control -- before IP validation, never to the TUN -- or
@@ -2091,6 +2250,19 @@ impl Tunn {
                 self.commit_control(hook, receiver_idx, len, counter, dst);
                 return TunnResult::Done;
             }
+            // A configured secondary's reserved reply: delimited, then the
+            // stateless claim predicate over the inner packet only. Invalid
+            // delimiting is not claimed and fails below as it always did.
+            if let Some(filter) = hook.ctx.claim {
+                let carrier = dst.get(..len).unwrap_or_default();
+                let claimed = echo::delimit(carrier).and_then(|ip_len| {
+                    echo::pre_claim(&carrier[..ip_len], &filter, hook.now).map(|c| (ip_len, c))
+                });
+                if let Some((ip_len, claim)) = claimed {
+                    self.commit_secondary(hook, receiver_idx, len, ip_len, counter, claim);
+                    return TunnResult::Done;
+                }
+            }
         }
         // Data on a retired pair is still delivered, but does not reselect it.
         let before = self.current;
@@ -2160,6 +2332,49 @@ impl Tunn {
             bump(&mut hook.ctx.diagnostics.ignored);
         }
         hook.report.control = Some(disposition);
+    }
+
+    /// A claimed secondary packet (contract sections 5.1 and 5.3): the
+    /// packet-level side of `commit_data` -- session selection by serial,
+    /// the received-packet timer, the accepted-input record and the AWG
+    /// UDP-window observation of the carrier length -- but no data timer,
+    /// byte count, IP validation or TUN output. Every claimed packet is
+    /// accounted the same way, whatever the matcher later finds.
+    fn commit_secondary(
+        &mut self,
+        hook: &mut ReadHook<'_>,
+        receiver_idx: u32,
+        len: usize,
+        ip_len: usize,
+        counter: u64,
+        claim: Claim,
+    ) {
+        let before = self.current;
+        self.set_current_session(receiver_idx as usize);
+        self.pmtu_keep_newer(before);
+        self.timer_tick(TimerName::TimeLastPacketReceived);
+        let window = self.udp_window.get_mut();
+        *window = super::grown_window(*window, self.amnezia.received_window_observation(len));
+        self.meta.note_input(
+            ReportKind::TransportData,
+            AuthenticatedPacketKind::Transport,
+        );
+        hook.ctx.sync_session(self.pmtu_current_session());
+        let slot = receiver_idx as usize % N_SESSIONS;
+        hook.report.secondary = Some(SecondaryRx {
+            facts: AuthenticatedReceive {
+                decrypt_session: self.pmtu_session(slot).ok(),
+                counter,
+                original_u: hook.wire_len as u32,
+                exact: hook.exact,
+                arrived_at: MonotonicMillis(hook.now),
+                path_generation: hook.ctx.path,
+                path_adopted: hook.report.path_adopted,
+            },
+            len,
+            ip_len,
+            claim,
+        });
     }
 
     /// Serialize the queued response, if it may go now: its session still

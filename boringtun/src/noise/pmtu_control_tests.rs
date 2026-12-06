@@ -4609,3 +4609,654 @@ fn pr126_r8_refill_survives_a_young_host_clock() {
     // Accounting time is what refills it.
     assert_eq!(stored.packets_at(acct(10_100)).0, 1);
 }
+
+// ---------------------------------------------------------------------------
+// Stage 7.I: tier-I echo requests sealed as one exact datagram, and the
+// authenticated receive boundary of claimed replies (contract sections 4.1,
+// 5.1-5.5). The matcher here is the production `pmtu::echo` one; the
+// AllowedIPs step, deadlines and the adapter's counters are the Device's
+// (`device::pmtu_tests`).
+
+mod echo_rx {
+    use super::*;
+    use crate::pmtu::echo::{
+        delimit, match_echo_reply, write_request, Claim, ClaimFilter, EchoEpoch, EchoFlow,
+        EchoPending, EchoReceive, EchoRequest, FragmentSink, Unmatched,
+    };
+    use chacha20::cipher::{KeyIvInit, StreamCipher};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    const A4: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
+    const B4: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
+    const A6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x77, 0, 0, 0, 0, 0, 2);
+    const B6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x77, 0, 0, 0, 0, 0, 1);
+    const IDENT: u16 = 0x5151;
+    const ECHO_NONCE: [u8; 16] = seq16(0x21);
+    const HP_KEY: [u8; 32] = [0x5a; 32];
+
+    fn epoch() -> EchoEpoch {
+        EchoEpoch::new(IDENT, [0x33; 32]).unwrap()
+    }
+
+    fn flow(v6: bool) -> EchoFlow {
+        match v6 {
+            false => EchoFlow::new(A4.into(), B4.into()).unwrap(),
+            true => EchoFlow::new(A6.into(), B6.into()).unwrap(),
+        }
+    }
+
+    fn filter(v6: bool) -> ClaimFilter {
+        ClaimFilter {
+            flow: flow(v6),
+            current: IDENT,
+            previous: None,
+            sink: None,
+        }
+    }
+
+    fn echo_request(kind: RequestKind, seq: u64, target: u32, now: u64) -> ProbeRequest {
+        ProbeRequest {
+            kind,
+            id: ProbeId {
+                epoch_nonce: ORIGIN,
+                sequence: seq,
+            },
+            binding: binding(1),
+            handle: SendHandle(seq),
+            target: u(target),
+            receiver_nonce: [0; 16],
+            local_deadline: at(now + 16000),
+        }
+    }
+
+    /// Internet checksum, independently of the product's.
+    fn csum(chunks: &[&[u8]]) -> u16 {
+        let mut all = Vec::new();
+        for c in chunks {
+            all.extend_from_slice(c);
+        }
+        if all.len() % 2 == 1 {
+            all.push(0);
+        }
+        let mut s: u32 = all
+            .chunks(2)
+            .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+            .sum();
+        while s >> 16 != 0 {
+            s = (s & 0xffff) + (s >> 16);
+        }
+        !(s as u16)
+    }
+
+    /// The target host's echo reply to `request`: addresses swapped, type
+    /// 0/129, checksums recomputed, payload unchanged.
+    fn host_reply(request: &[u8]) -> Vec<u8> {
+        let mut r = request.to_vec();
+        if r[0] >> 4 == 4 {
+            let (s, d) = (r[12..16].to_vec(), r[16..20].to_vec());
+            r[12..16].copy_from_slice(&d);
+            r[16..20].copy_from_slice(&s);
+            fix4(&mut r, 0);
+        } else {
+            let (s, d) = (r[8..24].to_vec(), r[24..40].to_vec());
+            r[8..24].copy_from_slice(&d);
+            r[24..40].copy_from_slice(&s);
+            fix6(&mut r, 129);
+        }
+        r
+    }
+
+    /// Set the ICMP type and recompute both IPv4 checksums.
+    fn fix4(r: &mut [u8], icmp_type: u8) {
+        r[10..12].copy_from_slice(&[0, 0]);
+        let c = csum(&[&r[..20]]);
+        r[10..12].copy_from_slice(&c.to_be_bytes());
+        let total = usize::from(u16::from_be_bytes([r[2], r[3]])).min(r.len());
+        r[20] = icmp_type;
+        r[22..24].copy_from_slice(&[0, 0]);
+        let c = csum(&[&r[20..total]]);
+        r[22..24].copy_from_slice(&c.to_be_bytes());
+    }
+
+    fn fix6(r: &mut [u8], icmp_type: u8) {
+        r[40] = icmp_type;
+        r[42..44].copy_from_slice(&[0, 0]);
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&r[8..40]);
+        pseudo.extend_from_slice(&((r.len() - 40) as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 58]);
+        let c = csum(&[&pseudo, &r[40..]]);
+        r[42..44].copy_from_slice(&c.to_be_bytes());
+    }
+
+    impl End {
+        /// `pmtu_seal_inner` with the production echo builder; returns the
+        /// wire bytes, the inner packet and the request facts.
+        fn seal_echo(
+            &mut self,
+            r: &ProbeRequest,
+            v6: bool,
+            now: u64,
+        ) -> Result<(Vec<u8>, Vec<u8>, EchoRequest), Refusal> {
+            let mut dst = vec![0u8; MAX_U as usize];
+            let input = EncodeInput {
+                request: r,
+                emitted_at: at(now),
+                srtt_ms: None,
+                limits: self.limits,
+                now: at(now),
+            };
+            let mut built = None;
+            let e = epoch();
+            let f = flow(v6);
+            let seq = r.id.sequence;
+            let mut build = |inner: &mut [u8]| {
+                let req = write_request(&e, f, seq, ECHO_NONCE, inner)
+                    .map_err(|_| Refusal::SizeMismatch)?;
+                built = Some((inner.to_vec(), req));
+                Ok(())
+            };
+            let wire = self
+                .tun
+                .pmtu_seal_inner(&mut self.ctx, &mut self.shared, input, &mut build, &mut dst)?
+                .bytes
+                .to_vec();
+            let (inner, req) = built.expect("built");
+            Ok((wire, inner, req))
+        }
+
+        fn sent(&mut self, handle: SendHandle, len: usize, now: u64) {
+            assert!(self.ctx.initiated_completion(
+                handle,
+                Completion::Sent {
+                    bytes: len as u32,
+                    accepted_at: at(now)
+                },
+                at(now)
+            ));
+        }
+
+        /// Read, keeping the plaintext buffer the claimed packet is in.
+        fn read_keep(&mut self, wire: &[u8], ingress: Ingress) -> (Res, ReadReport, Vec<u8>) {
+            let mut dst = vec![0u8; MAX_U as usize];
+            let (r, report) =
+                self.tun
+                    .pmtu_read(&mut self.ctx, &mut self.entropy, ingress, wire, &mut dst);
+            let res = Res::from(r);
+            (res, report, dst)
+        }
+    }
+
+    fn pending(r: &ProbeRequest, req: EchoRequest) -> EchoPending {
+        EchoPending {
+            request: req,
+            probe: *r,
+            target: TargetId {
+                id: 1,
+                generation: 1,
+            },
+        }
+    }
+
+    struct Rx {
+        res: Res,
+        report: ReadReport,
+        dst: Vec<u8>,
+    }
+
+    impl Rx {
+        fn secondary(&self) -> crate::noise::pmtu_control::SecondaryRx {
+            self.report.secondary.expect("claimed")
+        }
+
+        fn x(&self) -> &[u8] {
+            &self.dst[..self.secondary().ip_len]
+        }
+
+        fn matched(&self, p: &EchoPending) -> Result<VerifiedEchoReply, Unmatched> {
+            let s = self.secondary();
+            match_echo_reply(
+                p,
+                &epoch(),
+                self.x(),
+                EchoReceive {
+                    decrypt_session: s.facts.decrypt_session,
+                    exact: s.facts.exact,
+                    arrived_at: s.facts.arrived_at,
+                },
+            )
+        }
+    }
+
+    /// Two ends on one session, A's claim filter installed, and A's sent
+    /// echo request: (A, B, request, inner, pending).
+    fn exchange(
+        amnezia: AmneziaConfig,
+        v6: bool,
+        u_target: u32,
+    ) -> (End, End, ProbeRequest, Vec<u8>, EchoPending) {
+        let (mut a, b) = ends(amnezia);
+        a.ctx.set_claim(Some(filter(v6)));
+        let r = echo_request(RequestKind::SecondaryProbe, 1, u_target, 0);
+        let (wire, inner, req) = a.seal_echo(&r, v6, 0).expect("seal");
+        a.sent(r.handle, wire.len(), 0);
+        let p = pending(&r, req);
+        (a, b, r, inner, p)
+    }
+
+    fn deliver(a: &mut End, wire: &[u8], now: u64) -> Rx {
+        let ingress = a.ingress(wire.len(), now);
+        let (res, report, dst) = a.read_keep(wire, ingress);
+        Rx { res, report, dst }
+    }
+
+    fn data_marks(t: &Tunn) -> (Duration, usize) {
+        (t.timers[TimerName::TimeLastDataPacketReceived], t.stats().2)
+    }
+
+    /// Mark the packet-level receive timer so a tick is visible.
+    fn arm_timers(t: &mut Tunn) -> Duration {
+        let now = t.timers[TimerName::TimeSessionEstablished] + Duration::from_secs(7);
+        t.timers[TimerName::TimeCurrent] = now;
+        t.timers[TimerName::TimeLastPacketReceived] = Duration::ZERO;
+        now
+    }
+
+    /// One inner IP packet sealed as one exact datagram `U = L + 32 + S4`
+    /// for S4 0/64/452 with and without header protection: no padding,
+    /// rounding, window or trailer. An independent decrypt with the test
+    /// keys (RustCrypto ChaCha20-Poly1305, and raw ChaCha20 for the header
+    /// mask) recovers exactly the inner request. Only the packet-sent timer
+    /// moves.
+    #[test]
+    fn echo_request_exact_single_datagram_mapping() {
+        for (s4, hp) in [
+            (0u32, false),
+            (64, false),
+            (452, false),
+            (64, true),
+            (452, true),
+        ] {
+            // Header protection takes its nonce from every junk prefix.
+            let amnezia = match hp {
+                false => AmneziaConfig::new(0, 0, 0, s4 as u16),
+                true => AmneziaConfig::new(16, 20, 24, s4 as u16).with_header_protection(HP_KEY),
+            };
+            let ready = 64 + 32 + s4;
+            for (kind, u_target, v6) in [
+                (RequestKind::SecondaryReadiness, ready, false),
+                (RequestKind::SecondaryProbe, 548.max(ready), false),
+                (RequestKind::SecondaryProbe, 1200, false),
+                (RequestKind::SecondaryProbe, 1232, true),
+            ] {
+                let case = format!("S4 {} HP {} {:?} U {}", s4, hp, kind, u_target);
+                let (mut a, _b) = ends(amnezia.clone());
+                let data_sent = a.tun.timers[TimerName::TimeLastDataPacketSent];
+                let tx = a.tun.stats().1;
+                let r = echo_request(kind, 1, u_target, 0);
+                let (wire, inner, req) = a.seal_echo(&r, v6, 0).expect(&case);
+                assert_eq!(
+                    wire.len(),
+                    u_target as usize,
+                    "{}: one exact datagram",
+                    case
+                );
+                assert_eq!(inner.len(), (u_target - 32 - s4) as usize, "{}", case);
+                assert_eq!(req.len, inner.len(), "{}", case);
+                // Independent decrypt.
+                let mut frame = wire[s4 as usize..].to_vec();
+                if hp {
+                    let mut c =
+                        chacha20::ChaCha20::new(&HP_KEY.into(), wire[..12].try_into().unwrap());
+                    c.apply_keystream(&mut frame[..16]);
+                }
+                assert_eq!(le32(&frame, 0), 4, "{}: transport type", case);
+                assert_eq!(le32(&frame, 4), IDX_B, "{}: receiver index", case);
+                let counter = le64(&frame, 8);
+                let plain = oracle_open(&K_AB, counter, &frame[16..]);
+                assert_eq!(plain, inner, "{}: the plaintext is the inner request", case);
+                assert_eq!(
+                    a.tun.timers[TimerName::TimeLastDataPacketSent],
+                    data_sent,
+                    "{}",
+                    case
+                );
+                assert_eq!(a.tun.stats().1, tx, "{}: no data bytes", case);
+                // A second request waits for the one initiated slot.
+                let again = echo_request(kind, 2, u_target, 0);
+                assert_eq!(
+                    a.seal_echo(&again, v6, 0).unwrap_err(),
+                    Refusal::InitiationBusy,
+                    "{}",
+                    case
+                );
+            }
+        }
+        // Refusals precede the build: a request below the family minimum,
+        // a CAP_REQ kind, a probe above the candidate cap.
+        let (mut a, _b) = ends(AmneziaConfig::default());
+        let short = echo_request(RequestKind::SecondaryProbe, 1, 91, 0);
+        assert_eq!(
+            a.seal_echo(&short, false, 0).unwrap_err(),
+            Refusal::SizeMismatch
+        );
+        let wrong_kind = ProbeRequest {
+            kind: RequestKind::Capability,
+            ..echo_request(RequestKind::SecondaryProbe, 2, 160, 0)
+        };
+        assert_eq!(
+            a.seal_echo(&wrong_kind, false, 0).unwrap_err(),
+            Refusal::InvalidRequest
+        );
+        a.limits = Limits::new(1472, 1472, 1000).unwrap();
+        let big = echo_request(RequestKind::SecondaryProbe, 3, 1200, 0);
+        assert_eq!(
+            a.seal_echo(&big, false, 0).unwrap_err(),
+            Refusal::ExceedsLimit {
+                required: 1200,
+                allowed: 1000
+            }
+        );
+        // A header-protected profile without a nonce-sized S4 is refused,
+        // never sent in clear.
+        let (mut a, _b) = ends(AmneziaConfig::new(16, 16, 16, 16).with_header_protection(HP_KEY));
+        a.tun.apply_obfuscation(
+            ObfuscationRanges::default(),
+            AmneziaConfig::new(16, 16, 16, 8).with_header_protection(HP_KEY),
+        );
+        let r = echo_request(RequestKind::SecondaryProbe, 4, 1200, 0);
+        assert_eq!(
+            a.seal_echo(&r, false, 0).unwrap_err(),
+            Refusal::UnrepresentableProfile
+        );
+    }
+
+    /// RX-1: a valid reply on the request's session is claimed: packet-level
+    /// timer, session selection and the window observation, but no data
+    /// timer, no `rx_bytes`, no TUN result; the matcher verifies it.
+    #[test]
+    fn secondary_rx1_valid_control_accounting() {
+        let (mut a, mut b, _r, inner, p) = exchange(AmneziaConfig::default(), false, 548);
+        let now = arm_timers(&mut a.tun);
+        let marks = data_marks(&a.tun);
+        a.tun.set_udp_window(100);
+        let reply = host_reply(&inner);
+        let wire = b.tun.pmtu_seal_raw(&reply);
+        let rx = deliver(&mut a, &wire, 50);
+        assert!(matches!(rx.res, Res::Done), "{:?}", rx.res);
+        let s = rx.secondary();
+        assert_eq!(s.claim, Claim::Reply);
+        assert_eq!((s.len, s.ip_len), (516, 516));
+        assert_eq!(s.facts.original_u, 548);
+        assert!(s.facts.exact);
+        assert_eq!(s.facts.decrypt_session, Some(1));
+        assert_eq!(rx.report.control, None);
+        assert_eq!(data_marks(&a.tun), marks, "no data timer, no rx_bytes");
+        assert_eq!(a.tun.timers[TimerName::TimeLastPacketReceived], now);
+        assert_eq!(
+            a.tun.udp_window(),
+            (16 + 516) as u32,
+            "the carrier is observed like data"
+        );
+        let v = rx.matched(&p).expect("verified");
+        assert_eq!(v.parts_for_test().1.get(), 548);
+    }
+
+    /// RX-2: valid bytes decrypted by the retained previous session after
+    /// our rekey: claimed, never evidence.
+    #[test]
+    fn secondary_rx2_old_session_stale() {
+        let (a, b) = pair_with(AmneziaConfig::default(), ObfuscationRanges::default());
+        let mut a = End::new(a, control(2, 3));
+        let mut b = End::new(b, control(2, 3));
+        // Rekey: a second session pair becomes current on both sides.
+        let s2a = inject(&mut a.tun, IDX_A + 4, IDX_B + 4, K_BA, K_AB, true).unwrap();
+        let s2b = inject(&mut b.tun, IDX_B + 4, IDX_A + 4, K_AB, K_BA, true).unwrap();
+        assert_eq!((s2a, s2b), (2, 2));
+        a.ctx.set_claim(Some(filter(false)));
+        let r = ProbeRequest {
+            binding: binding(2),
+            ..echo_request(RequestKind::SecondaryProbe, 1, 548, 0)
+        };
+        let (wire, inner, req) = a.seal_echo(&r, false, 0).unwrap();
+        a.sent(r.handle, wire.len(), 0);
+        let marks = data_marks(&a.tun);
+        let reply = host_reply(&inner);
+        let old = b.tun.pmtu_seal_raw_on(slot(IDX_B), &reply);
+        let rx = deliver(&mut a, &old, 60);
+        assert!(matches!(rx.res, Res::Done));
+        assert_eq!(rx.secondary().facts.decrypt_session, Some(1));
+        assert_eq!(
+            rx.matched(&pending(&r, req)).err(),
+            Some(Unmatched::StaleSession)
+        );
+        assert_eq!(data_marks(&a.tun), marks);
+        assert_eq!(
+            a.tun.pmtu_current_session(),
+            Some(2),
+            "never reselects the old pair"
+        );
+    }
+
+    /// RX-3: one payload byte changed: claimed (the discriminator is
+    /// intact), no evidence.
+    #[test]
+    fn secondary_rx3_payload_mismatch() {
+        let (mut a, mut b, _r, inner, p) = exchange(AmneziaConfig::default(), false, 1200);
+        let mut reply = host_reply(&inner);
+        reply[700] ^= 0x10;
+        fix4(&mut reply, 0);
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&reply), 50);
+        assert!(matches!(rx.res, Res::Done));
+        assert_eq!(rx.matched(&p).err(), Some(Unmatched::Filler));
+    }
+
+    /// RX-4: an IPv4 first fragment (MF=1) of a claimed reply is claimed and
+    /// never evidence; the adapter creates the sink record from it.
+    #[test]
+    fn secondary_rx4_first_fragment_sink() {
+        let (mut a, mut b, _r, inner, p) = exchange(AmneziaConfig::default(), false, 1200);
+        let reply = host_reply(&inner);
+        let mut first = reply[..596].to_vec();
+        first[2..4].copy_from_slice(&596u16.to_be_bytes());
+        first[4..6].copy_from_slice(&0x0abcu16.to_be_bytes());
+        first[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        first[10..12].copy_from_slice(&[0, 0]);
+        let c = csum(&[&first[..20]]);
+        first[10..12].copy_from_slice(&c.to_be_bytes());
+        let marks = data_marks(&a.tun);
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&first), 50);
+        assert!(matches!(rx.res, Res::Done));
+        assert!(matches!(
+            rx.secondary().claim,
+            Claim::FirstFragment {
+                id: 0x0abc,
+                protocol: 1,
+                ..
+            }
+        ));
+        assert_eq!(rx.matched(&p).err(), Some(Unmatched::Fragment));
+        assert_eq!(data_marks(&a.tun), marks);
+    }
+
+    /// RX-5: a non-initial fragment matching the sink is claimed; one that
+    /// does not match is ordinary data.
+    #[test]
+    fn secondary_rx5_nonfirst_fragment_sink() {
+        let (mut a, mut b, _r, inner, _p) = exchange(AmneziaConfig::default(), false, 1200);
+        let reply = host_reply(&inner);
+        let mut later = reply[..20].to_vec();
+        later.extend_from_slice(&reply[596..700]);
+        let total = later.len() as u16;
+        later[2..4].copy_from_slice(&total.to_be_bytes());
+        later[4..6].copy_from_slice(&0x0abcu16.to_be_bytes());
+        later[6..8].copy_from_slice(&(576u16 / 8).to_be_bytes());
+        later[10..12].copy_from_slice(&[0, 0]);
+        let c = csum(&[&later[..20]]);
+        later[10..12].copy_from_slice(&c.to_be_bytes());
+        // No sink: an ordinary (fragment) packet.
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&later), 50);
+        assert!(rx.report.secondary.is_none());
+        assert!(matches!(rx.res, Res::Tunnel(_)), "{:?}", rx.res);
+        // With the sink record: claimed.
+        let mut f = filter(false);
+        f.sink = Some(FragmentSink {
+            source: B4.into(),
+            destination: A4.into(),
+            protocol: 1,
+            id: 0x0abc,
+            expires: 16_050,
+        });
+        a.ctx.set_claim(Some(f));
+        let marks = data_marks(&a.tun);
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&later), 60);
+        assert!(matches!(rx.res, Res::Done));
+        assert_eq!(rx.secondary().claim, Claim::Fragment);
+        assert_eq!(data_marks(&a.tun), marks);
+        // Expired: ordinary again.
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&later), 16_050);
+        assert!(rx.report.secondary.is_none());
+    }
+
+    /// RX-6: a user's ping reply from the target (no magic) is ordinary:
+    /// data timer, `rx_bytes`, the TUN.
+    #[test]
+    fn secondary_rx6_user_ping_ordinary_accounting() {
+        let (mut a, mut b, _r, inner, _p) = exchange(AmneziaConfig::default(), false, 548);
+        let mut user = host_reply(&inner);
+        user[28..36].copy_from_slice(b"userping");
+        fix4(&mut user, 0);
+        let before = a.tun.stats().2;
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&user), 50);
+        assert!(rx.report.secondary.is_none());
+        match rx.res {
+            Res::Tunnel(p) => assert_eq!(p, user),
+            other => panic!("{:?}", other),
+        }
+        assert_eq!(a.tun.stats().2, before + user.len());
+        // The same bytes with the magic but another identifier: ordinary.
+        let mut other = host_reply(&inner);
+        other[24..26].copy_from_slice(&0x1111u16.to_be_bytes());
+        fix4(&mut other, 0);
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&other), 60);
+        assert!(rx.report.secondary.is_none());
+        assert!(matches!(rx.res, Res::Tunnel(_)));
+    }
+
+    /// RX-10: a truncated (inexact) receive is claimed, never evidence.
+    #[test]
+    fn secondary_rx10_inexact() {
+        let (mut a, mut b, _r, inner, p) = exchange(AmneziaConfig::default(), false, 548);
+        let wire = b.tun.pmtu_seal_raw(&host_reply(&inner));
+        let mut ingress = a.ingress(wire.len(), 50);
+        ingress.truncated = true;
+        let (res, report, dst) = a.read_keep(&wire, ingress);
+        let rx = Rx { res, report, dst };
+        assert!(matches!(rx.res, Res::Done));
+        assert!(!rx.secondary().facts.exact);
+        assert_eq!(rx.matched(&p).err(), Some(Unmatched::Inexact));
+    }
+
+    /// RX-11: the IPv4 floor reply (L 516) in a 528-byte padded carrier:
+    /// X is 516 bytes and verifies; the window observes 528.
+    #[test]
+    fn secondary_rx11_padded_floor_reply_matches_inner() {
+        let (mut a, mut b, _r, inner, p) = exchange(AmneziaConfig::default(), false, 548);
+        let mut carrier = host_reply(&inner);
+        carrier.extend_from_slice(&[0u8; 12]);
+        a.tun.set_udp_window(100);
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&carrier), 50);
+        let s = rx.secondary();
+        assert_eq!((s.len, s.ip_len), (528, 516));
+        assert_eq!(rx.x(), &host_reply(&inner)[..]);
+        assert!(rx.matched(&p).is_ok());
+        assert_eq!(a.tun.udp_window(), (16 + 528) as u32);
+    }
+
+    /// RX-13: a declared length beyond the carrier is not claimed; the
+    /// ordinary path rejects it as `InvalidPacket`, exactly as without a
+    /// filter.
+    #[test]
+    fn secondary_rx13_truncated_declared_length_not_claimed() {
+        let (mut a, mut b, _r, inner, _p) = exchange(AmneziaConfig::default(), false, 548);
+        let reply = host_reply(&inner);
+        let truncated = &reply[..510];
+        assert_eq!(delimit(truncated), None);
+        let marks = data_marks(&a.tun);
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(truncated), 50);
+        assert!(rx.report.secondary.is_none());
+        assert_eq!(rx.res.err(), "InvalidPacket");
+        assert_eq!(data_marks(&a.tun), marks);
+        // Unchanged: the same frame with no filter fails the same way.
+        a.ctx.set_claim(None);
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(truncated), 60);
+        assert_eq!(rx.res.err(), "InvalidPacket");
+    }
+
+    /// RX-14: an IPv4 total length below the header is not claimed.
+    #[test]
+    fn secondary_rx14_ipv4_total_below_header_not_claimed() {
+        let (mut a, mut b, _r, inner, _p) = exchange(AmneziaConfig::default(), false, 548);
+        let mut reply = host_reply(&inner);
+        reply[2..4].copy_from_slice(&19u16.to_be_bytes());
+        assert_eq!(delimit(&reply), None);
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&reply), 50);
+        assert!(rx.report.secondary.is_none());
+        assert_eq!(rx.res.err(), "InvalidPacket");
+    }
+
+    /// RX-15: a reply whose inner length is 512 (4 short of L 516) padded
+    /// to 528: claimed, `length` mismatch; padding never fills the gap.
+    #[test]
+    fn secondary_rx15_short_inner_padded_length_mismatch() {
+        let (mut a, mut b, _r, inner, p) = exchange(AmneziaConfig::default(), false, 548);
+        let mut short = host_reply(&inner)[..512].to_vec();
+        short[2..4].copy_from_slice(&512u16.to_be_bytes());
+        fix4(&mut short, 0);
+        short.extend_from_slice(&host_reply(&inner)[512..516]);
+        short.extend_from_slice(&[0u8; 12]);
+        assert_eq!(short.len(), 528);
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&short), 50);
+        let s = rx.secondary();
+        assert_eq!((s.len, s.ip_len), (528, 512));
+        assert_eq!(rx.matched(&p).err(), Some(Unmatched::Length));
+    }
+
+    /// Padding of any length and content is ignored: never compared, never
+    /// bounded.
+    #[test]
+    fn secondary_rx_padding_any_content_ignored() {
+        for pad in [1usize, 3, 15, 16, 200, 900] {
+            let (mut a, mut b, _r, inner, p) = exchange(AmneziaConfig::default(), false, 548);
+            let mut carrier = host_reply(&inner);
+            carrier.extend((0..pad).map(|i| (i * 37 + 11) as u8));
+            let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&carrier), 50);
+            assert_eq!(rx.secondary().len, 516 + pad);
+            assert!(rx.matched(&p).is_ok(), "pad {}", pad);
+        }
+    }
+
+    /// An IPv6 reply in an unaligned padded carrier (PAD-I6-unaligned).
+    #[test]
+    fn secondary_rx_ipv6_padded_reply() {
+        let (mut a, mut b, _r, inner, p) = exchange(AmneziaConfig::default(), true, 1232);
+        let mut carrier = host_reply(&inner);
+        assert_eq!(carrier.len(), 1200);
+        carrier.extend_from_slice(&[0xee; 5]);
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&carrier), 50);
+        let s = rx.secondary();
+        assert_eq!((s.len, s.ip_len), (1205, 1200));
+        assert!(rx.matched(&p).is_ok());
+        // The same reply with a Hop-by-Hop header is ordinary data.
+        let reply = host_reply(&inner);
+        let mut hbh = reply[..40].to_vec();
+        hbh[6] = 0;
+        hbh[4..6].copy_from_slice(&((reply.len() - 40 + 8) as u16).to_be_bytes());
+        hbh.extend_from_slice(&[58, 0, 0, 0, 0, 0, 0, 0]);
+        hbh.extend_from_slice(&reply[40..]);
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&hbh), 60);
+        assert!(rx.report.secondary.is_none());
+        assert!(matches!(rx.res, Res::Tunnel(_)));
+        let _ = IpAddr::from(A6);
+    }
+}
