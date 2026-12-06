@@ -31,10 +31,16 @@ derived from (`INPUT_FILES`): the lab observations, the probe answers and
 the named-test log. It also records how each producer ended: the probe's
 exit, and the named-test build, listing, selection and exit. A producer
 that did not end normally leaves its rows INCOMPLETE, whatever it printed
-(`completion_errors`). The named-test log's result rows are judged as one
-set before any becomes a verdict: one row per selected name, none for any
-other test, and a heading, summary and exit that agree with them; a
-duplicate, contradictory or unselected row leaves the producer INCOMPLETE.
+(`completion_errors`). The named-test producer's stdout (libtest's report,
+`named-tests.log`) and stderr (`named-tests.stderr.log`) are separate bound
+files. Results come only from the report's result list -- between
+libtest's heading and the end of that list, with its summary as the last
+line -- judged as one set before any becomes a verdict: one row per
+selected name, none for any other test, and a heading, summary and exit
+that agree with them. Text before the heading, failure sections and
+captured output, anything after the summary, and stderr are diagnostics,
+never results; a duplicate, contradictory, unselected or missing row, or a
+report out of that shape, leaves the producer INCOMPLETE.
 
 An offline `--evaluate` repeats the identity check against the same
 repository, requires the run's recorded identity to equal it entry by
@@ -88,7 +94,11 @@ IDENTITY_ENTRIES = IDENTITY_FILES + ("manifest",)
 IDENTITY_FIELDS = ("running_sha256", "candidate_sha256")
 # The raw inputs a verdict is derived from, relative to the evidence
 # directory; each is bound to the run by its digest in results.json.
-INPUT_FILES = ("lab-observations.json", "probe/answers.json", "named-tests.log")
+# libtest's stdout (its report: the verdict-bearing stream) and its stderr
+# (diagnostics only) are kept apart, and both are bound.
+NAMED_STDOUT = "named-tests.log"
+NAMED_STDERR = "named-tests.stderr.log"
+INPUT_FILES = ("lab-observations.json", "probe/answers.json", NAMED_STDOUT, NAMED_STDERR)
 # Every named Rust test the stage requires; a manifest may not drop one.
 REQUIRED_NAMED = (
     "device::integration_tests::pmtu::task7_l_blocked_icmp_no_responder_unknown_delivery",
@@ -135,10 +145,10 @@ FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 # libtest's closing line for one run of the selected names.
 TEST_SUMMARY = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; "
                           r"(\d+) ignored; (\d+) measured; (\d+) filtered out", re.M)
-# One libtest result row (an ignored row may carry a reason), and the
-# heading that opens the run.
-RESULT_ROW = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored(?:, .*)?)$", re.M)
-RUN_HEADING = re.compile(r"^running (\d+) tests?$", re.M)
+# One line of libtest's report: a result row (an ignored row may carry a
+# reason), and the heading that opens the run.
+RESULT_ROW = re.compile(r"test (\S+) \.\.\. (ok|FAILED|ignored(?:, .*)?)")
+RUN_HEADING = re.compile(r"running (\d+) tests?")
 MISSING = object()
 
 
@@ -485,37 +495,84 @@ def recorded_identity_errors(meta, live, candidate):
 # ---------------------------------------------------------------- producers
 
 
+def libtest_report(text):
+    """(report, why): the structure of libtest's own report in `text`, the
+    stdout of one `--exact --test-threads=1` run, else (None, why).
+
+    libtest writes blank lines, its heading `running N tests`, then the
+    result list -- one result row per line, in run order, ended by the
+    first blank line -- then any failure sections (each failed test's
+    captured output and the list of failures), and last its summary line.
+    Only rows inside that result list are results. Text before the
+    heading, failure sections and captured output are diagnostics, whatever
+    their wording; anything after the summary means this is not one
+    complete report. report = {"heading": N, "rows": [(name, verdict)],
+    "summary": (word, passed, failed, ignored, measured, filtered)}."""
+    if text is None:
+        return None, "the named-test stdout cannot be read"
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    if i == len(lines):
+        return None, "the named-test stdout is empty"
+    head = RUN_HEADING.fullmatch(lines[i])
+    if not head:
+        return None, "the named-test stdout does not open with libtest's heading (it opens %s)" % (
+            json.dumps(lines[i][:160]))
+    rows = []
+    i += 1
+    while i < len(lines) and lines[i] != "":
+        m = RESULT_ROW.fullmatch(lines[i])
+        if not m:
+            return None, "line %d of libtest's result list is not a result row: %s" % (
+                len(rows) + 1, json.dumps(lines[i][:160]))
+        rows.append((m.group(1), {"ok": "passed", "FAILED": "failed"}.get(m.group(2),
+                                                                         "ignored")))
+        i += 1
+    last = len(lines) - 1
+    while last >= 0 and not lines[last].strip():
+        last -= 1
+    summary = TEST_SUMMARY.match(lines[last]) if last >= i else None
+    if summary is None:
+        return None, ("the named-test stdout does not end with libtest's summary after its "
+                      "result list (its last line is %s)" % json.dumps(lines[last][:160]))
+    word, *counts = summary.groups()
+    return {"heading": int(head.group(1)), "rows": rows,
+            "summary": (word,) + tuple(int(c) for c in counts)}, None
+
+
 def named_result_rows(text):
-    """Every libtest result row in `text`, in order: [(name, passed|failed|ignored)].
-    Headings, captured output, failure sections and the summary are not rows."""
-    return [(m.group(1), {"ok": "passed", "FAILED": "failed"}.get(m.group(2), "ignored"))
-            for m in RESULT_ROW.finditer(text)]
+    """The rows of libtest's result list in `text`, in order:
+    [(name, passed|failed|ignored)]; [] when `text` is not one report."""
+    report, _ = libtest_report(text)
+    return report["rows"] if report else []
 
 
-def _results_by_name(text):
+def _results_by_name(rows):
     by = {}
-    for name, verdict in named_result_rows(text):
+    for name, verdict in rows:
         by.setdefault(name, []).append(verdict)
     return by
 
 
-def named_row_errors(text, names):
-    """Why the result rows of `text`, taken as one set, are not exactly one
-    row per selected name and nothing else ([] when they are). Each reason
-    names its test; the reasons do not depend on the rows' order."""
+def named_row_errors(rows, names):
+    """Why the result list `rows`, taken as one set, is not exactly one row
+    per selected name and nothing else ([] when it is). Each reason names
+    its test; the reasons do not depend on the rows' order."""
     selected = set(names)
-    by = _results_by_name(text)
+    by = _results_by_name(rows)
     errors = []
     for name in sorted(by):
         got = ", ".join(sorted(by[name]))
         if name not in selected:
-            errors.append("%s is not a selected test, yet the log has a result for it (%s)"
-                          % (name, got))
+            errors.append("%s is not a selected test, yet the result list has a result for it "
+                          "(%s)" % (name, got))
         elif len(by[name]) != 1:
             errors.append("%s has %d result rows (%s), not one" % (name, len(by[name]), got))
     missing = [n for n in names if n not in by]
     if missing:
-        errors.append("%d selected tests have no result row: %s"
+        errors.append("%d selected tests have no row in libtest's result list: %s"
                       % (len(missing), ", ".join(missing[:3]) + (", ..." if len(missing) > 3
                                                                    else "")))
     return errors
@@ -523,19 +580,23 @@ def named_row_errors(text, names):
 
 def parse_named(text, names):
     """{name: passed|failed|ignored} for each of `names` with exactly one
-    result row. Whether the rows as a whole are this run's exact inventory
-    is `named_completion`'s rule; a name with several rows has no verdict."""
-    return {n: v[0] for n, v in _results_by_name(text).items() if n in names and len(v) == 1}
+    row in libtest's result list. Whether the list is this run's exact
+    inventory is `named_completion`'s rule; a name with several rows has no
+    verdict, and text outside the list gives none."""
+    return {n: v[0] for n, v in _results_by_name(named_result_rows(text)).items()
+            if n in names and len(v) == 1}
 
 
 def named_completion(info, names, text):
     """Why the named-test run did not complete as one normal libtest run of
     exactly `names` (None when it did): the build and the listing ended 0,
-    every name is listed; the log's result rows, as one set, are exactly one
-    per selected name and none for anything else; its single heading and
-    single summary agree with those rows and with the listing; and the exit
-    is 0 for all passed or 101 for a measured failure. A child that printed
-    rows and then aborted does not qualify."""
+    every name is listed; its stdout is one libtest report
+    (`libtest_report`) whose result list, as one set, holds exactly one row
+    per selected name and none for anything else; its heading and closing
+    summary agree with that list and with the listing; and the exit is 0
+    for all passed or 101 for a measured failure. A child that printed rows
+    and then aborted does not qualify, and no result is taken from outside
+    the result list (failure sections, captured output, stderr)."""
     if not isinstance(info, dict):
         return "no named-test run is recorded"
     if "error" in info:
@@ -552,11 +613,12 @@ def named_completion(info, names, text):
     if info["listed"] < len(names):
         return "the candidate lists %d tests, fewer than the %d named" % (info["listed"],
                                                                           len(names))
-    if text is None:
-        return "the named-test log cannot be read"
-    bad = named_row_errors(text, names)
+    report, why = libtest_report(text)
+    if why:
+        return why
+    bad = named_row_errors(report["rows"], names)
     if bad:
-        return "the named-test result rows are not one per selected test: " + "; ".join(bad)
+        return "libtest's result list is not one row per selected test: " + "; ".join(bad)
     rows = parse_named(text, set(names))
     if info["selected"] != len(names):
         return "the run recorded %d selected tests, not the %d named" % (info["selected"],
@@ -566,18 +628,14 @@ def named_completion(info, names, text):
     if passed + failed != len(names):
         return "named tests were not run (ignored): %s" % ", ".join(
             sorted(n for n, v in rows.items() if v == "ignored"))
-    heads = RUN_HEADING.findall(text)
-    if heads != [str(len(names))]:
-        return "the named-test log's libtest headings are %s, not one 'running %d tests'" % (
-            heads, len(names))
-    sums = TEST_SUMMARY.findall(text)
-    if len(sums) != 1:
-        return "the named-test log holds %d libtest summaries, not one" % len(sums)
-    word, s_passed, s_failed, s_ignored, s_measured, s_filtered = sums[0]
-    if (int(s_passed), int(s_failed), int(s_ignored), int(s_measured)) != (passed, failed, 0, 0):
+    if report["heading"] != len(names):
+        return "libtest's heading announces %d tests, not the %d named" % (report["heading"],
+                                                                           len(names))
+    word, s_passed, s_failed, s_ignored, s_measured, s_filtered = report["summary"]
+    if (s_passed, s_failed, s_ignored, s_measured) != (passed, failed, 0, 0):
         return ("the libtest summary (%s passed, %s failed, %s ignored, %s measured) is not "
                 "the rows'" % (s_passed, s_failed, s_ignored, s_measured))
-    if int(s_filtered) != info["listed"] - len(names):
+    if s_filtered != info["listed"] - len(names):
         return "the libtest summary filtered out %s tests, not the %d listed less the %d named" % (
             s_filtered, info["listed"], len(names))
     expected = ("ok", 0) if failed == 0 else ("FAILED", 101)
@@ -589,7 +647,8 @@ def named_completion(info, names, text):
 
 def completion_errors(meta, manifest, named_text):
     """{"probe"|"named": reason} for each producer that did not end
-    normally, from the run's recorded facts and its bound named-test log."""
+    normally, from the run's recorded facts and its bound named-test stdout;
+    the producer's stderr must have been recorded and bound as well."""
     out = {}
     pe = meta.get("probe_exit")
     if not _is_int(pe) or pe != 0:
@@ -597,14 +656,17 @@ def completion_errors(meta, manifest, named_text):
             pe, "absent", "probe_exit" in meta)
     why = named_completion(meta.get("named_tests"), manifest["named_tests"]["names"],
                            named_text)
+    inputs = meta.get("inputs")
+    if not why and not (isinstance(inputs, dict) and isinstance(inputs.get(NAMED_STDERR), str)):
+        why = "the named-test stderr (%s) was not recorded with the run" % NAMED_STDERR
     if why:
         out["named"] = why
     return out
 
 
-def run_named(src, target, features, names, log):
-    """Build the candidate's test binary and run exactly `names`; the log
-    holds the run's own output, its info how each step ended."""
+def run_named(src, target, features, names, log, err_log):
+    """Build the candidate's test binary and run exactly `names`
+    (`run_named_binary`); the info says how each step ended."""
     env = dict(os.environ, CARGO_TARGET_DIR=target)
     build = subprocess.run(["cargo", "+stable", "test", "--locked", "-p", "boringtun", "--lib",
                             "--no-default-features", "--features", features, "--no-run",
@@ -626,17 +688,26 @@ def run_named(src, target, features, names, log):
     if build.returncode != 0 or not exe:
         info["error"] = "test build failed (exit %d)" % build.returncode
         return info
-    listing = subprocess.run([exe, "--list"], capture_output=True, text=True)
+    info.update({"exe": exe, "exe_sha256": sha256_file(exe)})
+    info.update(run_named_binary([exe], names, log, err_log))
+    return info
+
+
+def run_named_binary(cmd, names, log, err_log):
+    """List the test binary `cmd`, then run exactly `names` in it, one
+    thread; libtest's stdout goes to `log` and its stderr to `err_log`,
+    never mixed. Returns how the listing and the run ended."""
+    listing = subprocess.run(cmd + ["--list"], capture_output=True, text=True)
     present = {l[:-len(": test")] for l in listing.stdout.splitlines() if l.endswith(": test")}
     absent = [n for n in names if n not in present]
-    r = subprocess.run([exe, "--exact", "--test-threads=1"] + list(names),
+    r = subprocess.run(cmd + ["--exact", "--test-threads=1"] + list(names),
                        capture_output=True, text=True)
     with open(log, "w") as f:
-        f.write(r.stdout + r.stderr)
-    info.update({"exe": exe, "exe_sha256": sha256_file(exe), "list_exit": listing.returncode,
-                 "listed": len(present), "absent": absent, "exit": r.returncode,
-                 "selected": len(parse_named(r.stdout, set(names)))})
-    return info
+        f.write(r.stdout)
+    with open(err_log, "w") as f:
+        f.write(r.stderr)
+    return {"list_exit": listing.returncode, "listed": len(present), "absent": absent,
+            "exit": r.returncode, "selected": len(parse_named(r.stdout, set(names)))}
 
 
 def export_candidate(repo, candidate, dest):
@@ -661,15 +732,16 @@ def input_digests(ev):
 
 
 def read_inputs(ev, names):
-    """(cells, probe answers, named rows, named log text) from the bound
-    input files in `ev`; an unreadable or unparseable file reads as None."""
+    """(cells, probe answers, named rows, named-test stdout) from the bound
+    input files in `ev`; an unreadable or unparseable file reads as None.
+    The named-test stderr is bound but never read for results."""
     def obj(name):
         try:
             return load(input_path(ev, name))
         except (OSError, ValueError):
             return None
     try:
-        with open(input_path(ev, "named-tests.log")) as f:
+        with open(input_path(ev, NAMED_STDOUT)) as f:
             text = f.read()
     except (OSError, ValueError):
         text = None
@@ -724,7 +796,7 @@ def run(args):
     meta["named_tests"] = run_named(src, os.path.join(work, "target-tests"),
                                     manifest["named_tests"]["features"],
                                     manifest["named_tests"]["names"],
-                                    os.path.join(ev, "named-tests.log"))
+                                    os.path.join(ev, NAMED_STDOUT), os.path.join(ev, NAMED_STDERR))
     # The lab cells.
     sys.path.insert(0, os.path.join(src, "tests/pmtu"))
     import task7_lab  # the candidate's own copy, identity checked above

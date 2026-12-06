@@ -136,9 +136,28 @@ def named_log(names, failed=(), summary=True):
             % (len(names), rows, word, len(names) - len(failed), len(failed)))
 
 
-def named_info(n, exit_code=0):
+def named_info(n, exit_code=0, listed=None):
     return {"build_exit": 0, "fresh": False, "exe": "/t7/boringtun-test", "exe_sha256": "e" * 64,
-            "list_exit": 0, "listed": n + 1500, "absent": [], "exit": exit_code, "selected": n}
+            "list_exit": 0, "listed": n + 1500 if listed is None else listed, "absent": [],
+            "exit": exit_code, "selected": n}
+
+
+# Each evaluator reads its own producer's layout: since R2.2 libtest's
+# stdout and stderr are separate bound files; before, one file held stdout
+# followed by stderr. Writing the layout the evaluator under test expects
+# keeps an older evaluator (RED) judged on what its own producer wrote.
+SPLIT = hasattr(matrix, "NAMED_STDERR")
+
+
+def write_named(ev, stdout, stderr):
+    if SPLIT:
+        with open(os.path.join(ev, matrix.NAMED_STDOUT), "w") as f:
+            f.write(stdout)
+        with open(os.path.join(ev, matrix.NAMED_STDERR), "w") as f:
+            f.write(stderr)
+    else:
+        with open(os.path.join(ev, "named-tests.log"), "w") as f:
+            f.write(stdout + stderr)
 
 
 class Recorded:
@@ -146,7 +165,8 @@ class Recorded:
     `finish` and sealed as the wrapper seals it, for the disposable
     candidate of `candidate_repo`."""
 
-    def __init__(self, test, failed_cell=None, failed_named=(), log_edit=None):
+    def __init__(self, test, failed_cell=None, failed_named=(), log_edit=None, stdout=None,
+                 stderr="", info=None, producer=None):
         self.repo, self.candidate, self.tree = candidate_repo()
         self.dir = tempfile.mkdtemp(prefix="t7h-")
         test.addCleanup(shutil.rmtree, self.dir, True)
@@ -158,13 +178,21 @@ class Recorded:
         os.makedirs(os.path.join(self.dir, "probe"))
         self.write("probe/answers.json", answers)
         names = m["named_tests"]["names"]
-        text = named_log(names, failed_named)
+        if producer:
+            # The live producer itself, run against a libtest stand-in.
+            info = dict(named_info(len(names)), **matrix.run_named_binary(
+                producer, names, self.path(matrix.NAMED_STDOUT),
+                self.path(matrix.NAMED_STDERR)))
+            with open(self.path(matrix.NAMED_STDOUT)) as f:
+                stdout = f.read()
+            with open(self.path(matrix.NAMED_STDERR)) as f:
+                stderr = f.read()
+        text = named_log(names, failed_named) if stdout is None else stdout
         if log_edit:
             # The producer's own log as it reaches `finish`: anything wrong
             # in it is sealed with the run, not substituted afterwards.
             text = log_edit(text)
-        with open(self.path("named-tests.log"), "w") as f:
-            f.write(text)
+        write_named(self.dir, text, stderr)
         for n in ("host-state-before.txt", "host-state-after.txt"):
             with open(self.path(n), "w") as f:
                 f.write("same host\n")
@@ -174,7 +202,7 @@ class Recorded:
                 "candidate": self.candidate, "base": "b" * 40, "candidate_tree": self.tree,
                 "identity": ident, "identity_candidate": self.candidate,
                 "identity_verified": True, "manifest_sha256": sha(MANIFEST), "probe_exit": 0,
-                "named_tests": named_info(len(names), 101 if failed_named else 0)}
+                "named_tests": info or named_info(len(names), 101 if failed_named else 0)}
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.code = matrix.finish(self.dir, m, meta)
@@ -337,9 +365,15 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(matrix.evaluate(m, cells, answers, {})["exit"], 3)
 
     def test_parse_named_counts_only_listed_names(self):
-        text = "test a::b ... ok\ntest a::c ... FAILED\ntest a::d ... ok\n"
+        text = ("\nrunning 3 tests\ntest a::b ... ok\ntest a::c ... FAILED\ntest a::d ... ok\n"
+                "\ntest result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered "
+                "out; finished in 0.01s\n\n")
         self.assertEqual(matrix.parse_named(text, {"a::b", "a::c"}),
                          {"a::b": "passed", "a::c": "failed"})
+        # Rows outside a complete libtest report are not results.
+        self.assertEqual(matrix.parse_named("test a::b ... ok\n", {"a::b"}), {})
+        self.assertEqual(matrix.parse_named(text.rstrip("\n") + "\ntest a::e ... ok\n",
+                                            {"a::e"}), {})
 
 
 class OmissionRestorationTests(unittest.TestCase):
@@ -578,10 +612,9 @@ def add_row(row, after=False):
     return edit
 
 
-def libtest_log(names, failed=(), stderr=""):
-    """A named-test log shaped as `run_named` writes one: libtest's stdout
-    (heading, rows, the failures section with captured output, summary),
-    then its stderr."""
+def libtest_log(names, failed=()):
+    """libtest's stdout as `run_named` records it: heading, rows, the
+    failures section with captured output, summary."""
     rows = "".join("test %s ... %s\n" % (n, "FAILED" if n in failed else "ok") for n in names)
     out = "\nrunning %d tests\n%s" % (len(names), rows)
     if failed:
@@ -595,7 +628,7 @@ def libtest_log(names, failed=(), stderr=""):
     out += ("\ntest result: %s. %d passed; %d failed; 0 ignored; 0 measured; 1500 filtered "
             "out; finished in 13.10s\n\n" % ("FAILED" if failed else "ok",
                                              len(names) - len(failed), len(failed)))
-    return out + stderr
+    return out
 
 
 class SealedNamedLogRowSetTests(unittest.TestCase):
@@ -649,8 +682,8 @@ class SealedNamedLogRowSetTests(unittest.TestCase):
 
     def test_clean_exact_inventory_stays_zero(self):
         names = manifest()["named_tests"]["names"]
-        rec = Recorded(self, log_edit=lambda _: libtest_log(
-            names, stderr="warning: a diagnostic on stderr\n"))
+        rec = Recorded(self, stdout=libtest_log(names),
+                       stderr="warning: a diagnostic on stderr\n")
         self.assertEqual(rec.code, 0, rec.live_out)
         code, out = rec.cli()
         self.assertEqual(code, 0, out)
@@ -677,6 +710,170 @@ class SealedNamedLogRowSetTests(unittest.TestCase):
             rec = Recorded(self, log_edit=lambda _: edit(libtest_log(names)))
             self.assertEqual(rec.code, 3, rec.live_out)
             self.assertEqual(rec.cli()[0], 3)
+
+
+
+# Real libtest runs (rustc 1.97.1) of the 35 selected names, each stream
+# kept as an exact JSON string.
+FIXTURES = os.path.join(HERE, "fixtures", "task7-libtest-captures.json")
+
+# A stand-in for the candidate's test binary: `--list` lists the selected
+# names and the capture's unselected rest; the exact selected run replays a
+# real captured libtest run (stdout, stderr and exit separately).
+FAKE_LIBTEST = r"""
+import json, sys
+fixtures, case, manifest = sys.argv[1:4]
+args = sys.argv[4:]
+names = json.load(open(manifest))["named_tests"]["names"]
+with open(fixtures, encoding="utf-8") as f:
+    run = json.load(f)[case]
+if args == ["--list"]:
+    for n in names + ["device::pmtu_tests::unselected_extra_%d" % i
+                      for i in range(run["listed"] - len(names))]:
+        print(n + ": test")
+    sys.exit(0)
+if args != ["--exact", "--test-threads=1"] + names:
+    sys.exit(2)
+sys.stdout.write(run["stdout"])
+sys.stderr.write(run["stderr"])
+sys.exit(run["exit"])
+"""
+
+
+def capture(case):
+    """(stdout, stderr, meta) of a real captured libtest run of the 35
+    selected names (`tests/fixtures/task7-libtest-captures.json`)."""
+    with open(FIXTURES, encoding="utf-8") as f:
+        run = json.load(f)[case]
+    return run["stdout"], run["stderr"], run
+
+
+def row_line(text, name):
+    lines = [l for l in text.split("\n") if l.startswith("test %s ... " % name)]
+    assert len(lines) == 1, (name, lines)
+    return lines[0]
+
+
+class LibtestStructureTests(unittest.TestCase):
+    """R2.2: outcomes come from the result list of this exact libtest
+    invocation -- its stdout, opened by libtest's heading, the rows up to
+    the list's end, and closed by libtest's summary as the last line. Text
+    before the heading, captured output in failure sections, anything
+    after the summary and all of stderr are diagnostics: kept and bound,
+    never results, whatever their wording. Each case is written before
+    `finish` records the run and the wrapper seals it, then replayed by the
+    real CLI; the base captures are real libtest output."""
+
+    def run_case(self, stdout, stderr, meta, edit=None, stderr_edit=None):
+        names = manifest()["named_tests"]["names"]
+        if stderr_edit:
+            stderr = stderr_edit(stderr)
+        rec = Recorded(self, stdout=stdout, stderr=stderr, log_edit=edit,
+                       info=named_info(len(names), meta["exit"], meta["listed"]))
+        code, out = rec.cli()
+        return rec, code, out
+
+    def assert_incomplete_for(self, culprit, *args, **kw):
+        rec, code, out = self.run_case(*args, **kw)
+        res = rec.read("results.json")
+        why = res["meta"].get("completion", {}).get("named", "")
+        self.assertEqual((rec.code, code), (3, 3), (rec.live_out, out))
+        self.assertIn(culprit, why)
+        self.assertIn(culprit, out)
+        self.assertNotIn("offline evaluation exit 0", out)
+        self.assertEqual(set(res["named_tests"].values()), {"INCOMPLETE"})
+        return why
+
+    def test_real_failure_with_row_shaped_diagnostics_is_a_measured_failure(self):
+        out, err, meta = capture("failure")
+        self.assertIn("test example::child ... ok", out)       # captured stdout
+        self.assertIn("test example::stderr_only ... ok", err)  # real stderr
+        rec, code, cli = self.run_case(out, err, meta)
+        self.assertEqual((rec.code, code), (1, 1), (rec.live_out, cli))
+        res = rec.read("results.json")
+        self.assertEqual(res["meta"]["completion"], {})
+        failed = [n for n, v in res["named_tests"].items() if v == "FAIL"]
+        self.assertEqual(failed, [meta["failing_test"]])
+
+    def test_real_pass_with_row_shaped_stderr_stays_zero(self):
+        out, err, meta = capture("pass")
+        self.assertIn("... FAILED", err)
+        rec, code, cli = self.run_case(out, err, meta)
+        self.assertEqual((rec.code, code), (0, 0), (rec.live_out, cli))
+        self.assertIn("offline evaluation exit 0", cli)
+
+    def test_clean_real_pass_stays_zero(self):
+        out, _, meta = capture("pass")
+        rec, code, cli = self.run_case(out, "", meta)
+        self.assertEqual((rec.code, code), (0, 0), (rec.live_out, cli))
+
+    def test_misplaced_row_after_the_summary(self):
+        out, err, meta = capture("pass")
+        name = manifest()["named_tests"]["names"][9]
+        row = row_line(out, name)
+
+        def move(text):
+            text = text.replace(row + "\n", "", 1)
+            return text.rstrip("\n") + "\n" + row + "\n\n"
+        self.assert_incomplete_for(name, out, "", meta, edit=move)
+
+    def test_missing_result_is_not_supplied_from_outside_the_list(self):
+        names = manifest()["named_tests"]["names"]
+        out, err, meta = capture("pass")
+        name = names[12]
+        row = row_line(out, name)
+        dropped = out.replace(row + "\n", "", 1)
+        # Before the heading.
+        self.assert_incomplete_for(name, dropped, "", meta, edit=lambda t: row + "\n" + t)
+        # On stderr.
+        self.assert_incomplete_for(name, dropped, row + "\n", meta)
+        # In a failure section's captured output: the real failure capture
+        # already prints a row-shaped `ok` line for this selected test.
+        fout, ferr, fmeta = capture("failure")
+        shaped = names[0]
+        self.assertEqual(fout.count("test %s ... ok" % shaped), 2)
+        lines = fout.split("\n")
+        first = lines.index("test %s ... ok" % shaped)
+        self.assert_incomplete_for(
+            shaped, "\n".join(lines[:first] + lines[first + 1:]), ferr, fmeta)
+
+    def test_rows_inside_the_list_still_judged_as_one_set(self):
+        out, err, meta = capture("pass")
+        names = manifest()["named_tests"]["names"]
+        row = row_line(out, names[4])
+        failed_row = row.replace("... ok", "... FAILED")
+        before = self.assert_incomplete_for(
+            names[4], out, err, meta, edit=lambda t: t.replace(row, failed_row + "\n" + row))
+        after = self.assert_incomplete_for(
+            names[4], out, err, meta, edit=lambda t: t.replace(row, row + "\n" + failed_row))
+        self.assertEqual(before, after)
+        self.assert_incomplete_for(
+            UNSELECTED, out, err, meta,
+            edit=lambda t: t.replace(row, row + "\ntest %s ... ok" % UNSELECTED))
+
+    def test_live_producer_keeps_stdout_and_stderr_apart(self):
+        self.assertTrue(SPLIT, "the producer writes stdout and stderr into one file")
+        d = tempfile.mkdtemp(prefix="t7h-fake-")
+        self.addCleanup(shutil.rmtree, d, True)
+        fake = os.path.join(d, "fake_libtest.py")
+        with open(fake, "w") as f:
+            f.write(FAKE_LIBTEST)
+        for case, want in (("failure", 1), ("pass", 0)):
+            out, err, meta = capture(case)
+            cmd = [sys.executable, "-B", fake, FIXTURES, case, MANIFEST]
+            rec = Recorded(self, producer=cmd)
+            with open(rec.path(matrix.NAMED_STDOUT)) as f:
+                self.assertEqual(f.read(), out)
+            with open(rec.path(matrix.NAMED_STDERR)) as f:
+                self.assertEqual(f.read(), err)
+            info = rec.read("results.json")["meta"]["named_tests"]
+            self.assertEqual((info["exit"], info["listed"], info["selected"], info["absent"]),
+                             (meta["exit"], meta["listed"], 35, []))
+            self.assertEqual(set(rec.read("results.json")["meta"]["inputs"]),
+                             set(matrix.INPUT_FILES))
+            self.assertIn(matrix.NAMED_STDERR, matrix.INPUT_FILES)
+            code, cli = rec.cli()
+            self.assertEqual((rec.code, code), (want, want), (case, rec.live_out, cli))
 
 
 class CleanupRecordCliTests(unittest.TestCase):
