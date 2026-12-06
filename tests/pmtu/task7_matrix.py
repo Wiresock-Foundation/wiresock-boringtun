@@ -31,7 +31,10 @@ derived from (`INPUT_FILES`): the lab observations, the probe answers and
 the named-test log. It also records how each producer ended: the probe's
 exit, and the named-test build, listing, selection and exit. A producer
 that did not end normally leaves its rows INCOMPLETE, whatever it printed
-(`completion_errors`).
+(`completion_errors`). The named-test log's result rows are judged as one
+set before any becomes a verdict: one row per selected name, none for any
+other test, and a heading, summary and exit that agree with them; a
+duplicate, contradictory or unselected row leaves the producer INCOMPLETE.
 
 An offline `--evaluate` repeats the identity check against the same
 repository, requires the run's recorded identity to equal it entry by
@@ -132,6 +135,10 @@ FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 # libtest's closing line for one run of the selected names.
 TEST_SUMMARY = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; "
                           r"(\d+) ignored; (\d+) measured; (\d+) filtered out", re.M)
+# One libtest result row (an ignored row may carry a reason), and the
+# heading that opens the run.
+RESULT_ROW = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored(?:, .*)?)$", re.M)
+RUN_HEADING = re.compile(r"^running (\d+) tests?$", re.M)
 MISSING = object()
 
 
@@ -478,22 +485,57 @@ def recorded_identity_errors(meta, live, candidate):
 # ---------------------------------------------------------------- producers
 
 
+def named_result_rows(text):
+    """Every libtest result row in `text`, in order: [(name, passed|failed|ignored)].
+    Headings, captured output, failure sections and the summary are not rows."""
+    return [(m.group(1), {"ok": "passed", "FAILED": "failed"}.get(m.group(2), "ignored"))
+            for m in RESULT_ROW.finditer(text)]
+
+
+def _results_by_name(text):
+    by = {}
+    for name, verdict in named_result_rows(text):
+        by.setdefault(name, []).append(verdict)
+    return by
+
+
+def named_row_errors(text, names):
+    """Why the result rows of `text`, taken as one set, are not exactly one
+    row per selected name and nothing else ([] when they are). Each reason
+    names its test; the reasons do not depend on the rows' order."""
+    selected = set(names)
+    by = _results_by_name(text)
+    errors = []
+    for name in sorted(by):
+        got = ", ".join(sorted(by[name]))
+        if name not in selected:
+            errors.append("%s is not a selected test, yet the log has a result for it (%s)"
+                          % (name, got))
+        elif len(by[name]) != 1:
+            errors.append("%s has %d result rows (%s), not one" % (name, len(by[name]), got))
+    missing = [n for n in names if n not in by]
+    if missing:
+        errors.append("%d selected tests have no result row: %s"
+                      % (len(missing), ", ".join(missing[:3]) + (", ..." if len(missing) > 3
+                                                                   else "")))
+    return errors
+
+
 def parse_named(text, names):
-    """{name: passed|failed|ignored} from libtest output, only for `names`."""
-    out = {}
-    for m in re.finditer(r"^test (\S+) \.\.\. (ok|FAILED|ignored)$", text, re.M):
-        if m.group(1) in names:
-            out[m.group(1)] = {"ok": "passed", "FAILED": "failed"}.get(m.group(2), "ignored")
-    return out
+    """{name: passed|failed|ignored} for each of `names` with exactly one
+    result row. Whether the rows as a whole are this run's exact inventory
+    is `named_completion`'s rule; a name with several rows has no verdict."""
+    return {n: v[0] for n, v in _results_by_name(text).items() if n in names and len(v) == 1}
 
 
 def named_completion(info, names, text):
     """Why the named-test run did not complete as one normal libtest run of
     exactly `names` (None when it did): the build and the listing ended 0,
-    every name is listed, every name has one result row, the single libtest
-    summary agrees with the rows, and the exit is 0 for all passed or 101
-    for a measured failure. A child that printed rows and then aborted does
-    not qualify."""
+    every name is listed; the log's result rows, as one set, are exactly one
+    per selected name and none for anything else; its single heading and
+    single summary agree with those rows and with the listing; and the exit
+    is 0 for all passed or 101 for a measured failure. A child that printed
+    rows and then aborted does not qualify."""
     if not isinstance(info, dict):
         return "no named-test run is recorded"
     if "error" in info:
@@ -512,21 +554,32 @@ def named_completion(info, names, text):
                                                                           len(names))
     if text is None:
         return "the named-test log cannot be read"
+    bad = named_row_errors(text, names)
+    if bad:
+        return "the named-test result rows are not one per selected test: " + "; ".join(bad)
     rows = parse_named(text, set(names))
-    if len(rows) != len(names) or info["selected"] != len(names):
-        return "%d of %d named tests have a result row (recorded %d)" % (
-            len(rows), len(names), info["selected"])
+    if info["selected"] != len(names):
+        return "the run recorded %d selected tests, not the %d named" % (info["selected"],
+                                                                         len(names))
     passed = sum(1 for v in rows.values() if v == "passed")
     failed = sum(1 for v in rows.values() if v == "failed")
     if passed + failed != len(names):
-        return "a named test was not run (ignored)"
+        return "named tests were not run (ignored): %s" % ", ".join(
+            sorted(n for n, v in rows.items() if v == "ignored"))
+    heads = RUN_HEADING.findall(text)
+    if heads != [str(len(names))]:
+        return "the named-test log's libtest headings are %s, not one 'running %d tests'" % (
+            heads, len(names))
     sums = TEST_SUMMARY.findall(text)
     if len(sums) != 1:
         return "the named-test log holds %d libtest summaries, not one" % len(sums)
-    word, s_passed, s_failed, s_ignored = sums[0][:4]
-    if (int(s_passed), int(s_failed), int(s_ignored)) != (passed, failed, 0):
-        return "the libtest summary (%s passed, %s failed, %s ignored) is not the rows'" % (
-            s_passed, s_failed, s_ignored)
+    word, s_passed, s_failed, s_ignored, s_measured, s_filtered = sums[0]
+    if (int(s_passed), int(s_failed), int(s_ignored), int(s_measured)) != (passed, failed, 0, 0):
+        return ("the libtest summary (%s passed, %s failed, %s ignored, %s measured) is not "
+                "the rows'" % (s_passed, s_failed, s_ignored, s_measured))
+    if int(s_filtered) != info["listed"] - len(names):
+        return "the libtest summary filtered out %s tests, not the %d listed less the %d named" % (
+            s_filtered, info["listed"], len(names))
     expected = ("ok", 0) if failed == 0 else ("FAILED", 101)
     if (word, info["exit"]) != expected:
         return "the named-test run ended %s / exit %d, not %s / exit %d" % (

@@ -146,7 +146,7 @@ class Recorded:
     `finish` and sealed as the wrapper seals it, for the disposable
     candidate of `candidate_repo`."""
 
-    def __init__(self, test, failed_cell=None, failed_named=()):
+    def __init__(self, test, failed_cell=None, failed_named=(), log_edit=None):
         self.repo, self.candidate, self.tree = candidate_repo()
         self.dir = tempfile.mkdtemp(prefix="t7h-")
         test.addCleanup(shutil.rmtree, self.dir, True)
@@ -158,8 +158,13 @@ class Recorded:
         os.makedirs(os.path.join(self.dir, "probe"))
         self.write("probe/answers.json", answers)
         names = m["named_tests"]["names"]
+        text = named_log(names, failed_named)
+        if log_edit:
+            # The producer's own log as it reaches `finish`: anything wrong
+            # in it is sealed with the run, not substituted afterwards.
+            text = log_edit(text)
         with open(self.path("named-tests.log"), "w") as f:
-            f.write(named_log(names, failed_named))
+            f.write(text)
         for n in ("host-state-before.txt", "host-state-after.txt"):
             with open(self.path(n), "w") as f:
                 f.write("same host\n")
@@ -170,8 +175,10 @@ class Recorded:
                 "identity": ident, "identity_candidate": self.candidate,
                 "identity_verified": True, "manifest_sha256": sha(MANIFEST), "probe_exit": 0,
                 "named_tests": named_info(len(names), 101 if failed_named else 0)}
-        with contextlib.redirect_stdout(io.StringIO()):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
             self.code = matrix.finish(self.dir, m, meta)
+        self.live_out = out.getvalue()
         self.seal(self.code, self.code)
 
     def path(self, name):
@@ -551,6 +558,125 @@ class CandidateBindingCliTests(unittest.TestCase):
             self.assertEqual(rec.code, 1, kw)
             code, out = rec.cli()
             self.assertEqual(code, 1, out)
+
+
+
+UNSELECTED = "device::pmtu_tests::not_a_selected_test"
+
+
+def first_named():
+    return manifest()["named_tests"]["names"][0]
+
+
+def add_row(row, after=False):
+    """A log edit placing `row` just before (or after) the first selected
+    test's unchanged `ok` row; the inventory and summary stay as they were."""
+    def edit(text):
+        first = "test %s ... ok\n" % first_named()
+        assert text.count(first) == 1
+        return text.replace(first, first + row + "\n" if after else row + "\n" + first)
+    return edit
+
+
+def libtest_log(names, failed=(), stderr=""):
+    """A named-test log shaped as `run_named` writes one: libtest's stdout
+    (heading, rows, the failures section with captured output, summary),
+    then its stderr."""
+    rows = "".join("test %s ... %s\n" % (n, "FAILED" if n in failed else "ok") for n in names)
+    out = "\nrunning %d tests\n%s" % (len(names), rows)
+    if failed:
+        out += "\nfailures:\n\n"
+        for n in failed:
+            out += ("---- %s stdout ----\n\nthread '%s' panicked at boringtun/src/device/"
+                    "pmtu_tests.rs:1:1:\nassertion `left == right` failed\n  left: 1\n "
+                    "right: 2\nnote: run with `RUST_BACKTRACE=1` environment variable to "
+                    "display a backtrace\n\n" % (n, n))
+        out += "\nfailures:\n%s" % "".join("    %s\n" % n for n in failed)
+    out += ("\ntest result: %s. %d passed; %d failed; 0 ignored; 0 measured; 1500 filtered "
+            "out; finished in 13.10s\n\n" % ("FAILED" if failed else "ok",
+                                             len(names) - len(failed), len(failed)))
+    return out + stderr
+
+
+class SealedNamedLogRowSetTests(unittest.TestCase):
+    """R2.1: the named-test producer's result rows are validated as one set
+    for the exact invocation -- every selected name once, nothing outside
+    the selection, counts equal to libtest's summary and exit -- before they
+    become per-test verdicts. Each malformed log here is written before
+    `finish` records and the wrapper seals the run (the live acquisition
+    path), then replayed by the real CLI; a log substituted after sealing
+    is the digest check's case (CandidateBindingCliTests)."""
+
+    def assert_incomplete_for(self, edit, culprit):
+        rec = Recorded(self, log_edit=edit)
+        code, out = rec.cli()
+        res = rec.read("results.json")
+        why = res["meta"].get("completion", {}).get("named", "")
+        self.assertEqual(rec.code, 3, rec.live_out)
+        self.assertEqual(code, 3, out)
+        self.assertIn(culprit, why)
+        self.assertIn(culprit, rec.live_out)
+        self.assertIn(culprit, out)
+        self.assertNotIn("offline evaluation exit 0", out)
+        self.assertNotIn("named tests: 35, not passed: none", rec.live_out)
+        self.assertEqual(set(res["named_tests"].values()), {"INCOMPLETE"})
+        # Every other producer and cell is healthy: only the cell that
+        # reads the named tests is incomplete.
+        self.assertEqual([c for c, v in res["cells"].items() if v["status"] != "PASS"],
+                         ["t7-l-preempted-send"])
+        self.assertEqual(set(res["questions"].values()), {"PASS"})
+        return why
+
+    def test_duplicate_failed_row_for_a_selected_test(self):
+        name = first_named()
+        self.assert_incomplete_for(add_row("test %s ... FAILED" % name), name)
+
+    def test_duplicate_ok_row_for_a_selected_test(self):
+        name = first_named()
+        self.assert_incomplete_for(add_row("test %s ... ok" % name), name)
+
+    def test_result_row_for_an_unselected_test(self):
+        for word in ("FAILED", "ok", "ignored"):
+            self.assert_incomplete_for(add_row("test %s ... %s" % (UNSELECTED, word)),
+                                       UNSELECTED)
+
+    def test_conflicting_rows_in_either_order(self):
+        name = first_named()
+        row = "test %s ... FAILED" % name
+        before = self.assert_incomplete_for(add_row(row), name)
+        after = self.assert_incomplete_for(add_row(row, after=True), name)
+        self.assertEqual(before, after)
+
+    def test_clean_exact_inventory_stays_zero(self):
+        names = manifest()["named_tests"]["names"]
+        rec = Recorded(self, log_edit=lambda _: libtest_log(
+            names, stderr="warning: a diagnostic on stderr\n"))
+        self.assertEqual(rec.code, 0, rec.live_out)
+        code, out = rec.cli()
+        self.assertEqual(code, 0, out)
+        self.assertIn("offline evaluation exit 0", out)
+
+    def test_genuine_failed_selected_test_stays_one(self):
+        names = manifest()["named_tests"]["names"]
+        failed = (names[3],)
+        rec = Recorded(self, failed_named=failed,
+                       log_edit=lambda _: libtest_log(names, failed))
+        self.assertEqual(rec.code, 1, rec.live_out)
+        code, out = rec.cli()
+        self.assertEqual(code, 1, out)
+        res = rec.read("results.json")
+        self.assertEqual(res["named_tests"][names[3]], "FAIL")
+        self.assertEqual(res["meta"]["completion"], {})
+
+    def test_summary_or_heading_disagreeing_with_the_rows(self):
+        names = manifest()["named_tests"]["names"]
+        for edit in (lambda t: t.replace("running 35 tests", "running 36 tests"),
+                     lambda t: t.replace("1500 filtered out", "1499 filtered out"),
+                     lambda t: t.replace("0 measured", "1 measured"),
+                     lambda t: t.replace("\nrunning 35 tests\n", "\n")):
+            rec = Recorded(self, log_edit=lambda _: edit(libtest_log(names)))
+            self.assertEqual(rec.code, 3, rec.live_out)
+            self.assertEqual(rec.cli()[0], 3)
 
 
 class CleanupRecordCliTests(unittest.TestCase):
