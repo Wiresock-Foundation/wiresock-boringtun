@@ -37,7 +37,7 @@ fn sha(b: &[u8]) -> String {
 }
 
 fn epoch() -> EchoEpoch {
-    EchoEpoch::new(IDENT, KEY).unwrap()
+    EchoEpoch::new(IDENT, FillKey::from_bytes(KEY)).unwrap()
 }
 
 fn flow4() -> EchoFlow {
@@ -278,7 +278,7 @@ fn echo_boundary_cases() {
         Err(EchoError::Identity)
     );
     assert_eq!(pkt, vec![0u8; 64]);
-    assert!(EchoEpoch::new(0, KEY).is_none());
+    assert!(EchoEpoch::new(0, FillKey::from_bytes(KEY)).is_none());
 }
 
 /// S4 1064 over an IPv4 outer path: readiness U 1160 exceeds the IPv4 floor
@@ -500,7 +500,7 @@ fn echo_receive_facts_gate_evidence() {
         );
     }
     // Another epoch's identifier is never evidence for this request.
-    let other = EchoEpoch::new(IDENT + 7, KEY).unwrap();
+    let other = EchoEpoch::new(IDENT + 7, FillKey::from_bytes(KEY)).unwrap();
     assert_eq!(
         match_echo_reply(&p, &other, &reply, rx()).err(),
         Some(Unmatched::Identifier)
@@ -872,7 +872,7 @@ fn echo_target_change_invalidates() {
 
 #[test]
 fn echo_k_fill_wrapper_debug_redacted() {
-    let e = EchoEpoch::new(IDENT, [0xab; 32]).unwrap();
+    let e = EchoEpoch::new(IDENT, FillKey::from_bytes([0xab; 32])).unwrap();
     let shown = format!("{:?} {:?}", e, e.key());
     assert!(shown.contains("<redacted>"), "{}", shown);
     assert!(!shown.to_lowercase().contains("ab, ab"), "{}", shown);
@@ -892,10 +892,71 @@ fn echo_k_fill_wrapper_is_zeroizing() {
     // Type-level: the retained key is a `Zeroizing` array, which zeroizes
     // on drop. No memory is inspected.
     fn zeroized_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
-    let key = super::super::secret::FillKey::new([7; 32]);
-    zeroized_on_drop(key.inner());
-    fn same<T>(_: &T, _: &T) {}
-    same(key.inner(), &zeroize::Zeroizing::new([0u8; 32]));
+    let key = FillKey::from_bytes([7; 32]);
+    let held: &zeroize::Zeroizing<[u8; 32]> = key.inner();
+    zeroized_on_drop(held);
+    // Boxed: moving a key, or an epoch holding one, moves a pointer and
+    // never the array.
+    assert_eq!(
+        std::mem::size_of::<FillKey>(),
+        std::mem::size_of::<Box<zeroize::Zeroizing<[u8; 32]>>>()
+    );
+    // The generator writes into the wrapper's own storage.
+    let mut written = None;
+    let drawn = FillKey::draw(|k| {
+        written = Some(k.as_ptr());
+        k.fill(9);
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    assert_eq!(written, Some(drawn.bytes().as_ptr()));
+    assert_eq!(drawn.bytes(), &[9; 32]);
+    // A failed or partial draw yields no key.
+    assert!(FillKey::draw(|k| {
+        k[0] = 1;
+        Err::<(), ()>(())
+    })
+    .is_err());
+}
+
+/// An epoch draws its identifier first: a zero identifier is refused before
+/// any key byte exists; a key draw that fails after the identifier (a
+/// partial draw) yields no epoch; a full draw keeps both.
+#[test]
+fn echo_epoch_draw_identifier_then_key() {
+    let mut calls = Vec::new();
+    assert!(EchoEpoch::draw(|d| {
+        calls.push(d.len());
+        d.fill(0);
+        Ok::<(), ()>(())
+    })
+    .is_none());
+    assert_eq!(calls, vec![2]);
+    let mut calls = Vec::new();
+    assert!(EchoEpoch::draw(|d| {
+        calls.push(d.len());
+        if d.len() == 2 {
+            d.copy_from_slice(&[0x12, 0x34]);
+            Ok(())
+        } else {
+            d[0] = 1;
+            Err(())
+        }
+    })
+    .is_none());
+    assert_eq!(calls, vec![2, 32]);
+    assert!(EchoEpoch::draw(|_| Err::<(), ()>(())).is_none());
+    let e = EchoEpoch::draw(|d| {
+        if d.len() == 2 {
+            d.copy_from_slice(&[0x12, 0x34]);
+        } else {
+            d.fill(5);
+        }
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    assert_eq!(e.identifier(), 0x1234);
+    assert_eq!(e.key().bytes(), &[5; 32]);
 }
 
 /// D-ZERO-a source/manifest gate: the direct dependency line, its one lock
@@ -923,5 +984,8 @@ fn zeroize_direct_dependency_declared() {
     assert_eq!(deps.get(x + 1), Some(&" \"zeroize\","));
     let secret = include_str!("secret.rs");
     assert!(secret.contains("use zeroize::Zeroizing;"));
-    assert!(secret.contains("struct FillKey(Zeroizing<[u8; 32]>)"));
+    assert!(secret.contains("struct FillKey(Box<Zeroizing<[u8; 32]>>)"));
+    // The key is drawn into the wrapper, never built from a plain array.
+    assert!(secret.contains("let mut key = Box::new(Zeroizing::new([0u8; 32]));"));
+    assert!(!secret.contains("pub(crate) fn new(bytes"));
 }

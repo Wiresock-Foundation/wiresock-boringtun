@@ -14,20 +14,38 @@ use std::fmt;
 use zeroize::Zeroizing;
 
 /// The echo filler key of one adapter epoch: never formatted, wiped on drop.
-pub(crate) struct FillKey(Zeroizing<[u8; 32]>);
+///
+/// The array lives on the heap inside its `Zeroizing` wrapper from the
+/// moment it exists: [`FillKey::draw`] allocates the zeroed wrapper and the
+/// generator writes the key straight into it, so the library never holds the
+/// key in a plain array, and moving a `FillKey` moves only the pointer.
+pub(crate) struct FillKey(Box<Zeroizing<[u8; 32]>>);
 
 impl FillKey {
-    pub(crate) fn new(bytes: [u8; 32]) -> Self {
-        // The argument is a copy the caller owns; the library's retained
-        // copy is the zeroizing one.
-        Self(Zeroizing::new(bytes))
+    /// Draw a fresh key from `fill` directly into its wiped storage. A
+    /// failed or partial draw drops the buffer, which wipes whatever was
+    /// written; no other library-owned copy of the bytes exists.
+    pub(crate) fn draw<E>(fill: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<Self, E> {
+        let mut key = Box::new(Zeroizing::new([0u8; 32]));
+        fill(&mut key[..])?;
+        Ok(Self(key))
+    }
+
+    /// A key with fixed bytes, for the sealed vectors only.
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self::draw(|k| {
+            k.copy_from_slice(&bytes);
+            Ok::<(), ()>(())
+        })
+        .unwrap()
     }
 
     pub(crate) fn bytes(&self) -> &[u8; 32] {
         &self.0
     }
 
-    /// The retained zeroizing array, for the type-level test only.
+    /// The retained zeroizing array, for the type-level tests only.
     #[cfg(test)]
     pub(crate) fn inner(&self) -> &Zeroizing<[u8; 32]> {
         &self.0

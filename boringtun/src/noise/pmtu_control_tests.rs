@@ -4635,7 +4635,7 @@ mod echo_rx {
     const HP_KEY: [u8; 32] = [0x5a; 32];
 
     fn epoch() -> EchoEpoch {
-        EchoEpoch::new(IDENT, [0x33; 32]).unwrap()
+        EchoEpoch::new(IDENT, crate::pmtu::secret::FillKey::from_bytes([0x33; 32])).unwrap()
     }
 
     fn flow(v6: bool) -> EchoFlow {

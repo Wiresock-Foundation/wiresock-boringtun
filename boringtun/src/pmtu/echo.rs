@@ -111,11 +111,25 @@ pub(crate) struct EchoEpoch {
 
 impl EchoEpoch {
     /// `None` for a zero identifier: every epoch's identifier is nonzero.
-    pub(crate) fn new(identifier: u16, key: [u8; 32]) -> Option<Self> {
-        (identifier != 0).then(|| Self {
-            identifier,
-            key: FillKey::new(key),
-        })
+    /// The key wrapper is moved in, never copied out of.
+    pub(crate) fn new(identifier: u16, key: FillKey) -> Option<Self> {
+        (identifier != 0).then_some(Self { identifier, key })
+    }
+
+    /// Draw a fresh epoch from `fill` (contract section 6.2): the identifier
+    /// first -- a zero draw is refused, not redrawn, before any key byte
+    /// exists -- then the key, straight into its wiped storage
+    /// ([`FillKey::draw`]). `None` on any failure, a partial one included;
+    /// nothing drawn survives it.
+    pub(crate) fn draw<E>(mut fill: impl FnMut(&mut [u8]) -> Result<(), E>) -> Option<Self> {
+        let mut id = [0u8; 2];
+        fill(&mut id).ok()?;
+        let identifier = u16::from_be_bytes(id);
+        if identifier == 0 {
+            return None;
+        }
+        let key = FillKey::draw(|k| fill(k)).ok()?;
+        Self::new(identifier, key)
     }
 
     pub(crate) fn identifier(&self) -> u16 {

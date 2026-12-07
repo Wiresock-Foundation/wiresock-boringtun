@@ -68,7 +68,7 @@ pub mod hints;
 pub(crate) mod inner;
 #[cfg(feature = "ffi-bindings")]
 pub(crate) mod owner;
-mod secret;
+pub(crate) mod secret;
 #[cfg(any(feature = "device", feature = "ffi-bindings"))]
 pub(crate) mod shared;
 mod types;
