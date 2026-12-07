@@ -227,15 +227,28 @@ def echo_fields(ip):
     return None
 
 
+def forwarding_digest(ip):
+    """SHA-256 of an IP packet with the fields a forwarding hop rewrites
+    zeroed -- IPv4 TTL and header checksum, IPv6 hop limit -- so a copy B
+    forwards back out of its tunnel matches the packet it received."""
+    b = bytearray(ip)
+    if b and b[0] >> 4 == 4 and len(b) >= 20:
+        b[8] = 0
+        b[10:12] = bytes(2)
+    elif b and b[0] >> 4 == 6 and len(b) >= 40:
+        b[7] = 0
+    return hashlib.sha256(bytes(b)).hexdigest()
+
+
 def oracle(b_tun_path, source, target, requests_out=None):
     """The echo exchange as B's tunnel saw it: every request's layout
     (section 4.2/7.2) and, for each, a reply from the target carrying the
     identical payload (RFC 792 / RFC 4443 section 4.2). `requests_out`, a
-    list, receives each request's (timestamp, inner length, SHA-256 of the
-    inner packet)."""
+    list, receives each request's (timestamp, inner length,
+    `forwarding_digest` of the inner packet)."""
     raws = raw_ips(b_tun_path)
     pkts = [(ts, echo_fields(ip)) for ts, ip in raws]
-    digests = [hashlib.sha256(ip).hexdigest() for _, ip in raws]
+    digests = [forwarding_digest(ip) for _, ip in raws]
     reqs = [(ts, f) for ts, f in pkts if f and f["type"] == "request"
             and f["src"] == source and f["dst"] == target]
     req_digests = [dg for (ts, f), dg in zip(pkts, digests) if f and f["type"] == "request"
@@ -337,7 +350,7 @@ def socket_ntoa(family, raw):
 
 def inner_packets(path, source):
     """Every packet from inner address `source` (in `_form` notation) on a
-    complete tunnel capture: (timestamp, IP length, SHA-256 of the packet)."""
+    complete tunnel capture: (timestamp, IP length, `forwarding_digest`)."""
     out = []
     for ts, ip in raw_ips(path):
         v = ip[0] >> 4
@@ -348,7 +361,7 @@ def inner_packets(path, source):
         else:
             continue
         if src == source:
-            out.append((ts, len(ip), hashlib.sha256(ip).hexdigest()))
+            out.append((ts, len(ip), forwarding_digest(ip)))
     return out
 
 
@@ -384,8 +397,9 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
     Otherwise (several candidates, or competing inner traffic of that size)
     the carrier is unproven: `mapped` is withheld, so a check on it is
     incomplete, never a pass. A copy of a request B's tunnel shows again
-    within `hairpin` seconds (B's own re-send) is reported apart and never
-    needs a carrier."""
+    within `hairpin` seconds -- B forwarding it back out, equal but for TTL
+    or hop limit and header checksum (`forwarding_digest`) -- is reported
+    apart and never needs a carrier."""
     seen_ra = {}
     for d in ra:
         if d["sport"] == a_port and d["dport"] == b_port:

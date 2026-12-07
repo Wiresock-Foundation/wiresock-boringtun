@@ -1632,6 +1632,21 @@ class EchoMappingTests(unittest.TestCase):
                              [self.request], self.inner + [(9.995, 516, "u")], 0, type_known=False)
         self.assertNotIn("mapped", m)
 
+    def test_forwarded_hairpin_copy_matches_its_request(self):
+        # B forwards the request back out: TTL - 1 and a new checksum.
+        r = _echo(4, "10.250.1.1", "10.250.1.77", 64, True, 7, 1, bytes([3]) * 16)
+        c = bytearray(r)
+        c[8] -= 1
+        c[10:12] = bytes(2)
+        c[10:12] = struct.pack("!H", _csum(bytes(c[:20])))
+        self.assertNotEqual(bytes(c), r)
+        self.assertEqual(echo_lab.forwarding_digest(bytes(c)), echo_lab.forwarding_digest(r))
+        d = echo_lab.forwarding_digest
+        reqs = [req(10.0, 64, d(r)), req(10.0004, 64, d(bytes(c)))]
+        m = echo_lab.mapping([dgram(9.98, 96, "x")], [dgram(9.99, 96, "x")], reqs,
+                             [(10.0, 64, d(r)), (10.0004, 64, d(bytes(c)))], 0)
+        self.assertEqual((m["mapped"], m["hairpin_copies"], m["requests"]), (True, 1, 1))
+
     def test_hairpin_copy_is_reported_apart(self):
         reqs = [req(10.0, 64, "h"), req(10.0005, 64, "h")]
         inner = [(10.0, 64, "h"), (10.0005, 64, "h")]
