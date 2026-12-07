@@ -37,6 +37,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -54,7 +55,14 @@ SEGMENT_MTU = 1000
 # An outer datagram reaches B's side of R at most this long before B's
 # tunnel shows the inner packet it carries.
 MAP_WINDOW_S = 0.5
+# An inner packet B's tunnel shows again this soon is B's own copy (a
+# hairpin toward an unassigned address), not a second transmission.
+HAIRPIN_S = 1.0
 WG_INITIATION_U = 148
+WG_DATA = 4
+# The application stream A sends to B in every cell (task6_lab app-send).
+APP = {"len": 100, "tag": 1, "count": 1800, "interval": 2.0, "port": APP_PORT}
+SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
 MANDATORY = (
     "t7-i-tunnel-host-v4-asym-a",
     "t7-i-tunnel-host-v4-asym-b",
@@ -223,10 +231,15 @@ def oracle(b_tun_path, source, target, requests_out=None):
     """The echo exchange as B's tunnel saw it: every request's layout
     (section 4.2/7.2) and, for each, a reply from the target carrying the
     identical payload (RFC 792 / RFC 4443 section 4.2). `requests_out`, a
-    list, receives each request's (timestamp, inner length)."""
-    pkts = [(ts, echo_fields(ip)) for ts, ip in raw_ips(b_tun_path)]
+    list, receives each request's (timestamp, inner length, SHA-256 of the
+    inner packet)."""
+    raws = raw_ips(b_tun_path)
+    pkts = [(ts, echo_fields(ip)) for ts, ip in raws]
+    digests = [hashlib.sha256(ip).hexdigest() for _, ip in raws]
     reqs = [(ts, f) for ts, f in pkts if f and f["type"] == "request"
             and f["src"] == source and f["dst"] == target]
+    req_digests = [dg for (ts, f), dg in zip(pkts, digests) if f and f["type"] == "request"
+                   and f["src"] == source and f["dst"] == target]
     reps = [(ts, f) for ts, f in pkts if f and f["type"] == "reply"]
     layout_bad = []
     for ts, f in reqs:
@@ -250,7 +263,7 @@ def oracle(b_tun_path, source, target, requests_out=None):
                 wrong_source += 1
     lens = [f["len"] for _, f in reqs]
     if requests_out is not None:
-        requests_out.extend((ts, f["len"]) for ts, f in reqs)
+        requests_out.extend((ts, f["len"], dg) for (ts, f), dg in zip(reqs, req_digests))
     return {"requests": len(reqs), "request_lens": sorted(set(lens)),
             "first_len": lens[0] if lens else None, "layout_ok": not layout_bad and bool(reqs),
             "layout_bad": layout_bad[:8], "answered": len(answered),
@@ -278,7 +291,7 @@ def s_oracle(s_path, source, target, b_requests):
                         and r["len"] == f["len"]) for r in match):
                 bad += 1
     reached = {f["len"] for f in reqs}
-    not_reached = sorted({length for _, length in b_requests} - reached)
+    not_reached = sorted({r[1] for r in b_requests} - reached)
     return {"requests": len(reqs), "request_lens": sorted(reached),
             "max_request_len": max(reached, default=0), "answered": len(answered),
             "max_answered_len": max(answered, default=0),
@@ -308,41 +321,128 @@ def datagrams(path):
             continue
         sport, dport = struct.unpack("!HH", udp[:4])
         payload = bytes(udp[8:])
-        out.append({"ts": ts, "sport": sport, "dport": dport, "u": len(payload),
-                    "first": payload[0] if payload else None,
-                    "digest": hashlib.sha256(payload).hexdigest()})
+        if v == 4:
+            src, dst = socket_ntoa(4, ip[12:16]), socket_ntoa(4, ip[16:20])
+        else:
+            src, dst = socket_ntoa(6, ip[8:24]), socket_ntoa(6, ip[24:40])
+        out.append({"ts": ts, "src": src, "dst": dst, "sport": sport, "dport": dport,
+                    "u": len(payload), "first": payload[0] if payload else None,
+                    "head": payload[:80].hex(), "digest": hashlib.sha256(payload).hexdigest()})
     return out
 
 
-def mapping(ra, rb, requests, s4, a_port=WG_A, b_port=WG_B, window=MAP_WINDOW_S):
-    """Each request B's tunnel showed, (timestamp, inner length L), must be
-    carried by its own outer datagram: A -> B on R's B side (`rb`) with
-    U = L + 32 + S4, at most `window` seconds before B's tunnel showed it,
-    the very bytes R received from A (`ra`) no later; the latest such
-    datagram is taken and none serves two requests. Repetition or
-    unrelated same-size traffic outside that window maps nothing."""
+def socket_ntoa(family, raw):
+    return str(ipaddress.ip_address(bytes(raw)))
+
+
+def inner_packets(path, source):
+    """Every packet from inner address `source` (in `_form` notation) on a
+    complete tunnel capture: (timestamp, IP length, SHA-256 of the packet)."""
+    out = []
+    for ts, ip in raw_ips(path):
+        v = ip[0] >> 4
+        if v == 4 and len(ip) >= 20:
+            src = ".".join(map(str, ip[12:16]))
+        elif v == 6 and len(ip) >= 40:
+            src = ip[8:24].hex()
+        else:
+            continue
+        if src == source:
+            out.append((ts, len(ip), hashlib.sha256(ip).hexdigest()))
+    return out
+
+
+def carrier_us(length, s4):
+    """Every U a WireGuard data datagram carrying an inner packet of
+    `length` bytes can have: the exact seal the echo uses, or the standard
+    padding to a multiple of 16."""
+    return {length + 32 + s4, 32 + -(-length // 16) * 16 + s4}
+
+
+def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG_B,
+            a_addr=None, b_addr=None, window=MAP_WINDOW_S, hairpin=HAIRPIN_S):
+    """Which outer datagram carried each echo request B's tunnel showed.
+
+    `requests` are (timestamp t, inner length L, packet digest); `inner` is
+    every packet from A's inner source on B's tunnel, the same way. An
+    outer payload digest identifies one datagram across R, but nothing in it
+    names the inner packet inside, so a carrier is accepted only under
+    verified isolation:
+
+    - candidates: A -> B datagrams on R's B side (`rb`, by ports and, when
+      given, outer addresses) of U = L + 32 + S4, in [t - window, t], whose
+      bytes R received from A (`ra`) no later, and -- when the profile
+      leaves the header readable (`type_known`: no header protection or
+      custom H4) -- a WireGuard data message at offset S4;
+    - competitors: any other inner packet from A on B's tunnel within
+      [t - window, t + window] that a datagram of that U could carry
+      (`carrier_us`), another echo request included.
+
+    Exactly one candidate, unused by another request, and no competitor:
+    proven, and the carrier is named. No candidate at all: the request did
+    not travel sealed as U -- a measured failure (`mapped` false).
+    Otherwise (several candidates, or competing inner traffic of that size)
+    the carrier is unproven: `mapped` is withheld, so a check on it is
+    incomplete, never a pass. A copy of a request B's tunnel shows again
+    within `hairpin` seconds (B's own re-send) is reported apart and never
+    needs a carrier."""
     seen_ra = {}
     for d in ra:
         if d["sport"] == a_port and d["dport"] == b_port:
             seen_ra.setdefault(d["digest"], []).append(d["ts"])
-    cands = [d for d in rb if d["sport"] == a_port and d["dport"] == b_port]
-    used, missing = set(), []
-    for ts, length in sorted(requests):
-        u = length + 32 + s4
-        pick = None
-        for i, d in enumerate(cands):
-            if i in used or d["u"] != u or not ts - window <= d["ts"] <= ts:
-                continue
-            if not any(t <= d["ts"] for t in seen_ra.get(d["digest"], ())):
-                continue
-            if pick is None or d["ts"] > cands[pick]["ts"]:
-                pick = i
-        if pick is None:
-            missing.append(length)
+
+    def forward(d):
+        if d["sport"] != a_port or d["dport"] != b_port:
+            return False
+        if a_addr and (d.get("src"), d.get("dst")) != (a_addr, b_addr):
+            return False
+        if type_known:
+            head = bytes.fromhex(d.get("head", ""))
+            if len(head) <= s4 or head[s4] != WG_DATA:
+                return False
+        return any(t <= d["ts"] for t in seen_ra.get(d["digest"], ()))
+    cands = [d for d in rb if forward(d)]
+    seen, copies, real = {}, 0, []
+    for r in sorted(requests):
+        ts, length, digest = r
+        if digest in seen and ts - seen[digest] <= hairpin:
+            copies += 1
+            continue
+        seen[digest] = ts
+        real.append(r)
+    own = {(ts, digest) for ts, _, digest in requests}
+    copy_keys = set()
+    first = {}
+    for ts, length, digest in sorted(inner):
+        if digest in first and ts - first[digest] <= hairpin:
+            copy_keys.add((ts, digest))
         else:
-            used.add(pick)
-    return {"mapped": not missing and bool(requests), "requests": len(requests),
-            "unmapped_lens": sorted(set(missing))[:8], "window_s": window}
+            first[digest] = ts
+    used, missing, unproven, carriers = set(), [], [], []
+    for ts, length, digest in real:
+        u = length + 32 + s4
+        here = [i for i, d in enumerate(cands)
+                if d["u"] == u and ts - window <= d["ts"] <= ts and i not in used]
+        rivals = [x for x in inner
+                  if abs(x[0] - ts) <= window and (x[0], x[2]) != (ts, digest)
+                  and (x[0], x[2]) not in copy_keys and u in carrier_us(x[1], s4)]
+        if not here:
+            missing.append(length)
+        elif len(here) > 1 or rivals:
+            unproven.append({"len": length, "candidates": len(here), "competing_inner": len(rivals)})
+        else:
+            used.add(here[0])
+            d = cands[here[0]]
+            carriers.append({"len": length, "dt_ms": round((ts - d["ts"]) * 1000, 3),
+                             "outer_sha256_prefix": d["digest"][:12]})
+    out = {"requests": len(real), "proven": len(carriers), "unmapped_lens": sorted(set(missing))[:8],
+           "unproven": unproven[:8], "unproven_count": len(unproven), "hairpin_copies": copies,
+           "window_s": window, "type_checked": type_known, "carriers": carriers}
+    if missing or not real:
+        out["mapped"] = False
+    elif not unproven:
+        out["mapped"] = True
+    return out
 
 
 def handshake_inits(ra, b_port=WG_B, a_port=WG_A):
@@ -479,6 +579,71 @@ def _load(path):
         return json.load(f)
 
 
+def app_deliveries(recv_path, tun_b_path, source, dest, phases, app=APP):
+    """B's application deliveries of the configured stream (`app`: the
+    task6_lab app-send A runs toward `dest`), from its receiver record,
+    each corroborated by the inner datagram on B's tunnel.
+
+    Every record must be a complete line holding exactly {t, len, tag, seq,
+    sha} with the right types; a record of another stream or length, an
+    unknown sequence, a digest that is not task6_lab.payload's for its
+    sequence, a time before the sender started, or no inner UDP datagram
+    from `source` to `dest`:port with those very payload bytes on B's tunnel
+    at most one second before it, makes the evidence unusable (SetupError).
+    Records after the observation period (`t_stop`, captures still running
+    until then) are not counted. A valid empty record is zero deliveries."""
+    expected = {seq: hashlib.sha256(task6_lab.payload(app["tag"], seq, app["len"])).hexdigest()
+                for seq in range(app["count"])}
+    with open(recv_path, "rb") as f:
+        raw = f.read()
+    if raw and not raw.endswith(b"\n"):
+        raise SetupError("the receiver record ends in a partial line")
+    records = []
+    for n, line in enumerate(raw.decode("utf-8").split("\n")[:-1] if raw else [], 1):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            raise SetupError("receiver record %d is not JSON" % n)
+        ok = (isinstance(r, dict) and set(r) == {"t", "len", "tag", "seq", "sha"}
+              and isinstance(r["t"], (int, float)) and not isinstance(r["t"], bool)
+              and all(isinstance(r[k], int) and not isinstance(r[k], bool)
+                      for k in ("len", "tag", "seq"))
+              and isinstance(r["sha"], str) and SHA256_HEX.match(r["sha"]))
+        if not ok:
+            raise SetupError("receiver record %d is not a {t, len, tag, seq, sha} record" % n)
+        records.append(r)
+    wire = []
+    for ts, ip in raw_ips(tun_b_path):
+        if ip[0] >> 4 != 4 or len(ip) < 28 or ip[9] != 17:
+            continue
+        ihl = (ip[0] & 0x0F) * 4
+        total = struct.unpack("!H", ip[2:4])[0]
+        sport, dport = struct.unpack("!HH", ip[ihl:ihl + 4])
+        if (".".join(map(str, ip[12:16])), ".".join(map(str, ip[16:20])), dport) == \
+                (source, dest, app["port"]):
+            wire.append((ts, hashlib.sha256(bytes(ip[ihl + 8:total])).hexdigest()))
+    start, stop = phases["t_send"], phases["t_stop"]
+    delivered, after = set(), 0
+    for n, r in enumerate(records, 1):
+        if r["t"] > stop:
+            after += 1
+            continue
+        if r["t"] < start:
+            raise SetupError("receiver record %d precedes the sender's start" % n)
+        if r["tag"] != app["tag"] or r["len"] != app["len"] or r["seq"] not in expected:
+            raise SetupError("receiver record %d (tag %d, len %d, seq %d) is not the configured "
+                             "stream" % (n, r["tag"], r["len"], r["seq"]))
+        if r["sha"] != expected[r["seq"]]:
+            raise SetupError("receiver record %d: its digest is not sequence %d's payload"
+                             % (n, r["seq"]))
+        if not any(sha == r["sha"] and 0 <= r["t"] - ts <= 1.0 for ts, sha in wire):
+            raise SetupError("receiver record %d (seq %d) has no matching inner datagram on "
+                             "B's tunnel" % (n, r["seq"]))
+        delivered.add(r["seq"])
+    return {"delivered": len(delivered), "records": len(records), "after_period": after,
+            "on_tunnel": len([1 for ts, _ in wire if start <= ts <= stop])}
+
+
 def _form(addr):
     a = ipaddress.ip_address(addr)
     return a.packed.hex() if a.version == 6 else str(a)
@@ -496,6 +661,8 @@ def derive(ev, cid):
     cell = _load(path("cell"))
     if cell.get("cell") != cid or cell.get("spec") != norm(spec):
         raise SetupError("cell.json is not cell %s's record" % cid)
+    if cell.get("app") != norm(APP):
+        raise SetupError("cell.json does not record the configured application stream")
     phases = _load(path("phases"))
     samples = _load(path("status"))["samples"]
     if not samples:
@@ -515,15 +682,10 @@ def derive(ev, cid):
         obs["claimed_after_ping"] = summarize(ping["status"])["claims"]["claimed"]
     if spec["observe_handshakes"]:
         obs["final_after_idle"] = summarize(_load(path("idle-status")))
-    delivered = 0
-    with open(path("app-b")) as f:
-        for line in f:
-            try:
-                json.loads(line)
-                delivered += 1
-            except ValueError:
-                pass
-    obs["delivered_b"] = delivered
+    app = app_deliveries(path("app-b"), path("tun-b"), cell["app_source"], cell["app_dest"],
+                         phases)
+    obs["delivered_b"] = app["delivered"]
+    obs["app_b"] = app
     task6_pcap.evidence(path("tun-a"), full=True)
     ra, rb = task6_pcap.packets(path("ra"), True), task6_pcap.packets(path("rb"), True)
     obs["icmp_on_r"] = sum(1 for p in ra + rb if p.get("icmp_type") is not None
@@ -535,7 +697,11 @@ def derive(ev, cid):
     reqs = []
     obs["oracle"] = oracle(path("tun-b"), source, target, reqs)
     ra_d, rb_d = datagrams(path("ra")), datagrams(path("rb"))
-    obs["mapping"] = mapping(ra_d, rb_d, reqs, cell["s4"])
+    awg = spec["awg"]
+    type_known = not any(k in awg for k in ("h4=", "hp=", "header_protection"))
+    obs["mapping"] = mapping(ra_d, rb_d, reqs, inner_packets(path("tun-b"), source),
+                             cell["s4"], type_known, a_addr=cell["outer_a"],
+                             b_addr=cell["outer_b"])
     if spec["target"] == "beyond":
         obs["s_oracle"] = s_oracle(path("s"), source, target, reqs)
     inits = handshake_inits(ra_d)
@@ -678,7 +844,8 @@ class Lab7I(task6_lab.Lab):
         c = self.next_cell(cid)
         s4 = 64 if "s4=64" in spec["awg"] else 0
         family = spec["family"]
-        phases = {"t_app": None, "t_observe_end": None, "t_idle_start": None, "t_idle_end": None}
+        phases = {"t_send": None, "t_app": None, "t_observe_end": None, "t_idle_start": None,
+                  "t_idle_end": None, "t_stop": None}
         samples = []
         try:
             c.topology()
@@ -694,7 +861,9 @@ class Lab7I(task6_lab.Lab):
             source = c.inner4["a"] if family == 4 else c.inner6["a"]
             with open(os.path.join(c.dir, ROLE_FILES["cell"]), "w") as f:
                 json.dump({"cell": cid, "spec": spec, "k": c.k, "source": source,
-                           "target": dst, "family": family, "s4": s4}, f, indent=1,
+                           "target": dst, "family": family, "s4": s4, "app": APP,
+                           "app_source": c.inner4["a"], "app_dest": c.inner4["b"],
+                           "outer_a": c.addr4["a"], "outer_b": c.addr4["b"]}, f, indent=1,
                           sort_keys=True)
             c.full_capture("r", "ra", "ra")
             c.full_capture("r", "rb", "rb")
@@ -740,7 +909,10 @@ class Lab7I(task6_lab.Lab):
                     json.dump({"rc": r.returncode, "stdout": r.stdout, "status": c.status("a")},
                               f, indent=1, sort_keys=True)
             c.app_recv("b", 3600)
-            c.app_send("a", 100, count=1800, interval=2.0, tag=1, wait=False)
+            c.wait_listening("b", APP["port"])
+            phases["t_send"] = time.time()
+            c.app_send("a", APP["len"], count=APP["count"], interval=APP["interval"],
+                       tag=APP["tag"], wait=False)
             phases["t_app"] = time.time()
             self.observe(c, spec, samples)
             phases["t_observe_end"] = time.time()
@@ -752,6 +924,7 @@ class Lab7I(task6_lab.Lab):
                 with open(os.path.join(c.dir, ROLE_FILES["idle-status"]), "w") as f:
                     json.dump(c.status("a"), f, indent=1, sort_keys=True)
         finally:
+            phases["t_stop"] = time.time()
             c.stop()
             with open(os.path.join(c.dir, ROLE_FILES["status"]), "w") as f:
                 json.dump({"samples": samples}, f)

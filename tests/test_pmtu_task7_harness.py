@@ -1257,8 +1257,39 @@ ECHO_STORIES = {
 }
 
 
+def _outer(s4, kind, n, u):
+    """A WireGuard data datagram payload of U `u`: S4 junk, then type 4, a
+    receiver index (`kind` tells streams apart) and counter `n`."""
+    head = bytes(s4) + struct.pack("<IIQ", 4, kind, n)
+    return head + bytes(u - len(head))
+
+
+def app_records(k, count=3, t0=None):
+    """The application stream A sends B (task6_lab app-send): per packet
+    (time at B's tunnel, inner IPv4 UDP packet, receiver record)."""
+    app = echo_lab.APP
+    src, dst = "10.250.%d.1" % k, "10.250.%d.2" % k
+    out = []
+    for seq in range(count):
+        ts = (t0 if t0 is not None else 1000.0 * k) + 0.5 + 2.0 * seq
+        data = task6_lab.payload(app["tag"], seq, app["len"])
+        ip = _udp(4, src, dst, 40000, app["port"], data)
+        rec = {"t": ts + 0.002, "len": len(data), "tag": app["tag"], "seq": seq,
+               "sha": hashlib.sha256(data).hexdigest()}
+        out.append((ts, ip, rec))
+    return out
+
+
 def synth_cell(ev, cid, k, story):
-    """Write cell `cid`'s witness files as a run would leave them."""
+    """Write cell `cid`'s witness files as a run would leave them. Story
+    keys: `reqs` [(L, answered at B, reply passes back)], `samples`,
+    `inits`; `withhold` {request index} drops that request's outer carrier;
+    `ordinary` [(request index, inner length, seconds before it)] adds
+    same-flow ordinary data and its inner delivery; `extra_outer`
+    [(request index, U, seconds before it, first byte, direction)] adds
+    bare datagrams; `recv` replaces the receiver record bytes; `app` the
+    number of application packets; `app_wire` False drops their inner
+    datagrams from B's tunnel."""
     spec = echo_lab.spec_of(cid)
     d = os.path.join(ev, "lab", cid)
     os.makedirs(d, exist_ok=True)
@@ -1274,28 +1305,42 @@ def synth_cell(ev, cid, k, story):
         source, target = "fd70:6:%s::1" % h, "fd70:6:%s::2" % h
     with open(os.path.join(d, "cell.json"), "w") as f:
         json.dump({"cell": cid, "spec": spec, "k": k, "source": source, "target": target,
-                   "family": family, "s4": s4}, f, sort_keys=True)
+                   "family": family, "s4": s4, "app": echo_lab.APP,
+                   "app_source": "10.250.%d.1" % k, "app_dest": "10.250.%d.2" % k,
+                   "outer_a": a4, "outer_b": b4}, f, sort_keys=True)
     t0 = 1000.0 * k
-    phases = {"t_app": t0, "t_observe_end": t0 + 100, "t_idle_start": None, "t_idle_end": None}
+    phases = {"t_send": t0 + 0.4, "t_app": t0 + 0.45, "t_observe_end": t0 + 100,
+              "t_idle_start": None, "t_idle_end": None, "t_stop": t0 + 100.5}
     if spec["observe_handshakes"]:
-        phases.update(t_idle_start=t0 + 101, t_idle_end=t0 + 301)
+        phases.update(t_idle_start=t0 + 101, t_idle_end=t0 + 301, t_stop=t0 + 301.5)
     with open(os.path.join(d, "phases.json"), "w") as f:
         json.dump(phases, f)
     samples = [[t0 + 1 + i, st] for i, st in enumerate(story["samples"])]
     with open(os.path.join(d, "status-trace.json"), "w") as f:
         json.dump({"samples": samples}, f)
-    with open(os.path.join(d, "recv-b.jsonl"), "w") as f:
-        for i in range(3):
-            f.write(json.dumps({"seq": i, "len": 100}) + "\n")
     ra, rb, tun_b, at_s = [], [], [], []
+    app = app_records(k, story.get("app", 3))
+    with open(os.path.join(d, "recv-b.jsonl"), "wb") as f:
+        if "recv" in story:
+            f.write(story["recv"])
+        else:
+            for _, _, rec in app:
+                f.write((json.dumps(rec) + "\n").encode())
+    for j, (ts, ip, _) in enumerate(app):
+        outer = _outer(s4, 8, j + 1, 32 + -(-len(ip) // 16) * 16 + s4)
+        ra.append((ts - 0.02, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+        rb.append((ts - 0.01, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+        if story.get("app_wire", True):
+            tun_b.append((ts, ip))
     for i, (length, answered, back) in enumerate(story["reqs"]):
         t = t0 + 10 + i
         nonce = bytes([i + 1]) * 16
         req = _echo(family, source, target, length, True, 0x4321, i + 1, nonce)
         rep = _echo(family, target, source, length, False, 0x4321, i + 1, nonce)
-        outer = struct.pack("<IIQ", 4, 7, i + 1) + bytes(length + 32 + s4 - 16)
-        ra.append((t - 0.02, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
-        rb.append((t - 0.01, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+        if i not in story.get("withhold", ()):
+            outer = _outer(s4, 7, i + 1, length + 32 + s4)
+            ra.append((t - 0.02, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+            rb.append((t - 0.01, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
         tun_b.append((t, req))
         if spec["target"] == "beyond" and length <= echo_lab.SEGMENT_MTU:
             at_s.append((t + 0.001, _echo(family, source, target, length, True, 0x4321, i + 1,
@@ -1304,8 +1349,29 @@ def synth_cell(ev, cid, k, story):
         if answered:
             tun_b.append((t + 0.003, rep))
         if back:
-            back_outer = struct.pack("<IIQ", 4, 9, i + 1) + bytes(length + 32 + s4 - 16)
+            back_outer = _outer(s4, 9, i + 1, length + 32 + s4)
             ra.append((t + 0.01, _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, back_outer)))
+    for n, (i, inner_len, before) in enumerate(story.get("ordinary", ())):
+        t = t0 + 10 + i - before
+        body = bytes(inner_len - 28)
+        ip = _udp(4, "10.250.%d.1" % k if family == 4 else "10.250.%d.1" % k,
+                  "10.250.%d.2" % k, 40001, 7000, body)
+        if family == 6:
+            ip = _ip(6, source, target, 17, struct.pack("!HHHH", 40001, 7000, inner_len - 40, 0)
+                     + bytes(inner_len - 48))
+        outer = _outer(s4, 10, n + 1, inner_len + 32 + s4)
+        ra.append((t - 0.02, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+        rb.append((t - 0.01, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+        tun_b.append((t, ip))
+    for n, (i, u, before, first, direction) in enumerate(story.get("extra_outer", ())):
+        t = t0 + 10 + i - before
+        payload = bytes([first]) + bytes(3) + struct.pack("<IQ", 11, n + 1) + bytes(u - 16)
+        if direction == "ab":
+            pkt = _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, payload)
+        else:
+            pkt = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, payload)
+        ra.append((t - 0.01, pkt))
+        rb.append((t, pkt))
     for j, when in enumerate(story.get("inits", ())):
         init = bytes([1, 0, 0, 0]) + struct.pack("<I", j + 1) + bytes(140)
         pkt = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, init)
@@ -1345,8 +1411,13 @@ class EchoRecorded:
         cells, wit = {}, {}
         for k, c in enumerate(sec["cells"], 1):
             synth_cell(self.dir, c["id"], k, all_stories[c["id"]])
-            cells[c["id"]] = echo_lab.derive(self.dir, c["id"])
-            wit[c["id"]] = echo_lab.inventory(self.dir, c["id"])
+            try:
+                cells[c["id"]] = echo_lab.derive(self.dir, c["id"])
+                wit[c["id"]] = echo_lab.inventory(self.dir, c["id"])
+            except echo_stage.WITNESS_FAILURES as e:
+                # As the runner records a cell whose witnesses do not derive.
+                cells[c["id"]] = {"cell": c["id"], "incomplete": "setup: %s: %s"
+                                  % (type(e).__name__, e)}
         with open(os.path.join(self.dir, "lab-observations.json"), "w") as f:
             json.dump(cells, f, indent=1, sort_keys=True)
         with open(os.path.join(self.dir, echo_stage.WITNESSES), "w") as f:
@@ -1469,46 +1540,236 @@ class EchoEvaluationTests(unittest.TestCase):
         self.assertEqual((f["type"], f["src"]), ("reply", "10.77.0.1"))
 
 
-def dgram(ts, u, digest, sport=task6_lab.WG_A, dport=task6_lab.WG_B, first=4):
-    return {"ts": ts, "sport": sport, "dport": dport, "u": u, "first": first, "digest": digest}
+def dgram(ts, u, digest, sport=task6_lab.WG_A, dport=task6_lab.WG_B, first=4, s4=0):
+    head = bytes(s4) + bytes([first]) + bytes(15)
+    return {"ts": ts, "sport": sport, "dport": dport, "u": u, "first": head[0],
+            "head": head.hex(), "digest": digest}
+
+
+def req(ts, length, digest="r"):
+    return (ts, length, digest)
 
 
 class EchoMappingTests(unittest.TestCase):
-    """Each request B's tunnel showed must be carried by its own outer
-    datagram, correlated in time, direction and identity."""
+    """A carrier is accepted only under verified isolation: exactly one
+    same-size A -> B data datagram in the window, the bytes R received from
+    A, and no other inner packet from A that it could carry."""
 
-    def test_mapped_by_its_own_datagram(self):
-        ra, rb = [dgram(9.98, 548, "x")], [dgram(9.99, 548, "x")]
-        self.assertTrue(echo_lab.mapping(ra, rb, [(10.0, 516)], 0)["mapped"])
-        self.assertFalse(echo_lab.mapping(ra, rb, [(10.0, 516)], 64)["mapped"])
+    def setUp(self):
+        self.request = req(10.0, 516)
+        self.inner = [(10.0, 516, "r")]
 
-    def test_unrelated_same_size_datagram_does_not_map(self):
-        # The actual witness is missing; an unrelated datagram of exactly the
-        # expected size elsewhere in the run must not stand in for it.
-        ra, rb = [dgram(2.0, 548, "u")], [dgram(2.01, 548, "u")]
-        m = echo_lab.mapping(ra, rb, [(10.0, 516)], 0)
-        self.assertEqual((m["mapped"], m["unmapped_lens"]), (False, [516]))
-        # After the request, or the other direction, or another flow: no.
-        for d in (dgram(10.01, 548, "v"), dgram(9.99, 548, "v", sport=task6_lab.WG_B,
-                                                       dport=task6_lab.WG_A),
+    def test_unique_genuine_carrier_is_named(self):
+        m = echo_lab.mapping([dgram(9.98, 548, "x")], [dgram(9.99, 548, "x")],
+                             [self.request], self.inner, 0)
+        self.assertTrue(m["mapped"])
+        self.assertEqual(m["carriers"][0]["outer_sha256_prefix"], "x")
+        self.assertEqual(m["carriers"][0]["dt_ms"], 10.0)
+        # S4: the data type sits after the S4 junk; the size includes it.
+        m = echo_lab.mapping([dgram(9.98, 612, "x", s4=64)], [dgram(9.99, 612, "x", s4=64)],
+                             [self.request], self.inner, 64)
+        self.assertTrue(m["mapped"])
+
+    def test_coordinator_fixture_no_data_message(self):
+        # One unrelated U548 inside the window whose first byte names no
+        # data message on the plain profile: no carrier at all.
+        m = echo_lab.mapping([dgram(9.980, 548, "x", first=9)], [dgram(9.990, 548, "x", first=9)],
+                             [self.request], self.inner, 0)
+        self.assertIs(m["mapped"], False)
+        self.assertEqual(m["unmapped_lens"], [516])
+
+    def test_same_flow_ordinary_data_inside_window_is_unproven(self):
+        # A valid same-flow data message of the same size and its unrelated
+        # inner delivery inside the window; the echo's own carrier withheld.
+        m = echo_lab.mapping([dgram(9.980, 548, "o")], [dgram(9.990, 548, "o")],
+                             [self.request], self.inner + [(9.995, 516, "u")], 0)
+        self.assertNotIn("mapped", m)
+        self.assertEqual(m["unproven"], [{"len": 516, "candidates": 1, "competing_inner": 1}])
+        # Even with the real carrier present the two cannot be told apart.
+        m = echo_lab.mapping([dgram(9.980, 548, "o"), dgram(9.985, 548, "x")],
+                             [dgram(9.990, 548, "o"), dgram(9.991, 548, "x")],
+                             [self.request], self.inner + [(9.995, 516, "u")], 0)
+        self.assertNotIn("mapped", m)
+
+    def test_same_flow_same_size_outside_window(self):
+        m = echo_lab.mapping([dgram(2.0, 548, "u")], [dgram(2.01, 548, "u")],
+                             [self.request], self.inner + [(2.02, 516, "u")], 0)
+        self.assertIs(m["mapped"], False)
+
+    def test_competing_witnesses_without_unique_assignment(self):
+        m = echo_lab.mapping([dgram(9.97, 548, "x"), dgram(9.98, 548, "y")],
+                             [dgram(9.98, 548, "x"), dgram(9.99, 548, "y")],
+                             [self.request], self.inner, 0)
+        self.assertNotIn("mapped", m)
+        self.assertEqual(m["unproven"][0]["candidates"], 2)
+
+    def test_wrong_direction_and_other_flow(self):
+        for d in (dgram(9.99, 548, "v", sport=task6_lab.WG_B, dport=task6_lab.WG_A),
                   dgram(9.99, 548, "v", sport=1234)):
-            self.assertFalse(echo_lab.mapping([dict(d, ts=d["ts"] - 0.01)], [d],
-                                              [(10.0, 516)], 0)["mapped"])
-
-    def test_one_datagram_serves_one_request(self):
-        ra, rb = [dgram(9.98, 548, "x")], [dgram(9.99, 548, "x")]
-        m = echo_lab.mapping(ra, rb, [(10.0, 516), (10.2, 516)], 0)
-        self.assertFalse(m["mapped"])
-        ra.append(dgram(10.18, 548, "y"))
-        rb.append(dgram(10.19, 548, "y"))
-        self.assertTrue(echo_lab.mapping(ra, rb, [(10.0, 516), (10.2, 516)], 0)["mapped"])
+            m = echo_lab.mapping([dict(d, ts=9.98)], [d], [self.request], self.inner, 0)
+            self.assertIs(m["mapped"], False)
 
     def test_bytes_must_match_what_r_received_from_a(self):
-        ra, rb = [dgram(9.98, 548, "x")], [dgram(9.99, 548, "y")]
-        self.assertFalse(echo_lab.mapping(ra, rb, [(10.0, 516)], 0)["mapped"])
-        # Seen at R's A side only after it left R: not the same passage.
-        ra, rb = [dgram(9.995, 548, "x")], [dgram(9.99, 548, "x")]
-        self.assertFalse(echo_lab.mapping(ra, rb, [(10.0, 516)], 0)["mapped"])
+        m = echo_lab.mapping([dgram(9.98, 548, "x")], [dgram(9.99, 548, "y")],
+                             [self.request], self.inner, 0)
+        self.assertIs(m["mapped"], False)
+        m = echo_lab.mapping([dgram(9.995, 548, "x")], [dgram(9.99, 548, "x")],
+                             [self.request], self.inner, 0)
+        self.assertIs(m["mapped"], False)
+
+    def test_one_datagram_serves_one_request(self):
+        reqs = [req(10.0, 516, "r1"), req(10.2, 516, "r2")]
+        inner = [(10.0, 516, "r1"), (10.2, 516, "r2")]
+        m = echo_lab.mapping([dgram(9.98, 548, "x")], [dgram(9.99, 548, "x")], reqs, inner, 0)
+        self.assertNotEqual(m.get("mapped"), True)
+
+    def test_header_protected_profile_still_needs_isolation(self):
+        # The type byte is masked: isolation alone decides.
+        m = echo_lab.mapping([dgram(9.98, 548, "x", first=0x9C)], [dgram(9.99, 548, "x", first=0x9C)],
+                             [self.request], self.inner, 0, type_known=False)
+        self.assertTrue(m["mapped"])
+        m = echo_lab.mapping([dgram(9.98, 548, "x", first=0x9C)], [dgram(9.99, 548, "x", first=0x9C)],
+                             [self.request], self.inner + [(9.995, 516, "u")], 0, type_known=False)
+        self.assertNotIn("mapped", m)
+
+    def test_hairpin_copy_is_reported_apart(self):
+        reqs = [req(10.0, 64, "h"), req(10.0005, 64, "h")]
+        inner = [(10.0, 64, "h"), (10.0005, 64, "h")]
+        m = echo_lab.mapping([dgram(9.98, 96, "x")], [dgram(9.99, 96, "x")], reqs, inner, 0)
+        self.assertEqual((m["mapped"], m["hairpin_copies"], m["requests"]), (True, 1, 1))
+
+
+def synth_one(test, cid, **story_edit):
+    """One synthetic cell's witnesses in a fresh directory, as a producer
+    leaves them before sealing; its index in the manifest is its k."""
+    ev = tempfile.mkdtemp(prefix="t7i-one-")
+    test.addCleanup(shutil.rmtree, ev, True)
+    k = [c["id"] for c in echo_section()["cells"]].index(cid) + 1
+    story = dict(ECHO_STORIES[cid], **story_edit)
+    synth_cell(ev, cid, k, story)
+    return ev, k
+
+
+def cell_verdict(ev, cid):
+    """The production derivation and the manifest cell evaluator."""
+    cell = {c["id"]: c for c in echo_section()["cells"]}[cid]
+    try:
+        obs = echo_lab.derive(ev, cid)
+    except echo_stage.WITNESS_FAILURES as e:
+        return None, matrix.evaluate_cell(cell, {"incomplete": str(e)})
+    return obs, matrix.evaluate_cell(cell, obs)
+
+
+class EchoDeliveryTests(unittest.TestCase):
+    """Q1: application delivery is counted from valid records of the
+    configured stream, each corroborated by B's tunnel capture."""
+
+    cid = "t7-i-tunnel-host-v4-asym-a"
+
+    def verdict(self, **edit):
+        ev, k = synth_one(self, self.cid, **edit)
+        return cell_verdict(ev, self.cid), k
+
+    def test_valid_delivery_passes(self):
+        (obs, (st, why)), _ = self.verdict()
+        self.assertEqual((st, obs["delivered_b"], obs["app_b"]["records"]), ("PASS", 3, 3))
+
+    def test_unusable_records_cannot_establish_delivery(self):
+        k = [c["id"] for c in echo_section()["cells"]].index(self.cid) + 1
+        good = app_records(k, 1)[0][2]
+        cases = {
+            "null": b"null\n",
+            "empty object": b"{}\n",
+            "truncated line": (json.dumps(good) + "\n").encode()[:-9],
+            "wrong traffic": (json.dumps(dict(good, tag=9)) + "\n").encode(),
+            "wrong length": (json.dumps(dict(good, len=50)) + "\n").encode(),
+            "incorrect payload digest": (json.dumps(dict(good, sha="0" * 64)) + "\n").encode(),
+            "extra field": (json.dumps(dict(good, x=1)) + "\n").encode(),
+            "boolean sequence": (json.dumps(dict(good, seq=True)) + "\n").encode(),
+            "before the sender started": (json.dumps(dict(good, t=good["t"] - 10)) + "\n").encode(),
+        }
+        for name, body in cases.items():
+            (obs, (st, why)), _ = self.verdict(recv=body)
+            self.assertEqual(st, "INCOMPLETE", (name, why))
+            self.assertIsNone(obs, name)
+
+    def test_record_without_the_datagram_on_the_tunnel(self):
+        (obs, (st, why)), _ = self.verdict(app_wire=False)
+        self.assertEqual(st, "INCOMPLETE", why)
+        self.assertIn("no matching inner datagram", why[0])
+
+    def test_valid_empty_record_is_a_measured_zero(self):
+        # A valid empty receive log with a good capture: zero deliveries, a
+        # measured failure of the delivery check, not corrupt evidence.
+        (obs, (st, why)), _ = self.verdict(recv=b"", app_wire=False)
+        self.assertEqual((st, obs["delivered_b"]), ("FAIL", 0))
+        self.assertEqual(why, ["delivered_b = 0, not >= 1"])
+
+
+class EchoCarrierDerivationTests(unittest.TestCase):
+    """Q2 through the production derivation of complete synthetic witness
+    files, before any sealing."""
+
+    cid = "t7-i-tunnel-host-v4-asym-a"
+
+    def test_genuine_carriers_pass(self):
+        ev, _ = synth_one(self, self.cid)
+        obs, (st, why) = cell_verdict(ev, self.cid)
+        self.assertEqual(st, "PASS", why)
+        self.assertEqual(obs["mapping"]["proven"], len(ECHO_STORIES[self.cid]["reqs"]))
+
+    def test_withheld_carrier_with_same_flow_traffic_is_incomplete(self):
+        ev, _ = synth_one(self, self.cid, withhold={1}, ordinary=[(1, 1168, 0.2)])
+        obs, (st, why) = cell_verdict(ev, self.cid)
+        self.assertEqual(st, "INCOMPLETE", why)
+        self.assertEqual(why, ["missing metric mapping.mapped"])
+
+    def test_withheld_carrier_alone_is_a_measured_failure(self):
+        ev, _ = synth_one(self, self.cid, withhold={1})
+        obs, (st, why) = cell_verdict(ev, self.cid)
+        self.assertEqual((st, why), ("FAIL", ["mapping.mapped = False, not == True"]))
+
+    def test_competing_carriers_are_incomplete(self):
+        ev, _ = synth_one(self, self.cid, extra_outer=[(1, 1200, 0.1, 4, "ab")])
+        obs, (st, why) = cell_verdict(ev, self.cid)
+        self.assertEqual(st, "INCOMPLETE", why)
+
+    def test_wrong_direction_traffic_cannot_substitute(self):
+        ev, _ = synth_one(self, self.cid, withhold={1}, extra_outer=[(1, 1200, 0.1, 4, "ba")])
+        obs, (st, why) = cell_verdict(ev, self.cid)
+        self.assertEqual(st, "FAIL", why)
+
+    def test_no_responder_hairpin_is_a_separate_diagnostic(self):
+        cid = "t7-i-no-responder"
+        ev, _ = synth_one(self, cid)
+        obs, (st, why) = cell_verdict(ev, cid)
+        self.assertEqual(st, "PASS", why)
+        self.assertNotIn("mapping.mapped", [c["metric"] for c in
+                                            {c["id"]: c for c in echo_section()["cells"]}[cid]["checks"]])
+
+
+class EchoQ12CliTests(unittest.TestCase):
+    """Q1/Q2 through the real CLI on consistently produced and sealed
+    synthetic runs: each defect withholds a full PASS, and the same run
+    produced without it passes."""
+
+    def test_unusable_receiver_record_is_incomplete(self):
+        rec = EchoRecorded(self, stories={"t7-i-tunnel-host-v4-asym-a": dict(
+            ECHO_STORIES["t7-i-tunnel-host-v4-asym-a"], recv=b"null\n")})
+        self.assertEqual(rec.code, 3)
+        code, out = rec.cli()
+        self.assertEqual(code, 3, out)
+        self.assertIn("t7-i-tunnel-host-v4-asym-a               INCOMPLETE", out)
+
+    def test_unproven_carrier_is_incomplete(self):
+        rec = EchoRecorded(self, stories={"t7-i-tunnel-host-v4-asym-b": dict(
+            ECHO_STORIES["t7-i-tunnel-host-v4-asym-b"], withhold={1}, ordinary=[(1, 1168, 0.2)])})
+        self.assertEqual(rec.code, 3)
+        self.assertEqual(rec.cli()[0], 3)
+
+    def test_restored_production_passes(self):
+        rec = EchoRecorded(self)
+        self.assertEqual((rec.code, rec.cli()[0]), (0, 0))
 
 
 class EchoHandshakeTests(unittest.TestCase):
