@@ -7745,7 +7745,7 @@ mod echo_device {
 
     use super::*;
     use crate::device::pmtu::errqueue;
-    use crate::pmtu::echo::Unmatched;
+    use crate::pmtu::echo::{ClaimFilter, Unmatched};
     use crate::pmtu::{Event, Reason, SecondaryOutcome, SecondaryScope, State, Tier};
 
     const TARGET: Ipv4Addr = Ipv4Addr::new(10, 9, 0, 2);
@@ -8064,7 +8064,8 @@ mod echo_device {
     }
 
     /// An unqualified transport never tries the secondary
-    /// (`transport_not_qualified`): no echo request, no claim filter.
+    /// (`transport_not_qualified`): no echo request and no evidence, while
+    /// the configured echo keeps its discriminator reserved.
     #[test]
     fn echo_unqualified_transport_disabled() {
         let mut net = echo_net(Some(1200));
@@ -8079,7 +8080,11 @@ mod echo_device {
         let s = net.status(true);
         assert_eq!(s.reason, Reason::TransportNotQualified, "{:?}", s);
         assert_eq!(counters(&net).requests, 0);
-        assert!(net.owner(true, |o| o.claim_filter()).is_none());
+        // The configured secondary still reserves its current discriminator
+        // (contract section 6.1); it is never used, and nothing is evidence.
+        let f = net.owner(true, |o| o.claim_filter()).expect("reserved");
+        assert!(f.reserved[0].is_some_and(|r| r.expires.is_none()));
+        assert_eq!(counters(&net).verified, 0);
     }
 
     /// A probe through to Search confirms with secondary-receipt provenance
@@ -8265,6 +8270,159 @@ mod echo_device {
         .unwrap();
         assert_eq!(net.lines(true, t + 2000)["pmtu_operational_u"], "1096");
         assert_eq!(net.owner(true, |o| o.test_recovery_cap()), 1096);
+    }
+
+    /// A reply the target could send for epoch `identifier`: IPv4 echo reply
+    /// from `from` to `to`, code 0, sequence 1, the I magic and a payload no
+    /// request ever carried.
+    fn reserved_reply(from: Ipv4Addr, to: Ipv4Addr, identifier: u16) -> Vec<u8> {
+        let mut r = vec![0u8; 60];
+        r[0] = 0x45;
+        r[2..4].copy_from_slice(&60u16.to_be_bytes());
+        r[8] = 64;
+        r[9] = 1;
+        r[12..16].copy_from_slice(&from.octets());
+        r[16..20].copy_from_slice(&to.octets());
+        refresh(&mut r);
+        r[24..26].copy_from_slice(&identifier.to_be_bytes());
+        r[26..28].copy_from_slice(&1u16.to_be_bytes());
+        r[28..36].copy_from_slice(b"BTPMTUI1");
+        let c = csum(&r[20..]);
+        r[22..24].copy_from_slice(&c.to_be_bytes());
+        r
+    }
+
+    /// The owner's epochs as (generation, identifier) and the claim filter.
+    fn epochs_and_filter(net: &Net) -> (Vec<(u64, u16)>, Option<ClaimFilter>) {
+        net.owner(true, |o| (o.echo_epochs().unwrap().0, o.claim_filter()))
+    }
+
+    /// Section 9.4b A.4 with sections 6.2/6.3 (Device form). A committed
+    /// update draws the new adapter epoch at the transition: its
+    /// discriminator is reserved at once, while E is selected and before any
+    /// tier-I request exists. A reply matching it with no pending request is
+    /// consumed as `late`: no evidence, no state change, nothing on A's TUN,
+    /// and no echo request goes out. An update that cannot draw its epoch
+    /// (ordinary failure, or a partial one: identifier drawn, key not) is
+    /// refused before anything changes, the retained previous epoch
+    /// included. A disable removes both reservations and the sink at once.
+    #[test]
+    fn task7_i_update_reserves_new_epoch_before_any_request() {
+        // SU-A: E complete on an E-capable peer, then enable the echo.
+        let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+        let t = net.establish(&ipv4(200, true));
+        let t = super::drive_complete(&net, t);
+        let source = net.tun.ipv4.expect("the TUN source");
+        apply(
+            &net,
+            &echo_update(&[
+                ("pmtu_secondary", "echo"),
+                ("pmtu_secondary_target", "10.9.0.2"),
+            ]),
+            t + 10,
+        )
+        .unwrap();
+        let s = net.status(true);
+        assert_eq!((s.state, s.tier), (State::Capability, Tier::E));
+        let (epochs, filter) = epochs_and_filter(&net);
+        assert_eq!(epochs.len(), 1);
+        assert_eq!(
+            epochs[0].0, s.binding.evidence,
+            "the new generation's epoch"
+        );
+        let r = filter.expect("reserved at the commit").reserved[0].unwrap();
+        assert_eq!(
+            (r.flow.source(), r.flow.target(), r.identifier, r.expires),
+            (source.into(), TARGET.into(), epochs[0].1, None)
+        );
+        assert_eq!(counters(&net).requests, 0, "no tier-I request exists");
+        let delivered = net.a.sink.v4.borrow().len();
+        host_send(&net, &reserved_reply(TARGET, source, r.identifier), t + 20);
+        let c = counters(&net);
+        assert_eq!((c.claimed, c.verified, c.requests), (1, 0, 0));
+        assert_eq!(c.unmatched(Unmatched::Late), 1, "{:?}", c);
+        assert_eq!(net.a.sink.v4.borrow().len(), delivered, "consumed");
+        let after = net.status(true);
+        assert_eq!(
+            (after.state, after.tier, after.confirmed, after.secondary),
+            (s.state, s.tier, s.confirmed, s.secondary)
+        );
+        assert!(requests(&net).is_empty(), "nothing reached B's TUN");
+
+        // SU-C: I selected with a request in flight, then a target change.
+        drop(net);
+        let net = echo_net(Some(1200));
+        let t = net.establish(&ipv4(200, true));
+        let (sent, req) = first_request(&net, t);
+        let old = identifier(&req);
+        let (epochs, _) = epochs_and_filter(&net);
+        assert_eq!(epochs.last().unwrap().1, old);
+        apply(
+            &net,
+            &echo_update(&[("pmtu_secondary_target", "10.9.0.3")]),
+            sent + 30,
+        )
+        .unwrap();
+        let s = net.status(true);
+        assert_eq!((s.state, s.tier), (State::Capability, Tier::E));
+        let (epochs, filter) = epochs_and_filter(&net);
+        let new = epochs.last().unwrap().1;
+        assert_eq!(epochs.last().unwrap().0, s.binding.evidence);
+        assert_ne!(new, old);
+        let f = filter.unwrap();
+        let current = f.reserved[0].unwrap();
+        let retained = f.reserved[1].expect("the previous epoch, claim-only");
+        assert_eq!((current.identifier, current.expires), (new, None));
+        assert_eq!(current.flow.target(), IpAddr::V4(TARGET2));
+        assert_eq!(retained.identifier, old);
+        // Bounded: min(request deadline, change + 16 s).
+        assert!(retained.expires.unwrap() <= sent + 30 + 16_000);
+        let requests_before = counters(&net).requests;
+        host_send(
+            &net,
+            &reserved_reply(TARGET2, source_of(&req), new),
+            sent + 40,
+        );
+        let c = counters(&net);
+        assert_eq!(c.verified, 0);
+        assert_eq!(c.unmatched(Unmatched::Late), 1, "{:?}", c);
+        assert_eq!(c.requests, requests_before, "no new tier-I request");
+        assert_eq!(net.status(true).tier, Tier::E);
+
+        // Rejected updates: no fresh nonce (budget 0), no identifier (1), or
+        // an identifier but no key (2). Nothing changes, the retained epoch
+        // included.
+        let status = net.status(true);
+        for budget in [0usize, 1, 2] {
+            net.owner(true, |o| o.test_entropy().set_budget(Some(budget)));
+            assert_eq!(
+                apply(
+                    &net,
+                    &echo_update(&[("pmtu_secondary_target", "10.9.0.2")]),
+                    sent + 50,
+                ),
+                Err(ConfigRefusal::Entropy),
+                "budget {}",
+                budget
+            );
+            assert_eq!(epochs_and_filter(&net), (epochs.clone(), Some(f)));
+            assert_eq!(net.status(true), status);
+        }
+        net.owner(true, |o| o.test_entropy().set_budget(None));
+
+        // An explicit disable (mask 4): both reservations and the sink go at
+        // once; a later reply is ordinary traffic.
+        apply(&net, &echo_update(&[("pmtu_secondary", "none")]), sent + 60).unwrap();
+        assert!(net.owner(true, |o| o.echo_state()).is_none());
+        assert!(net.owner(true, |o| o.claim_filter()).is_none());
+        let delivered = net.a.sink.v4.borrow().len();
+        host_send(&net, &host_reply(&req), sent + 70);
+        assert_eq!(net.a.sink.v4.borrow().len(), delivered + 1, "delivered");
+    }
+
+    /// The inner source of an IPv4 request.
+    fn source_of(r: &[u8]) -> Ipv4Addr {
+        Ipv4Addr::new(r[12], r[13], r[14], r[15])
     }
 
     /// Drive A (echo toward a silent B, fallback 1300) to L; L1 from a
@@ -8630,7 +8788,8 @@ mod echo_device {
     }
 
     /// Branch R (REKEY-R): a rekey while I is selected restarts E with
-    /// nothing raised; after E fails again the echo is reselected with a new
+    /// nothing raised and a new adapter epoch for the new evidence
+    /// generation; after E fails again the echo is reselected with a new
     /// demand and readiness repeated.
     #[test]
     #[cfg(feature = "mock-instant")]
@@ -8656,6 +8815,22 @@ mod echo_device {
                 restarted = true;
                 assert_eq!(s.tier, Tier::E, "{:?}", s);
                 assert!(s.operational <= before.operational);
+                // Section 6.2: the new evidence generation has its own epoch
+                // and discriminator at once, while E runs; the previous
+                // epoch is at most claim-only.
+                let (epochs, filter) = epochs_and_filter(&net);
+                let (g, id) = *epochs.last().unwrap();
+                assert_eq!(g, s.binding.evidence, "{:?}", epochs);
+                assert!(epochs.iter().all(|(o, i)| *o == g || *i != id));
+                let f = filter.expect("reserved");
+                assert_eq!(
+                    (
+                        f.reserved[0].unwrap().identifier,
+                        f.reserved[0].unwrap().expires
+                    ),
+                    (id, None)
+                );
+                assert!(f.reserved[1].map_or(true, |r| r.expires.is_some()));
             }
             if restarted && host.answered.iter().filter(|l| **l == 64).count() > readiness_before {
                 break;

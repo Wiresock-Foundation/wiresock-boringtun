@@ -80,8 +80,8 @@ use crate::noise::errors::WireGuardError;
 use crate::noise::op_report::PacketKind;
 use crate::noise::pmtu_control::{
     fresh_nonce as draw_nonce, mandatory_sizes, Completion, ControlConfig, ControlEntropy,
-    ControlSizes, Disposition, EncodeInput, Ingress, Limits, MandatoryRefusal, MandatorySizes,
-    OsEntropy, PathCodec, PmtuControl, ReadReport, Refusal, SecondaryRx, MAX_U,
+    ControlSizes, Disposition, EncodeInput, EntropyFailure, Ingress, Limits, MandatoryRefusal,
+    MandatorySizes, OsEntropy, PathCodec, PmtuControl, ReadReport, Refusal, SecondaryRx, MAX_U,
 };
 use crate::noise::{Authenticated, Packet, TunnResult};
 use crate::pmtu::echo::{
@@ -1106,6 +1106,16 @@ struct EchoAdapter {
     /// (evidence generation, flow, epoch): the current one and at most one
     /// retained previous one, claim-only until the controller's expiry.
     epochs: Vec<(u64, EchoFlow, EchoEpoch)>,
+    /// An epoch drawn for the next evidence generation (by a prepared update
+    /// or the owner's construction) that is bound once the generation and
+    /// the inner source are known.
+    spare: Option<EchoEpoch>,
+    /// The inner source of the target's family, from the TUN facts last
+    /// seen (contract section 4.3).
+    source: Option<IpAddr>,
+    /// Epoch draws that failed after a generation change; the next owner
+    /// entry draws again.
+    epoch_failures: u64,
     pending: Option<EchoTrack>,
     sink: Option<FragmentSink>,
     /// Why the adapter stopped (`target_not_routed`,
@@ -1121,6 +1131,9 @@ impl EchoAdapter {
         Self {
             settings,
             epochs: Vec::new(),
+            spare: None,
+            source: None,
+            epoch_failures: 0,
             pending: None,
             sink: None,
             stopped: None,
@@ -1209,7 +1222,7 @@ pub(super) struct PeerPmtu {
     mandatory: MandatorySizes,
     controller: Controller,
     ctx: PmtuControl,
-    entropy: OsEntropy,
+    entropy: OwnerEntropy,
     /// The controller's and context's shared path/profile generations.
     path_gen: u64,
     profile_gen: u64,
@@ -1319,7 +1332,58 @@ pub(super) enum ConfigRefusal {
     RestartRequired,
 }
 
-fn fresh_nonce(entropy: &mut OsEntropy) -> Option<[u8; 16]> {
+/// The owner's entropy: the OS generator. Under test a budget of successful
+/// draws can be set; once it is spent every draw fails, so a test can fail
+/// any one draw -- a nonce, an epoch identifier, or the key after its
+/// identifier (a partial draw).
+pub(super) struct OwnerEntropy {
+    #[cfg(test)]
+    budget: Mutex<Option<usize>>,
+}
+
+impl OwnerEntropy {
+    fn new() -> Self {
+        Self {
+            #[cfg(test)]
+            budget: Mutex::new(None),
+        }
+    }
+
+    fn draw(&self, dest: &mut [u8]) -> Result<(), EntropyFailure> {
+        #[cfg(test)]
+        {
+            let mut budget = self.budget.lock();
+            if let Some(n) = budget.as_mut() {
+                if *n == 0 {
+                    return Err(EntropyFailure);
+                }
+                *n -= 1;
+            }
+        }
+        OsEntropy.fill(dest)
+    }
+
+    /// Allow `n` more successful draws, then fail every one; `None` lifts
+    /// the limit.
+    #[cfg(test)]
+    pub(super) fn set_budget(&self, n: Option<usize>) {
+        *self.budget.lock() = n;
+    }
+}
+
+impl ControlEntropy for OwnerEntropy {
+    fn fill(&mut self, dest: &mut [u8]) -> Result<(), EntropyFailure> {
+        self.draw(dest)
+    }
+}
+
+impl ControlEntropy for &OwnerEntropy {
+    fn fill(&mut self, dest: &mut [u8]) -> Result<(), EntropyFailure> {
+        self.draw(dest)
+    }
+}
+
+fn fresh_nonce(entropy: &mut dyn ControlEntropy) -> Option<[u8; 16]> {
     #[cfg(test)]
     if let Some(n) = test_nonces::take() {
         return Some(n);
@@ -1637,13 +1701,24 @@ impl PeerPmtu {
         // Everything that can refuse runs first under a placeholder identity:
         // a refused configuration spends no owner identity.
         Self::validate(&settings, amnezia, endpoint)?;
+        let entropy = OwnerEntropy::new();
+        // A configured echo's first adapter epoch (contract section 6.2),
+        // bound to the first evidence generation once the inner source is
+        // known.
+        let echo = match settings.secondary {
+            Some(e) => {
+                let mut a = EchoAdapter::new(e);
+                a.spare = Some(EchoEpoch::draw(|d| entropy.draw(d)).ok_or(ConfigRefusal::Entropy)?);
+                Some(a)
+            }
+            None => None,
+        };
         // The identity its first mandatory WG response is owned under: an
         // owner that could never own one is refused before it exists.
         let response_spare =
             ProcessPmtu::next_id(&process.next_output).ok_or(ConfigRefusal::Exhausted)?;
         let id = ProcessPmtu::next_id(&process.next_owner).ok_or(ConfigRefusal::Exhausted)?;
         let (mandatory, family, controller, ctx) = Self::parts(&settings, amnezia, endpoint, id)?;
-        let entropy = OsEntropy;
         Ok(Self {
             id,
             process: Arc::clone(process),
@@ -1675,7 +1750,7 @@ impl PeerPmtu {
             stopped: None,
             os_hints: false,
             hint_socket: None,
-            echo: settings.secondary.map(EchoAdapter::new),
+            echo,
             #[cfg(test)]
             inject_failure: Mutex::new(None),
             #[cfg(test)]
@@ -2371,10 +2446,23 @@ impl PeerPmtu {
         if let Some(refusal) = self.inject_failure.lock().take() {
             return Err(refusal);
         }
-        let nonce = fresh_nonce(&mut OsEntropy).ok_or(ConfigRefusal::Entropy)?;
+        let nonce = fresh_nonce(&mut &self.entropy).ok_or(ConfigRefusal::Entropy)?;
         // Dry run on a scratch controller: the very configuration and nonce
         // the commit applies.
         Controller::new(config, nonce).map_err(|_| ConfigRefusal::Invalid)?;
+        // Every committed change makes a new evidence generation, and a
+        // running secondary a new adapter epoch with it (sections 6.2 and
+        // 9.4b A.4): drawn here, so the commit installs it at once. A change
+        // of the secondary itself is refused without one; any other change
+        // proceeds, and the owner draws again at its next entry.
+        let echo_epoch = match config.secondary {
+            Some(_) => match EchoEpoch::draw(|d| self.entropy.draw(d)) {
+                Some(e) => Some(e),
+                None if changed => return Err(ConfigRefusal::Entropy),
+                None => None,
+            },
+            None => None,
+        };
         Ok(PreparedProfile {
             settings,
             mandatory,
@@ -2383,6 +2471,8 @@ impl PeerPmtu {
             nonce,
             secondary_only,
             secondary_dropped,
+            echo_epoch,
+            echo_source: None,
         })
     }
 
@@ -2412,6 +2502,11 @@ impl PeerPmtu {
             ..self.controller.config()
         };
         Controller::new(config, p.nonce).map_err(|_| ConfigRefusal::Invalid)?;
+        if config.secondary.is_some() {
+            // The restarted adapter's epoch (section 9.4b A.4).
+            p.echo_epoch =
+                Some(EchoEpoch::draw(|d| self.entropy.draw(d)).ok_or(ConfigRefusal::Entropy)?);
+        }
         p.config = config;
         p.gen = self.profile_gen;
         p.secondary_only = true;
@@ -2446,10 +2541,11 @@ impl PeerPmtu {
     /// plan prepared against a generation that is no longer the current one
     /// is stale -- something committed in between -- and is never applied:
     /// E stops fail-closed and visibly (`stale_profile_plan`) instead.
-    pub(super) fn commit_profile(&mut self, p: PreparedProfile, now: MonotonicMillis) {
+    pub(super) fn commit_profile(&mut self, mut p: PreparedProfile, now: MonotonicMillis) {
         if self.stopped.is_some() {
             return;
         }
+        let epoch = p.echo_epoch.take();
         if p.secondary_only {
             if p.gen != self.profile_gen {
                 self.fail_closed(now, "stale_profile_plan");
@@ -2470,6 +2566,7 @@ impl PeerPmtu {
                     epoch_nonce: p.nonce,
                 },
             );
+            self.install_echo_epoch(epoch, p.echo_source, now);
             return;
         }
         if Some(p.gen) != self.profile_gen.checked_add(1) {
@@ -2501,6 +2598,75 @@ impl PeerPmtu {
                 epoch_nonce: p.nonce,
             },
         );
+        self.install_echo_epoch(epoch, p.echo_source, now);
+    }
+
+    /// An owner just attached with a configured echo: its first epoch is
+    /// bound and its discriminator reserved before any traffic is read.
+    pub(super) fn echo_attached(&mut self, now: MonotonicMillis) {
+        let now = now.0.max(self.last_now);
+        self.install_echo_epoch(None, None, now);
+    }
+
+    /// After a committed change: the prepared epoch becomes the new evidence
+    /// generation's, and the claim filter shows its discriminator at once --
+    /// while E is still selected and before any tier-I request exists
+    /// (sections 6.1, 6.2 and 9.4b A.4).
+    fn install_echo_epoch(&mut self, epoch: Option<EchoEpoch>, source: Option<IpAddr>, now: u64) {
+        if let Some(a) = self.echo.as_mut().filter(|a| a.stopped.is_none()) {
+            if source.is_some() {
+                a.source = source;
+            }
+            if epoch.is_some() {
+                a.spare = epoch;
+            }
+        }
+        self.ensure_echo_epoch();
+        self.refresh_claim(now);
+    }
+
+    /// Bind an adapter epoch to the controller's current evidence generation
+    /// (section 6.2: a new epoch with every evidence-generation change): the
+    /// prepared one if it waits, else a fresh draw. A failed draw leaves the
+    /// generation without an epoch -- nothing is reserved for it, and a
+    /// request is refused locally -- and the next owner entry draws again.
+    fn ensure_echo_epoch(&mut self) {
+        if self.stopped.is_some() {
+            return;
+        }
+        let status = self.controller.status();
+        if status.secondary_generation == 0 {
+            return;
+        }
+        let generation = status.binding.evidence;
+        let PeerPmtu { echo, entropy, .. } = self;
+        let Some(a) = echo.as_mut().filter(|a| a.stopped.is_none()) else {
+            return;
+        };
+        let Some(flow) = a.source.and_then(|s| EchoFlow::new(s, a.settings.target)) else {
+            return;
+        };
+        if a.epochs
+            .iter()
+            .any(|(g, f, _)| *g == generation && *f == flow)
+        {
+            return;
+        }
+        let epoch = match a.spare.take() {
+            Some(e) => e,
+            None => match EchoEpoch::draw(|d| entropy.draw(d)) {
+                Some(e) => e,
+                None => {
+                    a.epoch_failures = a.epoch_failures.saturating_add(1);
+                    return;
+                }
+            },
+        };
+        a.epochs.retain(|(g, _, _)| *g != generation);
+        a.epochs.push((generation, flow, epoch));
+        while a.epochs.len() > 2 {
+            a.epochs.remove(0);
+        }
     }
 
     /// A live device-wide change this owner could not prepare: E stops
@@ -3315,7 +3481,12 @@ impl PeerPmtu {
         // Whether the pinned connected socket carries the error option: read
         // back once per socket, before anything is sent on it.
         let _ = self.connected_hint_socket(peer);
-        self.advance(peer, now)
+        let now = self.advance(peer, now);
+        if let Some(a) = self.echo.as_mut() {
+            a.source = echo_source(&self.settings, env.tun, a.settings.target);
+        }
+        self.ensure_echo_epoch();
+        now
     }
 
     /// The common end of an owner entry: a connection expiry the Noise
@@ -3324,6 +3495,7 @@ impl PeerPmtu {
         f.shutdown_endpoint |= std::mem::take(&mut self.connection_expired);
         self.drain_cancellations();
         let now = self.last_now;
+        self.ensure_echo_epoch();
         self.refresh_claim(now);
         // A writable wait lasts exactly as long as blocked work on its socket:
         // once nothing is blocked there -- sent, expired, canceled,
@@ -3518,8 +3690,8 @@ impl PeerPmtu {
     }
 
     /// Serialize a tier-I request (contract sections 4 and 7.2): the epoch of
-    /// the request's evidence generation (drawn on first use: a nonzero
-    /// identifier and a fresh `K_fill`), a fresh nonzero nonce per attempt
+    /// the request's evidence generation (drawn when that generation began:
+    /// a nonzero identifier and a fresh `K_fill`), a fresh nonzero nonce per attempt
     /// drawn only after every codec refusal, and the exact inner packet
     /// sealed by `pmtu_seal_inner`. The adapter keeps what a reply must
     /// repeat. A stopped adapter, an unknown source or an entropy failure is
@@ -3550,30 +3722,14 @@ impl PeerPmtu {
         } = self;
         let adapter = echo.as_mut().expect("checked above");
         let evidence = request.binding.evidence;
-        if !adapter
-            .epochs
-            .iter()
-            .any(|(g, f, _)| *g == evidence && *f == flow)
-        {
-            let mut id = [0u8; 2];
-            let mut key = [0u8; 32];
-            entropy.fill(&mut id).map_err(|_| Refusal::EntropyFailure)?;
-            entropy
-                .fill(&mut key)
-                .map_err(|_| Refusal::EntropyFailure)?;
-            let epoch =
-                EchoEpoch::new(u16::from_be_bytes(id), key).ok_or(Refusal::EntropyFailure)?;
-            adapter.epochs.retain(|(g, _, _)| *g != evidence);
-            adapter.epochs.push((evidence, flow, epoch));
-            while adapter.epochs.len() > 2 {
-                adapter.epochs.remove(0);
-            }
-        }
+        // The epoch was drawn when this evidence generation began (section
+        // 6.2); without one (a failed draw, retried at the next entry) the
+        // request is refused locally, before anything is spent.
         let epoch = &adapter
             .epochs
             .iter()
             .find(|(g, f, _)| *g == evidence && *f == flow)
-            .expect("drawn above")
+            .ok_or(Refusal::EntropyFailure)?
             .2;
         let mut built = None;
         let mut build = |inner: &mut [u8]| {
@@ -3624,6 +3780,7 @@ impl PeerPmtu {
         owns: &dyn Fn(IpAddr) -> bool,
         now: u64,
     ) {
+        let generation = self.controller.status().binding.evidence;
         let Some(a) = self.echo.as_mut() else {
             return;
         };
@@ -3667,21 +3824,30 @@ impl PeerPmtu {
             a.counters.count(Unmatched::StalePath);
             return;
         }
-        let Some(track) = a.pending.as_mut() else {
-            a.counters.count(Unmatched::Late);
-            return;
-        };
-        if identifier != Some(track.pending.request.identifier) {
+        let Some(track) = a
+            .pending
+            .as_mut()
+            .filter(|t| identifier == Some(t.pending.request.identifier))
+        else {
+            // No request carries this identifier. The current epoch's: a
+            // reply with nothing pending (section 6.3). A retained previous
+            // epoch's: claim-only, never evidence (section 6.2).
+            let current = a
+                .epochs
+                .iter()
+                .any(|(g, _, e)| *g == generation && Some(e.identifier()) == identifier);
             let previous = a
                 .epochs
                 .iter()
                 .any(|(_, _, e)| Some(e.identifier()) == identifier);
-            a.counters.count(match previous {
-                true => Unmatched::PreviousEpoch,
-                false => Unmatched::Identifier,
+            a.counters.count(match (current, previous) {
+                (true, _) => Unmatched::Late,
+                (false, true) => Unmatched::PreviousEpoch,
+                (false, false) if a.pending.is_none() => Unmatched::Late,
+                (false, false) => Unmatched::Identifier,
             });
             return;
-        }
+        };
         let Some((_, _, epoch)) = a.epochs.iter().find(|(g, f, e)| {
             *g == track.pending.probe.binding.evidence
                 && *f == track.pending.request.flow
@@ -5043,6 +5209,9 @@ impl super::Device {
                     p.shutdown_endpoint();
                 }
                 p.pmtu = Some(owner);
+                if let Some(o) = p.pmtu.as_mut() {
+                    o.echo_attached(now);
+                }
                 if activate {
                     if let Some(o) = p.pmtu.as_mut() {
                         o.activate(now);
@@ -5153,6 +5322,22 @@ pub(super) struct PreparedProfile {
     /// A live change made the configured secondary unsupportable: it stops
     /// with `secondary_unsupported_profile` while E continues (section 4.4).
     secondary_dropped: bool,
+    /// The running secondary's adapter epoch for the generation the commit
+    /// starts (section 9.4b A.4); drawn into its wiped storage.
+    echo_epoch: Option<EchoEpoch>,
+    /// The echo's inner source under the Device's TUN facts at preparation.
+    echo_source: Option<IpAddr>,
+}
+
+impl PreparedProfile {
+    /// Bind the echo's inner source under the TUN facts `tun`.
+    fn with_source(mut self, tun: &TunFacts) -> Self {
+        self.echo_source = self
+            .settings
+            .secondary
+            .and_then(|e| echo_source(&self.settings, tun, e.target));
+        self
+    }
 }
 
 /// The plan a staged peer section's PMTU keys resolve to, prepared with
@@ -5287,7 +5472,10 @@ fn prepare_profile_plan(
     // makes a transition, with its current settings.
     let unchanged = |activate: bool| match current {
         Some(o) if ordinary => Plan::Live(
-            Box::new(o.prepare_profile(o.settings(), amnezia, false, endpoint)),
+            Box::new(
+                o.prepare_profile(o.settings(), amnezia, false, endpoint)
+                    .map(|p| p.with_source(check.tun)),
+            ),
             activate,
         ),
         _ if activate => Plan::Activate,
@@ -5332,21 +5520,30 @@ fn prepare_profile_plan(
                 && owner.echo.as_ref().is_some_and(|a| a.stopped.is_some()) =>
         {
             Ok(Plan::Update(
-                Box::new(owner.prepare_secondary_restart(amnezia, endpoint)?),
+                Box::new(
+                    owner
+                        .prepare_secondary_restart(amnezia, endpoint)?
+                        .with_source(check.tun),
+                ),
                 update.activate,
             ))
         }
         (None, _) => {
             PeerPmtu::validate(&next, amnezia, endpoint)?;
             ensure()?;
-            Ok(Plan::Attach(
-                Box::new(PeerPmtu::new(process, next, amnezia, endpoint)?),
-                update.activate,
-            ))
+            let mut owner = PeerPmtu::new(process, next, amnezia, endpoint)?;
+            if let Some(a) = owner.echo.as_mut() {
+                a.source = echo_source(&next, check.tun, a.settings.target);
+            }
+            Ok(Plan::Attach(Box::new(owner), update.activate))
         }
         (Some(_), _) if next == base => Ok(unchanged(update.activate)),
         (Some(owner), _) => Ok(Plan::Update(
-            Box::new(owner.prepare_profile(next, amnezia, true, endpoint)?),
+            Box::new(
+                owner
+                    .prepare_profile(next, amnezia, true, endpoint)?
+                    .with_source(check.tun),
+            ),
             update.activate,
         )),
     }
@@ -6184,6 +6381,26 @@ impl PeerPmtu {
                 a.counters,
             )
         })
+    }
+
+    /// The adapter's epochs as (evidence generation, identifier), oldest
+    /// first, whether a prepared epoch waits, and failed draws.
+    pub(super) fn echo_epochs(&self) -> Option<(Vec<(u64, u16)>, bool, u64)> {
+        self.echo.as_ref().map(|a| {
+            (
+                a.epochs
+                    .iter()
+                    .map(|(g, _, e)| (*g, e.identifier()))
+                    .collect(),
+                a.spare.is_some(),
+                a.epoch_failures,
+            )
+        })
+    }
+
+    /// The owner's entropy, whose draw budget a test can limit.
+    pub(super) fn test_entropy(&self) -> &OwnerEntropy {
+        &self.entropy
     }
 
     /// Deliver one controller event as the owner does (tests inject an
