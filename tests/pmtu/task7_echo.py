@@ -19,8 +19,15 @@ producer or a missing/inconsistent final host check). The diagnostic cell
 (U-9) is recorded with its status and never changes the exit.
 
 The verdict is recomputed from exactly the bound inputs
-(lab-observations.json, the named-test stdout and stderr), with the same
-identity, replay and cleanup-record rules as stage 7.L.
+(lab-observations.json, witnesses.json, the named-test stdout and
+stderr), with the same identity, replay and cleanup-record rules as stage
+7.L. witnesses.json binds, for the candidate and stage, every cell's
+witness files by role, path, size and SHA-256 (captures with tcpdump's
+reports, status samples, application and ping records). Each cell is
+judged on the observation re-derived from exactly those files
+(`task7_echo_lab.derive`); a missing, altered or misplaced witness, or a
+recorded summary that differs from what its witnesses give, leaves the
+cell INCOMPLETE -- a summary never upgrades a witness to PASS.
 """
 
 import json
@@ -32,8 +39,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import task7_matrix as m  # noqa: E402
+import task7_echo_lab as lab  # noqa: E402
 
-HARNESS_VERSION = "task7-echo/1"
+HARNESS_VERSION = "task7-echo/2"
 SCHEMA_VERSION = 1
 STAGE = "7.I"
 MANDATORY_CELLS = (
@@ -55,7 +63,10 @@ IDENTITY_FILES = ("task7_matrix.py", "task7_echo.py", "task7_echo_lab.py", "task
 IDENTITY_ENTRIES = IDENTITY_FILES + ("manifest",)
 NAMED_STDOUT = m.NAMED_STDOUT
 NAMED_STDERR = m.NAMED_STDERR
-INPUT_FILES = ("lab-observations.json", NAMED_STDOUT, NAMED_STDERR)
+WITNESSES = "witnesses.json"
+INPUT_FILES = ("lab-observations.json", WITNESSES, NAMED_STDOUT, NAMED_STDERR)
+WITNESS_FAILURES = (lab.SetupError, lab.task6_pcap.CaptureError, OSError, ValueError, KeyError,
+                    TypeError, IndexError)
 REQUIRED_NAMED = tuple("device::pmtu_tests::echo_device::" + n for n in (
     "secondary_rx7_deadline_equality",
     "secondary_rx8_adoption_cancels_first",
@@ -77,6 +88,7 @@ REQUIRED_NAMED = tuple("device::pmtu_tests::echo_device::" + n for n in (
     "task7_i_many_peers_share_initiation_budget",
     "task7_i_retained_state_bounded",
     "task7_i_e_regression_unchanged",
+    "task7_i_update_reserves_new_epoch_before_any_request",
     "uapi_echo_update_follows_e_first",
     "uapi_echo_update_retains_local_bound",
 ))
@@ -246,11 +258,69 @@ def input_digests(ev):
     return out
 
 
-def read_inputs(ev, names):
+def witnessed(ev, sec, recorded, doc, candidate):
+    """Every cell's observation as its bound witness files give it.
+    `recorded` is the run's summary (lab-observations.json), `doc` the
+    witness inventory (witnesses.json). A cell the run recorded as
+    incomplete stays so; otherwise the inventory must bind exactly the
+    cell's witnesses, each intact, the derivation must succeed, and the
+    summary must equal the derived observation -- else the cell is
+    incomplete. Only derived observations are judged."""
+    out = {}
+    why = None
+    if not isinstance(doc, dict):
+        why = "no readable witness inventory (%s)" % WITNESSES
+    else:
+        for key, want in (("schema", 1), ("harness", HARNESS_VERSION), ("stage", STAGE),
+                          ("candidate", candidate)):
+            if doc.get(key) != want:
+                why = "%s records %s %s, not %s" % (WITNESSES, key, m._kind(doc.get(key)), want)
+                break
+        else:
+            if not isinstance(doc.get("cells"), dict):
+                why = "%s has no per-cell inventory" % WITNESSES
+    for c in sec["cells"]:
+        cid = c["id"]
+        rec = recorded.get(cid) if isinstance(recorded, dict) else None
+        if isinstance(rec, dict) and "incomplete" in rec:
+            out[cid] = rec
+            continue
+        if why:
+            out[cid] = {"incomplete": "witnesses: " + why}
+            continue
+        bad = lab.witness_errors(ev, cid, doc["cells"].get(cid))
+        if bad is None:
+            try:
+                derived = lab.derive(ev, cid)
+            except WITNESS_FAILURES as e:
+                bad = "%s: %s" % (type(e).__name__, e)
+        if bad is not None:
+            out[cid] = {"incomplete": "witnesses: " + bad}
+        elif not isinstance(rec, dict):
+            out[cid] = {"incomplete": "no recorded observation for its witnesses"}
+        elif not m._same_json(lab.norm(rec), derived):
+            keys = sorted(k for k in set(rec) | set(derived)
+                          if not m._same_json(lab.norm(rec).get(k), derived.get(k)))
+            out[cid] = {"incomplete": "witnesses: the recorded summary is not what its "
+                                      "witnesses give (%s)" % ", ".join(keys[:8])}
+        else:
+            out[cid] = derived
+    return out
+
+
+def read_inputs(ev, names, candidate):
     try:
-        cells = m.load(m.input_path(ev, "lab-observations.json"))
+        recorded = m.load(m.input_path(ev, "lab-observations.json"))
     except (OSError, ValueError):
-        cells = None
+        recorded = None
+    try:
+        doc = m.load(m.input_path(ev, WITNESSES))
+    except (OSError, ValueError):
+        doc = None
+    cells = None
+    if isinstance(recorded, dict):
+        sec = {"cells": [{"id": cid} for cid in MANDATORY_CELLS + DIAGNOSTIC_CELLS]}
+        cells = witnessed(ev, sec, recorded, doc, candidate)
     try:
         with open(m.input_path(ev, NAMED_STDOUT)) as f:
             text = f.read()
@@ -274,7 +344,7 @@ def completion_errors(meta, sec, text):
 def finish(ev, sec, meta, forced=None):
     meta["inputs"] = input_digests(ev)
     if forced is None:
-        cells, named, text = read_inputs(ev, sec["named_tests"]["names"])
+        cells, named, text = read_inputs(ev, sec["named_tests"]["names"], meta.get("candidate"))
         incomplete = completion_errors(meta, sec, text)
         meta["completion"] = incomplete
         result = evaluate(sec, cells, named, incomplete)
@@ -339,15 +409,19 @@ def run(args):
     a.tag, a.work_dir, a.repo = "t7i", work, args.repo
     a.old_boringtun, a.awg_go, a.awg31_go = args.old_boringtun, args.awg_go, args.awg31_go
     a.old_revision = args.old_revision
-    lab = task7_echo_lab.Lab7I(ev, src, a)
-    lab.ns_file = os.path.join(ev, "namespaces.txt")
+    runner = task7_echo_lab.Lab7I(ev, src, a)
+    runner.ns_file = os.path.join(ev, "namespaces.txt")
     try:
-        cells = lab.run_cells([c["id"] for c in sec["cells"]])
+        cells = runner.run_cells([c["id"] for c in sec["cells"]])
     finally:
-        lab.cleanup()
-    meta["lab"] = lab.meta
+        runner.cleanup()
+    meta["lab"] = runner.meta
     with open(os.path.join(ev, "lab-observations.json"), "w") as f:
         json.dump(cells, f, indent=1, sort_keys=True, default=task7_echo_lab.default)
+    with open(os.path.join(ev, WITNESSES), "w") as f:
+        json.dump({"schema": 1, "harness": HARNESS_VERSION, "stage": STAGE,
+                   "candidate": args.candidate, "cells": runner.witnesses}, f, indent=1,
+                  sort_keys=True)
     return finish(ev, sec, meta)
 
 
@@ -384,7 +458,8 @@ def replay_errors(args, sec, old):
                 errors.append("inputs: %s is not the file the run bound" % name)
     if errors:
         return errors, None
-    cells, named, text = read_inputs(args.evidence_dir, sec["named_tests"]["names"])
+    cells, named, text = read_inputs(args.evidence_dir, sec["named_tests"]["names"],
+                                     args.candidate)
     incomplete = completion_errors(meta, sec, text)
     res = evaluate(sec, cells, named, incomplete)
     for key in ("cells", "named_tests", "exit"):

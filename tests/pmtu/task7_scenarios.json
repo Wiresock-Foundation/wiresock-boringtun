@@ -273,7 +273,7 @@
   ],
   "echo": {
     "schema": 1,
-    "harness": "task7-echo/1",
+    "harness": "task7-echo/2",
     "stage": "7.I",
     "stage_feature": "echo",
     "named_tests": {
@@ -299,6 +299,7 @@
         "device::pmtu_tests::echo_device::task7_i_many_peers_share_initiation_budget",
         "device::pmtu_tests::echo_device::task7_i_retained_state_bounded",
         "device::pmtu_tests::echo_device::task7_i_e_regression_unchanged",
+        "device::pmtu_tests::echo_device::task7_i_update_reserves_new_epoch_before_any_request",
         "device::pmtu_tests::echo_device::uapi_echo_update_follows_e_first",
         "device::pmtu_tests::echo_device::uapi_echo_update_retains_local_bound"
       ]
@@ -705,6 +706,31 @@
           {
             "metric": "oracle.max_answered_len",
             "op": "<=",
+            "value": 1000
+          },
+          {
+            "metric": "s_oracle.answered",
+            "op": ">=",
+            "value": 1
+          },
+          {
+            "metric": "s_oracle.replies_ok",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "s_oracle.max_request_len",
+            "op": "<=",
+            "value": 1000
+          },
+          {
+            "metric": "s_oracle.max_answered_len",
+            "op": "<=",
+            "value": 1000
+          },
+          {
+            "metric": "s_oracle.not_reached_max",
+            "op": ">",
             "value": 1000
           }
         ]

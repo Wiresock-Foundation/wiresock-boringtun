@@ -17,11 +17,20 @@ pass (no reassembly can hide a clamp). The inner segment X -- S has MTU
 1000: a larger DF request is dropped there.
 
 Every cell is judged from independent places: A's UAPI status (the
-product's claim), captures on both sides of R and on A's and B's tunnel
-interfaces (decoded by task6_pcap.py), and an independent stdlib oracle of
-the echo bytes on B's tunnel (request layout, the reply's source and its
-byte-identical payload) and of the outer mapping U = L + 32 + S4. Setup
-problems raise and leave a cell INCOMPLETE; they are never a verdict.
+product's claim), captures on both sides of R, on A's and B's tunnel
+interfaces and, for a target beyond the peer, on S itself (decoded by
+task6_pcap.py), and an independent stdlib oracle of the echo bytes on B's
+tunnel and at S (request layout, the reply's source, checksum and
+byte-identical payload) and of the outer mapping U = L + 32 + S4, each
+request correlated with its own outer datagram. Setup problems raise and
+leave a cell INCOMPLETE; they are never a verdict.
+
+Every decisive observation is derived from the cell's own witness files
+(`derive`): the status samples, the captures with tcpdump's final reports,
+the application receiver and the ping record. A run records each cell's
+files by role, path, size and digest (`inventory`); the offline evaluator
+re-derives every observation from exactly those files, so a summary alone
+never stands in for a missing or contradicting witness.
 """
 
 import hashlib
@@ -42,6 +51,10 @@ from task6_lab import APP_PORT, WG_A, WG_B, SetupError  # noqa: E402
 
 MAGIC = b"BTPMTUI1"
 SEGMENT_MTU = 1000
+# An outer datagram reaches B's side of R at most this long before B's
+# tunnel shows the inner packet it carries.
+MAP_WINDOW_S = 0.5
+WG_INITIATION_U = 148
 MANDATORY = (
     "t7-i-tunnel-host-v4-asym-a",
     "t7-i-tunnel-host-v4-asym-b",
@@ -103,6 +116,53 @@ def summarize(st):
     }
 
 
+class Fold:
+    """What A's status showed over a window (Branch R: a search is observed,
+    not required to complete). Fed sample by sample while a cell runs, and
+    replayed from the recorded samples offline, so both give the same
+    result. `until`: `window` is met once I confirmed anything; `confirm`
+    once I confirmed `goal` or more; `fallback` at the local fallback that
+    follows an unreachable secondary (not the fallback A reports before its
+    transport qualifies); `ready` at secondary readiness."""
+
+    def __init__(self, until, goal):
+        self.until, self.goal = until, goal
+        self.met = False
+        self.seen = {"i_confirmed_max": None, "scopes_seen": set(), "states_seen": set(),
+                     "secondary_ready_seen": False, "session_generations": set(),
+                     "operational_max": None}
+
+    def add(self, raw):
+        """Fold one raw status sample; whether the stop condition holds now.
+        Raises SetupError for a sample that does not parse."""
+        s = summarize(raw)
+        seen = self.seen
+        seen["states_seen"].add(s["state"])
+        seen["session_generations"].add(raw.get("pmtu_session_generation"))
+        if s["secondary_state"] == "ready":
+            seen["secondary_ready_seen"] = True
+        if s["tier"] == "i" and s["confirmed_u"] is not None:
+            seen["i_confirmed_max"] = max(seen["i_confirmed_max"] or 0, s["confirmed_u"])
+            seen["scopes_seen"].add(s["scope"])
+        if s["operational_u"] is not None:
+            seen["operational_max"] = max(seen["operational_max"] or 0, s["operational_u"])
+        cond = {"window": seen["i_confirmed_max"] is not None,
+                "confirm": (seen["i_confirmed_max"] or 0) >= self.goal,
+                "fallback": (s["state"] == "local_fallback"
+                             and s["secondary_state"] == "unreachable"),
+                "ready": s["secondary_state"] == "ready"}[self.until]
+        self.met = self.met or cond
+        return cond
+
+    def result(self):
+        seen = dict(self.seen)
+        seen["condition_met"] = self.met
+        seen["scopes_seen"] = sorted(x for x in seen["scopes_seen"] if x)
+        seen["states_seen"] = sorted(x for x in seen["states_seen"] if x)
+        seen["session_generations"] = len([x for x in seen["session_generations"] if x])
+        return seen
+
+
 # ---------------------------------------------------------------- oracle
 
 
@@ -159,10 +219,11 @@ def echo_fields(ip):
     return None
 
 
-def oracle(b_tun_path, source, target):
+def oracle(b_tun_path, source, target, requests_out=None):
     """The echo exchange as B's tunnel saw it: every request's layout
     (section 4.2/7.2) and, for each, a reply from the target carrying the
-    identical payload (RFC 792 / RFC 4443 section 4.2)."""
+    identical payload (RFC 792 / RFC 4443 section 4.2). `requests_out`, a
+    list, receives each request's (timestamp, inner length)."""
     pkts = [(ts, echo_fields(ip)) for ts, ip in raw_ips(b_tun_path)]
     reqs = [(ts, f) for ts, f in pkts if f and f["type"] == "request"
             and f["src"] == source and f["dst"] == target]
@@ -188,6 +249,8 @@ def oracle(b_tun_path, source, target):
             if any(r["src"] != target for r in match):
                 wrong_source += 1
     lens = [f["len"] for _, f in reqs]
+    if requests_out is not None:
+        requests_out.extend((ts, f["len"]) for ts, f in reqs)
     return {"requests": len(reqs), "request_lens": sorted(set(lens)),
             "first_len": lens[0] if lens else None, "layout_ok": not layout_bad and bool(reqs),
             "layout_bad": layout_bad[:8], "answered": len(answered),
@@ -195,12 +258,298 @@ def oracle(b_tun_path, source, target):
             "reply_from_target": wrong_source == 0 and bool(answered)}
 
 
-def mapping(ra_pkts, inner_lens, s4, a_port=WG_A):
-    """The outer datagrams A sent carrying echo requests: every inner length
-    L the oracle saw must appear as A->B U = L + 32 + S4 (sealed exactly)."""
-    us = {p.get("u") for p in ra_pkts if p.get("sport") == a_port and p.get("u")}
-    missing = [l for l in inner_lens if l + 32 + s4 not in us]
-    return {"mapped": not missing and bool(inner_lens), "unmapped_lens": missing[:8]}
+def s_oracle(s_path, source, target, b_requests):
+    """The echo exchange at the beyond-peer endpoint S itself: which
+    requests reached it, and the replies it originated -- from the target,
+    code 0, valid checksums, the request's exact length and payload. B
+    observing a request is not S receiving it: `not_reached_lens` are the
+    lengths B's tunnel showed that never arrived at S."""
+    pkts = [echo_fields(ip) for _, ip in raw_ips(s_path)]
+    reqs = [f for f in pkts if f and f["type"] == "request"
+            and f["src"] == source and f["dst"] == target]
+    reps = [f for f in pkts if f and f["type"] == "reply" and f["dst"] == source]
+    answered, bad = [], 0
+    for f in reqs:
+        match = [r for r in reps if r["id"] == f["id"] and r["seq"] == f["seq"]
+                 and r["payload"] == f["payload"]]
+        if match:
+            answered.append(f["len"])
+            if any(not (r["src"] == target and r["ip_ok"] and r["icmp_ok"] and r["code"] == 0
+                        and r["len"] == f["len"]) for r in match):
+                bad += 1
+    reached = {f["len"] for f in reqs}
+    not_reached = sorted({length for _, length in b_requests} - reached)
+    return {"requests": len(reqs), "request_lens": sorted(reached),
+            "max_request_len": max(reached, default=0), "answered": len(answered),
+            "max_answered_len": max(answered, default=0),
+            "replies_ok": bool(answered) and bad == 0, "seen_at_b": len(b_requests),
+            "not_reached_lens": not_reached[:8], "not_reached_max": max(not_reached, default=0)}
+
+
+def datagrams(path):
+    """Every unfragmented UDP datagram of a complete full capture: its time,
+    ports, payload size U, first payload byte and payload digest (the
+    packet identity used to follow one datagram across interfaces)."""
+    out = []
+    for ts, ip in raw_ips(path):
+        v = ip[0] >> 4
+        if v == 4 and len(ip) >= 28 and ip[9] == 17:
+            ihl = (ip[0] & 0x0F) * 4
+            flags = struct.unpack("!H", ip[6:8])[0]
+            if flags & 0x3FFF:
+                continue
+            total = struct.unpack("!H", ip[2:4])[0]
+            udp = ip[ihl:total]
+        elif v == 6 and len(ip) >= 48 and ip[6] == 17:
+            udp = ip[40:40 + struct.unpack("!H", ip[4:6])[0]]
+        else:
+            continue
+        if len(udp) < 8:
+            continue
+        sport, dport = struct.unpack("!HH", udp[:4])
+        payload = bytes(udp[8:])
+        out.append({"ts": ts, "sport": sport, "dport": dport, "u": len(payload),
+                    "first": payload[0] if payload else None,
+                    "digest": hashlib.sha256(payload).hexdigest()})
+    return out
+
+
+def mapping(ra, rb, requests, s4, a_port=WG_A, b_port=WG_B, window=MAP_WINDOW_S):
+    """Each request B's tunnel showed, (timestamp, inner length L), must be
+    carried by its own outer datagram: A -> B on R's B side (`rb`) with
+    U = L + 32 + S4, at most `window` seconds before B's tunnel showed it,
+    the very bytes R received from A (`ra`) no later; the latest such
+    datagram is taken and none serves two requests. Repetition or
+    unrelated same-size traffic outside that window maps nothing."""
+    seen_ra = {}
+    for d in ra:
+        if d["sport"] == a_port and d["dport"] == b_port:
+            seen_ra.setdefault(d["digest"], []).append(d["ts"])
+    cands = [d for d in rb if d["sport"] == a_port and d["dport"] == b_port]
+    used, missing = set(), []
+    for ts, length in sorted(requests):
+        u = length + 32 + s4
+        pick = None
+        for i, d in enumerate(cands):
+            if i in used or d["u"] != u or not ts - window <= d["ts"] <= ts:
+                continue
+            if not any(t <= d["ts"] for t in seen_ra.get(d["digest"], ())):
+                continue
+            if pick is None or d["ts"] > cands[pick]["ts"]:
+                pick = i
+        if pick is None:
+            missing.append(length)
+        else:
+            used.add(pick)
+    return {"mapped": not missing and bool(requests), "requests": len(requests),
+            "unmapped_lens": sorted(set(missing))[:8], "window_s": window}
+
+
+def handshake_inits(ra, b_port=WG_B, a_port=WG_A):
+    """B's handshake initiations as R's A side saw them: one observation
+    point, each datagram once (by payload digest), in time order."""
+    out, seen = [], set()
+    for d in sorted(ra, key=lambda d: d["ts"]):
+        if (d["sport"] == b_port and d["dport"] == a_port and d["first"] == 1
+                and d["u"] == WG_INITIATION_U and d["digest"] not in seen):
+            seen.add(d["digest"])
+            out.append(d)
+    return out
+
+
+def handshake_phases(inits, phases):
+    """Initiations per recorded phase: `observe` [t_app, t_observe_end],
+    `idle` [t_idle_start, t_idle_end] (A's sender stopped), `other`."""
+    counts = {"observe": 0, "idle": 0, "other": 0}
+    for d in inits:
+        if phases["t_app"] <= d["ts"] <= phases["t_observe_end"]:
+            counts["observe"] += 1
+        elif (phases.get("t_idle_start") is not None
+              and phases["t_idle_start"] <= d["ts"] <= phases["t_idle_end"]):
+            counts["idle"] += 1
+        else:
+            counts["other"] += 1
+    return counts
+
+
+# ---------------------------------------------------------------- witnesses
+
+DEFAULTS = dict(fwd=1472, rev=1472, peer="old", target="tunnel", scope="tunnel_host",
+                block_echo=False, family=4, awg="", fallback=None, until="window", goal=1200,
+                limit=900, linger=60, ping=False, observe_handshakes=0)
+CELLS = {
+    "t7-i-tunnel-host-v4-asym-a": dict(fwd=1472, rev=1252),
+    "t7-i-tunnel-host-v4-asym-b": dict(fwd=1252, rev=1472),
+    "t7-i-echo-blocked": dict(block_echo=True, fallback=1300, until="fallback", limit=600),
+    "t7-i-ptb-blocked-echo-allowed": dict(fwd=1392, rev=1392),
+    "t7-i-beyond-peer-segment": dict(target="beyond", scope="beyond_peer"),
+    "t7-i-no-responder": dict(target="none", scope="beyond_peer", fallback=1300,
+                              until="fallback", limit=600),
+    "t7-i-user-ping-delivered": dict(ping=True, until="ready", limit=600),
+    "t7-i-stock-wg-plain": dict(peer="awg", until="confirm", limit=600),
+    "t7-i-awg-s4-64": dict(peer="awg31", awg="s4=64" + chr(10), until="confirm", limit=600),
+    "t7-i-ipv6-inner": dict(family=6, until="confirm", limit=600),
+    "t7-i-remote-handshake-observation": dict(until="ready", limit=600, observe_handshakes=200),
+}
+# Each witness role's file in the cell's directory.
+ROLE_FILES = {
+    "cell": "cell.json", "phases": "phases.json", "status": "status-trace.json",
+    "app-b": "recv-b.jsonl", "ra": "ra.pcap", "ra-report": "ra.pcap.txt", "rb": "rb.pcap",
+    "rb-report": "rb.pcap.txt", "tun-a": "tun-a.pcap", "tun-a-report": "tun-a.pcap.txt",
+    "tun-b": "tun-b.pcap", "tun-b-report": "tun-b.pcap.txt", "s": "s.pcap",
+    "s-report": "s.pcap.txt", "ping": "ping-a.json", "idle-status": "status-after-idle.json",
+}
+BASE_ROLES = ("cell", "phases", "status", "app-b", "ra", "ra-report", "rb", "rb-report",
+              "tun-a", "tun-a-report", "tun-b", "tun-b-report")
+
+
+def spec_of(cid):
+    """A cell's parameters, every default resolved."""
+    return dict(DEFAULTS, **CELLS[cid])
+
+
+def roles_for(cid):
+    """The witness roles cell `cid` requires."""
+    spec = spec_of(cid)
+    roles = list(BASE_ROLES)
+    if spec["target"] == "beyond":
+        roles += ["s", "s-report"]
+    if spec["ping"]:
+        roles.append("ping")
+    if spec["observe_handshakes"]:
+        roles.append("idle-status")
+    return tuple(roles)
+
+
+def role_path(cid, role):
+    """A witness's path relative to the evidence directory."""
+    return "lab/%s/%s" % (cid, ROLE_FILES[role])
+
+
+def _abs(ev, rel):
+    return os.path.join(ev, *rel.split("/"))
+
+
+def norm(obj):
+    """`obj` as its JSON form reads back (bytes as hex)."""
+    return json.loads(json.dumps(obj, sort_keys=True, default=default))
+
+
+def inventory(ev, cid):
+    """Cell `cid`'s witnesses in `ev`: every required file by role, path,
+    size and SHA-256. Raises SetupError when one is missing."""
+    out = []
+    for role in roles_for(cid):
+        rel = role_path(cid, role)
+        try:
+            with open(_abs(ev, rel), "rb") as f:
+                data = f.read()
+        except OSError:
+            raise SetupError("witness %s (%s) is missing" % (role, rel))
+        out.append({"role": role, "path": rel, "bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest()})
+    return out
+
+
+def witness_errors(ev, cid, entries):
+    """Why `entries` is not the exact, intact witness inventory of cell
+    `cid` in `ev`; None when it is."""
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        return "no witness inventory for the cell"
+    roles = [e.get("role") for e in entries]
+    want = roles_for(cid)
+    if sorted(map(str, roles)) != sorted(want):
+        return "the inventory binds roles %s, not %s" % (sorted(map(str, roles)), sorted(want))
+    for e in entries:
+        rel = role_path(cid, e["role"])
+        if e.get("path") != rel:
+            return "%s is bound as %r, not %s" % (e["role"], e.get("path"), rel)
+        try:
+            with open(_abs(ev, rel), "rb") as f:
+                data = f.read()
+        except OSError:
+            return "%s (%s) is missing or unreadable" % (e["role"], rel)
+        if len(data) != e.get("bytes") or hashlib.sha256(data).hexdigest() != e.get("sha256"):
+            return "%s (%s) is not the file the run bound" % (e["role"], rel)
+    return None
+
+
+def _load(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def _form(addr):
+    a = ipaddress.ip_address(addr)
+    return a.packed.hex() if a.version == 6 else str(a)
+
+
+def derive(ev, cid):
+    """Every decisive observation of cell `cid`, recomputed from its own
+    witness files in `ev` -- status samples, captures with tcpdump's final
+    reports, the application receiver, the ping and idle records -- never
+    from a summary. Raises (SetupError, task6_pcap.CaptureError, OSError,
+    ValueError, KeyError, TypeError) when a witness is missing, unreadable
+    or not this cell's."""
+    spec = spec_of(cid)
+    path = lambda role: _abs(ev, role_path(cid, role))  # noqa: E731
+    cell = _load(path("cell"))
+    if cell.get("cell") != cid or cell.get("spec") != norm(spec):
+        raise SetupError("cell.json is not cell %s's record" % cid)
+    phases = _load(path("phases"))
+    samples = _load(path("status"))["samples"]
+    if not samples:
+        raise SetupError("no status sample was recorded")
+    fold = Fold(spec["until"], spec["goal"])
+    for _, raw in samples:
+        fold.add(raw)
+    observed = fold.result()
+    obs = {"cell": cid, "fwd_u": spec["fwd"], "rev_u": spec["rev"], "observed": observed,
+           "completed": observed["condition_met"],
+           "elapsed_ms": int((phases["t_observe_end"] - phases["t_app"]) * 1000),
+           "final": summarize(samples[-1][1])}
+    if spec["ping"]:
+        ping = _load(path("ping"))
+        obs["user_ping_rc"] = ping["rc"]
+        obs["user_ping_received"] = ping["stdout"].count("bytes from")
+        obs["claimed_after_ping"] = summarize(ping["status"])["claims"]["claimed"]
+    if spec["observe_handshakes"]:
+        obs["final_after_idle"] = summarize(_load(path("idle-status")))
+    delivered = 0
+    with open(path("app-b")) as f:
+        for line in f:
+            try:
+                json.loads(line)
+                delivered += 1
+            except ValueError:
+                pass
+    obs["delivered_b"] = delivered
+    task6_pcap.evidence(path("tun-a"), full=True)
+    ra, rb = task6_pcap.packets(path("ra"), True), task6_pcap.packets(path("rb"), True)
+    obs["icmp_on_r"] = sum(1 for p in ra + rb if p.get("icmp_type") is not None
+                           and p["family"] == 4 and p["proto"] == 1)
+    obs["outer_fragments"] = sum(1 for p in ra if p["fragment"])
+    obs["max_u_rb"] = max([p.get("u") or 0 for p in rb if p.get("sport") == WG_A] or [0])
+    obs["max_u_ra"] = max([p.get("u") or 0 for p in ra if p.get("sport") == WG_B] or [0])
+    source, target = _form(cell["source"]), _form(cell["target"])
+    reqs = []
+    obs["oracle"] = oracle(path("tun-b"), source, target, reqs)
+    ra_d, rb_d = datagrams(path("ra")), datagrams(path("rb"))
+    obs["mapping"] = mapping(ra_d, rb_d, reqs, cell["s4"])
+    if spec["target"] == "beyond":
+        obs["s_oracle"] = s_oracle(path("s"), source, target, reqs)
+    inits = handshake_inits(ra_d)
+    obs["b_handshake_inits"] = len(inits)
+    if spec["observe_handshakes"]:
+        obs["b_handshake_phases"] = handshake_phases(inits, phases)
+        start = min(d["ts"] for d in ra_d) if ra_d else 0.0
+        obs["b_handshake_initiations"] = [
+            {"t_from_capture_start": round(d["ts"] - start, 3),
+             "t_from_app_start": round(d["ts"] - phases["t_app"], 3),
+             "sha256_prefix": d["digest"][:12]} for d in inits]
+        obs["phases_s"] = {k: (None if v is None else round(v - phases["t_app"], 3))
+                           for k, v in sorted(phases.items())}
+    return norm(obs)
 
 
 # ---------------------------------------------------------------- cells
@@ -279,6 +628,8 @@ class Lab7I(task6_lab.Lab):
     def __init__(self, ev, src, args):
         super().__init__(ev, src, args)
         self.observations = {}
+        # Each finished cell's witness inventory (`inventory`).
+        self.witnesses = {}
 
     def next_cell(self, name):
         with self.lock:
@@ -319,33 +670,44 @@ class Lab7I(task6_lab.Lab):
 
     # ------------------------------------------------------------ one cell
 
-    def echo_cell(self, cid, fwd=1472, rev=1472, peer="old", target="tunnel",
-                  scope="tunnel_host", block_echo=False, family=4, awg="", fallback=None,
-                  until="window", goal=1200, limit=900, linger=60, ping=False,
-                  observe_handshakes=0):
+    def echo_cell(self, cid):
+        """Run cell `cid`, keep its witness files, and derive its
+        observation from them (the same derivation the offline evaluator
+        repeats)."""
+        spec = spec_of(cid)
         c = self.next_cell(cid)
-        obs = {"cell": cid, "fwd_u": fwd, "rev_u": rev}
-        s4 = 64 if "s4=64" in awg else 0
+        s4 = 64 if "s4=64" in spec["awg"] else 0
+        family = spec["family"]
+        phases = {"t_app": None, "t_observe_end": None, "t_idle_start": None, "t_idle_end": None}
+        samples = []
         try:
             c.topology()
-            c.clamps(fwd if fwd < 1472 else None, rev if rev < 1472 else None)
+            c.clamps(spec["fwd"] if spec["fwd"] < 1472 else None,
+                     spec["rev"] if spec["rev"] < 1472 else None)
             c.segment()
+            if spec["target"] == "tunnel":
+                dst = c.inner4["b"] if family == 4 else c.inner6["b"]
+            elif spec["target"] == "beyond":
+                dst = c.seg["s"]
+            else:  # no responder: in B's tunnel prefix, assigned to nobody
+                dst = "10.250.%d.77" % c.k
+            source = c.inner4["a"] if family == 4 else c.inner6["a"]
+            with open(os.path.join(c.dir, ROLE_FILES["cell"]), "w") as f:
+                json.dump({"cell": cid, "spec": spec, "k": c.k, "source": source,
+                           "target": dst, "family": family, "s4": s4}, f, indent=1,
+                          sort_keys=True)
             c.full_capture("r", "ra", "ra")
             c.full_capture("r", "rb", "rb")
+            if spec["target"] == "beyond":
+                c.full_capture("s", "eth0", "s")
             c.start("a", self.cli, connected=True)
+            peer = spec["peer"]
             binary = {"old": self.args.old_boringtun, "awg": self.args.awg_go,
                       "awg31": self.args.awg31_go}[peer]
             c.start_peer(binary, "amneziawg-go" if peer.startswith("awg") else "legacy")
             c.full_capture("a", c.ifname["a"], "tun-a")
             c.full_capture("b", c.ifname["b"], "tun-b")
-            if target == "tunnel":
-                dst = c.inner4["b"] if family == 4 else c.inner6["b"]
-            elif target == "beyond":
-                dst = c.seg["s"]
-            else:  # no responder: in B's tunnel prefix, assigned to nobody
-                dst = "10.250.%d.77" % c.k
-            source = c.inner4["a"] if family == 4 else c.inner6["a"]
-            if block_echo:
+            if spec["block_echo"]:
                 rules = ("table inet t7iblock {\n chain in { type filter hook input priority 0;"
                          " policy accept;\n  icmp type echo-request drop\n"
                          "  icmpv6 type echo-request drop\n }\n}\n")
@@ -353,130 +715,75 @@ class Lab7I(task6_lab.Lab):
                 with open(path, "w") as f:
                     f.write(rules)
                 c.ex("b", "nft", "-f", path)
-            extra_ips = "allowed_ip=%s\n" % c.segnet if target == "beyond" else ""
-            if target == "none":
+            extra_ips = "allowed_ip=%s\n" % c.segnet if spec["target"] == "beyond" else ""
+            if spec["target"] == "none":
                 extra_ips = "allowed_ip=%s/32\n" % dst
-            if awg:
+            if spec["awg"]:
                 # Device keys precede any peer section.
                 for side in "ab":
-                    reply = c.uapi(side, "set=1\n%s\n" % awg)
+                    reply = c.uapi(side, "set=1\n%s\n" % spec["awg"])
                     if "errno=0" not in reply:
                         raise SetupError("AWG device keys refused on %s: %r" % (side, reply))
             c.configure("b", 4)
+            fallback = spec["fallback"]
             keys = ("pmtu_policy=endpoint_preferred\npmtu_activate=true\npmtu_secondary=echo\n"
                     "pmtu_secondary_target=%s\npmtu_secondary_scope=%s\n%s%s"
-                    % (dst, scope, extra_ips,
+                    % (dst, spec["scope"], extra_ips,
                        "pmtu_fallback_u=%d\n" % fallback if fallback else ""))
             c.configure("a", 4, keys)
-            if ping:
+            if spec["ping"]:
                 # A user ping toward the target before E fails: delivered,
                 # never claimed.
                 r = c.ex("a", "ping", "-c", "3", "-i", "0.5", "-W", "3", "-s", "64", dst,
                          check=False, timeout=30)
-                obs["user_ping_rc"] = r.returncode
-                obs["user_ping_received"] = r.stdout.count("bytes from")
-                st = summarize(c.status("a"))
-                obs["claimed_after_ping"] = st["claims"]["claimed"]
+                with open(os.path.join(c.dir, ROLE_FILES["ping"]), "w") as f:
+                    json.dump({"rc": r.returncode, "stdout": r.stdout, "status": c.status("a")},
+                              f, indent=1, sort_keys=True)
             c.app_recv("b", 3600)
             c.app_send("a", 100, count=1800, interval=2.0, tag=1, wait=False)
-            t0 = time.time()
-            obs["observed"], st = self.observe(c, until, goal, limit, linger)
-            obs["completed"] = obs["observed"]["condition_met"]
-            obs["elapsed_ms"] = int((time.time() - t0) * 1000)
-            obs["final"] = summarize(st)
-            if observe_handshakes:
+            phases["t_app"] = time.time()
+            self.observe(c, spec, samples)
+            phases["t_observe_end"] = time.time()
+            if spec["observe_handshakes"]:
                 c.ex("a", "pkill", "-f", "app-send", check=False)
-                time.sleep(observe_handshakes)
-                obs["final_after_idle"] = summarize(c.status("a"))
+                phases["t_idle_start"] = time.time()
+                time.sleep(spec["observe_handshakes"])
+                phases["t_idle_end"] = time.time()
+                with open(os.path.join(c.dir, ROLE_FILES["idle-status"]), "w") as f:
+                    json.dump(c.status("a"), f, indent=1, sort_keys=True)
         finally:
             c.stop()
-        obs["delivered_b"] = len(c.received("b"))
-        ra, rb = c.pcap("ra"), c.pcap("rb")
-        obs["icmp_on_r"] = sum(1 for p in ra + rb if p.get("icmp_type") is not None
-                               and p["family"] == 4 and p["proto"] == 1)
-        obs["outer_fragments"] = sum(1 for p in ra if p["fragment"])
-        obs["max_u_rb"] = max([p.get("u") or 0 for p in rb if p.get("sport") == WG_A] or [0])
-        obs["max_u_ra"] = max([p.get("u") or 0 for p in ra if p.get("sport") == WG_B] or [0])
-        def form(addr):
-            a = ipaddress.ip_address(addr)
-            return a.packed.hex() if a.version == 6 else str(a)
-        orc = oracle(c.caps["tun-b"][1], form(source), form(dst))
-        obs["oracle"] = orc
-        obs["mapping"] = mapping(ra, orc["request_lens"], s4)
-        b_inits = [p for p in ra + rb if p.get("sport") == WG_B and p.get("first") == 1]
-        obs["b_handshake_inits"] = len(b_inits)
+            with open(os.path.join(c.dir, ROLE_FILES["status"]), "w") as f:
+                json.dump({"samples": samples}, f)
+            with open(os.path.join(c.dir, ROLE_FILES["phases"]), "w") as f:
+                json.dump(phases, f, indent=1, sort_keys=True)
+        obs = derive(self.ev, cid)
+        self.witnesses[cid] = inventory(self.ev, cid)
         return cid, obs
 
-    def observe(self, c, until, goal, limit, linger):
-        """Sample A's status every second for at most `limit` seconds and
-        summarize what tier I established. Under Branch R (D-SEL2
-        unapproved) every rekey (about 120 s) restarts E, so a search is
-        observed over a window rather than required to complete:
-        `window` runs the whole window; `confirm` stops `linger` seconds
-        after I has confirmed `goal` or more; `fallback` stops at the local
-        fallback that follows an unreachable secondary (not the fallback A
-        reports before its transport qualifies) and `ready` at secondary
-        readiness."""
-        trace, last = [], {}
-        seen = {"i_confirmed_max": None, "scopes_seen": set(), "states_seen": set(),
-                "secondary_ready_seen": False, "session_generations": set(),
-                "operational_max": None}
-        met, stop = False, None
-        end = time.time() + limit
+    def observe(self, c, spec, samples):
+        """Sample A's status every second for at most the cell's `limit`
+        seconds, appending each parsed sample to `samples`, and stop as the
+        cell's `until` says (see `Fold`): `confirm` keeps `linger` more
+        seconds after its goal; `window` runs the whole window."""
+        fold = Fold(spec["until"], spec["goal"])
+        stop = None
+        end = time.time() + spec["limit"]
         while time.time() < end and (stop is None or time.time() < stop):
             try:
                 raw = c.status("a")
-                s = summarize(raw)
+                cond = fold.add(raw)
             except (OSError, SetupError):
                 time.sleep(1)
                 continue
-            last = raw
-            trace.append((round(time.time(), 1), s["state"], s["tier"], s["scope"],
-                          s["confirmed_u"], s["operational_u"], s["secondary_state"]))
-            seen["states_seen"].add(s["state"])
-            seen["session_generations"].add(raw.get("pmtu_session_generation"))
-            if s["secondary_state"] == "ready":
-                seen["secondary_ready_seen"] = True
-            if s["tier"] == "i" and s["confirmed_u"] is not None:
-                cur = seen["i_confirmed_max"]
-                seen["i_confirmed_max"] = max(cur or 0, s["confirmed_u"])
-                seen["scopes_seen"].add(s["scope"])
-            if s["operational_u"] is not None:
-                seen["operational_max"] = max(seen["operational_max"] or 0, s["operational_u"])
-            cond = {"window": seen["i_confirmed_max"] is not None,
-                    "confirm": (seen["i_confirmed_max"] or 0) >= goal,
-                    "fallback": (s["state"] == "local_fallback"
-                                 and s["secondary_state"] == "unreachable"),
-                    "ready": s["secondary_state"] == "ready"}[until]
-            if cond and not met:
-                met = True
-                if until != "window":
-                    stop = time.time() + (linger if until == "confirm" else 0)
+            samples.append((round(time.time(), 3), raw))
+            if cond and stop is None and spec["until"] != "window":
+                stop = time.time() + (spec["linger"] if spec["until"] == "confirm" else 0)
             time.sleep(1)
-        with open(os.path.join(c.dir, "status-trace.json"), "w") as f:
-            json.dump({"trace": trace, "final": last}, f)
-        seen["condition_met"] = met
-        seen["scopes_seen"] = sorted(x for x in seen["scopes_seen"] if x)
-        seen["states_seen"] = sorted(x for x in seen["states_seen"] if x)
-        seen["session_generations"] = len([x for x in seen["session_generations"] if x])
-        if not last:
+        if not samples:
             raise SetupError("no status was ever read from A")
-        return seen, last
 
-    CELLS = {
-        "t7-i-tunnel-host-v4-asym-a": dict(fwd=1472, rev=1252),
-        "t7-i-tunnel-host-v4-asym-b": dict(fwd=1252, rev=1472),
-        "t7-i-echo-blocked": dict(block_echo=True, fallback=1300, until="fallback", limit=600),
-        "t7-i-ptb-blocked-echo-allowed": dict(fwd=1392, rev=1392),
-        "t7-i-beyond-peer-segment": dict(target="beyond", scope="beyond_peer"),
-        "t7-i-no-responder": dict(target="none", scope="beyond_peer", fallback=1300,
-                                  until="fallback", limit=600),
-        "t7-i-user-ping-delivered": dict(ping=True, until="ready", limit=600),
-        "t7-i-stock-wg-plain": dict(peer="awg", until="confirm", limit=600),
-        "t7-i-awg-s4-64": dict(peer="awg31", awg="s4=64" + chr(10), until="confirm", limit=600),
-        "t7-i-ipv6-inner": dict(family=6, until="confirm", limit=600),
-        "t7-i-remote-handshake-observation": dict(until="ready", limit=600, observe_handshakes=200),
-    }
+    CELLS = CELLS
 
     def run_cells(self, ids):
         out = {}
@@ -491,9 +798,10 @@ class Lab7I(task6_lab.Lab):
                 out[cid] = {"cell": cid, "incomplete": "unknown cell"}
                 continue
             try:
-                _, obs = self.echo_cell(cid, **spec)
+                _, obs = self.echo_cell(cid)
             except (SetupError, task6_pcap.CaptureError, OSError, subprocess.SubprocessError,
-                    ValueError) as e:
+                    ValueError, KeyError, TypeError) as e:
+                self.witnesses.pop(cid, None)
                 obs = {"cell": cid, "incomplete": "setup: %s: %s" % (type(e).__name__, e)}
             out[cid] = obs
             print("%-40s %s" % (cid, json.dumps(obs, sort_keys=True)[:400]), flush=True)

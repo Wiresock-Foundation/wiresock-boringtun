@@ -1093,6 +1093,7 @@ if __name__ == "__main__":
 
 # ================================================================ stage 7.I
 
+import task6_lab  # noqa: E402
 import task7_echo as echo_stage  # noqa: E402
 import task7_echo_lab as echo_lab  # noqa: E402
 
@@ -1148,20 +1149,210 @@ def echo_satisfying(cell):
     return obs
 
 
-class EchoRecorded:
-    """A complete synthetic 7.I run, recorded by the stage's own `finish`
-    and sealed as the wrapper seals it."""
+# ---------------------------------------------------------------- synthetic witnesses
 
-    def __init__(self, test, cell_edit=None, failed_named=()):
+def _csum(data):
+    if len(data) % 2:
+        data += b"\0"
+    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def _ip(family, src, dst, proto, body, ttl=64, df=True):
+    if family == 4:
+        hdr = bytearray(struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(body), 0,
+                                    0x4000 if df else 0, ttl, proto, 0,
+                                    socket.inet_aton(src), socket.inet_aton(dst)))
+        hdr[10:12] = struct.pack("!H", _csum(bytes(hdr)))
+        return bytes(hdr) + body
+    s6, d6 = socket.inet_pton(socket.AF_INET6, src), socket.inet_pton(socket.AF_INET6, dst)
+    return struct.pack("!IHBB", 6 << 28, len(body), proto, ttl) + s6 + d6 + body
+
+
+def _echo(family, src, dst, length, request, ident, seq, nonce, ttl=64):
+    """An inner echo request or reply of total length `length` carrying the
+    I magic, the sequence copy and `nonce`."""
+    head = 20 if family == 4 else 40
+    payload = echo_lab.MAGIC + struct.pack("<Q", seq) + nonce
+    payload += bytes((i * 7) & 0xFF for i in range(length - head - 8 - len(payload)))
+    typ = (8 if request else 0) if family == 4 else (128 if request else 129)
+    icmp = bytearray(struct.pack("!BBHHH", typ, 0, 0, ident, seq & 0xFFFF) + payload)
+    if family == 4:
+        icmp[2:4] = struct.pack("!H", _csum(bytes(icmp)))
+        return _ip(4, src, dst, 1, bytes(icmp), ttl)
+    pseudo = (socket.inet_pton(socket.AF_INET6, src) + socket.inet_pton(socket.AF_INET6, dst)
+              + struct.pack("!I", len(icmp)) + b"\0\0\0" + bytes([58]))
+    icmp[2:4] = struct.pack("!H", _csum(pseudo + bytes(icmp)))
+    return _ip(6, src, dst, 58, bytes(icmp), ttl)
+
+
+def _udp(family, src, dst, sport, dport, payload):
+    return _ip(family, src, dst, 17, struct.pack("!HHHH", sport, dport, 8 + len(payload), 0)
+               + payload)
+
+
+def write_capture(path, packets, report=True):
+    """A classic RAW-IP pcap of (ts, ip) and tcpdump's final report."""
+    with open(path, "wb") as f:
+        f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 101))
+        for ts, data in sorted(packets, key=lambda p: p[0]):
+            sec = int(ts)
+            f.write(struct.pack("<IIII", sec, int(round((ts - sec) * 1e6)), len(data), len(data)))
+            f.write(data)
+    if report:
+        with open(path + ".txt", "w") as f:
+            f.write("tcpdump: listening, link-type RAW\n%d packets captured\n"
+                    "%d packets received by filter\n0 packets dropped by kernel\n"
+                    % (len(packets), len(packets)))
+
+
+def raw_status(state, tier, scope=None, confirmed=None, operational=1200,
+               secondary_state="configured", claims=(0, 0, 0, 0), generation=1):
+    def u(v):
+        return "none" if v is None else str(v)
+    return {"pmtu_state": state, "pmtu_tier": tier, "pmtu_scope": scope or "none",
+            "pmtu_reason": "none", "pmtu_capability": "unconfirmed",
+            "pmtu_confirmed_u": u(confirmed), "pmtu_operational_u": u(operational),
+            "pmtu_rr_upper_u": "none", "pmtu_reverse_envelope_u": "none",
+            "pmtu_secondary": "echo", "pmtu_secondary_state": secondary_state,
+            "pmtu_secondary_stop": "none", "pmtu_session_generation": str(generation),
+            "pmtu_secondary_claims": "requests:%d,claimed:%d,verified:%d,unowned:%d" % claims,
+            "pmtu_claimed_unmatched": ",".join("%s:0" % n for n in echo_lab.UNMATCHED)}
+
+
+def _ready(scope="echo_tunnel_host", confirmed=1200, verified=3):
+    return [raw_status("capability", "e"),
+            raw_status("base", "i", secondary_state="ready", claims=(1, 1, 1, 0)),
+            raw_status("search", "i", scope, confirmed, confirmed, "ready",
+                       (verified + 1, verified, verified, 0), 2)]
+
+
+def _fallback():
+    return [raw_status("local_fallback", "l", secondary_state="configured"),
+            raw_status("capability", "e"),
+            raw_status("readiness", "i", claims=(2, 0, 0, 0)),
+            raw_status("local_fallback", "l", None, None, 1200, "unreachable", (3, 0, 0, 0))]
+
+
+# Each cell's synthetic story: requests at B's tunnel as (L, answered at
+# B, reply passes the reverse direction), the status samples, extras.
+ECHO_STORIES = {
+    "t7-i-tunnel-host-v4-asym-a": dict(reqs=[(64, 1, 1), (1168, 1, 1), (1220, 1, 1), (1440, 1, 0)],
+                                       samples=_ready()),
+    "t7-i-tunnel-host-v4-asym-b": dict(reqs=[(64, 1, 1), (1168, 1, 1), (1220, 1, 1)],
+                                       samples=_ready()),
+    "t7-i-echo-blocked": dict(reqs=[(64, 0, 0)] * 3, samples=_fallback()),
+    "t7-i-ptb-blocked-echo-allowed": dict(reqs=[(64, 1, 1), (1168, 1, 1), (1360, 1, 1)],
+                                          samples=_ready()),
+    "t7-i-beyond-peer-segment": dict(reqs=[(64, 1, 1), (516, 1, 1), (968, 1, 1), (1168, 0, 0)],
+                                     samples=_ready("echo_tunnel_plus_path", 1000)),
+    "t7-i-no-responder": dict(reqs=[(64, 0, 0)] * 3, samples=_fallback()),
+    "t7-i-user-ping-delivered": dict(reqs=[(64, 1, 1)], samples=_ready()[:2]),
+    "t7-i-stock-wg-plain": dict(reqs=[(64, 1, 1), (1168, 1, 1)], samples=_ready()),
+    "t7-i-awg-s4-64": dict(reqs=[(64, 1, 1), (1168, 1, 1)], samples=_ready()),
+    "t7-i-ipv6-inner": dict(reqs=[(80, 1, 1), (1168, 1, 1)], samples=_ready()),
+    "t7-i-remote-handshake-observation": dict(reqs=[(64, 1, 1)], samples=_ready()[:2]),
+}
+
+
+def synth_cell(ev, cid, k, story):
+    """Write cell `cid`'s witness files as a run would leave them."""
+    spec = echo_lab.spec_of(cid)
+    d = os.path.join(ev, "lab", cid)
+    os.makedirs(d, exist_ok=True)
+    family = spec["family"]
+    s4 = 64 if "s4=64" in spec["awg"] else 0
+    h = "%x" % k
+    a4, b4 = "10.240.%d.1" % k, "10.241.%d.2" % k
+    if family == 4:
+        source = "10.250.%d.1" % k
+        target = {"tunnel": "10.250.%d.2" % k, "beyond": "10.253.%d.10" % k,
+                  "none": "10.250.%d.77" % k}[spec["target"]]
+    else:
+        source, target = "fd70:6:%s::1" % h, "fd70:6:%s::2" % h
+    with open(os.path.join(d, "cell.json"), "w") as f:
+        json.dump({"cell": cid, "spec": spec, "k": k, "source": source, "target": target,
+                   "family": family, "s4": s4}, f, sort_keys=True)
+    t0 = 1000.0 * k
+    phases = {"t_app": t0, "t_observe_end": t0 + 100, "t_idle_start": None, "t_idle_end": None}
+    if spec["observe_handshakes"]:
+        phases.update(t_idle_start=t0 + 101, t_idle_end=t0 + 301)
+    with open(os.path.join(d, "phases.json"), "w") as f:
+        json.dump(phases, f)
+    samples = [[t0 + 1 + i, st] for i, st in enumerate(story["samples"])]
+    with open(os.path.join(d, "status-trace.json"), "w") as f:
+        json.dump({"samples": samples}, f)
+    with open(os.path.join(d, "recv-b.jsonl"), "w") as f:
+        for i in range(3):
+            f.write(json.dumps({"seq": i, "len": 100}) + "\n")
+    ra, rb, tun_b, at_s = [], [], [], []
+    for i, (length, answered, back) in enumerate(story["reqs"]):
+        t = t0 + 10 + i
+        nonce = bytes([i + 1]) * 16
+        req = _echo(family, source, target, length, True, 0x4321, i + 1, nonce)
+        rep = _echo(family, target, source, length, False, 0x4321, i + 1, nonce)
+        outer = struct.pack("<IIQ", 4, 7, i + 1) + bytes(length + 32 + s4 - 16)
+        ra.append((t - 0.02, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+        rb.append((t - 0.01, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+        tun_b.append((t, req))
+        if spec["target"] == "beyond" and length <= echo_lab.SEGMENT_MTU:
+            at_s.append((t + 0.001, _echo(family, source, target, length, True, 0x4321, i + 1,
+                                          nonce, 62)))
+            at_s.append((t + 0.002, rep))
+        if answered:
+            tun_b.append((t + 0.003, rep))
+        if back:
+            back_outer = struct.pack("<IIQ", 4, 9, i + 1) + bytes(length + 32 + s4 - 16)
+            ra.append((t + 0.01, _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, back_outer)))
+    for j, when in enumerate(story.get("inits", ())):
+        init = bytes([1, 0, 0, 0]) + struct.pack("<I", j + 1) + bytes(140)
+        pkt = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, init)
+        ra.append((t0 + when, pkt))
+        rb.append((t0 + when - 0.001, pkt))
+    write_capture(os.path.join(d, "ra.pcap"), ra)
+    write_capture(os.path.join(d, "rb.pcap"), rb)
+    write_capture(os.path.join(d, "tun-a.pcap"), [])
+    write_capture(os.path.join(d, "tun-b.pcap"), tun_b)
+    if spec["target"] == "beyond":
+        write_capture(os.path.join(d, "s.pcap"), at_s)
+    if spec["ping"]:
+        with open(os.path.join(d, "ping-a.json"), "w") as f:
+            json.dump({"rc": 0, "stdout": "64 bytes from x\n" * 3,
+                       "status": raw_status("capability", "e")}, f)
+    if spec["observe_handshakes"]:
+        with open(os.path.join(d, "status-after-idle.json"), "w") as f:
+            json.dump(raw_status("base", "i", secondary_state="ready", claims=(4, 4, 4, 0)), f)
+
+
+class EchoRecorded:
+    """A complete synthetic 7.I run: every cell's witness files, the
+    observations the stage derives from them and its witness inventory,
+    recorded by the stage's own `finish` and sealed as the wrapper seals it.
+    `stories` replaces cells' stories (a measured failure is a consistent
+    story whose witnesses miss a check)."""
+
+    def __init__(self, test, stories=None, failed_named=()):
         self.repo, self.candidate, self.tree = echo_candidate_repo()
         self.dir = tempfile.mkdtemp(prefix="t7i-")
         test.addCleanup(shutil.rmtree, self.dir, True)
         sec = echo_section()
-        cells = {c["id"]: echo_satisfying(c) for c in sec["cells"]}
-        if cell_edit:
-            cell_edit(cells)
+        all_stories = dict(ECHO_STORIES)
+        all_stories["t7-i-remote-handshake-observation"] = dict(
+            all_stories["t7-i-remote-handshake-observation"], inits=(166.663, 229.913, 293.413))
+        all_stories.update(stories or {})
+        cells, wit = {}, {}
+        for k, c in enumerate(sec["cells"], 1):
+            synth_cell(self.dir, c["id"], k, all_stories[c["id"]])
+            cells[c["id"]] = echo_lab.derive(self.dir, c["id"])
+            wit[c["id"]] = echo_lab.inventory(self.dir, c["id"])
         with open(os.path.join(self.dir, "lab-observations.json"), "w") as f:
             json.dump(cells, f, indent=1, sort_keys=True)
+        with open(os.path.join(self.dir, echo_stage.WITNESSES), "w") as f:
+            json.dump({"schema": 1, "harness": echo_stage.HARNESS_VERSION,
+                       "stage": echo_stage.STAGE, "candidate": self.candidate, "cells": wit},
+                      f, indent=1, sort_keys=True)
         names = sec["named_tests"]["names"]
         write_named(self.dir, named_log(names, failed_named), "")
         for n in ("host-state-before.txt", "host-state-after.txt"):
@@ -1190,10 +1381,10 @@ class EchoRecorded:
         with open(self.path(matrix.CLEANUP_RECORD), "w") as f:
             json.dump(rec, f, indent=1, sort_keys=True)
 
-    def cli(self, candidate=None, stage="echo"):
+    def cli(self, candidate=None, stage="echo", ev=None):
         cmd = [sys.executable, "-B", MATRIX_CLI, "--evaluate", "--scenarios", MANIFEST,
                "--candidate", candidate or self.candidate, "--repo", self.repo,
-               "--evidence-dir", self.dir]
+               "--evidence-dir", ev or self.dir]
         if stage:
             cmd += ["--stage", stage]
         r = subprocess.run(cmd, capture_output=True, text=True)
@@ -1276,8 +1467,75 @@ class EchoEvaluationTests(unittest.TestCase):
         self.assertTrue(echo_lab.echo_fields(req)["df"])
         f = echo_lab.echo_fields(rep)
         self.assertEqual((f["type"], f["src"]), ("reply", "10.77.0.1"))
-        self.assertEqual(echo_lab.mapping([{"sport": 51820, "u": 548}], [516], 0)["mapped"], True)
-        self.assertEqual(echo_lab.mapping([{"sport": 51820, "u": 548}], [516], 64)["mapped"], False)
+
+
+def dgram(ts, u, digest, sport=task6_lab.WG_A, dport=task6_lab.WG_B, first=4):
+    return {"ts": ts, "sport": sport, "dport": dport, "u": u, "first": first, "digest": digest}
+
+
+class EchoMappingTests(unittest.TestCase):
+    """Each request B's tunnel showed must be carried by its own outer
+    datagram, correlated in time, direction and identity."""
+
+    def test_mapped_by_its_own_datagram(self):
+        ra, rb = [dgram(9.98, 548, "x")], [dgram(9.99, 548, "x")]
+        self.assertTrue(echo_lab.mapping(ra, rb, [(10.0, 516)], 0)["mapped"])
+        self.assertFalse(echo_lab.mapping(ra, rb, [(10.0, 516)], 64)["mapped"])
+
+    def test_unrelated_same_size_datagram_does_not_map(self):
+        # The actual witness is missing; an unrelated datagram of exactly the
+        # expected size elsewhere in the run must not stand in for it.
+        ra, rb = [dgram(2.0, 548, "u")], [dgram(2.01, 548, "u")]
+        m = echo_lab.mapping(ra, rb, [(10.0, 516)], 0)
+        self.assertEqual((m["mapped"], m["unmapped_lens"]), (False, [516]))
+        # After the request, or the other direction, or another flow: no.
+        for d in (dgram(10.01, 548, "v"), dgram(9.99, 548, "v", sport=task6_lab.WG_B,
+                                                       dport=task6_lab.WG_A),
+                  dgram(9.99, 548, "v", sport=1234)):
+            self.assertFalse(echo_lab.mapping([dict(d, ts=d["ts"] - 0.01)], [d],
+                                              [(10.0, 516)], 0)["mapped"])
+
+    def test_one_datagram_serves_one_request(self):
+        ra, rb = [dgram(9.98, 548, "x")], [dgram(9.99, 548, "x")]
+        m = echo_lab.mapping(ra, rb, [(10.0, 516), (10.2, 516)], 0)
+        self.assertFalse(m["mapped"])
+        ra.append(dgram(10.18, 548, "y"))
+        rb.append(dgram(10.19, 548, "y"))
+        self.assertTrue(echo_lab.mapping(ra, rb, [(10.0, 516), (10.2, 516)], 0)["mapped"])
+
+    def test_bytes_must_match_what_r_received_from_a(self):
+        ra, rb = [dgram(9.98, 548, "x")], [dgram(9.99, 548, "y")]
+        self.assertFalse(echo_lab.mapping(ra, rb, [(10.0, 516)], 0)["mapped"])
+        # Seen at R's A side only after it left R: not the same passage.
+        ra, rb = [dgram(9.995, 548, "x")], [dgram(9.99, 548, "x")]
+        self.assertFalse(echo_lab.mapping(ra, rb, [(10.0, 516)], 0)["mapped"])
+
+
+class EchoHandshakeTests(unittest.TestCase):
+    def test_one_observation_point_each_datagram_once(self):
+        init = dict(sport=task6_lab.WG_B, dport=task6_lab.WG_A, first=1)
+        ra = [dgram(66.6, 148, "a", **init), dgram(66.6, 148, "a", **init),
+              dgram(129.9, 148, "b", **init), dgram(193.4, 148, "c", **init),
+              dgram(10.0, 96, "d", **init), dgram(11.0, 148, "e")]
+        inits = echo_lab.handshake_inits(ra)
+        self.assertEqual([d["digest"] for d in inits], ["a", "b", "c"])
+        phases = {"t_app": 0.0, "t_observe_end": 50.0, "t_idle_start": 51.0, "t_idle_end": 251.0}
+        self.assertEqual(echo_lab.handshake_phases(inits, phases),
+                         {"observe": 0, "idle": 3, "other": 0})
+
+    def test_synthetic_run_counts_three(self):
+        rec = EchoRecorded(self)
+        with open(rec.path("lab-observations.json")) as f:
+            u9 = json.load(f)["t7-i-remote-handshake-observation"]
+        self.assertEqual(u9["b_handshake_inits"], 3)
+        self.assertEqual(u9["b_handshake_phases"], {"observe": 0, "idle": 3, "other": 0})
+
+
+class EchoFoldTests(unittest.TestCase):
+    def test_fallback_waits_for_the_unreachable_secondary(self):
+        f = echo_lab.Fold("fallback", 1200)
+        self.assertFalse(f.add(raw_status("local_fallback", "l")))
+        self.assertTrue(f.add(raw_status("local_fallback", "l", None, None, 1200, "unreachable")))
 
 
 def read_bytes(path):
@@ -1397,18 +1655,135 @@ class EchoOmissionRestorationTests(unittest.TestCase):
         self.run_case(damage, 3)
 
     def test_proven_cell_failure_is_one(self):
+        # A measured failure: the asym-b witnesses consistently show I
+        # confirming 1300, above the forward clamp's 1252.
         def damage(r):
-            original = {n: read_bytes(r.path(n)) for n in
-                        ("lab-observations.json", "results.json", matrix.CLEANUP_RECORD)}
-            failing = EchoRecorded(self, cell_edit=lambda c: c["t7-i-tunnel-host-v4-asym-b"]
-                                   ["observed"].update(i_confirmed_max=1300))
+            names = ("lab-observations.json", echo_stage.WITNESSES, "results.json",
+                     matrix.CLEANUP_RECORD)
+            original = {n: read_bytes(r.path(n)) for n in names}
+            cid = "t7-i-tunnel-host-v4-asym-b"
+            cell = os.path.join(r.dir, "lab", cid)
+            saved = {n: read_bytes(os.path.join(cell, n)) for n in os.listdir(cell)}
+            failing = EchoRecorded(self, stories={cid: dict(
+                ECHO_STORIES[cid], samples=_ready(confirmed=1300))})
             self.assertEqual(failing.code, 1)
-            for n in original:
+            shutil.rmtree(cell)
+            shutil.copytree(os.path.join(failing.dir, "lab", cid), cell)
+            for n in names:
                 shutil.copyfile(failing.path(n), r.path(n))
 
             def restore():
+                shutil.rmtree(cell)
+                os.makedirs(cell)
+                for n, b in saved.items():
+                    with open(os.path.join(cell, n), "wb") as f:
+                        f.write(b)
                 for n, b in original.items():
                     with open(r.path(n), "wb") as f:
                         f.write(b)
             return restore
         self.run_case(damage, 1)
+
+
+class EchoWitnessTests(unittest.TestCase):
+    """The verdict depends on each cell's own witness files: through the real
+    CLI on disposable copies, every missing, altered or misplaced witness
+    -- with the summaries untouched -- leaves the run incomplete (3), and
+    exact restoration returns 0."""
+
+    def run_case(self, damage, want=3):
+        rec = EchoRecorded(self)
+        self.assertEqual(rec.code, 0)
+        self.assertEqual(rec.cli()[0], 0, "the untouched run passes")
+        summaries = {n: read_bytes(rec.path(n)) for n in
+                     ("lab-observations.json", echo_stage.WITNESSES, "results.json")}
+        restore = damage(rec)
+        for n, b in summaries.items():
+            self.assertEqual(read_bytes(rec.path(n)), b, "summary JSON unchanged")
+        code, out = rec.cli()
+        self.assertEqual(code, want, out)
+        self.assertNotIn("offline evaluation exit 0", out)
+        restore()
+        code, out = rec.cli()
+        self.assertEqual(code, 0, out)
+        return out
+
+    def remove(self, rec, rel):
+        path = rec.path(rel)
+        original = read_bytes(path)
+        os.remove(path)
+
+        def restore():
+            with open(path, "wb") as f:
+                f.write(original)
+        return restore
+
+    def rewrite(self, rec, rel, fn):
+        path = rec.path(rel)
+        original = read_bytes(path)
+        with open(path, "wb") as f:
+            f.write(fn(original))
+
+        def restore():
+            with open(path, "wb") as f:
+                f.write(original)
+        return restore
+
+    def test_top_level_files_only(self):
+        rec = EchoRecorded(self)
+        self.assertEqual(rec.cli()[0], 0)
+        top = tempfile.mkdtemp(prefix="t7i-top-")
+        self.addCleanup(shutil.rmtree, top, True)
+        for n in os.listdir(rec.dir):
+            if os.path.isfile(rec.path(n)):
+                shutil.copyfile(rec.path(n), os.path.join(top, n))
+        code, out = rec.cli(ev=top)
+        self.assertEqual(code, 3, out)
+        self.assertNotIn(" PASS", out.replace("(diagnostic)", ""))
+
+    def test_missing_mandatory_pcap(self):
+        self.run_case(lambda r: self.remove(r, "lab/t7-i-tunnel-host-v4-asym-a/rb.pcap"))
+
+    def test_changed_capture(self):
+        def flip(b):
+            b = bytearray(b)
+            b[-1] ^= 0xFF
+            return bytes(b)
+        self.run_case(lambda r: self.rewrite(r, "lab/t7-i-awg-s4-64/tun-b.pcap", flip))
+
+    def test_truncated_capture(self):
+        self.run_case(lambda r: self.rewrite(r, "lab/t7-i-ipv6-inner/ra.pcap", lambda b: b[:-7]))
+
+    def test_missing_tcpdump_report(self):
+        self.run_case(lambda r: self.remove(r, "lab/t7-i-echo-blocked/rb.pcap.txt"))
+
+    def test_missing_status_trace(self):
+        self.run_case(lambda r: self.remove(r, "lab/t7-i-stock-wg-plain/status-trace.json"))
+
+    def test_witness_from_another_cell(self):
+        def damage(r):
+            src = read_bytes(r.path("lab/t7-i-tunnel-host-v4-asym-b/tun-b.pcap"))
+            return self.rewrite(r, "lab/t7-i-tunnel-host-v4-asym-a/tun-b.pcap", lambda b: src)
+        self.run_case(damage)
+
+    def test_missing_application_input(self):
+        self.run_case(lambda r: self.remove(r, "lab/t7-i-ptb-blocked-echo-allowed/recv-b.jsonl"))
+
+    def test_missing_oracle_input(self):
+        self.run_case(lambda r: self.remove(r, "lab/t7-i-beyond-peer-segment/s.pcap"))
+
+    def test_summary_contradicting_its_witnesses(self):
+        # Summary and inventory rewritten consistently with each other, but
+        # not with the witnesses: still incomplete.
+        rec = EchoRecorded(self)
+        self.assertEqual(rec.cli()[0], 0)
+        with open(rec.path("lab-observations.json")) as f:
+            obs = json.load(f)
+        obs["t7-i-beyond-peer-segment"]["observed"]["i_confirmed_max"] = 900
+        with open(rec.path(echo_stage.WITNESSES)) as f:
+            cells, wit = obs, json.load(f)
+        res = echo_stage.evaluate(echo_section(), echo_stage.witnessed(
+            rec.dir, echo_section(), cells, wit, rec.candidate),
+            {n: "passed" for n in echo_section()["named_tests"]["names"]})
+        self.assertEqual(res["cells"]["t7-i-beyond-peer-segment"]["status"], "INCOMPLETE")
+        self.assertEqual(res["exit"], 3)
