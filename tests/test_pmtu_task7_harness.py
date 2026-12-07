@@ -1698,6 +1698,21 @@ class EchoDeliveryTests(unittest.TestCase):
         self.assertEqual(st, "INCOMPLETE", why)
         self.assertIn("no matching inner datagram", why[0])
 
+    def test_record_past_the_capture_horizon_is_not_counted(self):
+        # The receiver got a packet after the tunnel capture's last written
+        # packet (tcpdump still held it when stopped): reported apart,
+        # never a delivery and never corrupt.
+        k = [c["id"] for c in echo_section()["cells"]].index(self.cid) + 1
+        recs = [r for _, _, r in app_records(k, 3)]
+        late = dict(recs[-1], seq=3, t=1000.0 * k + 100.4,
+                    sha=hashlib.sha256(task6_lab.payload(1, 3, 100)).hexdigest())
+        body = "".join(json.dumps(r) + chr(10) for r in recs + [late]).encode()
+        (obs, (st, why)), _ = self.verdict(recv=body)
+        self.assertEqual((st, obs["delivered_b"], obs["app_b"]["after_horizon"]), ("PASS", 3, 1))
+        # A forged record past the horizon alone establishes nothing.
+        (obs, (st, why)), _ = self.verdict(recv=(json.dumps(late) + chr(10)).encode(), app_wire=False)
+        self.assertEqual((st, obs["delivered_b"]), ("FAIL", 0))
+
     def test_valid_empty_record_is_a_measured_zero(self):
         # A valid empty receive log with a good capture: zero deliveries, a
         # measured failure of the delivery check, not corrupt evidence.

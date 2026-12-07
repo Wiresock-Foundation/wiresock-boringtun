@@ -590,8 +590,11 @@ def app_deliveries(recv_path, tun_b_path, source, dest, phases, app=APP):
     sequence, a time before the sender started, or no inner UDP datagram
     from `source` to `dest`:port with those very payload bytes on B's tunnel
     at most one second before it, makes the evidence unusable (SetupError).
-    Records after the observation period (`t_stop`, captures still running
-    until then) are not counted. A valid empty record is zero deliveries."""
+    Records after the capture's horizon -- the earlier of the recorded stop
+    (`t_stop`) and the last packet B's tunnel capture wrote (tcpdump may
+    still hold the final packets when it is interrupted) -- cannot be
+    corroborated and are reported apart, never counted. A valid empty
+    record is zero deliveries."""
     expected = {seq: hashlib.sha256(task6_lab.payload(app["tag"], seq, app["len"])).hexdigest()
                 for seq in range(app["count"])}
     with open(recv_path, "rb") as f:
@@ -612,8 +615,9 @@ def app_deliveries(recv_path, tun_b_path, source, dest, phases, app=APP):
         if not ok:
             raise SetupError("receiver record %d is not a {t, len, tag, seq, sha} record" % n)
         records.append(r)
-    wire = []
+    wire, last = [], None
     for ts, ip in raw_ips(tun_b_path):
+        last = ts if last is None else max(last, ts)
         if ip[0] >> 4 != 4 or len(ip) < 28 or ip[9] != 17:
             continue
         ihl = (ip[0] & 0x0F) * 4
@@ -622,7 +626,8 @@ def app_deliveries(recv_path, tun_b_path, source, dest, phases, app=APP):
         if (".".join(map(str, ip[12:16])), ".".join(map(str, ip[16:20])), dport) == \
                 (source, dest, app["port"]):
             wire.append((ts, hashlib.sha256(bytes(ip[ihl + 8:total])).hexdigest()))
-    start, stop = phases["t_send"], phases["t_stop"]
+    start = phases["t_send"]
+    stop = phases["t_stop"] if last is None else min(phases["t_stop"], last)
     delivered, after = set(), 0
     for n, r in enumerate(records, 1):
         if r["t"] > stop:
@@ -640,7 +645,8 @@ def app_deliveries(recv_path, tun_b_path, source, dest, phases, app=APP):
             raise SetupError("receiver record %d (seq %d) has no matching inner datagram on "
                              "B's tunnel" % (n, r["seq"]))
         delivered.add(r["seq"])
-    return {"delivered": len(delivered), "records": len(records), "after_period": after,
+    return {"delivered": len(delivered), "records": len(records), "after_horizon": after,
+            "horizon_before_stop_s": round(phases["t_stop"] - stop, 3),
             "on_tunnel": len([1 for ts, _ in wire if start <= ts <= stop])}
 
 
