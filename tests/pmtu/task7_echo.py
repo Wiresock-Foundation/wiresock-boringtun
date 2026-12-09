@@ -41,7 +41,7 @@ sys.path.insert(0, HERE)
 import task7_matrix as m  # noqa: E402
 import task7_echo_lab as lab  # noqa: E402
 
-HARNESS_VERSION = "task7-echo/3"
+HARNESS_VERSION = "task7-echo/4"
 SCHEMA_VERSION = 1
 STAGE = "7.I"
 MANDATORY_CELLS = (

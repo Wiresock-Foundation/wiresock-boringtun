@@ -348,9 +348,11 @@ def socket_ntoa(family, raw):
     return str(ipaddress.ip_address(bytes(raw)))
 
 
-def inner_packets(path, source):
-    """Every packet from inner address `source` (in `_form` notation) on a
+def inner_packets(path, sources):
+    """Every packet from one of the inner addresses `sources` (in `_form`
+    notation; the peer's every routed address, both families) on a
     complete tunnel capture: (timestamp, IP length, `forwarding_digest`)."""
+    sources = {sources} if isinstance(sources, str) else set(sources)
     out = []
     for ts, ip in raw_ips(path):
         v = ip[0] >> 4
@@ -360,9 +362,62 @@ def inner_packets(path, source):
             src = ip[8:24].hex()
         else:
             continue
-        if src == source:
+        if src in sources:
             out.append((ts, len(ip), forwarding_digest(ip)))
     return out
+
+
+def _hops(ip):
+    return ip[8] if ip[0] >> 4 == 4 else ip[7]
+
+
+def forwarded_copies(path, source, target, b_addrs, window=HAIRPIN_S):
+    """Echo requests that B's tunnel shows a second time because B forwarded
+    them back out, established by the packets themselves: a request
+    observation from `source` to `target`; a later observation within
+    `window` equal to it but for the forwarding fields
+    (`forwarding_digest`), with its TTL exactly one lower and a valid
+    header checksum; and an ICMP redirect from one of B's inner addresses
+    `b_addrs` to `source`, within `window` after the request, quoting that
+    request's addresses, protocol, IP identification and first eight ICMP
+    bytes. Anything less -- an identical repeat, a copy without the hop
+    change, no redirect -- is not a copy. IPv6 has no such evidence here and
+    is never discounted. Returns ({(time, digest) of each copy}, [pairs])."""
+    reqs, redirects = [], []
+    for ts, ip in raw_ips(path):
+        if ip[0] >> 4 != 4 or len(ip) < 28:
+            continue
+        ihl = (ip[0] & 0x0F) * 4
+        src, dst = ".".join(map(str, ip[12:16])), ".".join(map(str, ip[16:20]))
+        if (ip[9] == 1 and ip[ihl] == 5 and src in b_addrs and dst == source
+                and len(ip) >= ihl + 8 + 28):
+            q = ip[ihl + 8:]
+            qihl = (q[0] & 0x0F) * 4
+            redirects.append((ts, (bytes(q[12:20]), bytes(q[4:6]), q[9],
+                                   bytes(q[qihl:qihl + 8]))))
+        f = echo_fields(ip)
+        if f and f["type"] == "request" and f["src"] == source and f["dst"] == target:
+            reqs.append((ts, ip))
+    copies, pairs, taken = set(), [], set()
+    for i, (t1, a) in enumerate(reqs):
+        if i in taken:
+            continue
+        ihl = (a[0] & 0x0F) * 4
+        quote = (bytes(a[12:20]), bytes(a[4:6]), a[9], bytes(a[ihl:ihl + 8]))
+        if not any(0 <= tr - t1 <= window and q == quote for tr, q in redirects):
+            continue
+        for j in range(i + 1, len(reqs)):
+            t2, b = reqs[j]
+            if j in taken or t2 - t1 > window:
+                continue
+            if (forwarding_digest(b) == forwarding_digest(a) and _hops(b) == _hops(a) - 1
+                    and csum(bytes(b[:ihl])) == 0):
+                taken.update((i, j))
+                copies.add((t2, forwarding_digest(b)))
+                pairs.append({"t_in": round(t1, 6), "t_copy": round(t2, 6), "ttl_in": _hops(a),
+                              "ttl_copy": _hops(b), "redirect_quotes_request": True})
+                break
+    return copies, pairs
 
 
 def carrier_us(length, s4):
@@ -373,11 +428,12 @@ def carrier_us(length, s4):
 
 
 def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG_B,
-            a_addr=None, b_addr=None, window=MAP_WINDOW_S, hairpin=HAIRPIN_S):
+            a_addr=None, b_addr=None, window=MAP_WINDOW_S, copies=()):
     """Which outer datagram carried each echo request B's tunnel showed.
 
     `requests` are (timestamp t, inner length L, packet digest); `inner` is
-    every packet from A's inner source on B's tunnel, the same way. An
+    every packet from any inner address the peer routes to B, both
+    families, on B's tunnel, the same way. An
     outer payload digest identifies one datagram across R, but nothing in it
     names the inner packet inside, so a carrier is accepted only under
     verified isolation:
@@ -387,19 +443,20 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
       bytes R received from A (`ra`) no later, and -- when the profile
       leaves the header readable (`type_known`: no header protection or
       custom H4) -- a WireGuard data message at offset S4;
-    - competitors: any other inner packet from A on B's tunnel within
-      [t - window, t + window] that a datagram of that U could carry
-      (`carrier_us`), another echo request included.
+    - competitors: any other inner packet from the peer on B's tunnel
+      within [t - window, t + window] that a datagram of that U could carry
+      (`carrier_us`), in either family, another echo request or an
+      identical repeat included.
 
     Exactly one candidate, unused by another request, and no competitor:
     proven, and the carrier is named. No candidate at all: the request did
     not travel sealed as U -- a measured failure (`mapped` false).
     Otherwise (several candidates, or competing inner traffic of that size)
     the carrier is unproven: `mapped` is withheld, so a check on it is
-    incomplete, never a pass. A copy of a request B's tunnel shows again
-    within `hairpin` seconds -- B forwarding it back out, equal but for TTL
-    or hop limit and header checksum (`forwarding_digest`) -- is reported
-    apart and never needs a carrier."""
+    incomplete, never a pass. `copies` are the observations
+    `forwarded_copies` established as B forwarding a request back out
+    (keys (time, digest)); they are reported apart and need no carrier.
+    Nothing else is discounted."""
     seen_ra = {}
     for d in ra:
         if d["sport"] == a_port and d["dport"] == b_port:
@@ -416,22 +473,8 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
                 return False
         return any(t <= d["ts"] for t in seen_ra.get(d["digest"], ()))
     cands = [d for d in rb if forward(d)]
-    seen, copies, real = {}, 0, []
-    for r in sorted(requests):
-        ts, length, digest = r
-        if digest in seen and ts - seen[digest] <= hairpin:
-            copies += 1
-            continue
-        seen[digest] = ts
-        real.append(r)
-    own = {(ts, digest) for ts, _, digest in requests}
-    copy_keys = set()
-    first = {}
-    for ts, length, digest in sorted(inner):
-        if digest in first and ts - first[digest] <= hairpin:
-            copy_keys.add((ts, digest))
-        else:
-            first[digest] = ts
+    copy_keys = set(copies)
+    real = [r for r in sorted(requests) if (r[0], r[2]) not in copy_keys]
     used, missing, unproven, carriers = set(), [], [], []
     for ts, length, digest in real:
         u = length + 32 + s4
@@ -449,8 +492,9 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
             d = cands[here[0]]
             carriers.append({"len": length, "dt_ms": round((ts - d["ts"]) * 1000, 3),
                              "outer_sha256_prefix": d["digest"][:12]})
-    out = {"requests": len(real), "proven": len(carriers), "unmapped_lens": sorted(set(missing))[:8],
-           "unproven": unproven[:8], "unproven_count": len(unproven), "hairpin_copies": copies,
+    out = {"observed": len(requests), "requests": len(real), "proven": len(carriers),
+           "unmapped_lens": sorted(set(missing))[:8], "unproven": unproven[:8],
+           "unproven_count": len(unproven), "hairpin_copies": len(requests) - len(real),
            "window_s": window, "type_checked": type_known, "carriers": carriers}
     if missing or not real:
         out["mapped"] = False
@@ -719,9 +763,17 @@ def derive(ev, cid):
     ra_d, rb_d = datagrams(path("ra")), datagrams(path("rb"))
     awg = spec["awg"]
     type_known = not any(k in awg for k in ("h4=", "hp=", "header_protection"))
-    obs["mapping"] = mapping(ra_d, rb_d, reqs, inner_packets(path("tun-b"), source),
+    copies, pairs = set(), []
+    if spec["target"] == "none":
+        # Only toward an address in B's tunnel prefix that nobody holds does
+        # B forward a request back out; elsewhere every observation counts.
+        copies, pairs = forwarded_copies(path("tun-b"), source, target,
+                                         {_form(a) for a in cell["b_routed"]})
+    obs["mapping"] = mapping(ra_d, rb_d, reqs,
+                             inner_packets(path("tun-b"), {_form(a) for a in cell["a_routed"]}),
                              cell["s4"], type_known, a_addr=cell["outer_a"],
-                             b_addr=cell["outer_b"])
+                             b_addr=cell["outer_b"], copies=copies)
+    obs["mapping"]["forwarding_evidence"] = pairs
     if spec["target"] == "beyond":
         obs["s_oracle"] = s_oracle(path("s"), source, target, reqs)
     inits = handshake_inits(ra_d)
@@ -883,7 +935,9 @@ class Lab7I(task6_lab.Lab):
                 json.dump({"cell": cid, "spec": spec, "k": c.k, "source": source,
                            "target": dst, "family": family, "s4": s4, "app": APP,
                            "app_source": c.inner4["a"], "app_dest": c.inner4["b"],
-                           "outer_a": c.addr4["a"], "outer_b": c.addr4["b"]}, f, indent=1,
+                           "outer_a": c.addr4["a"], "outer_b": c.addr4["b"],
+                           "a_routed": [c.inner4["a"], c.inner6["a"]],
+                           "b_routed": [c.inner4["b"], c.inner6["b"]]}, f, indent=1,
                           sort_keys=True)
             c.full_capture("r", "ra", "ra")
             c.full_capture("r", "rb", "rb")

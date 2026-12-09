@@ -1289,7 +1289,15 @@ def synth_cell(ev, cid, k, story):
     [(request index, U, seconds before it, first byte, direction)] adds
     bare datagrams; `recv` replaces the receiver record bytes; `app` the
     number of application packets; `app_wire` False drops their inner
-    datagrams from B's tunnel."""
+    datagrams from B's tunnel; `ordinary_family` 4 makes `ordinary` inner
+    packets IPv4 from the application address whatever the echo family;
+    `repeat` [(request index, seconds after)] shows that request again on
+    B's tunnel, byte for byte; `hairpin` "forwarded" adds, per request, B's
+    forwarded copy (TTL - 1) and its ICMP redirect, "no_redirect" the copy
+    alone, "same_ttl" an unchanged copy with the redirect; `reverse`
+    [(request index, inner length, seconds before)] adds a B-origin packet
+    toward A on B's tunnel.
+    """
     spec = echo_lab.spec_of(cid)
     d = os.path.join(ev, "lab", cid)
     os.makedirs(d, exist_ok=True)
@@ -1307,7 +1315,9 @@ def synth_cell(ev, cid, k, story):
         json.dump({"cell": cid, "spec": spec, "k": k, "source": source, "target": target,
                    "family": family, "s4": s4, "app": echo_lab.APP,
                    "app_source": "10.250.%d.1" % k, "app_dest": "10.250.%d.2" % k,
-                   "outer_a": a4, "outer_b": b4}, f, sort_keys=True)
+                   "outer_a": a4, "outer_b": b4,
+                   "a_routed": ["10.250.%d.1" % k, "fd70:6:%s::1" % h],
+                   "b_routed": ["10.250.%d.2" % k, "fd70:6:%s::2" % h]}, f, sort_keys=True)
     t0 = 1000.0 * k
     phases = {"t_send": t0 + 0.4, "t_app": t0 + 0.45, "t_observe_end": t0 + 100,
               "t_idle_start": None, "t_idle_end": None, "t_stop": t0 + 100.5}
@@ -1348,21 +1358,39 @@ def synth_cell(ev, cid, k, story):
             at_s.append((t + 0.002, rep))
         if answered:
             tun_b.append((t + 0.003, rep))
+        for idx, after in story.get("repeat", ()):
+            if idx == i:
+                tun_b.append((t + after, req))
+        hp = story.get("hairpin")
+        if hp:
+            copy = bytearray(req)
+            if hp != "same_ttl":
+                copy[8] -= 1
+                copy[10:12] = bytes(2)
+                copy[10:12] = struct.pack("!H", _csum(bytes(copy[:20])))
+            tun_b.append((t + 0.0002, bytes(copy)))
+            if hp != "no_redirect":
+                body = bytearray(struct.pack("!BBHI", 5, 1, 0, 0) + req[:28])
+                body[2:4] = struct.pack("!H", _csum(bytes(body)))
+                tun_b.append((t + 0.0001, _ip(4, "10.250.%d.2" % k, source, 1, bytes(body))))
         if back:
             back_outer = _outer(s4, 9, i + 1, length + 32 + s4)
             ra.append((t + 0.01, _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, back_outer)))
     for n, (i, inner_len, before) in enumerate(story.get("ordinary", ())):
         t = t0 + 10 + i - before
         body = bytes(inner_len - 28)
-        ip = _udp(4, "10.250.%d.1" % k if family == 4 else "10.250.%d.1" % k,
-                  "10.250.%d.2" % k, 40001, 7000, body)
-        if family == 6:
+        ip = _udp(4, "10.250.%d.1" % k, "10.250.%d.2" % k, 40001, 7000, body)
+        if family == 6 and story.get("ordinary_family", 6) == 6:
             ip = _ip(6, source, target, 17, struct.pack("!HHHH", 40001, 7000, inner_len - 40, 0)
                      + bytes(inner_len - 48))
         outer = _outer(s4, 10, n + 1, inner_len + 32 + s4)
         ra.append((t - 0.02, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
         rb.append((t - 0.01, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
         tun_b.append((t, ip))
+    for i, inner_len, before in story.get("reverse", ()):
+        t = t0 + 10 + i - before
+        tun_b.append((t, _udp(4, "10.250.%d.2" % k, "10.250.%d.1" % k, 7000, 40001,
+                              bytes(inner_len - 28))))
     for n, (i, u, before, first, direction) in enumerate(story.get("extra_outer", ())):
         t = t0 + 10 + i - before
         payload = bytes([first]) + bytes(3) + struct.pack("<IQ", 11, n + 1) + bytes(u - 16)
@@ -1632,26 +1660,72 @@ class EchoMappingTests(unittest.TestCase):
                              [self.request], self.inner + [(9.995, 516, "u")], 0, type_known=False)
         self.assertNotIn("mapped", m)
 
-    def test_forwarded_hairpin_copy_matches_its_request(self):
-        # B forwards the request back out: TTL - 1 and a new checksum.
+    def test_only_established_copies_are_discounted(self):
+        reqs = [req(10.0, 64, "h"), req(10.0005, 64, "h")]
+        inner = [(10.0, 64, "h"), (10.0005, 64, "h")]
+        # An identical repeat with no forwarding evidence: two arrivals, one
+        # carrier -- unproven, never a pass.
+        m = echo_lab.mapping([dgram(9.98, 96, "x")], [dgram(9.99, 96, "x")], reqs, inner, 0)
+        self.assertNotIn("mapped", m)
+        self.assertEqual((m["observed"], m["requests"], m["hairpin_copies"]), (2, 2, 0))
+        # The same pair with the second established as a forwarded copy.
+        m = echo_lab.mapping([dgram(9.98, 96, "x")], [dgram(9.99, 96, "x")], reqs, inner, 0,
+                             copies={(10.0005, "h")})
+        self.assertEqual((m["mapped"], m["observed"], m["requests"], m["hairpin_copies"]),
+                         (True, 2, 1, 1))
+
+    def test_other_family_traffic_competes(self):
+        # The IPv6 echo's carrier withheld; a same-flow IPv4 packet of that
+        # size and its delivery inside the window: unproven.
+        m = echo_lab.mapping([dgram(9.98, 1200, "o")], [dgram(9.99, 1200, "o")],
+                             [req(10.0, 1168, "e6")],
+                             [(10.0, 1168, "e6"), (9.995, 1168, "v4")], 0)
+        self.assertNotIn("mapped", m)
+
+
+class EchoForwardingEvidenceTests(unittest.TestCase):
+    """A repeated request is discounted only when B's tunnel shows B
+    forwarding it: TTL exactly one lower, a valid checksum, and B's ICMP
+    redirect quoting the request."""
+
+    def run_capture(self, packets):
+        d = tempfile.mkdtemp(prefix="t7i-fwd-")
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "tun-b.pcap")
+        write_capture(p, packets)
+        return echo_lab.forwarded_copies(p, "10.250.1.1", "10.250.1.77", {"10.250.1.2"})
+
+    def parts(self):
         r = _echo(4, "10.250.1.1", "10.250.1.77", 64, True, 7, 1, bytes([3]) * 16)
         c = bytearray(r)
         c[8] -= 1
         c[10:12] = bytes(2)
         c[10:12] = struct.pack("!H", _csum(bytes(c[:20])))
-        self.assertNotEqual(bytes(c), r)
-        self.assertEqual(echo_lab.forwarding_digest(bytes(c)), echo_lab.forwarding_digest(r))
-        d = echo_lab.forwarding_digest
-        reqs = [req(10.0, 64, d(r)), req(10.0004, 64, d(bytes(c)))]
-        m = echo_lab.mapping([dgram(9.98, 96, "x")], [dgram(9.99, 96, "x")], reqs,
-                             [(10.0, 64, d(r)), (10.0004, 64, d(bytes(c)))], 0)
-        self.assertEqual((m["mapped"], m["hairpin_copies"], m["requests"]), (True, 1, 1))
+        body = bytearray(struct.pack("!BBHI", 5, 1, 0, 0) + r[:28])
+        body[2:4] = struct.pack("!H", _csum(bytes(body)))
+        red = _ip(4, "10.250.1.2", "10.250.1.1", 1, bytes(body))
+        return r, bytes(c), red
 
-    def test_hairpin_copy_is_reported_apart(self):
-        reqs = [req(10.0, 64, "h"), req(10.0005, 64, "h")]
-        inner = [(10.0, 64, "h"), (10.0005, 64, "h")]
-        m = echo_lab.mapping([dgram(9.98, 96, "x")], [dgram(9.99, 96, "x")], reqs, inner, 0)
-        self.assertEqual((m["mapped"], m["hairpin_copies"], m["requests"]), (True, 1, 1))
+    def test_forwarded_copy_with_redirect(self):
+        r, c, red = self.parts()
+        self.assertNotEqual(c, r)
+        self.assertEqual(echo_lab.forwarding_digest(c), echo_lab.forwarding_digest(r))
+        copies, pairs = self.run_capture([(10.0, r), (10.0001, red), (10.0002, c)])
+        self.assertEqual(copies, {(10.0002, echo_lab.forwarding_digest(c))})
+        self.assertEqual((pairs[0]["ttl_in"], pairs[0]["ttl_copy"]), (64, 63))
+
+    def test_unsubstantiated_repeats_are_not_copies(self):
+        r, c, red = self.parts()
+        other = _echo(4, "10.250.1.1", "10.250.1.77", 64, True, 7, 2, bytes([4]) * 16)
+        for name, pkts in (
+                ("identical repeat with a redirect", [(10.0, r), (10.0001, red), (10.01, r)]),
+                ("identical repeat, no redirect", [(10.0, r), (10.01, r)]),
+                ("hop change, no redirect", [(10.0, r), (10.0002, c)]),
+                ("redirect quoting another request", [(10.0, r), (10.0001, self.parts()[2].replace(
+                    r[:28], other[:28])), (10.0002, c)]),
+                ("copy after the window", [(10.0, r), (10.0001, red), (11.5, c)])):
+            copies, _ = self.run_capture(pkts)
+            self.assertEqual(copies, set(), name)
 
 
 def synth_one(test, cid, **story_edit):
@@ -1771,11 +1845,44 @@ class EchoCarrierDerivationTests(unittest.TestCase):
 
     def test_no_responder_hairpin_is_a_separate_diagnostic(self):
         cid = "t7-i-no-responder"
-        ev, _ = synth_one(self, cid)
+        checks = {c["id"]: c for c in echo_section()["cells"]}[cid]["checks"]
+        self.assertNotIn("mapping.mapped", [c["metric"] for c in checks])
+        ev, _ = synth_one(self, cid, hairpin="forwarded")
         obs, (st, why) = cell_verdict(ev, cid)
         self.assertEqual(st, "PASS", why)
-        self.assertNotIn("mapping.mapped", [c["metric"] for c in
-                                            {c["id"]: c for c in echo_section()["cells"]}[cid]["checks"]])
+        mp = obs["mapping"]
+        self.assertEqual((obs["oracle"]["requests"], mp["observed"], mp["requests"], mp["proven"],
+                          mp["hairpin_copies"], len(mp["forwarding_evidence"])), (6, 6, 3, 3, 3, 3))
+        # Unsubstantiated repeats there: no copy is discounted and the
+        # mapping is not proven (the cell has no mapping check).
+        for hp in ("same_ttl", "no_redirect"):
+            ev, _ = synth_one(self, cid, hairpin=hp)
+            obs, (st, why) = cell_verdict(ev, cid)
+            self.assertEqual((st, obs["mapping"]["hairpin_copies"]), ("PASS", 0), hp)
+            self.assertNotIn("mapped", obs["mapping"], hp)
+
+    def test_identical_repeat_in_tunnel_host_cell_is_incomplete(self):
+        ev, _ = synth_one(self, self.cid, repeat=[(0, 0.010)])
+        obs, (st, why) = cell_verdict(ev, self.cid)
+        self.assertEqual((st, why), ("INCOMPLETE", ["missing metric mapping.mapped"]))
+        self.assertEqual((obs["oracle"]["requests"], obs["mapping"]["hairpin_copies"]), (5, 0))
+
+    def test_ipv6_echo_positive_and_mixed_family_competitor(self):
+        cid = "t7-i-ipv6-inner"
+        ev, _ = synth_one(self, cid)
+        obs, (st, why) = cell_verdict(ev, cid)
+        self.assertEqual((st, obs["mapping"]["proven"]), ("PASS", 2), why)
+        ev, _ = synth_one(self, cid, withhold={1}, ordinary=[(1, 1168, 0.2)], ordinary_family=4)
+        obs, (st, why) = cell_verdict(ev, cid)
+        self.assertEqual((st, why), ("INCOMPLETE", ["missing metric mapping.mapped"]))
+        self.assertEqual(obs["mapping"]["unproven"],
+                         [{"len": 1168, "candidates": 1, "competing_inner": 1}])
+
+    def test_unrelated_reverse_traffic_does_not_prevent_qualification(self):
+        for cid in ("t7-i-ipv6-inner", self.cid):
+            ev, _ = synth_one(self, cid, reverse=[(1, 1168, 0.2)])
+            obs, (st, why) = cell_verdict(ev, cid)
+            self.assertEqual(st, "PASS", (cid, why))
 
 
 class EchoQ12CliTests(unittest.TestCase):
@@ -1796,6 +1903,23 @@ class EchoQ12CliTests(unittest.TestCase):
             ECHO_STORIES["t7-i-tunnel-host-v4-asym-b"], withhold={1}, ordinary=[(1, 1168, 0.2)])})
         self.assertEqual(rec.code, 3)
         self.assertEqual(rec.cli()[0], 3)
+
+    def test_mixed_family_competitor_is_incomplete(self):
+        rec = EchoRecorded(self, stories={"t7-i-ipv6-inner": dict(
+            ECHO_STORIES["t7-i-ipv6-inner"], withhold={1}, ordinary=[(1, 1168, 0.2)],
+            ordinary_family=4)})
+        self.assertEqual(rec.code, 3)
+        code, out = rec.cli()
+        self.assertEqual(code, 3, out)
+        self.assertIn("t7-i-ipv6-inner                          INCOMPLETE", out)
+
+    def test_identical_repeat_is_incomplete(self):
+        rec = EchoRecorded(self, stories={"t7-i-tunnel-host-v4-asym-a": dict(
+            ECHO_STORIES["t7-i-tunnel-host-v4-asym-a"], repeat=[(0, 0.010)])})
+        self.assertEqual(rec.code, 3)
+        code, out = rec.cli()
+        self.assertEqual(code, 3, out)
+        self.assertIn("t7-i-tunnel-host-v4-asym-a               INCOMPLETE", out)
 
     def test_restored_production_passes(self):
         rec = EchoRecorded(self)
