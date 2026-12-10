@@ -273,7 +273,7 @@
   ],
   "echo": {
     "schema": 1,
-    "harness": "task7-echo/6",
+    "harness": "task7-echo/7",
     "stage": "7.I",
     "stage_feature": "echo",
     "named_tests": {
@@ -285,6 +285,8 @@
         "device::pmtu_tests::echo_device::echo_claim_collision_documented",
         "device::pmtu_tests::echo_device::echo_late_reply_without_pending",
         "device::pmtu_tests::echo_device::echo_duplicate_reply",
+        "device::pmtu_tests::echo_device::echo_matched_reply_frees_initiated_slot",
+        "device::pmtu_tests::echo_device::echo_fragment_sink_lifetime",
         "device::pmtu_tests::echo_device::echo_allowed_ips_drift_stops",
         "device::pmtu_tests::echo_device::echo_unqualified_transport_disabled",
         "device::pmtu_tests::echo_device::task7_i_forward_1500_reverse_1280",

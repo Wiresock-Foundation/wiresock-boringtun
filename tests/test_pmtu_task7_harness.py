@@ -1295,8 +1295,9 @@ def synth_cell(ev, cid, k, story):
     B's tunnel, byte for byte; `hairpin` "forwarded" adds, per request, B's
     forwarded copy (TTL - 1) and its ICMP redirect, "no_redirect" the copy
     alone, "same_ttl" an unchanged copy with the redirect; `reverse`
-    [(request index, inner length, seconds before)] adds a B-origin packet
-    toward A on B's tunnel; `times` places the status samples (seconds after
+    [(request index, inner length, seconds before[, carried])] adds a
+    B-origin packet toward A on B's tunnel and, when `carried`, the B -> A
+    datagram that carries it across R (standard padding); `times` places the status samples (seconds after
     the cell's start; by default one a second after the last request);
     `bad_reply` {request index: "payload" | "length" | "seq"} makes that
     request's reply inexact; `dup_reply` {request index} shows its reply
@@ -1408,10 +1409,15 @@ def synth_cell(ev, cid, k, story):
         ra.append((t - 0.02, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
         rb.append((t - 0.01, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
         tun_b.append((t, ip))
-    for i, inner_len, before in story.get("reverse", ()):
+    for n, (i, inner_len, before, *carried) in enumerate(story.get("reverse", ())):
         t = t0 + 10 + i - before
         tun_b.append((t, _udp(4, "10.250.%d.2" % k, "10.250.%d.1" % k, 7000, 40001,
                               bytes(inner_len - 28))))
+        if carried and carried[0]:
+            outer = _outer(s4, 11, n + 1, 32 + -(-inner_len // 16) * 16 + s4)
+            pkt = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, outer)
+            rb.append((t + 0.001, pkt))
+            ra.append((t + 0.006, pkt))
     for n, (i, u, before, first, direction) in enumerate(story.get("extra_outer", ())):
         t = t0 + 10 + i - before
         payload = bytes([first]) + bytes(3) + struct.pack("<IQ", 11, n + 1) + bytes(u - 16)
@@ -1903,11 +1909,20 @@ class EchoCarrierDerivationTests(unittest.TestCase):
         self.assertEqual(obs["mapping"]["unproven"],
                          [{"len": 1168, "candidates": 1, "competing_inner": 1}])
 
-    def test_unrelated_reverse_traffic_does_not_prevent_qualification(self):
+    def test_reverse_traffic_competes_only_where_a_return_could_carry_it(self):
+        # B -> A traffic no return datagram could carry -- read more than the
+        # mapping window before the reply's datagram, or after it -- is no
+        # competitor (in-window traffic: EchoConfirmationTests
+        # .test_return_needs_unambiguous_attribution).
         for cid in ("t7-i-ipv6-inner", self.cid):
+            for when in (0.6, -0.1):
+                ev, _ = synth_one(self, cid, reverse=[(1, 1168, when)])
+                obs, (st, why) = cell_verdict(ev, cid)
+                self.assertEqual(st, "PASS", (cid, when, why))
+            # Read 0.2 s before the reply's datagram: it could be inside it.
             ev, _ = synth_one(self, cid, reverse=[(1, 1168, 0.2)])
             obs, (st, why) = cell_verdict(ev, cid)
-            self.assertEqual(st, "PASS", (cid, why))
+            self.assertEqual(st, "INCOMPLETE", (cid, why))
 
 
 def _confirmed(u, verified, generation=1, scope="echo_tunnel_host", tier="i"):
@@ -2020,6 +2035,28 @@ class EchoConfirmationTests(unittest.TestCase):
                                   samples=_ready(verified=2),
                                   extra_outer=[(1, 1180, -0.004, 4, "ba")])
         self.assertEqual(st, "INCOMPLETE", why)
+
+    def test_return_needs_unambiguous_attribution(self):
+        # PR #129 P2: R's two observations show that a datagram crossed, not
+        # which inner packet it carried. The 1168 reply's own datagram is
+        # withheld; an unrelated B -> A inner packet of a size a U1200
+        # datagram carries crosses R just after the reply.
+        cid = "t7-i-tunnel-host-v4-asym-a"
+        lost = [(64, 1, 1), (1168, 1, 0), (1220, 1, 1), (1440, 1, 0)]
+        rival = [(1, 1168, -0.004, True)]
+        needle = "its returning datagram at R is not attributable"
+        self.assertUnsupported(cid, needle, reqs=lost, samples=_ready(verified=2), reverse=rival)
+        # The reply's own datagram crosses as well: two candidates, none taken.
+        self.assertUnsupported(cid, needle, samples=_ready(verified=2), reverse=rival)
+        # The same inner packet without a datagram that could carry it after
+        # the reply still competes (it was read just after the reply).
+        self.assertUnsupported(cid, needle, reverse=[(1, 1168, -0.004)])
+        # Restored: PASS.
+        obs, st, why = self.judge(cid)
+        self.assertEqual(st, "PASS", why)
+        # The measured failure is unchanged: no datagram at all.
+        self.assertUnsupported(cid, "no returning datagram at R's A side", reqs=lost,
+                               samples=_ready(verified=2))
 
     def test_beyond_peer_needs_the_exchange_at_s(self):
         self.assertUnsupported("t7-i-beyond-peer-segment", "S's capture does not show",
