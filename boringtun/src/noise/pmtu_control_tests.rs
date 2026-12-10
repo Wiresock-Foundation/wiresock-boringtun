@@ -5254,4 +5254,82 @@ mod echo_rx {
         assert!(matches!(rx.res, Res::Tunnel(_)));
         let _ = IpAddr::from(A6);
     }
+
+    /// PR #129 P1: a verified secondary receipt ends the live initiated
+    /// request exactly as a matched ACK does. After the full Sent the request
+    /// is over at once and the next request is admitted (no
+    /// `InitiationBusy` until the old network deadline). Before the Sent the
+    /// evidence is noted -- the bytes are not resent -- and the delayed Sent
+    /// completes the request, unless the evidence is older than the send,
+    /// which then stays live to its deadline. Another handle, a repeat, or a
+    /// receipt after the end changes nothing.
+    #[test]
+    fn secondary_receipt_ends_initiated_like_an_ack() {
+        // After the Sent.
+        let (mut a, _b) = ends(AmneziaConfig::default());
+        let r = echo_request(RequestKind::SecondaryReadiness, 1, 96, 0);
+        let (wire, _, _) = a.seal_echo(&r, false, 0).expect("seal");
+        a.sent(r.handle, wire.len(), 0);
+        assert_eq!(a.ctx.initiated_handle(), Some(r.handle));
+        let next = echo_request(RequestKind::SecondaryProbe, 2, 1200, 1000);
+        assert_eq!(
+            a.seal_echo(&next, false, 30).map(|_| ()),
+            Err(Refusal::InitiationBusy),
+            "occupied while the request is live"
+        );
+        assert!(
+            !a.ctx.secondary_receipt(SendHandle(7), at(40)),
+            "another handle"
+        );
+        assert_eq!(a.ctx.initiated_handle(), Some(r.handle));
+        assert!(a.ctx.secondary_receipt(r.handle, at(40)));
+        assert_eq!(a.ctx.initiated_handle(), None, "over at once");
+        assert!(!a.ctx.secondary_receipt(r.handle, at(41)), "once");
+        let next = echo_request(RequestKind::SecondaryProbe, 2, 1200, 1000);
+        assert!(
+            a.seal_echo(&next, false, 1000).is_ok(),
+            "the next request at its own slot"
+        );
+        assert_eq!(a.ctx.initiated_handle(), Some(next.handle));
+        assert!(
+            !a.ctx.secondary_receipt(r.handle, at(1001)),
+            "a late receipt of the answered request releases nothing"
+        );
+        assert_eq!(a.ctx.initiated_handle(), Some(next.handle));
+
+        // Before the Sent, then the Sent at or before the arrival.
+        let (mut a, _b) = ends(AmneziaConfig::default());
+        let r = echo_request(RequestKind::SecondaryProbe, 1, 548, 0);
+        let (wire, _, _) = a.seal_echo(&r, false, 0).expect("seal");
+        assert!(a.ctx.secondary_receipt(r.handle, at(5)));
+        assert_eq!(a.ctx.initiated_handle(), Some(r.handle), "awaits its Sent");
+        assert!(
+            !a.ctx.may_send_initiated(r.handle, at(5)),
+            "answered: not resent"
+        );
+        assert!(!a.ctx.secondary_receipt(r.handle, at(6)), "once");
+        let sent = Completion::Sent {
+            bytes: wire.len() as u32,
+            accepted_at: at(3),
+        };
+        assert!(a.ctx.initiated_completion(r.handle, sent, at(7)));
+        assert_eq!(a.ctx.initiated_handle(), None, "evidence and Sent: done");
+
+        // Evidence older than the send confirms nothing: live to its deadline.
+        let (mut a, _b) = ends(AmneziaConfig::default());
+        let r = echo_request(RequestKind::SecondaryProbe, 1, 548, 0);
+        let (wire, _, _) = a.seal_echo(&r, false, 0).expect("seal");
+        assert!(a.ctx.secondary_receipt(r.handle, at(5)));
+        let sent = Completion::Sent {
+            bytes: wire.len() as u32,
+            accepted_at: at(6),
+        };
+        assert!(a.ctx.initiated_completion(r.handle, sent, at(7)));
+        assert_eq!(a.ctx.initiated_handle(), Some(r.handle));
+        assert!(
+            !a.ctx.secondary_receipt(r.handle, at(8)),
+            "no second evidence"
+        );
+        assert_eq!(a.ctx.initiated_handle(), Some(r.handle));
+    }
 }

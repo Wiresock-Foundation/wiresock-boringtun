@@ -3894,7 +3894,29 @@ impl PeerPmtu {
         };
         track.consumed = true;
         a.counters.verified = a.counters.verified.saturating_add(1);
+        let handle = track.pending.probe.handle;
         self.event(now, Event::EchoReply(reply));
+        // The reply ends the request's codec lifecycle as a matched ACK does,
+        // so its accepted output no longer holds the initiated slot until the
+        // old network deadline: the next request goes out at its own slot.
+        if self.ctx.secondary_receipt(handle, rx.facts.arrived_at) {
+            self.release_answered(handle);
+        }
+    }
+
+    /// Drop the accepted initiated output of `handle` once its codec request
+    /// has ended; an output of any other handle, or one not yet accepted, is
+    /// kept (a pre-Sent answer is completed by the Sent itself).
+    fn release_answered(&mut self, handle: SendHandle) {
+        let live = self.ctx.initiated_handle();
+        let slot = &mut self.outputs[Class::Initiated.index()];
+        if live != Some(handle)
+            && slot.as_ref().is_some_and(|o| {
+                o.internal == Some(handle) && matches!(o.state, OutState::Accepted { .. })
+            })
+        {
+            *slot = None;
+        }
     }
 
     /// AllowedIPs drift (contract section 7.1): the target no longer routes

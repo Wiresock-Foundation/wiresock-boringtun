@@ -8106,6 +8106,94 @@ mod echo_device {
         assert_eq!(lines["pmtu_secondary_state"], "ready");
     }
 
+    /// The initiated output slot (class index 0): the live initiated
+    /// output's identity.
+    fn initiated_slot(net: &Net) -> Option<(u64, Kind)> {
+        net.owner(true, |o| o.output_ids()[0])
+    }
+
+    /// Recompute the ICMP checksum of an IPv4 echo packet.
+    fn fix_icmp(r: &mut [u8]) {
+        r[22..24].copy_from_slice(&[0, 0]);
+        let c = csum(&r[20..]);
+        r[22..24].copy_from_slice(&c.to_be_bytes());
+    }
+
+    /// PR #129 P1 (S1-D13 TR-1, Device and Noise send path): a matched
+    /// reply ends its request at once, so the accepted output no longer
+    /// occupies the initiated slot until the old network deadline; the Base
+    /// probe goes out at its own pacing slot, about a second after
+    /// readiness, not at `sent + T`. An invalid reply, a duplicate and a
+    /// reply to an earlier attempt release nothing of another request.
+    #[test]
+    fn echo_matched_reply_frees_initiated_slot() {
+        let net = echo_net(Some(1200));
+        let t = net.establish(&ipv4(200, true));
+        let (sent, req) = first_request(&net, t);
+        assert_eq!(req.len(), 64, "readiness");
+        let readiness = initiated_slot(&net).expect("the accepted readiness output");
+        // Invalid: one payload byte changed (checksums valid). Claimed,
+        // unmatched; the request and its slot stay.
+        let mut bad = host_reply(&req);
+        bad[60] ^= 0xff;
+        fix_icmp(&mut bad);
+        host_send(&net, &bad, sent + 20);
+        let c = counters(&net);
+        assert_eq!((c.claimed, c.verified), (1, 0));
+        assert_eq!(initiated_slot(&net), Some(readiness));
+        assert_ne!(net.status(true).secondary, SecondaryOutcome::Ready);
+        // The matched reply releases the slot at once.
+        host_send(&net, &host_reply(&req), sent + 40);
+        assert_eq!(net.status(true).secondary, SecondaryOutcome::Ready);
+        assert_eq!(counters(&net).verified, 1);
+        assert_eq!(initiated_slot(&net), None, "released by the reply");
+        // A duplicate of it before the next request: nothing to release.
+        host_send(&net, &host_reply(&req), sent + 50);
+        assert_eq!(counters(&net).verified, 1);
+        // The Base probe at its pacing slot, long before sent + 16 s.
+        let mut now = sent + 50;
+        let base = loop {
+            now += 250;
+            net.write(true, &ipv4(208, true), now);
+            net.tick(now);
+            if let Some(r) = requests(&net).into_iter().next() {
+                break r;
+            }
+            assert!(
+                now < sent + 16_000,
+                "the Base probe waited for the readiness request's network deadline: {:?}",
+                net.status(true)
+            );
+        };
+        assert_eq!(base.len(), 1168, "Base U 1200");
+        assert!(
+            now <= sent + 2_000,
+            "Base {} ms after readiness",
+            now - sent
+        );
+        let probe = initiated_slot(&net).expect("the accepted Base output");
+        assert_ne!(probe, readiness);
+        // Neither another copy of the readiness reply nor a reply to an
+        // earlier sequence releases the Base request.
+        host_send(&net, &host_reply(&req), now + 10);
+        let mut stale = host_reply(&base);
+        stale[26..28].copy_from_slice(&1u16.to_be_bytes());
+        fix_icmp(&mut stale);
+        host_send(&net, &stale, now + 20);
+        let c = counters(&net);
+        assert_eq!(c.verified, 1);
+        assert_eq!(initiated_slot(&net), Some(probe));
+        // Its own reply releases it and confirms the Base size.
+        host_send(&net, &host_reply(&base), now + 40);
+        assert_eq!(counters(&net).verified, 2);
+        assert_eq!(initiated_slot(&net), None);
+        assert_eq!(
+            net.status(true).confirmed.map(|u| u.get()),
+            Some(1200),
+            "{:?}",
+            net.status(true)
+        );
+    }
     // ------------------------------------------------ UAPI plan, Device form
 
     fn echo_update(lines: &[(&str, &str)]) -> PmtuUpdate {

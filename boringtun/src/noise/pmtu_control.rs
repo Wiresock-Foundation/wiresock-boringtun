@@ -1521,6 +1521,41 @@ impl PmtuControl {
         true
     }
 
+    /// A verified secondary receipt -- the owner's adapter matched a tier-I
+    /// echo reply against this live request -- which this context cannot
+    /// match itself. It ends the request's lifecycle exactly as a matched ACK
+    /// does: after the full Sent the request is over at once; before it, the
+    /// evidence is noted and the delayed Sent completes the request. Only the
+    /// live secondary request named by `handle` is affected, once: another,
+    /// stale or already answered handle changes nothing (`false`).
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    pub(crate) fn secondary_receipt(
+        &mut self,
+        handle: SendHandle,
+        arrived_at: MonotonicMillis,
+    ) -> bool {
+        if self.advance(arrived_at.0).is_err() {
+            return false;
+        }
+        let Some(mut i) = self.initiated.filter(|i| {
+            i.request.handle == handle
+                && matches!(
+                    i.request.kind,
+                    RequestKind::SecondaryReadiness | RequestKind::SecondaryProbe
+                )
+                && i.evidence_at.is_none()
+        }) else {
+            return false;
+        };
+        if i.accepted_at.is_some() {
+            self.initiated = None;
+        } else {
+            i.evidence_at = Some(arrived_at.0);
+            self.initiated = Some(i);
+        }
+        true
+    }
+
     /// Whether the retained initiated bytes may be sent (again) now: live,
     /// unaccepted, not blocked, not already answered, before its local
     /// deadline.
