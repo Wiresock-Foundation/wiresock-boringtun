@@ -1300,7 +1300,9 @@ def synth_cell(ev, cid, k, story):
     the cell's start; by default one a second after the last request);
     `bad_reply` {request index: "payload" | "length" | "seq"} makes that
     request's reply inexact; `dup_reply` {request index} shows its reply
-    twice; `s_drop` {request index} keeps that exchange off S's capture.
+    twice; `s_drop` {request index} keeps that exchange off S's capture;
+    `s_shift` {request index: (request, reply)} moves S's request and reply
+    by those seconds (B, R and A unchanged).
     """
     spec = echo_lab.spec_of(cid)
     d = os.path.join(ev, "lab", cid)
@@ -1367,9 +1369,10 @@ def synth_cell(ev, cid, k, story):
         tun_b.append((t, req))
         if (spec["target"] == "beyond" and length <= echo_lab.SEGMENT_MTU
                 and i not in story.get("s_drop", ())):
-            at_s.append((t + 0.001, _echo(family, source, target, length, True, 0x4321, i + 1,
-                                          nonce, 62)))
-            at_s.append((t + 0.002, rep))
+            dq, dp = story.get("s_shift", {}).get(i, (0, 0))
+            at_s.append((t + 0.001 + dq, _echo(family, source, target, length, True, 0x4321,
+                                               i + 1, nonce, 62)))
+            at_s.append((t + 0.002 + dp, rep))
         if answered:
             tun_b.append((t + 0.003, rep))
             if i in story.get("dup_reply", ()):
@@ -1953,6 +1956,9 @@ class EchoConfirmationTests(unittest.TestCase):
         # the reply's datagram came back across R; beyond the peer, via S
         obs, _, _ = self.judge("t7-i-beyond-peer-segment")
         self.assertIn("s_reply_s", obs["confirmations"]["episodes"][0])
+        line = obs["confirmations"]["episodes"][0]["timeline"]
+        order = ["b_request", "s_request", "s_reply", "b_reply", "r_b_side", "r_a_side", "shown"]
+        self.assertEqual(sorted(line, key=line.get), order)
 
     def test_missing_intermediate_size_with_the_maximum_still_supported(self):
         # 1200 then 1392 confirmed; only the 1392 exchange is witnessed.
@@ -2018,6 +2024,47 @@ class EchoConfirmationTests(unittest.TestCase):
     def test_beyond_peer_needs_the_exchange_at_s(self):
         self.assertUnsupported("t7-i-beyond-peer-segment", "S's capture does not show",
                                s_drop={2})
+
+    # Beyond the peer: B's request at +11.55 s (request index 2), S's
+    # request +1 ms and reply +2 ms after it, B's reply +3 ms, R's B side
+    # +5 ms, R's A side +10 ms; U1000 first shown at +15.55 s.
+    BEYOND = "t7-i-beyond-peer-segment"
+
+    def test_s_exchange_in_order_supports_the_confirmation(self):
+        obs, st, why = self.judge(self.BEYOND)
+        self.assertEqual(st, "PASS", why)
+        ep = obs["confirmations"]["episodes"][0]
+        self.assertEqual((ep["u"], ep["l"], ep["generation"]), (1000, 968, "1"))
+        self.assertLessEqual(ep["timeline"]["b_request"], ep["timeline"]["s_request"])
+        # equal timestamps, where the clock cannot resolve the order, are allowed
+        obs, st, why = self.judge(self.BEYOND, s_shift={2: (-0.001, 0.001)})
+        self.assertEqual(st, "PASS", why)
+        line = obs["confirmations"]["episodes"][0]["timeline"]
+        self.assertEqual((line["s_request"], line["s_reply"]), (line["b_request"], line["b_reply"]))
+
+    def assertOutOfOrder(self, shift, needle):
+        obs = self.assertUnsupported(self.BEYOND, needle, s_shift={2: shift})
+        text = " | ".join(obs["confirmations"]["unsupported"])
+        self.assertIn("U1000 (generation 1, shown at +15.550 s", text)
+        # the out-of-order exchange counts as no witnessed reply either
+        self.assertIn("verified 3 at", text)
+        self.assertEqual(obs["confirmations"]["witnessed"], 2)
+        return text
+
+    def test_s_exchange_before_b_request_is_no_witness(self):
+        self.assertOutOfOrder((-0.5, -0.5),
+                              "S's request at +11.051000 s precedes B's request at +11.550000 s")
+
+    def test_exact_s_exchange_after_the_confirmation_is_no_witness(self):
+        # S's exact exchange at +16.551/+16.552 s, after U1000 was shown
+        self.assertOutOfOrder((5, 5), "S's reply at +16.552000 s follows B's reply at "
+                              "+11.553000 s and the router return at +11.560000 s")
+
+    def test_s_reply_after_the_router_return_but_before_the_sample(self):
+        # S replies 0.5 s late: after B's reply and R's return (+11.560 s),
+        # still before the sample that first shows U1000 (+15.550 s).
+        self.assertOutOfOrder((0, 0.5), "S's reply at +12.052000 s follows B's reply at "
+                              "+11.553000 s and the router return at +11.560000 s")
 
     def test_verified_count_needs_distinct_witnessed_replies(self):
         cid = "t7-i-ipv6-inner"
@@ -2118,6 +2165,25 @@ class EchoQ12CliTests(unittest.TestCase):
         for cid, story in (("t7-i-tunnel-host-v4-asym-a", later), ("t7-i-awg-s4-64", session)):
             rec = EchoRecorded(self, stories={cid: story})
             self.assertEqual((rec.code, rec.cli()[0]), (3, 3), cid)
+
+    def test_s_exchange_out_of_order_is_incomplete_after_sealing(self):
+        # Beyond the peer, S's exact exchange moved past the router return or
+        # before B's request: producer 3, CLI 3 naming U, generation and the
+        # conflicting times; the same run produced intact passes.
+        cid = "t7-i-beyond-peer-segment"
+        for shift, needle in (((0, 0.5), "S's reply at"), ((5, 5), "S's reply at"),
+                              ((-0.5, -0.5), "S's request at")):
+            rec = EchoRecorded(self, stories={cid: dict(ECHO_STORIES[cid], s_shift={2: shift})})
+            self.assertEqual(rec.code, 3, shift)
+            code, out = rec.cli()
+            self.assertEqual(code, 3, out)
+            line = [x for x in out.splitlines() if x.startswith(cid)]
+            self.assertEqual(len(line), 1, out)
+            self.assertIn("INCOMPLETE", line[0])
+            self.assertIn("unsupported: U1000 (generation 1, shown at", line[0])
+            self.assertIn(needle, line[0])
+        rec = EchoRecorded(self)
+        self.assertEqual((rec.code, rec.cli()[0]), (0, 0))
 
     def test_restored_production_passes(self):
         rec = EchoRecorded(self)

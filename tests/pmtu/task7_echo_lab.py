@@ -576,16 +576,37 @@ def returning(ra, rb, t_reply, length, s4, type_known, used, a_port=WG_A, b_port
     return None
 
 
-def confirmations(samples, exch, s4, t_app, beyond=False, at_s=None):
+def s_order(e, s, back, t_app):
+    """Why the exchange S's own capture shows (`s`, from `exchanges`) cannot
+    be the exchange B's tunnel shows (`e`, the same identifier, sequence and
+    payload): B's tunnel sends the request, S receives it and replies, and
+    only then does B's tunnel deliver the reply, which R returns (`back`, the
+    (R's B side, R's A side) times of `returning`). Original capture
+    timestamps, one host clock: equal timestamps are allowed where the clock
+    cannot resolve the order, nothing earlier or later. None when it holds."""
+    at = lambda t: "%+.6f s" % (t - t_app)  # noqa: E731
+    if s["t_request"] < e["t_request"]:
+        return "S's request at %s precedes B's request at %s" % (
+            at(s["t_request"]), at(e["t_request"]))
+    if s["t_reply"] > e["t_reply"]:
+        why = "S's reply at %s follows B's reply at %s" % (at(s["t_reply"]), at(e["t_reply"]))
+        if back:
+            why += " and the router return at %s" % at(back[1])
+        return why
+    return None
+
+
+def confirmations(samples, exch, s4, t_app, beyond=False):
     """Whether every tier-I confirmation A's status shows rests on a
     witnessed exchange of its own size, and A's verified-claim count on
     witnessed exact replies.
 
     `exch` are `exchanges` on B's tunnel, each already marked: `missing`
     (why it is not a witnessed exchange: no exact reply, no proven forward
-    carrier, for a target beyond the peer no exchange at S (`at_s`), no
-    returning datagram at R's A side) or `t_returned` (when R's A side
-    showed the reply's datagram).
+    carrier, for a target beyond the peer no exchange at S or one out of
+    order with B's (`s_order`), no returning datagram at R's A side) or
+    `t_returned` (when R's A side showed the reply's datagram; beyond the
+    peer also `s_request` and `s_reply`, S's own times).
 
     A confirmation is the first sample of a session generation that shows
     tier I confirmed at U; later samples of that generation showing the same
@@ -596,10 +617,14 @@ def confirmations(samples, exch, s4, t_app, beyond=False, at_s=None):
     shows it; one exchange supports one confirmation. At every sample the
     verified-claim count may not exceed the witnessed exchanges returned by
     then (readiness included; a repeat, a forwarded copy, a fragment or a
-    duplicate reply adds none). `supported` is present (true) only when both
-    hold; otherwise `unsupported` names each confirmation or sample and the
-    missing witness."""
+    duplicate reply adds none). Beyond the peer, S's request and reply lie
+    between B's request and B's reply, so inside the same interval. Each
+    supported confirmation carries its `timeline` at capture precision.
+    `supported` is present (true) only when both hold; otherwise
+    `unsupported` names each confirmation or sample and the missing
+    witness."""
     rel = lambda t: None if t is None else round(t - t_app, 3)  # noqa: E731
+    fine = lambda t: round(t - t_app, 6)  # noqa: E731
     witnessed = sorted(e["t_returned"] for e in exch if not e.get("missing"))
     episodes, seen = [], set()
     gen, lower, last, worst = object(), None, None, None
@@ -632,8 +657,13 @@ def confirmations(samples, exch, s4, t_app, beyond=False, at_s=None):
             taken.add(good[-1])
             row.update(id=e["id"], seq=e["seq"], request_s=rel(e["t_request"]),
                        reply_s=rel(e["t_reply"]), returned_s=rel(e["t_returned"]))
+            line = [("b_request", e["t_request"])]
             if beyond:
-                row["s_reply_s"] = rel(at_s[e["key"]])
+                row.update(s_request_s=rel(e["s_request"]), s_reply_s=rel(e["s_reply"]))
+                line += [("s_request", e["s_request"]), ("s_reply", e["s_reply"])]
+            line += [("b_reply", e["t_reply"]), ("r_b_side", e["t_returned_rb"]),
+                     ("r_a_side", e["t_returned"]), ("shown", ep["t"])]
+            row["timeline"] = {k: fine(v) for k, v in line}
         else:
             if not fits:
                 why = "no request of L %d from the source to the target on B's tunnel" % ep["l"]
@@ -944,7 +974,7 @@ def derive(ev, cid):
     at_s = {}
     if beyond:
         obs["s_oracle"] = s_oracle(path("s"), source, target, reqs)
-        at_s = {e["key"]: e["t_reply"] for e in exchanges(path("s"), source, target)
+        at_s = {e["key"]: e for e in exchanges(path("s"), source, target)
                 if e["t_reply"] is not None}
     exch, used = exchanges(path("tun-b"), source, target), set()
     for e in sorted(exch, key=lambda e: e["t_reply"] or 0):
@@ -955,13 +985,23 @@ def derive(ev, cid):
         elif beyond and e["key"] not in at_s:
             e["missing"] = "S's capture does not show the exchange"
         else:
-            back = returning(ra_d, rb_d, e["t_reply"], e["len"], cell["s4"], type_known, used,
+            # A returning datagram is taken only for a witnessed exchange: an
+            # exchange S's capture does not order is none.
+            trial = set(used)
+            back = returning(ra_d, rb_d, e["t_reply"], e["len"], cell["s4"], type_known, trial,
                              a_addr=cell["outer_a"], b_addr=cell["outer_b"])
-            if back is None:
+            s = at_s.get(e["key"])
+            if s:
+                e["s_request"], e["s_reply"] = s["t_request"], s["t_reply"]
+            late = s and s_order(e, s, back, phases["t_app"])
+            if late:
+                e["missing"] = late
+            elif back is None:
                 e["missing"] = "no returning datagram at R's A side"
             else:
-                e["t_returned"] = back[1]
-    obs["confirmations"] = confirmations(samples, exch, cell["s4"], phases["t_app"], beyond, at_s)
+                used |= trial
+                e["t_returned_rb"], e["t_returned"] = back
+    obs["confirmations"] = confirmations(samples, exch, cell["s4"], phases["t_app"], beyond)
     inits = handshake_inits(ra_d)
     obs["b_handshake_inits"] = len(inits)
     if spec["observe_handshakes"]:
