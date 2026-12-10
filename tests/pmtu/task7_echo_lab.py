@@ -428,7 +428,7 @@ def carrier_us(length, s4):
 
 
 def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG_B,
-            a_addr=None, b_addr=None, window=MAP_WINDOW_S, copies=()):
+            a_addr=None, b_addr=None, window=MAP_WINDOW_S, copies=(), proven_out=None):
     """Which outer datagram carried each echo request B's tunnel showed.
 
     `requests` are (timestamp t, inner length L, packet digest); `inner` is
@@ -456,7 +456,8 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
     incomplete, never a pass. `copies` are the observations
     `forwarded_copies` established as B forwarding a request back out
     (keys (time, digest)); they are reported apart and need no carrier.
-    Nothing else is discounted."""
+    Nothing else is discounted. `proven_out`, a set, receives the (time,
+    digest) of every request whose carrier is proven."""
     seen_ra = {}
     for d in ra:
         if d["sport"] == a_port and d["dport"] == b_port:
@@ -489,6 +490,8 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
             unproven.append({"len": length, "candidates": len(here), "competing_inner": len(rivals)})
         else:
             used.add(here[0])
+            if proven_out is not None:
+                proven_out.add((ts, digest))
             d = cands[here[0]]
             carriers.append({"len": length, "dt_ms": round((ts - d["ts"]) * 1000, 3),
                              "outer_sha256_prefix": d["digest"][:12]})
@@ -501,6 +504,168 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
     elif not unproven:
         out["mapped"] = True
     return out
+
+
+def exact_reply(req, rep):
+    """Whether echo fields `rep` are the target's exact reply to request
+    `req` (RFC 792 / RFC 4443 section 4.2): its identifier, sequence and
+    whole returned payload, the request's length, code 0, valid checksums,
+    unfragmented."""
+    return (rep["id"] == req["id"] and rep["seq"] == req["seq"]
+            and rep["payload"] == req["payload"] and rep["len"] == req["len"]
+            and rep["code"] == 0 and rep["ip_ok"] and rep["icmp_ok"]
+            and not rep["mf"] and rep["offset"] == 0)
+
+
+def exchanges(path, source, target):
+    """Every distinct echo request from `source` to `target` a complete
+    capture shows -- a byte-identical repeat or a forwarded copy of one
+    request is the same request, keyed by identifier, sequence and payload
+    -- with the time of the first exact reply from `target` that follows
+    it (None when there is none), in request order."""
+    reqs, reps = [], []
+    for ts, ip in raw_ips(path):
+        f = echo_fields(ip)
+        if not f:
+            continue
+        if f["type"] == "request" and f["src"] == source and f["dst"] == target:
+            reqs.append((ts, f, forwarding_digest(ip)))
+        elif f["type"] == "reply" and f["src"] == target and f["dst"] == source:
+            reps.append((ts, f))
+    out, seen = [], set()
+    for ts, f, digest in reqs:
+        key = (f["id"], f["seq"], f["payload"])
+        if key in seen:
+            continue
+        seen.add(key)
+        reply = next((tr for tr, r in reps if tr >= ts and exact_reply(f, r)), None)
+        out.append({"t_request": ts, "len": f["len"], "digest": digest, "key": key,
+                    "id": f["id"], "seq": f["seq"], "t_reply": reply})
+    return out
+
+
+def returning(ra, rb, t_reply, length, s4, type_known, used, a_port=WG_A, b_port=WG_B,
+              a_addr=None, b_addr=None, window=MAP_WINDOW_S):
+    """The B -> A datagram that carried a reply B's tunnel showed at
+    `t_reply` back across R: on R's B side (`rb`) within `window` after it,
+    of a U a reply of `length` bytes can have (`carrier_us`: the exact seal
+    or the standard padding, S4 included), a WireGuard data message when the
+    header is readable, not already taken for another reply (`used`, indices
+    into `rb`), and the same bytes on R's A side (`ra`) within `window`
+    after. (rb time, ra time), or None."""
+    us = carrier_us(length, s4)
+    seen_ra = {}
+    for d in ra:
+        if d["sport"] == b_port and d["dport"] == a_port:
+            seen_ra.setdefault(d["digest"], []).append(d["ts"])
+    for i, d in enumerate(rb):
+        if i in used or d["sport"] != b_port or d["dport"] != a_port:
+            continue
+        if a_addr and (d.get("src"), d.get("dst")) != (b_addr, a_addr):
+            continue
+        if d["u"] not in us or not t_reply <= d["ts"] <= t_reply + window:
+            continue
+        if type_known:
+            head = bytes.fromhex(d.get("head", ""))
+            if len(head) <= s4 or head[s4] != WG_DATA:
+                continue
+        later = [t for t in seen_ra.get(d["digest"], ()) if d["ts"] <= t <= d["ts"] + window]
+        if later:
+            used.add(i)
+            return d["ts"], min(later)
+    return None
+
+
+def confirmations(samples, exch, s4, t_app, beyond=False, at_s=None):
+    """Whether every tier-I confirmation A's status shows rests on a
+    witnessed exchange of its own size, and A's verified-claim count on
+    witnessed exact replies.
+
+    `exch` are `exchanges` on B's tunnel, each already marked: `missing`
+    (why it is not a witnessed exchange: no exact reply, no proven forward
+    carrier, for a target beyond the peer no exchange at S (`at_s`), no
+    returning datagram at R's A side) or `t_returned` (when R's A side
+    showed the reply's datagram).
+
+    A confirmation is the first sample of a session generation that shows
+    tier I confirmed at U; later samples of that generation showing the same
+    U are the same standing confirmation (a rekey restarts E, Branch R, and
+    every generation confirms anew). It needs a witnessed exchange of
+    L = U - 32 - S4 whose request came after the last sample of the previous
+    generation and whose reply returned no later than the sample that first
+    shows it; one exchange supports one confirmation. At every sample the
+    verified-claim count may not exceed the witnessed exchanges returned by
+    then (readiness included; a repeat, a forwarded copy, a fragment or a
+    duplicate reply adds none). `supported` is present (true) only when both
+    hold; otherwise `unsupported` names each confirmation or sample and the
+    missing witness."""
+    rel = lambda t: None if t is None else round(t - t_app, 3)  # noqa: E731
+    witnessed = sorted(e["t_returned"] for e in exch if not e.get("missing"))
+    episodes, seen = [], set()
+    gen, lower, last, worst = object(), None, None, None
+    for t, raw in samples:
+        s = summarize(raw)
+        g = raw.get("pmtu_session_generation")
+        if g != gen:
+            lower = last
+            gen = g
+        last = t
+        if s["tier"] == "i" and s["confirmed_u"] is not None and (g, s["confirmed_u"]) not in seen:
+            seen.add((g, s["confirmed_u"]))
+            u = s["confirmed_u"]
+            episodes.append({"generation": g, "u": u, "l": u - 32 - s4, "scope": s["scope"],
+                             "t": t, "after": lower})
+        n = len([x for x in witnessed if x <= t])
+        if s["claims"]["verified"] > n and worst is None:
+            worst = (t, s["claims"]["verified"], n)
+    unsupported, taken, out = [], set(), []
+    for ep in episodes:
+        fits = [i for i, e in enumerate(exch)
+                if e["len"] == ep["l"] and (ep["after"] is None or e["t_request"] > ep["after"])
+                and e["t_request"] <= ep["t"]]
+        good = [i for i in fits if not exch[i].get("missing") and i not in taken
+                and exch[i]["t_returned"] <= ep["t"]]
+        row = {"generation": ep["generation"], "u": ep["u"], "l": ep["l"], "scope": ep["scope"],
+               "shown_s": rel(ep["t"]), "after_s": rel(ep["after"])}
+        if good:
+            e = exch[good[-1]]
+            taken.add(good[-1])
+            row.update(id=e["id"], seq=e["seq"], request_s=rel(e["t_request"]),
+                       reply_s=rel(e["t_reply"]), returned_s=rel(e["t_returned"]))
+            if beyond:
+                row["s_reply_s"] = rel(at_s[e["key"]])
+        else:
+            if not fits:
+                why = "no request of L %d from the source to the target on B's tunnel" % ep["l"]
+                later = [e for e in exch if e["len"] == ep["l"] and e["t_request"] > ep["t"]]
+                if later:
+                    why += " (the first later one, at %+.3f s, cannot support it)" % rel(
+                        later[0]["t_request"])
+            else:
+                e = exch[fits[-1]]
+                if e.get("missing"):
+                    why = "exchange seq %d: %s" % (e["seq"], e["missing"])
+                elif e["t_returned"] > ep["t"]:
+                    why = "exchange seq %d returned only at %+.3f s" % (
+                        e["seq"], rel(e["t_returned"]))
+                else:
+                    why = "exchange seq %d already supports another confirmation" % e["seq"]
+            row["missing"] = why
+            unsupported.append("U%d (generation %s, shown at %+.3f s, after %s): %s" % (
+                ep["u"], ep["generation"], rel(ep["t"]),
+                "the start" if ep["after"] is None else "%+.3f s" % rel(ep["after"]), why))
+        out.append(row)
+    if worst:
+        unsupported.append("verified %d at %+.3f s, but only %d witnessed exact replies had "
+                           "returned by then" % (worst[1], rel(worst[0]), worst[2]))
+    res = {"confirmations": len(episodes), "exchanges": len(exch), "witnessed": len(witnessed),
+           "verified_max": max([summarize(raw)["claims"]["verified"] for _, raw in samples] or [0]),
+           "episodes": out, "unsupported": unsupported[:8],
+           "unwitnessed": [{"seq": e["seq"], "len": e["len"], "missing": e["missing"]}
+                           for e in exch if e.get("missing")][:8]}
+    if not unsupported:
+        res["supported"] = True
+    return res
 
 
 def handshake_inits(ra, b_port=WG_B, a_port=WG_A):
@@ -769,13 +934,34 @@ def derive(ev, cid):
         # B forward a request back out; elsewhere every observation counts.
         copies, pairs = forwarded_copies(path("tun-b"), source, target,
                                          {_form(a) for a in cell["b_routed"]})
+    proven = set()
     obs["mapping"] = mapping(ra_d, rb_d, reqs,
                              inner_packets(path("tun-b"), {_form(a) for a in cell["a_routed"]}),
                              cell["s4"], type_known, a_addr=cell["outer_a"],
-                             b_addr=cell["outer_b"], copies=copies)
+                             b_addr=cell["outer_b"], copies=copies, proven_out=proven)
     obs["mapping"]["forwarding_evidence"] = pairs
-    if spec["target"] == "beyond":
+    beyond = spec["target"] == "beyond"
+    at_s = {}
+    if beyond:
         obs["s_oracle"] = s_oracle(path("s"), source, target, reqs)
+        at_s = {e["key"]: e["t_reply"] for e in exchanges(path("s"), source, target)
+                if e["t_reply"] is not None}
+    exch, used = exchanges(path("tun-b"), source, target), set()
+    for e in sorted(exch, key=lambda e: e["t_reply"] or 0):
+        if e["t_reply"] is None:
+            e["missing"] = "no exact reply from the target on B's tunnel"
+        elif (e["t_request"], e["digest"]) not in proven:
+            e["missing"] = "its forward carrier is not proven"
+        elif beyond and e["key"] not in at_s:
+            e["missing"] = "S's capture does not show the exchange"
+        else:
+            back = returning(ra_d, rb_d, e["t_reply"], e["len"], cell["s4"], type_known, used,
+                             a_addr=cell["outer_a"], b_addr=cell["outer_b"])
+            if back is None:
+                e["missing"] = "no returning datagram at R's A side"
+            else:
+                e["t_returned"] = back[1]
+    obs["confirmations"] = confirmations(samples, exch, cell["s4"], phases["t_app"], beyond, at_s)
     inits = handshake_inits(ra_d)
     obs["b_handshake_inits"] = len(inits)
     if spec["observe_handshakes"]:

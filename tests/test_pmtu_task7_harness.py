@@ -1222,11 +1222,11 @@ def raw_status(state, tier, scope=None, confirmed=None, operational=1200,
             "pmtu_claimed_unmatched": ",".join("%s:0" % n for n in echo_lab.UNMATCHED)}
 
 
-def _ready(scope="echo_tunnel_host", confirmed=1200, verified=3):
+def _ready(scope="echo_tunnel_host", confirmed=1200, verified=3, generation=1):
     return [raw_status("capability", "e"),
             raw_status("base", "i", secondary_state="ready", claims=(1, 1, 1, 0)),
             raw_status("search", "i", scope, confirmed, confirmed, "ready",
-                       (verified + 1, verified, verified, 0), 2)]
+                       (verified + 1, verified, verified, 0), generation)]
 
 
 def _fallback():
@@ -1250,9 +1250,9 @@ ECHO_STORIES = {
                                      samples=_ready("echo_tunnel_plus_path", 1000)),
     "t7-i-no-responder": dict(reqs=[(64, 0, 0)] * 3, samples=_fallback()),
     "t7-i-user-ping-delivered": dict(reqs=[(64, 1, 1)], samples=_ready()[:2]),
-    "t7-i-stock-wg-plain": dict(reqs=[(64, 1, 1), (1168, 1, 1)], samples=_ready()),
-    "t7-i-awg-s4-64": dict(reqs=[(64, 1, 1), (1168, 1, 1)], samples=_ready()),
-    "t7-i-ipv6-inner": dict(reqs=[(80, 1, 1), (1168, 1, 1)], samples=_ready()),
+    "t7-i-stock-wg-plain": dict(reqs=[(64, 1, 1), (1168, 1, 1)], samples=_ready(verified=2)),
+    "t7-i-awg-s4-64": dict(reqs=[(64, 1, 1), (1104, 1, 1)], samples=_ready(verified=2)),
+    "t7-i-ipv6-inner": dict(reqs=[(80, 1, 1), (1168, 1, 1)], samples=_ready(verified=2)),
     "t7-i-remote-handshake-observation": dict(reqs=[(64, 1, 1)], samples=_ready()[:2]),
 }
 
@@ -1296,7 +1296,11 @@ def synth_cell(ev, cid, k, story):
     forwarded copy (TTL - 1) and its ICMP redirect, "no_redirect" the copy
     alone, "same_ttl" an unchanged copy with the redirect; `reverse`
     [(request index, inner length, seconds before)] adds a B-origin packet
-    toward A on B's tunnel.
+    toward A on B's tunnel; `times` places the status samples (seconds after
+    the cell's start; by default one a second after the last request);
+    `bad_reply` {request index: "payload" | "length" | "seq"} makes that
+    request's reply inexact; `dup_reply` {request index} shows its reply
+    twice; `s_drop` {request index} keeps that exchange off S's capture.
     """
     spec = echo_lab.spec_of(cid)
     d = os.path.join(ev, "lab", cid)
@@ -1325,7 +1329,9 @@ def synth_cell(ev, cid, k, story):
         phases.update(t_idle_start=t0 + 101, t_idle_end=t0 + 301, t_stop=t0 + 301.5)
     with open(os.path.join(d, "phases.json"), "w") as f:
         json.dump(phases, f)
-    samples = [[t0 + 1 + i, st] for i, st in enumerate(story["samples"])]
+    times = story.get("times") or [10 + len(story["reqs"]) + i
+                                   for i in range(len(story["samples"]))]
+    samples = [[t0 + times[i], st] for i, st in enumerate(story["samples"])]
     with open(os.path.join(d, "status-trace.json"), "w") as f:
         json.dump({"samples": samples}, f)
     ra, rb, tun_b, at_s = [], [], [], []
@@ -1347,17 +1353,27 @@ def synth_cell(ev, cid, k, story):
         nonce = bytes([i + 1]) * 16
         req = _echo(family, source, target, length, True, 0x4321, i + 1, nonce)
         rep = _echo(family, target, source, length, False, 0x4321, i + 1, nonce)
+        bad = story.get("bad_reply", {}).get(i)
+        if bad == "payload":
+            rep = _echo(family, target, source, length, False, 0x4321, i + 1, bytes([0xEE]) * 16)
+        elif bad == "length":
+            rep = _echo(family, target, source, length - 16, False, 0x4321, i + 1, nonce)
+        elif bad == "seq":
+            rep = _echo(family, target, source, length, False, 0x4321, i + 2, nonce)
         if i not in story.get("withhold", ()):
             outer = _outer(s4, 7, i + 1, length + 32 + s4)
             ra.append((t - 0.02, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
             rb.append((t - 0.01, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
         tun_b.append((t, req))
-        if spec["target"] == "beyond" and length <= echo_lab.SEGMENT_MTU:
+        if (spec["target"] == "beyond" and length <= echo_lab.SEGMENT_MTU
+                and i not in story.get("s_drop", ())):
             at_s.append((t + 0.001, _echo(family, source, target, length, True, 0x4321, i + 1,
                                           nonce, 62)))
             at_s.append((t + 0.002, rep))
         if answered:
             tun_b.append((t + 0.003, rep))
+            if i in story.get("dup_reply", ()):
+                tun_b.append((t + 0.004, rep))
         for idx, after in story.get("repeat", ()):
             if idx == i:
                 tun_b.append((t + after, req))
@@ -1375,7 +1391,9 @@ def synth_cell(ev, cid, k, story):
                 tun_b.append((t + 0.0001, _ip(4, "10.250.%d.2" % k, source, 1, bytes(body))))
         if back:
             back_outer = _outer(s4, 9, i + 1, length + 32 + s4)
-            ra.append((t + 0.01, _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, back_outer)))
+            back_pkt = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, back_outer)
+            rb.append((t + 0.005, back_pkt))
+            ra.append((t + 0.01, back_pkt))
     for n, (i, inner_len, before) in enumerate(story.get("ordinary", ())):
         t = t0 + 10 + i - before
         body = bytes(inner_len - 28)
@@ -1810,6 +1828,10 @@ class EchoDeliveryTests(unittest.TestCase):
         self.assertEqual(why, ["delivered_b = 0, not >= 1"])
 
 
+# An unproven carrier leaves the confirmation it supports unwitnessed too.
+CONF = "missing metric confirmations.supported"
+
+
 class EchoCarrierDerivationTests(unittest.TestCase):
     """Q2 through the production derivation of complete synthetic witness
     files, before any sealing."""
@@ -1826,12 +1848,12 @@ class EchoCarrierDerivationTests(unittest.TestCase):
         ev, _ = synth_one(self, self.cid, withhold={1}, ordinary=[(1, 1168, 0.2)])
         obs, (st, why) = cell_verdict(ev, self.cid)
         self.assertEqual(st, "INCOMPLETE", why)
-        self.assertEqual(why, ["missing metric mapping.mapped"])
+        self.assertEqual(why, ["missing metric mapping.mapped", CONF])
 
     def test_withheld_carrier_alone_is_a_measured_failure(self):
         ev, _ = synth_one(self, self.cid, withhold={1})
         obs, (st, why) = cell_verdict(ev, self.cid)
-        self.assertEqual((st, why), ("FAIL", ["mapping.mapped = False, not == True"]))
+        self.assertEqual((st, why), ("FAIL", ["mapping.mapped = False, not == True", CONF]))
 
     def test_competing_carriers_are_incomplete(self):
         ev, _ = synth_one(self, self.cid, extra_outer=[(1, 1200, 0.1, 4, "ab")])
@@ -1864,7 +1886,7 @@ class EchoCarrierDerivationTests(unittest.TestCase):
     def test_identical_repeat_in_tunnel_host_cell_is_incomplete(self):
         ev, _ = synth_one(self, self.cid, repeat=[(0, 0.010)])
         obs, (st, why) = cell_verdict(ev, self.cid)
-        self.assertEqual((st, why), ("INCOMPLETE", ["missing metric mapping.mapped"]))
+        self.assertEqual((st, why), ("INCOMPLETE", ["missing metric mapping.mapped", CONF]))
         self.assertEqual((obs["oracle"]["requests"], obs["mapping"]["hairpin_copies"]), (5, 0))
 
     def test_ipv6_echo_positive_and_mixed_family_competitor(self):
@@ -1874,7 +1896,7 @@ class EchoCarrierDerivationTests(unittest.TestCase):
         self.assertEqual((st, obs["mapping"]["proven"]), ("PASS", 2), why)
         ev, _ = synth_one(self, cid, withhold={1}, ordinary=[(1, 1168, 0.2)], ordinary_family=4)
         obs, (st, why) = cell_verdict(ev, cid)
-        self.assertEqual((st, why), ("INCOMPLETE", ["missing metric mapping.mapped"]))
+        self.assertEqual((st, why), ("INCOMPLETE", ["missing metric mapping.mapped", CONF]))
         self.assertEqual(obs["mapping"]["unproven"],
                          [{"len": 1168, "candidates": 1, "competing_inner": 1}])
 
@@ -1883,6 +1905,146 @@ class EchoCarrierDerivationTests(unittest.TestCase):
             ev, _ = synth_one(self, cid, reverse=[(1, 1168, 0.2)])
             obs, (st, why) = cell_verdict(ev, cid)
             self.assertEqual(st, "PASS", (cid, why))
+
+
+def _confirmed(u, verified, generation=1, scope="echo_tunnel_host", tier="i"):
+    """A status sample showing tier-I confirmation `u` (None: ready only)."""
+    if u is None:
+        return raw_status("base", tier, secondary_state="ready", claims=(verified,) * 3 + (0,),
+                          generation=generation)
+    return raw_status("search", tier, scope, u, u, "ready", (verified + 1, verified, verified, 0),
+                      generation)
+
+
+class EchoConfirmationTests(unittest.TestCase):
+    """B-1: every tier-I confirmation A's status shows needs a witnessed
+    exchange of its own size in its own session -- the request, its proven
+    forward carrier, the target's exact reply, the reply's datagram back at
+    R's A side and, beyond the peer, the exchange at S -- before the sample
+    that first shows it; and the verified-claim count may not exceed the
+    witnessed exact replies. Through the production derivation, before any
+    sealing."""
+
+    def judge(self, cid, **edit):
+        ev, _ = synth_one(self, cid, **edit)
+        obs, (st, why) = cell_verdict(ev, cid)
+        return obs, st, why
+
+    def assertUnsupported(self, cid, needle, **edit):
+        obs, st, why = self.judge(cid, **edit)
+        self.assertEqual((st, why), ("INCOMPLETE", [CONF]), obs and obs["confirmations"])
+        text = " | ".join(obs["confirmations"]["unsupported"])
+        self.assertIn(needle, text)
+        return obs
+
+    def test_intact_exchanges_support_every_confirmation(self):
+        for cid in ("t7-i-tunnel-host-v4-asym-a", "t7-i-tunnel-host-v4-asym-b",
+                    "t7-i-ptb-blocked-echo-allowed", "t7-i-beyond-peer-segment",
+                    "t7-i-stock-wg-plain", "t7-i-awg-s4-64", "t7-i-ipv6-inner"):
+            obs, st, why = self.judge(cid)
+            self.assertEqual(st, "PASS", (cid, why))
+            c = obs["confirmations"]
+            self.assertTrue(c["supported"], cid)
+            self.assertEqual(c["unsupported"], [], cid)
+            ep = c["episodes"]
+            self.assertEqual(len(ep), 1, cid)
+            self.assertIn("returned_s", ep[0], cid)
+            self.assertEqual(ep[0]["l"], ep[0]["u"] - 32 - (64 if cid == "t7-i-awg-s4-64" else 0))
+        # the reply's datagram came back across R; beyond the peer, via S
+        obs, _, _ = self.judge("t7-i-beyond-peer-segment")
+        self.assertIn("s_reply_s", obs["confirmations"]["episodes"][0])
+
+    def test_missing_intermediate_size_with_the_maximum_still_supported(self):
+        # 1200 then 1392 confirmed; only the 1392 exchange is witnessed.
+        obs = self.assertUnsupported(
+            "t7-i-ptb-blocked-echo-allowed", "U1200",
+            reqs=[(64, 1, 1), (1100, 1, 1), (1360, 1, 1)],
+            samples=[_confirmed(None, 1), _confirmed(1200, 2), _confirmed(1392, 3)],
+            times=[10.5, 11.5, 12.5])
+        ep = {e["u"]: e for e in obs["confirmations"]["episodes"]}
+        self.assertIn("missing", ep[1200])
+        self.assertIn("no request of L 1168", ep[1200]["missing"])
+        self.assertIn("returned_s", ep[1392])
+        self.assertEqual(obs["observed"]["i_confirmed_max"], 1392)
+
+    def test_unmatched_or_wrong_size_reply_supports_nothing(self):
+        for bad in ("payload", "length", "seq"):
+            obs = self.assertUnsupported("t7-i-tunnel-host-v4-asym-a", "no exact reply",
+                                         bad_reply={1: bad})
+            self.assertIn("U1200", obs["confirmations"]["unsupported"][0], bad)
+        # the stock peer's fragmented reply is no exact reply either
+        k = [c["id"] for c in echo_section()["cells"]].index("t7-i-stock-wg-plain") + 1
+        ev, _ = synth_one(self, "t7-i-stock-wg-plain")
+        exch = echo_lab.exchanges(os.path.join(ev, "lab", "t7-i-stock-wg-plain", "tun-b.pcap"),
+                                  "10.250.%d.1" % k, "10.250.%d.2" % k)
+        self.assertTrue(all(e["t_reply"] is not None for e in exch))
+        frag = bytearray(_echo(4, "10.250.1.2", "10.250.1.1", 1440, False, 1, 1, bytes(16)))[:1420]
+        frag[2:4] = struct.pack("!H", 1420)
+        frag[6:8] = struct.pack("!H", 0x2000)
+        req_f = echo_lab.echo_fields(_echo(4, "10.250.1.1", "10.250.1.2", 1440, True, 1, 1,
+                                           bytes(16)))
+        self.assertFalse(echo_lab.exact_reply(req_f, echo_lab.echo_fields(bytes(frag))))
+
+    def test_wrong_session_witness_supports_nothing(self):
+        # Generation 2 shows 1200 again; the only 1168 exchange belongs to
+        # generation 1 (before generation 1's last sample).
+        obs = self.assertUnsupported(
+            "t7-i-tunnel-host-v4-asym-a", "U1200 (generation 2",
+            samples=[_confirmed(None, 1), _confirmed(1200, 3), raw_status(
+                "capability", "e", claims=(4, 3, 3, 0), generation=2), _confirmed(1200, 3, 2)],
+            times=[10.5, 14.5, 20.0, 21.0])
+        ep = obs["confirmations"]["episodes"]
+        self.assertEqual([("returned_s" in e, e["generation"]) for e in ep],
+                         [(True, "1"), (False, "2")])
+
+    def test_later_only_witness_supports_nothing(self):
+        # Shown at +0.6 s after readiness; its 1168 exchange comes later.
+        self.assertUnsupported(
+            "t7-i-tunnel-host-v4-asym-a", "cannot support it",
+            samples=[_confirmed(None, 1), _confirmed(1200, 1), _confirmed(1200, 3)],
+            times=[10.5, 10.6, 14.5])
+
+    def test_reply_must_return_across_r(self):
+        self.assertUnsupported("t7-i-tunnel-host-v4-asym-a", "no returning datagram at R's A side",
+                               reqs=[(64, 1, 1), (1168, 1, 0), (1220, 1, 1), (1440, 1, 0)],
+                               samples=_ready(verified=2))
+        # a B -> A datagram of a size the reply cannot have is no return
+        obs, st, why = self.judge("t7-i-tunnel-host-v4-asym-a",
+                                  reqs=[(64, 1, 1), (1168, 1, 0), (1220, 1, 1), (1440, 1, 0)],
+                                  samples=_ready(verified=2),
+                                  extra_outer=[(1, 1180, -0.004, 4, "ba")])
+        self.assertEqual(st, "INCOMPLETE", why)
+
+    def test_beyond_peer_needs_the_exchange_at_s(self):
+        self.assertUnsupported("t7-i-beyond-peer-segment", "S's capture does not show",
+                               s_drop={2})
+
+    def test_verified_count_needs_distinct_witnessed_replies(self):
+        cid = "t7-i-ipv6-inner"
+        self.assertUnsupported(cid, "verified 3", samples=_ready(verified=3))
+        # a duplicate reply or a repeated status sample adds nothing
+        self.assertUnsupported(cid, "verified 3", samples=_ready(verified=3), dup_reply={1})
+        obs, st, why = self.judge(cid, samples=_ready(verified=2) + [_ready(verified=2)[-1]] * 3,
+                                  dup_reply={1})
+        self.assertEqual(st, "PASS", why)
+        self.assertEqual((obs["confirmations"]["witnessed"], obs["confirmations"]["confirmations"]),
+                         (2, 1))
+
+    def test_large_exchanges_removed(self):
+        # The review's B-1 reproduction: only the readiness exchange remains
+        # while the status still shows 1200 and 1472 confirmed.
+        obs = self.assertUnsupported(
+            "t7-i-ipv6-inner", "U1200", reqs=[(80, 1, 1)],
+            samples=[_confirmed(None, 1), _confirmed(1200, 2), _confirmed(1472, 3)])
+        text = " | ".join(obs["confirmations"]["unsupported"])
+        self.assertIn("U1472", text)
+        self.assertIn("verified 2", text)
+
+    def test_measured_failure_path_is_kept(self):
+        # A confirmation above the cell's bound stays a measured failure.
+        obs, st, why = self.judge("t7-i-tunnel-host-v4-asym-a", samples=_ready(confirmed=1300))
+        self.assertEqual(st, "FAIL", why)
+        self.assertIn("observed.i_confirmed_max = 1300, not <= 1252", why)
 
 
 class EchoQ12CliTests(unittest.TestCase):
@@ -1920,6 +2082,42 @@ class EchoQ12CliTests(unittest.TestCase):
         code, out = rec.cli()
         self.assertEqual(code, 3, out)
         self.assertIn("t7-i-tunnel-host-v4-asym-a               INCOMPLETE", out)
+
+    def test_unsupported_confirmations_are_incomplete_with_their_witness(self):
+        # The B-1 shape, produced consistently and sealed: producer 3, CLI 3
+        # naming the confirmation; the same run produced intact passes.
+        cases = {
+            "t7-i-ipv6-inner": dict(ECHO_STORIES["t7-i-ipv6-inner"], reqs=[(80, 1, 1)],
+                                    samples=[_confirmed(None, 1), _confirmed(1200, 2),
+                                             _confirmed(1472, 3)]),
+            "t7-i-tunnel-host-v4-asym-a": dict(ECHO_STORIES["t7-i-tunnel-host-v4-asym-a"],
+                                               bad_reply={1: "length"}),
+            "t7-i-beyond-peer-segment": dict(ECHO_STORIES["t7-i-beyond-peer-segment"],
+                                             s_drop={2}),
+        }
+        for cid, story in cases.items():
+            rec = EchoRecorded(self, stories={cid: story})
+            self.assertEqual(rec.code, 3, cid)
+            code, out = rec.cli()
+            self.assertEqual(code, 3, out)
+            line = [x for x in out.splitlines() if x.startswith(cid)]
+            self.assertEqual(len(line), 1, out)
+            self.assertIn("INCOMPLETE", line[0])
+            self.assertIn("unsupported: U", line[0])
+        rec = EchoRecorded(self)
+        self.assertEqual((rec.code, rec.cli()[0]), (0, 0))
+
+    def test_later_or_wrong_session_witness_is_incomplete_after_sealing(self):
+        later = dict(ECHO_STORIES["t7-i-tunnel-host-v4-asym-a"],
+                     samples=[_confirmed(None, 1), _confirmed(1200, 1), _confirmed(1200, 3)],
+                     times=[10.5, 10.6, 14.5])
+        session = dict(ECHO_STORIES["t7-i-awg-s4-64"], samples=[
+            _confirmed(None, 1), _confirmed(1200, 2),
+            raw_status("capability", "e", claims=(3, 2, 2, 0), generation=2),
+            _confirmed(1200, 2, 2)], times=[10.5, 12.5, 20.0, 21.0])
+        for cid, story in (("t7-i-tunnel-host-v4-asym-a", later), ("t7-i-awg-s4-64", session)):
+            rec = EchoRecorded(self, stories={cid: story})
+            self.assertEqual((rec.code, rec.cli()[0]), (3, 3), cid)
 
     def test_restored_production_passes(self):
         rec = EchoRecorded(self)

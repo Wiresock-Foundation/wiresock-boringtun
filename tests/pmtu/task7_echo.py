@@ -41,7 +41,7 @@ sys.path.insert(0, HERE)
 import task7_matrix as m  # noqa: E402
 import task7_echo_lab as lab  # noqa: E402
 
-HARNESS_VERSION = "task7-echo/4"
+HARNESS_VERSION = "task7-echo/5"
 SCHEMA_VERSION = 1
 STAGE = "7.I"
 MANDATORY_CELLS = (
@@ -179,6 +179,10 @@ def evaluate(sec, observations, named, incomplete=None):
         if obs is not None and not isinstance(obs, dict):
             obs = {"incomplete": "the recorded observation is not a record"}
         st, why = m.evaluate_cell(c, obs)
+        conf = obs.get("confirmations") if isinstance(obs, dict) else None
+        if st != "PASS" and isinstance(conf, dict) and "supported" not in conf:
+            # Name each confirmation (or count) its witnesses do not support.
+            why = why + ["unsupported: %s" % u for u in conf.get("unsupported") or []]
         cells[c["id"]] = {"status": st, "details": why, "method": c["method"],
                           "mandatory": c["mandatory"]}
     tests = {}
@@ -496,7 +500,8 @@ def evaluate_only(args):
         return 3
     code = res["exit"]
     for cid, v in sorted(res["cells"].items()):
-        print("%-40s %s%s" % (cid, v["status"], "" if v["mandatory"] else " (diagnostic)"))
+        why = "" if v["status"] == "PASS" else " " + "; ".join(v["details"])[:600]
+        print("%-40s %s%s%s" % (cid, v["status"], "" if v["mandatory"] else " (diagnostic)", why))
     errs = m.cleanup_record_errors(args.evidence_dir, code)
     if errs:
         for e in errs:

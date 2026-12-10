@@ -273,7 +273,7 @@
   ],
   "echo": {
     "schema": 1,
-    "harness": "task7-echo/4",
+    "harness": "task7-echo/5",
     "stage": "7.I",
     "stage_feature": "echo",
     "named_tests": {
@@ -328,6 +328,11 @@
           },
           {
             "metric": "mapping.mapped",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "confirmations.supported",
             "op": "==",
             "value": true
           },
@@ -411,6 +416,11 @@
           },
           {
             "metric": "mapping.mapped",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "confirmations.supported",
             "op": "==",
             "value": true
           },
@@ -576,6 +586,11 @@
             "value": true
           },
           {
+            "metric": "confirmations.supported",
+            "op": "==",
+            "value": true
+          },
+          {
             "metric": "icmp_on_r",
             "op": "==",
             "value": 0
@@ -650,6 +665,11 @@
           },
           {
             "metric": "mapping.mapped",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "confirmations.supported",
             "op": "==",
             "value": true
           },
@@ -893,6 +913,11 @@
             "value": true
           },
           {
+            "metric": "confirmations.supported",
+            "op": "==",
+            "value": true
+          },
+          {
             "metric": "icmp_on_r",
             "op": "==",
             "value": 0
@@ -961,6 +986,11 @@
             "value": true
           },
           {
+            "metric": "confirmations.supported",
+            "op": "==",
+            "value": true
+          },
+          {
             "metric": "icmp_on_r",
             "op": "==",
             "value": 0
@@ -1025,6 +1055,11 @@
           },
           {
             "metric": "mapping.mapped",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "confirmations.supported",
             "op": "==",
             "value": true
           },
