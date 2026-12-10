@@ -3800,16 +3800,26 @@ impl PeerPmtu {
                 id,
             } => {
                 a.counters.count(Unmatched::Fragment);
-                let deadline = a.pending.as_ref().and_then(|t| {
-                    t.accepted_at
-                        .map(|at| at + (t.pending.probe.local_deadline.0 - t.emitted))
-                });
+                // Section 6.4: the pending request's network deadline, or
+                // arrival + T_start when no request is pending. The tracked
+                // record of a retired, answered or expired request is kept
+                // only to classify late replies: it is no pending request.
+                let arrival = rx.facts.arrived_at.0;
+                let deadline = a
+                    .pending
+                    .as_ref()
+                    .filter(|t| !t.retired && !t.consumed)
+                    .and_then(|t| {
+                        t.accepted_at
+                            .map(|at| at + (t.pending.probe.local_deadline.0 - t.emitted))
+                    })
+                    .filter(|&d| arrival < d);
                 a.sink = Some(FragmentSink {
                     source,
                     destination,
                     protocol,
                     id,
-                    expires: deadline.unwrap_or(rx.facts.arrived_at.0 + T_START_MS),
+                    expires: deadline.unwrap_or(arrival + T_START_MS),
                 });
                 return;
             }

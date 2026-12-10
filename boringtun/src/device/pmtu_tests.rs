@@ -8194,6 +8194,102 @@ mod echo_device {
             net.status(true)
         );
     }
+
+    /// The target's echo of `req` as two IPv4 fragments under `id`: the
+    /// first (MF set, the ICMP header and 16 payload bytes) and the rest
+    /// (offset 3). `tag` varies the second one's last byte.
+    fn reply_fragments(req: &[u8], id: u16, tag: u8) -> (Vec<u8>, Vec<u8>) {
+        let whole = host_reply(req);
+        let cut = 24;
+        let frag = |body: &[u8], offset: u16, more: bool| {
+            let mut f = whole[..20].to_vec();
+            f.extend_from_slice(body);
+            let len = f.len() as u16;
+            f[2..4].copy_from_slice(&len.to_be_bytes());
+            f[4..6].copy_from_slice(&id.to_be_bytes());
+            let flags = offset | if more { 0x2000 } else { 0 };
+            f[6..8].copy_from_slice(&flags.to_be_bytes());
+            refresh(&mut f);
+            f
+        };
+        let first = frag(&whole[20..20 + cut], 0, true);
+        let mut rest = whole[20 + cut..].to_vec();
+        *rest.last_mut().unwrap() ^= tag;
+        (first, frag(&rest, (cut / 8) as u16, false))
+    }
+
+    fn sink_expiry(net: &Net) -> Option<u64> {
+        net.owner(true, |o| {
+            o.claim_filter().and_then(|f| f.sink).map(|s| s.expires)
+        })
+    }
+
+    /// PR #129 P2 (section 6.4): a claimed first fragment's sink lives to
+    /// the pending request's network deadline, or `arrival + T_start` when no
+    /// request is pending -- never to the deadline of a request that was
+    /// answered or has expired. A following fragment is consumed and counted
+    /// before the expiry and delivered as ordinary data at it.
+    #[test]
+    fn echo_fragment_sink_lifetime() {
+        const T_START: u64 = 16_000;
+        // A live accepted request: its network deadline (accepted at `sent`).
+        let net = echo_net(Some(1200));
+        let t = net.establish(&ipv4(200, true));
+        let (sent, req) = first_request(&net, t);
+        let (first, rest) = reply_fragments(&req, 0x1111, 1);
+        host_send(&net, &first, sent + 10);
+        assert_eq!(sink_expiry(&net), Some(sent + 16_000));
+        let delivered = net.a.sink.v4.borrow().len();
+        host_send(&net, &rest, sent + 20);
+        assert_eq!(counters(&net).unmatched(Unmatched::Fragment), 2);
+        assert_eq!(net.a.sink.v4.borrow().len(), delivered, "consumed");
+        drop(net);
+
+        // Answered: the tracked request is over; arrival + T_start.
+        let net = echo_net(Some(1200));
+        let t = net.establish(&ipv4(200, true));
+        let (sent, req) = first_request(&net, t);
+        host_send(&net, &host_reply(&req), sent + 20);
+        assert_eq!(counters(&net).verified, 1);
+        let (first, _) = reply_fragments(&req, 0x2222, 1);
+        host_send(&net, &first, sent + 30);
+        assert_eq!(sink_expiry(&net), Some(sent + 30 + T_START));
+        drop(net);
+
+        // Expired: past the tracked request's network deadline, nothing
+        // sent since. The sink lives on; its boundary is exact.
+        let net = echo_net(Some(1200));
+        let t = net.establish(&ipv4(200, true));
+        let (sent, req) = first_request(&net, t);
+        let late = sent + 16_500;
+        let (first, rest) = reply_fragments(&req, 0x3333, 1);
+        host_send(&net, &first, late);
+        let expires = sink_expiry(&net).expect("a sink");
+        assert!(
+            expires > late + 1_000,
+            "expired at once: {} <= {}",
+            expires,
+            late
+        );
+        let before = counters(&net).unmatched(Unmatched::Fragment);
+        let delivered = net.a.sink.v4.borrow().len();
+        host_send(&net, &rest, expires - 1);
+        assert_eq!(counters(&net).unmatched(Unmatched::Fragment), before + 1);
+        assert_eq!(
+            net.a.sink.v4.borrow().len(),
+            delivered,
+            "consumed before expiry"
+        );
+        let (_, rest2) = reply_fragments(&req, 0x3333, 2);
+        host_send(&net, &rest2, expires);
+        assert_eq!(counters(&net).unmatched(Unmatched::Fragment), before + 1);
+        assert_eq!(
+            net.a.sink.v4.borrow().len(),
+            delivered + 1,
+            "ordinary data at the expiry"
+        );
+    }
+
     // ------------------------------------------------ UAPI plan, Device form
 
     fn echo_update(lines: &[(&str, &str)]) -> PmtuUpdate {
