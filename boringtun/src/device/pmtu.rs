@@ -5123,18 +5123,43 @@ impl super::Device {
         allowed_ips: &[super::peer::AllowedIP],
     ) -> Result<Plan, ConfigRefusal> {
         let current = self.peers.get(key).cloned();
+        let inert = self.pmtu.inert.lock().get(key.as_bytes()).copied();
+        // A section that names, keeps or sources an echo is validated against
+        // the interface as it is now: the cached facts are refreshed only
+        // while owners are active, so a first configuration (or one with
+        // only inert settings) would otherwise see none (section 7.1). Only
+        // such a section can produce a secondary, so only it needs routes.
+        let echo_facts = update.secondary.is_some()
+            || update.secondary_target.is_some()
+            || update.secondary_scope.is_some()
+            || update.local_ipv4.is_some()
+            || update.local_ipv6.is_some()
+            || inert.is_some()
+            || current.as_ref().is_some_and(|p| {
+                p.lock()
+                    .pmtu
+                    .as_ref()
+                    .is_some_and(|o| o.settings().secondary.is_some())
+            });
         // Where an address routes once this section is applied: the
         // section's prefixes (added, or replacing the peer's) over every
         // other peer's, longest prefix first, as `merge_peer` installs them.
+        // Built only for a section that can produce a secondary: the route
+        // check is never reached otherwise.
         let mut index: super::allowed_ips::AllowedIps<bool> = super::allowed_ips::AllowedIps::new();
-        for (owner, addr, cidr) in self.peers_by_ip.iter() {
-            let mine = current.as_ref().is_some_and(|c| Arc::ptr_eq(c, owner));
-            if !(mine && replace_ips) {
-                index.insert(addr, cidr as u32, mine);
+        if echo_facts {
+            for (owner, addr, cidr) in self.peers_by_ip.iter() {
+                let mine = current.as_ref().is_some_and(|c| Arc::ptr_eq(c, owner));
+                if !(mine && replace_ips) {
+                    index.insert(addr, cidr as u32, mine);
+                }
             }
-        }
-        for ip in allowed_ips {
-            index.insert(ip.addr, u32::from(ip.cidr), true);
+            for ip in allowed_ips {
+                index.insert(ip.addr, u32::from(ip.cidr), true);
+            }
+            if let Ok(name) = self.iface.name() {
+                self.pmtu.refresh_tun(&name);
+            }
         }
         let routed = |a: IpAddr| index.find(a).copied().unwrap_or(false);
         let tun = self.pmtu.tun.lock().clone();
@@ -5142,7 +5167,6 @@ impl super::Device {
             tun: &tun,
             routed: &routed,
         };
-        let inert = self.pmtu.inert.lock().get(key.as_bytes()).copied();
         let guard = current.as_ref().map(|p| p.lock());
         let owner = guard.as_ref().and_then(|g| g.pmtu.as_deref());
         let endpoint = endpoint.or_else(|| guard.as_ref().and_then(|g| g.endpoint().addr));

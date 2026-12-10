@@ -228,8 +228,17 @@ fn install_process(handle: &DeviceHandle, process: &Arc<ProcessPmtu>) {
 
 /// Give a Device the TUN facts of tunnel addresses `v4`/`v6` (/24, /64).
 pub(super) fn install_tun(dev: &Dev, v4: Ipv4Addr, v6: Ipv6Addr) {
+    let facts = tun_facts(v4, v6);
+    let d = dev.handle.device.read();
+    *d.pmtu.tun_override.lock() = Some(facts.clone());
+    *d.pmtu.tun.lock() = facts;
+}
+
+/// The facts a named TUN with tunnel addresses `v4`/`v6` (/24, /64)
+/// reports.
+fn tun_facts(v4: Ipv4Addr, v6: Ipv6Addr) -> crate::device::pmtu::TunFacts {
     let o = v4.octets();
-    let facts = crate::device::pmtu::TunFacts {
+    crate::device::pmtu::TunFacts {
         ipv4: Some(v4),
         ipv6: Some(v6),
         ipv4_broadcasts: vec![Ipv4Addr::new(o[0], o[1], o[2], 255)],
@@ -237,10 +246,7 @@ pub(super) fn install_tun(dev: &Dev, v4: Ipv4Addr, v6: Ipv6Addr) {
         ipv6_anycast: Vec::new(),
         known: true,
         all: vec![v4.into(), v6.into()],
-    };
-    let d = dev.handle.device.read();
-    *d.pmtu.tun_override.lock() = Some(facts.clone());
-    *d.pmtu.tun.lock() = facts;
+    }
 }
 
 impl Drop for Dev {
@@ -5207,6 +5213,66 @@ mod task7_i_uapi {
             "uapi_echo_profile_change_alone",
             SCENARIO_LIMIT,
             uapi_echo_profile_change_alone_body,
+        );
+    }
+
+    /// PR #129 P2: a new Device's first configuration validates the target
+    /// against the interface's addresses, with no owner yet (no monitor
+    /// refresh) and the cached facts as a new Device has them. A's own
+    /// address and its directed broadcast, both inside the peer's
+    /// AllowedIPs, are refused atomically under disabled and preferred; a
+    /// remote target is accepted, inert or configured.
+    #[test]
+    fn uapi_echo_first_configuration_reads_interface() {
+        isolated(
+            module_path!(),
+            "uapi_echo_first_configuration_reads_interface",
+            SCENARIO_LIMIT,
+            || {
+                let process = Arc::new(ProcessPmtu::new());
+                let mut d = Dev::new(false, &process);
+                {
+                    let dv = d.handle.device.read();
+                    // What the interface reports when read (a socketpair
+                    // TUN cannot); nothing is cached yet.
+                    *dv.pmtu.tun_override.lock() = Some(tun_facts(IP_A, IP6_A));
+                    assert!(dv.pmtu.owners.is_empty());
+                    assert!(dv.pmtu.tun.lock().all.is_empty(), "no cached facts");
+                }
+                for policy in ["disabled", "endpoint_preferred"] {
+                    for target in ["10.96.0.1", "10.96.0.255"] {
+                        let peer = key();
+                        let s = section(
+                            &peer,
+                            &format!(
+                                "pmtu_policy={}\npmtu_secondary=echo\npmtu_secondary_target={}",
+                                policy, target
+                            ),
+                        );
+                        assert_eq!(d.set(&s), EINVAL, "{} {}", policy, target);
+                        assert!(
+                            !has_peer(&mut d, &peer),
+                            "{} {}: nothing applied",
+                            policy,
+                            target
+                        );
+                        assert!(d.handle.device.read().pmtu.owners.is_empty());
+                    }
+                }
+                for (policy, state) in [("disabled", "inert"), ("endpoint_preferred", "configured")]
+                {
+                    let peer = key();
+                    let s = section(
+                        &peer,
+                        &format!(
+                            "pmtu_policy={}\npmtu_secondary=echo\npmtu_secondary_target=10.96.0.2",
+                            policy
+                        ),
+                    );
+                    assert_eq!(d.set(&s), UAPI_OK, "{}", policy);
+                    assert_eq!(d.status(&peer).get("pmtu_secondary_state"), Some(state));
+                }
+            },
         );
     }
 }
