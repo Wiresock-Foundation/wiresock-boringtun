@@ -3,5 +3,5 @@
   "bump": "minor",
   "base_version": "0.10.0",
   "version": "0.11.0",
-  "reason": "Stage 7.I adds a new opt-in Linux Device feature on top of the published 0.10.0: a configured inner ICMP echo (per-peer pmtu_secondary=echo with one operator-named target, default none) used under endpoint_preferred only after E fails, with authenticated claimed replies, request/response evidence at the asserted scope and new status lines, plus the direct zeroize dependency (one lock edge). The package versions, the 0.11.0 notes and the lock version lines are not changed here: they await a separate owner decision."
+  "reason": "Ship stage 7.I as a new feature on top of the published 0.10.0: an opt-in configured inner ICMP echo for Linux Device peers (per-peer pmtu_secondary=echo with one operator-named pmtu_secondary_target and an asserted pmtu_secondary_scope, default none). Under endpoint_preferred only, after endpoint probing fails terminally on a qualified transport, WireGuard-authenticated, exactly matched echo replies can confirm a forward size at the asserted scope; endpoint_required stays endpoint-only. New status lines are added, and the library declares its existing zeroize dependency directly (one lock edge, no new crate). Defaults, the v1 C ABI and the wire protocol are unchanged, and no crate or crate version is added or changed."
 }

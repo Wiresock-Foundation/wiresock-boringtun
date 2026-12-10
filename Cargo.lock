@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "boringtun"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "aes",
  "base64",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "boringtun-cli"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "boringtun",
  "clap",
