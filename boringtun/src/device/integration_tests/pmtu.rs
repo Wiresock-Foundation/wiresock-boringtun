@@ -5275,4 +5275,96 @@ mod task7_i_uapi {
             },
         );
     }
+
+    /// Whether a fresh peer's section with `keys` is accepted; an accepted
+    /// peer is removed again, a refused one was never applied.
+    fn accepted(d: &mut Dev, keys: &str) -> bool {
+        let peer = key();
+        match d.set(&section(&peer, keys)).as_str() {
+            UAPI_OK => {
+                let s = format!("public_key={}\nremove=true", encode(peer.as_bytes()));
+                assert_eq!(d.set(&s), UAPI_OK);
+                true
+            }
+            EINVAL => {
+                assert!(!has_peer(d, &peer), "{}: nothing applied", keys);
+                false
+            }
+            other => panic!("{}: {:?}", keys, other),
+        }
+    }
+
+    /// PR #129 P2 (D-SEL3, SZ-ACCEPT): a disabled section stores an echo
+    /// inert only if an active configuration would accept it. The bootstrap
+    /// cap that admits it (the exact fit) is the same as for preferred, and
+    /// below it (U96 readiness under a cap of 80, for one) the section is
+    /// refused atomically. With a device S4 that puts readiness exactly at
+    /// the IPv4 floor (U 548) it is accepted, one byte above it refused,
+    /// under both policies. Valid inert settings create no owner, socket
+    /// or probe.
+    #[test]
+    fn uapi_echo_disabled_validates_readiness_size() {
+        isolated(
+            module_path!(),
+            "uapi_echo_disabled_validates_readiness_size",
+            SCENARIO_LIMIT,
+            || {
+                let echo = "pmtu_secondary=echo\npmtu_secondary_target=10.96.0.2";
+                let (_p, mut d) = dev();
+                let keys = |policy: &str, b: u32| {
+                    format!("pmtu_policy={}\n{}\npmtu_bootstrap_u={}", policy, echo, b)
+                };
+                assert!(
+                    !accepted(&mut d, &keys("disabled", 80)),
+                    "U96 under a cap of 80"
+                );
+                let fit = (64..=548)
+                    .find(|&b| accepted(&mut d, &keys("disabled", b)))
+                    .expect("a bootstrap that admits the echo");
+                for b in [80, fit - 1, fit, fit + 1, 548] {
+                    assert_eq!(
+                        accepted(&mut d, &keys("disabled", b)),
+                        accepted(&mut d, &keys("endpoint_preferred", b)),
+                        "bootstrap {}",
+                        b
+                    );
+                }
+                assert!(accepted(&mut d, &keys("disabled", fit)));
+                assert!(!accepted(&mut d, &keys("disabled", fit - 1)));
+                // Valid inert at the exact fit, on a Device no preferred
+                // section has touched: stored, nothing created.
+                drop(d);
+                let (_p, mut d) = dev();
+                let peer = key();
+                assert_eq!(d.set(&section(&peer, &keys("disabled", fit))), UAPI_OK);
+                assert_eq!(d.status(&peer).get("pmtu_secondary_state"), Some("inert"));
+                {
+                    let dv = d.handle.device.read();
+                    assert!(dv.pmtu.owners.is_empty(), "no owner");
+                    assert!(!dv.pmtu.has_sockets(), "no socket");
+                }
+                drop(d);
+                // Readiness U = 96 + S4 against the IPv4 floor 548 (with a
+                // bootstrap that carries the profile's mandatory framing).
+                for (s4, fits) in [(452u32, true), (453, false)] {
+                    let process = Arc::new(ProcessPmtu::new());
+                    let mut d = Dev::with_setting(false, &process, &format!("s4={}\n", s4));
+                    install_tun(&d, IP_A, IP6_A);
+                    for policy in ["disabled", "endpoint_preferred"] {
+                        let keys =
+                            format!("pmtu_policy={}\n{}\npmtu_bootstrap_u=1000", policy, echo);
+                        assert_eq!(accepted(&mut d, &keys), fits, "S4 {} {}", s4, policy);
+                        // Without the echo the same section is accepted.
+                        let plain = format!("pmtu_policy={}\npmtu_bootstrap_u=1000", policy);
+                        assert!(
+                            accepted(&mut d, &plain),
+                            "S4 {} {} without echo",
+                            s4,
+                            policy
+                        );
+                    }
+                }
+            },
+        );
+    }
 }

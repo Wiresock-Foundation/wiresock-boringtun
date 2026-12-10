@@ -5551,6 +5551,23 @@ fn prepare_profile_plan(
     if echo_keys || activating {
         validate_echo(&next, check)?;
     }
+    // D-SEL3 (sections 9.4 and 9.4a): an echo a disabled section stores inert
+    // is validated as an active configuration would be -- SZ-ACCEPT against
+    // the section's bootstrap and family floor, and every field it needs --
+    // before anything is stored, with the same refusal as for preferred.
+    if next.policy == Policy::Disabled
+        && next.secondary.is_some()
+        && (echo_keys || current.is_some())
+    {
+        PeerPmtu::validate(
+            &PmtuSettings {
+                policy: Policy::Preferred,
+                ..next
+            },
+            amnezia,
+            endpoint,
+        )?;
+    }
     match (current, next.policy) {
         (None, Policy::Disabled) if next.secondary != inert => Ok(Plan::Inert(next.secondary)),
         (None, Policy::Disabled) => Ok(Plan::Keep),
