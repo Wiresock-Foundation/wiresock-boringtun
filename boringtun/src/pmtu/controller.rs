@@ -921,6 +921,11 @@ impl Controller {
                 if path <= self.binding.path || config.peer != self.config.peer {
                     return Err(EventError::InvalidBinding);
                 }
+                if config.secondary != self.config.secondary
+                    && self.secondary_generation == u64::MAX
+                {
+                    return Err(EventError::Exhausted);
+                }
                 Some(epoch_nonce)
             }
             Event::ProfileChanged {
@@ -938,6 +943,11 @@ impl Controller {
                     || config.peer != self.config.peer
                 {
                     return Err(EventError::InvalidBinding);
+                }
+                if config.secondary != self.config.secondary
+                    && self.secondary_generation == u64::MAX
+                {
+                    return Err(EventError::Exhausted);
                 }
                 Some(epoch_nonce)
             }
@@ -1011,8 +1021,11 @@ impl Controller {
             return;
         }
         self.clear_secondary_search();
-        if let Change::Secondary(_) = change {
-            self.secondary_generation += 1; // Reserved by validate_event before admission.
+        // A path or profile change that also replaces the secondary is that
+        // secondary update too (section 9.4b A.1): one transition, one new
+        // secondary generation. Reserved by validate_event before admission.
+        if matches!(change, Change::Secondary(_)) || config.secondary != self.config.secondary {
+            self.secondary_generation += 1;
         }
         // A path change invalidates delivery evidence but keeps the previous
         // epoch claimable while a secondary remains configured.

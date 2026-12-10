@@ -5050,4 +5050,163 @@ mod task7_i_uapi {
             uapi_disabled_to_preferred_activates_body,
         );
     }
+
+    // -------------------------------------------- PR #129 review repairs
+
+    /// Internet checksum, odd lengths included.
+    fn sum16(b: &[u8]) -> u16 {
+        let mut s: u32 = b
+            .chunks(2)
+            .map(|w| u32::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)])))
+            .sum();
+        while s >> 16 != 0 {
+            s = (s & 0xffff) + (s >> 16);
+        }
+        !(s as u16)
+    }
+
+    /// A host's echo of an IPv4 request: addresses swapped, type 0, both
+    /// checksums recomputed, payload unchanged.
+    fn host_reply_v4(request: &[u8]) -> Vec<u8> {
+        let mut r = request.to_vec();
+        let (src, dst) = (r[12..16].to_vec(), r[16..20].to_vec());
+        r[12..16].copy_from_slice(&dst);
+        r[16..20].copy_from_slice(&src);
+        r[10..12].copy_from_slice(&[0, 0]);
+        let c = sum16(&r[..20]);
+        r[10..12].copy_from_slice(&c.to_be_bytes());
+        r[20] = 0;
+        r[22..24].copy_from_slice(&[0, 0]);
+        let c = sum16(&r[20..]);
+        r[22..24].copy_from_slice(&c.to_be_bytes());
+        r
+    }
+
+    /// B's host: answer every echo request to `IP_B` that B's TUN delivered
+    /// since `*seen`, through B's own TUN.
+    fn answer_echo(p: &mut Pair, seen: &mut usize) {
+        p.drain();
+        let new: Vec<Vec<u8>> = p.b_inbox[*seen..].to_vec();
+        *seen = p.b_inbox.len();
+        for q in new {
+            if q.len() >= 28
+                && q[0] == 0x45
+                && q[9] == 1
+                && q[20] == 8
+                && q[16..20] == IP_B.octets()
+            {
+                p.b.tun_send(&host_reply_v4(&q));
+            }
+        }
+    }
+
+    const ECHO_B: &str = "pmtu_secondary=echo\npmtu_secondary_target=10.96.0.2\n\
+                          pmtu_secondary_scope=tunnel_host";
+
+    /// From A's owner configured with `initial` toward legacy B (E never
+    /// answered), one section `update`; then E's terminal failure, echo
+    /// readiness and a confirmed Base under tier I, with B's host answering.
+    #[cfg(feature = "mock-instant")]
+    fn echo_after_update(initial: &str, update: &str) {
+        let process = Arc::new(ProcessPmtu::with_manual_clock(1));
+        let mut a = Side::policy("endpoint_preferred").activated();
+        for line in initial.lines() {
+            a = a.with(line);
+        }
+        let mut pair =
+            Pair::on_process_tun(process, false, false, a, Side::policy("legacy"), "", true);
+        let peer_b = pair.b.public;
+        let s = format!("public_key={}\n{}", encode(peer_b.as_bytes()), update);
+        assert_eq!(pair.a.set(&s), UAPI_OK, "{}", update);
+        let st = pair.a_status();
+        assert_eq!(st.get("pmtu_secondary"), Some("echo"), "{}", st.summary());
+        pair.traffic = Some(5_000);
+        let start = pair.now();
+        pair.last_traffic = start;
+        let mut seen = 0;
+        let mut readiness_at = None;
+        let done = pair.run_until(400_000, 250, |p, s| {
+            answer_echo(p, &mut seen);
+            if readiness_at.is_none() && s.is("pmtu_secondary_state", "ready") {
+                readiness_at = Some(p.now());
+            }
+            s.is("pmtu_tier", "i") && s.u("pmtu_confirmed_u").is_some()
+        });
+        let Some(s) = done else {
+            panic!(
+                "{:?}: no tier-I confirmation: {}",
+                update,
+                pair.a_status().summary()
+            );
+        };
+        assert_eq!(
+            s.get("pmtu_scope"),
+            Some("echo_tunnel_host"),
+            "{}",
+            s.summary()
+        );
+        assert!(s.u("pmtu_confirmed_u").unwrap() >= 1200, "{}", s.summary());
+        assert!(readiness_at.is_some(), "readiness first: {}", s.summary());
+        let caps = pair
+            .relay
+            .log()
+            .iter()
+            .filter(|r| r.dir == Dir::AtoB && r.len == CAP_REQ_U)
+            .count();
+        assert!(caps >= 3, "E failed terminally first: {} CAP_REQs", caps);
+    }
+
+    /// PR #129 P1: enabling the echo together with a profile field
+    /// (`pmtu_max_outer`) on an existing E-only owner is one profile change
+    /// that also replaces the secondary: the new secondary generation and
+    /// its epoch exist, so after E's terminal failure readiness and Base run.
+    #[cfg(feature = "mock-instant")]
+    fn uapi_echo_enabled_with_profile_change_body() {
+        echo_after_update("", &format!("{}\npmtu_max_outer=1400", ECHO_B));
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn uapi_echo_enabled_with_profile_change() {
+        isolated(
+            module_path!(),
+            "uapi_echo_enabled_with_profile_change",
+            SCENARIO_LIMIT,
+            uapi_echo_enabled_with_profile_change_body,
+        );
+    }
+
+    /// Control: the secondary alone (a `SecondaryChanged`).
+    #[cfg(feature = "mock-instant")]
+    fn uapi_echo_enabled_alone_body() {
+        echo_after_update("", ECHO_B);
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn uapi_echo_enabled_alone() {
+        isolated(
+            module_path!(),
+            "uapi_echo_enabled_alone",
+            SCENARIO_LIMIT,
+            uapi_echo_enabled_alone_body,
+        );
+    }
+
+    /// Control: a profile field alone on an owner that already has the echo.
+    #[cfg(feature = "mock-instant")]
+    fn uapi_echo_profile_change_alone_body() {
+        echo_after_update(ECHO_B, "pmtu_max_outer=1400");
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn uapi_echo_profile_change_alone() {
+        isolated(
+            module_path!(),
+            "uapi_echo_profile_change_alone",
+            SCENARIO_LIMIT,
+            uapi_echo_profile_change_alone_body,
+        );
+    }
 }
