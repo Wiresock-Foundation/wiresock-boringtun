@@ -1713,6 +1713,8 @@ impl Device {
         {
             self.pmtu.owners.clear();
             self.pmtu.forget_all();
+            // Removed peers keep no inert echo: a re-added key starts clean.
+            self.pmtu.inert.lock().clear();
             self.reap_pmtu_waits();
         }
         self.peers.clear();

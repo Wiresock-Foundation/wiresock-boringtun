@@ -5367,4 +5367,48 @@ mod task7_i_uapi {
             },
         );
     }
+
+    /// PR #129 P2: `replace_peers=true` forgets every removed peer's inert
+    /// echo, as removing that peer alone does: a key added again in the
+    /// same transaction without echo keys inherits nothing, and a key the
+    /// replacement omits leaves nothing behind.
+    #[test]
+    fn uapi_replace_peers_forgets_inert_echo() {
+        isolated(
+            module_path!(),
+            "uapi_replace_peers_forgets_inert_echo",
+            SCENARIO_LIMIT,
+            || {
+                let (_p, mut d) = dev();
+                let inert =
+                    "pmtu_policy=disabled\npmtu_secondary=echo\npmtu_secondary_target=10.96.0.2";
+                let peer = key();
+                assert_eq!(d.set(&section(&peer, inert)), UAPI_OK);
+                assert_eq!(d.status(&peer).get("pmtu_secondary_state"), Some("inert"));
+                // Replaced, with the same key and no echo keys.
+                let s = format!("replace_peers=true\n{}", section(&peer, ""));
+                assert_eq!(d.set(s.trim_end()), UAPI_OK);
+                assert!(has_peer(&mut d, &peer));
+                assert_eq!(
+                    d.status(&peer).get("pmtu_secondary"),
+                    None,
+                    "nothing inherited"
+                );
+                assert!(d.handle.device.read().pmtu.inert.lock().is_empty());
+                // Stored again, then a replacement that omits the peer.
+                assert_eq!(d.set(&section(&peer, inert)), UAPI_OK);
+                let other = key();
+                let s = format!("replace_peers=true\n{}", section(&other, ""));
+                assert_eq!(d.set(s.trim_end()), UAPI_OK);
+                assert!(!has_peer(&mut d, &peer));
+                assert!(
+                    d.handle.device.read().pmtu.inert.lock().is_empty(),
+                    "nothing left behind"
+                );
+                // The removed key added again later starts clean.
+                assert_eq!(d.set(section(&peer, "").trim_end()), UAPI_OK);
+                assert_eq!(d.status(&peer).get("pmtu_secondary"), None);
+            },
+        );
+    }
 }
