@@ -108,7 +108,7 @@ enum Change {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RetiredSecondaryEpoch {
+pub(crate) struct RetiredSecondaryEpoch {
     pub binding: Binding,
     pub target: TargetId,
     pub expires: MonotonicMillis,
@@ -181,6 +181,15 @@ impl Config {
     fn secondary_ready(self) -> Option<UdpPayloadBytes> {
         let s4 = self.capability_request.get().checked_sub(160)?;
         self.secondary?.sizes(s4).map(|(_, ready)| ready)
+    }
+
+    /// Whether this configuration's secondary (if any) is accepted by the
+    /// public doors: an enabled tier, not required, SZ-ACCEPT. The Device
+    /// uses it to stop a secondary a live profile or path change made
+    /// unsupportable (contract section 4.4) instead of refusing E.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    pub(crate) fn secondary_accepted(self) -> bool {
+        self.validate_secondary(PUBLIC_TIERS).is_ok()
     }
 
     fn validate_secondary(self, available: &[Tier]) -> Result<(), ConfigError> {
@@ -263,11 +272,15 @@ impl Config {
 pub(super) struct TestTiers(pub(super) &'static [Tier]);
 
 #[cfg(test)]
-pub(super) const TEST_ONLY_TIERS: TestTiers = TestTiers(&[Tier::I, Tier::R]);
+pub(super) const TEST_ONLY_TIERS: TestTiers = TestTiers(&[Tier::R]);
+
+/// Secondary tiers the public constructor and doors accept (contract
+/// section 14.1): I from stage 7.I. R stays test-only until 7.R.
+const PUBLIC_TIERS: &[Tier] = &[Tier::I];
 
 impl Controller {
     pub fn new(config: Config, epoch_nonce: [u8; 16]) -> Result<Self, ConfigError> {
-        Self::construct(config, epoch_nonce, &[])
+        Self::construct(config, epoch_nonce, PUBLIC_TIERS)
     }
 
     #[cfg(test)]
@@ -279,7 +292,9 @@ impl Controller {
         assert!(config
             .secondary
             .map_or(true, |secondary| allowed.0.contains(&secondary.tier)));
-        Self::construct(config, epoch_nonce, allowed.0)
+        // The bypass adds its tiers to the public ones: a test controller may
+        // later be updated to a publicly accepted tier as well.
+        Self::construct(config, epoch_nonce, &[Tier::I, Tier::R])
     }
 
     fn construct(
@@ -1083,8 +1098,45 @@ impl Controller {
         })
     }
 
-    #[allow(dead_code)] // The secondary adapters will own the wire discriminators.
-    pub(super) fn retained_secondary_epoch(&self) -> Option<RetiredSecondaryEpoch> {
+    /// The configuration in force: what a same-path secondary update must
+    /// repeat in every non-secondary field (section 9.4b part C).
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    pub(crate) fn config(&self) -> Config {
+        self.config
+    }
+
+    /// The echo adapter's stop on AllowedIPs drift (contract section 7.1):
+    /// the secondary is removed by the same one same-path transition as a
+    /// committed disable (section 9.4b, SU-D/SU-E -- E restarts, nothing is
+    /// raised), and the status reason is `target_not_routed` unless a policy
+    /// outcome takes precedence. Rejected like any update (SU-F).
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    pub(crate) fn secondary_not_routed(
+        &mut self,
+        now: MonotonicMillis,
+        epoch_nonce: [u8; 16],
+    ) -> Actions {
+        let config = Config {
+            secondary: None,
+            ..self.config
+        };
+        let a = self.on_event(
+            now,
+            Event::SecondaryChanged {
+                config,
+                epoch_nonce,
+            },
+        );
+        if a.error.is_none() && self.reason == Reason::Config {
+            self.reason = Reason::TargetNotRouted;
+        }
+        a
+    }
+
+    /// The previous adapter epoch, claim-only until its expiry (section 6.2):
+    /// the echo adapter keeps that epoch's discriminator reserved meanwhile.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    pub(crate) fn retained_secondary_epoch(&self) -> Option<RetiredSecondaryEpoch> {
         self.retired_secondary_epoch
             .filter(|epoch| self.now.is_some_and(|now| now < epoch.expires.0))
     }
@@ -2323,7 +2375,7 @@ impl Controller {
         self.search_bound
             .map(|b| (b.raw.get(), b.grid.get(), b.expiry))
     }
-    pub(super) fn test_recovery_cap(&self) -> UdpPayloadBytes {
+    pub(crate) fn test_recovery_cap(&self) -> UdpPayloadBytes {
         self.recovery_cap
     }
     pub(super) fn test_ring_slot(&self, slot: usize) -> Option<(hints::MatchedHint, bool)> {

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "bump": "minor",
-  "base_version": "0.9.0",
-  "version": "0.10.0",
-  "reason": "Ship stage 7.L as a new feature on top of the published 0.9.0: opt-in Linux Device OS size hints (per-peer pmtu_os_hints, default off). On qualified connected sockets of opted-in peers, kernel ICMP size reports are drained, correlated with sent transport data and applied as bounded hints that can constrain the search but never confirm delivery; IPv6 reports are rejected and shared sockets are excluded. New status lines are added. Defaults, the v1 C ABI, the public Rust API, the wire protocol and dependency resolution are unchanged."
+  "base_version": "0.10.0",
+  "version": "0.11.0",
+  "reason": "Ship stage 7.I as a new feature on top of the published 0.10.0: an opt-in configured inner ICMP echo for Linux Device peers (per-peer pmtu_secondary=echo, where the default secondary selection is none, with one operator-named pmtu_secondary_target and an asserted pmtu_secondary_scope, whose default is beyond_peer). Under endpoint_preferred only, after endpoint probing fails terminally on a qualified transport, WireGuard-authenticated, exactly matched echo replies can confirm a forward size at the asserted scope; endpoint_required stays endpoint-only. New status lines are added. Both workspace crate versions change to 0.11.0, and the library adds a direct dependency edge to the already resolved zeroize crate; no external crate is added, and external crate versions and checksums are unchanged. Defaults, the v1 C ABI and the wire protocol are unchanged."
 }

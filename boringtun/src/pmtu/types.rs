@@ -217,6 +217,14 @@ macro_rules! verified_secondary_reply {
             pub(super) fn parts(self) -> (Receipt, UdpPayloadBytes, SecondaryPurpose, TargetId) {
                 (self.receipt, self.mapped, self.purpose, self.target)
             }
+
+            /// The verified fields, for crate tests outside `pmtu`.
+            #[cfg(test)]
+            pub(crate) fn parts_for_test(
+                self,
+            ) -> (Receipt, UdpPayloadBytes, SecondaryPurpose, TargetId) {
+                self.parts()
+            }
         }
     };
 }

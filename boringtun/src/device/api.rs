@@ -510,7 +510,7 @@ impl Device {
                 #[cfg(target_os = "linux")]
                 if !d.pmtu.owners.is_empty() {
                     if let Ok(name) = d.iface.name() {
-                        *d.pmtu.tun.lock() = super::pmtu::tun_facts_for(Some(&name));
+                        d.pmtu.refresh_tun(&name);
                     }
                 }
 
@@ -754,6 +754,9 @@ fn api_get(writer: &mut impl Write, d: &Device) -> i32 {
         #[cfg(target_os = "linux")]
         if p.pmtu.is_some() {
             super::pmtu::write_status(&mut p, d.pmtu.process.now(), writer);
+        } else if let Some(e) = d.pmtu.inert.lock().get(k.as_bytes()) {
+            // A disabled peer's validated echo, stored inert (D-SEL3).
+            super::pmtu::write_inert(e, writer);
         }
     }
     0
@@ -1072,6 +1075,8 @@ fn commit_peer(
             sec.endpoint,
             sec.keepalive,
             sec.preshared_key,
+            sec.replace_ips,
+            &sec.allowed_ips,
         ) {
             Ok(plan) => plan,
             Err(e) => {
@@ -1101,7 +1106,14 @@ fn commit_peer(
         return Err(EIO);
     }
     #[cfg(target_os = "linux")]
-    d.pmtu_apply(&public_key, plan);
+    {
+        if sec.remove {
+            d.pmtu.inert.lock().remove(public_key.as_bytes());
+        }
+        d.pmtu_apply(&public_key, plan);
+        // Any section can move a prefix away from an echo target's peer.
+        d.pmtu_recheck_routes();
+    }
     Ok(())
 }
 

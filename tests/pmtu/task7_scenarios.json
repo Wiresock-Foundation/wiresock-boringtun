@@ -270,5 +270,874 @@
        {"metric": "fragments", "op": "==", "value": 0},
        {"metric": "df_off", "op": "==", "value": 0},
        {"metric": "delivered_b", "op": ">=", "value": 1}]}
-  ]
+  ],
+  "echo": {
+    "schema": 1,
+    "harness": "task7-echo/6",
+    "stage": "7.I",
+    "stage_feature": "echo",
+    "named_tests": {
+      "features": "device,ffi-bindings,mock-instant",
+      "names": [
+        "device::pmtu_tests::echo_device::secondary_rx7_deadline_equality",
+        "device::pmtu_tests::echo_device::secondary_rx8_adoption_cancels_first",
+        "device::pmtu_tests::echo_device::secondary_rx9_unowned_dropped",
+        "device::pmtu_tests::echo_device::echo_claim_collision_documented",
+        "device::pmtu_tests::echo_device::echo_late_reply_without_pending",
+        "device::pmtu_tests::echo_device::echo_duplicate_reply",
+        "device::pmtu_tests::echo_device::echo_allowed_ips_drift_stops",
+        "device::pmtu_tests::echo_device::echo_unqualified_transport_disabled",
+        "device::pmtu_tests::echo_device::task7_i_forward_1500_reverse_1280",
+        "device::pmtu_tests::echo_device::task7_i_forward_1280_reverse_1500",
+        "device::pmtu_tests::echo_device::task7_i_echo_blocked_unreachable_falls_back_l",
+        "device::pmtu_tests::echo_device::task7_i_outer_ptb_blocked_echo_allowed",
+        "device::pmtu_tests::echo_device::task7_i_beyond_peer_inner_segment_drop",
+        "device::pmtu_tests::echo_device::task7_i_e_preferred_then_secondary",
+        "device::pmtu_tests::echo_device::task7_i_required_refuses_secondary",
+        "device::pmtu_tests::echo_device::task7_i_downgrade_no_cap_increase",
+        "device::pmtu_tests::echo_device::task7_i_rekey_branch_r",
+        "device::pmtu_tests::echo_device::task7_i_many_peers_share_initiation_budget",
+        "device::pmtu_tests::echo_device::task7_i_retained_state_bounded",
+        "device::pmtu_tests::echo_device::task7_i_e_regression_unchanged",
+        "device::pmtu_tests::echo_device::task7_i_update_reserves_new_epoch_before_any_request",
+        "device::pmtu_tests::echo_device::uapi_echo_update_follows_e_first",
+        "device::pmtu_tests::echo_device::uapi_echo_update_retains_local_bound"
+      ]
+    },
+    "cells": [
+      {
+        "id": "t7-i-tunnel-host-v4-asym-a",
+        "mandatory": true,
+        "method": "real_kernel",
+        "observations": [
+          "status",
+          "capture",
+          "application",
+          "oracle"
+        ],
+        "checks": [
+          {
+            "metric": "completed",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.layout_ok",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "mapping.mapped",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "confirmations.supported",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "icmp_on_r",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "outer_fragments",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "delivered_b",
+            "op": ">=",
+            "value": 1
+          },
+          {
+            "metric": "observed.secondary_ready_seen",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.reply_from_target",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "final.claims.verified",
+            "op": ">=",
+            "value": 2
+          },
+          {
+            "metric": "final.claims.unowned",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": ">=",
+            "value": 1200
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": "<=",
+            "value": 1252
+          },
+          {
+            "metric": "observed.scopes_seen",
+            "op": "contains",
+            "value": "echo_tunnel_host"
+          },
+          {
+            "metric": "max_u_ra",
+            "op": "<=",
+            "value": 1252
+          }
+        ]
+      },
+      {
+        "id": "t7-i-tunnel-host-v4-asym-b",
+        "mandatory": true,
+        "method": "real_kernel",
+        "observations": [
+          "status",
+          "capture",
+          "application",
+          "oracle"
+        ],
+        "checks": [
+          {
+            "metric": "completed",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.layout_ok",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "mapping.mapped",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "confirmations.supported",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "icmp_on_r",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "outer_fragments",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "delivered_b",
+            "op": ">=",
+            "value": 1
+          },
+          {
+            "metric": "observed.secondary_ready_seen",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.reply_from_target",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "final.claims.verified",
+            "op": ">=",
+            "value": 2
+          },
+          {
+            "metric": "final.claims.unowned",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": ">=",
+            "value": 1200
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": "<=",
+            "value": 1252
+          },
+          {
+            "metric": "observed.scopes_seen",
+            "op": "contains",
+            "value": "echo_tunnel_host"
+          },
+          {
+            "metric": "max_u_rb",
+            "op": "<=",
+            "value": 1252
+          }
+        ]
+      },
+      {
+        "id": "t7-i-echo-blocked",
+        "mandatory": true,
+        "method": "real_kernel",
+        "observations": [
+          "status",
+          "capture",
+          "application",
+          "oracle"
+        ],
+        "checks": [
+          {
+            "metric": "completed",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "icmp_on_r",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "outer_fragments",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "delivered_b",
+            "op": ">=",
+            "value": 1
+          },
+          {
+            "metric": "final.state",
+            "op": "==",
+            "value": "local_fallback"
+          },
+          {
+            "metric": "final.tier",
+            "op": "==",
+            "value": "l"
+          },
+          {
+            "metric": "final.secondary_state",
+            "op": "==",
+            "value": "unreachable"
+          },
+          {
+            "metric": "final.operational_u",
+            "op": "==",
+            "value": 1200
+          },
+          {
+            "metric": "final.confirmed_u",
+            "op": "==",
+            "value": null
+          },
+          {
+            "metric": "oracle.requests",
+            "op": ">=",
+            "value": 3
+          },
+          {
+            "metric": "oracle.answered",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "final.claims.verified",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": "==",
+            "value": null
+          }
+        ]
+      },
+      {
+        "id": "t7-i-ptb-blocked-echo-allowed",
+        "mandatory": true,
+        "method": "real_kernel",
+        "observations": [
+          "status",
+          "capture",
+          "application",
+          "oracle"
+        ],
+        "checks": [
+          {
+            "metric": "completed",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.layout_ok",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "mapping.mapped",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "confirmations.supported",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "icmp_on_r",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "outer_fragments",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "delivered_b",
+            "op": ">=",
+            "value": 1
+          },
+          {
+            "metric": "observed.secondary_ready_seen",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.reply_from_target",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "final.claims.verified",
+            "op": ">=",
+            "value": 2
+          },
+          {
+            "metric": "final.claims.unowned",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": ">=",
+            "value": 1200
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": "<=",
+            "value": 1392
+          },
+          {
+            "metric": "max_u_rb",
+            "op": "<=",
+            "value": 1392
+          }
+        ]
+      },
+      {
+        "id": "t7-i-beyond-peer-segment",
+        "mandatory": true,
+        "method": "real_kernel",
+        "observations": [
+          "status",
+          "capture",
+          "application",
+          "oracle"
+        ],
+        "checks": [
+          {
+            "metric": "completed",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.layout_ok",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "mapping.mapped",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "confirmations.supported",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "icmp_on_r",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "outer_fragments",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "delivered_b",
+            "op": ">=",
+            "value": 1
+          },
+          {
+            "metric": "observed.secondary_ready_seen",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.reply_from_target",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "final.claims.verified",
+            "op": ">=",
+            "value": 2
+          },
+          {
+            "metric": "final.claims.unowned",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": ">=",
+            "value": 548
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": "<=",
+            "value": 1032
+          },
+          {
+            "metric": "observed.scopes_seen",
+            "op": "contains",
+            "value": "echo_tunnel_plus_path"
+          },
+          {
+            "metric": "oracle.max_answered_len",
+            "op": "<=",
+            "value": 1000
+          },
+          {
+            "metric": "s_oracle.answered",
+            "op": ">=",
+            "value": 1
+          },
+          {
+            "metric": "s_oracle.replies_ok",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "s_oracle.max_request_len",
+            "op": "<=",
+            "value": 1000
+          },
+          {
+            "metric": "s_oracle.max_answered_len",
+            "op": "<=",
+            "value": 1000
+          },
+          {
+            "metric": "s_oracle.not_reached_max",
+            "op": ">",
+            "value": 1000
+          }
+        ]
+      },
+      {
+        "id": "t7-i-no-responder",
+        "mandatory": true,
+        "method": "real_kernel",
+        "observations": [
+          "status",
+          "capture",
+          "application",
+          "oracle"
+        ],
+        "checks": [
+          {
+            "metric": "completed",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "icmp_on_r",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "outer_fragments",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "delivered_b",
+            "op": ">=",
+            "value": 1
+          },
+          {
+            "metric": "final.state",
+            "op": "==",
+            "value": "local_fallback"
+          },
+          {
+            "metric": "final.tier",
+            "op": "==",
+            "value": "l"
+          },
+          {
+            "metric": "final.secondary_state",
+            "op": "==",
+            "value": "unreachable"
+          },
+          {
+            "metric": "final.operational_u",
+            "op": "==",
+            "value": 1200
+          },
+          {
+            "metric": "final.confirmed_u",
+            "op": "==",
+            "value": null
+          },
+          {
+            "metric": "oracle.requests",
+            "op": ">=",
+            "value": 3
+          },
+          {
+            "metric": "oracle.answered",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "final.claims.verified",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": "==",
+            "value": null
+          }
+        ]
+      },
+      {
+        "id": "t7-i-user-ping-delivered",
+        "mandatory": true,
+        "method": "real_kernel",
+        "observations": [
+          "status",
+          "capture",
+          "application",
+          "oracle"
+        ],
+        "checks": [
+          {
+            "metric": "completed",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "icmp_on_r",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "outer_fragments",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "delivered_b",
+            "op": ">=",
+            "value": 1
+          },
+          {
+            "metric": "user_ping_rc",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "user_ping_received",
+            "op": ">=",
+            "value": 2
+          },
+          {
+            "metric": "claimed_after_ping",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.secondary_ready_seen",
+            "op": "==",
+            "value": true
+          }
+        ]
+      },
+      {
+        "id": "t7-i-stock-wg-plain",
+        "mandatory": true,
+        "method": "real_kernel",
+        "observations": [
+          "status",
+          "capture",
+          "application",
+          "oracle"
+        ],
+        "checks": [
+          {
+            "metric": "completed",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.layout_ok",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "mapping.mapped",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "confirmations.supported",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "icmp_on_r",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "outer_fragments",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "delivered_b",
+            "op": ">=",
+            "value": 1
+          },
+          {
+            "metric": "observed.secondary_ready_seen",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.reply_from_target",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "final.claims.verified",
+            "op": ">=",
+            "value": 2
+          },
+          {
+            "metric": "final.claims.unowned",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": ">=",
+            "value": 1200
+          }
+        ]
+      },
+      {
+        "id": "t7-i-awg-s4-64",
+        "mandatory": true,
+        "method": "real_kernel",
+        "observations": [
+          "status",
+          "capture",
+          "application",
+          "oracle"
+        ],
+        "checks": [
+          {
+            "metric": "completed",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.layout_ok",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "mapping.mapped",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "confirmations.supported",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "icmp_on_r",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "outer_fragments",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "delivered_b",
+            "op": ">=",
+            "value": 1
+          },
+          {
+            "metric": "observed.secondary_ready_seen",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.reply_from_target",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "final.claims.verified",
+            "op": ">=",
+            "value": 2
+          },
+          {
+            "metric": "final.claims.unowned",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": ">=",
+            "value": 1200
+          }
+        ]
+      },
+      {
+        "id": "t7-i-ipv6-inner",
+        "mandatory": true,
+        "method": "real_kernel",
+        "observations": [
+          "status",
+          "capture",
+          "application",
+          "oracle"
+        ],
+        "checks": [
+          {
+            "metric": "completed",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.layout_ok",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "mapping.mapped",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "confirmations.supported",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "icmp_on_r",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "outer_fragments",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "delivered_b",
+            "op": ">=",
+            "value": 1
+          },
+          {
+            "metric": "observed.secondary_ready_seen",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "oracle.reply_from_target",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "final.claims.verified",
+            "op": ">=",
+            "value": 2
+          },
+          {
+            "metric": "final.claims.unowned",
+            "op": "==",
+            "value": 0
+          },
+          {
+            "metric": "observed.i_confirmed_max",
+            "op": ">=",
+            "value": 1200
+          },
+          {
+            "metric": "oracle.first_len",
+            "op": "==",
+            "value": 80
+          }
+        ]
+      },
+      {
+        "id": "t7-i-remote-handshake-observation",
+        "mandatory": false,
+        "method": "real_kernel",
+        "observations": [
+          "status",
+          "capture",
+          "application",
+          "oracle"
+        ],
+        "checks": [
+          {
+            "metric": "completed",
+            "op": "==",
+            "value": true
+          },
+          {
+            "metric": "b_handshake_inits",
+            "op": ">=",
+            "value": 0
+          },
+          {
+            "metric": "final_after_idle.claims.unowned",
+            "op": "==",
+            "value": 0
+          }
+        ]
+      }
+    ]
+  }
 }
