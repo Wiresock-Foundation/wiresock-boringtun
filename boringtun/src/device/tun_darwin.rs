@@ -190,6 +190,12 @@ impl TunSocket {
         Ok(String::from_utf8_lossy(&tunnel_name[..(tunnel_name_len - 1) as usize]).to_string())
     }
 
+    /// The name of the attached interface as the descriptor reports it now
+    /// (`name()` already asks the utun descriptor live).
+    pub fn interface_name(&self) -> Result<String, Error> {
+        self.name()
+    }
+
     /// Get the current MTU value
     ///
     /// The interface is asked under the name the utun descriptor reports now

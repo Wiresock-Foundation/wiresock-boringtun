@@ -5411,4 +5411,214 @@ mod task7_i_uapi {
             },
         );
     }
+
+    /// `ip` in the calling thread's network namespace; its stdout.
+    fn ip(args: &[&str]) -> String {
+        let out = Command::new("ip").args(args).output().expect("run ip");
+        assert!(
+            out.status.success(),
+            "ip {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// The kernel's index for interface `name` now (0: no such interface).
+    fn ifindex(name: &str) -> u32 {
+        let c = std::ffi::CString::new(name).unwrap();
+        // Safety: a NUL-terminated name; if_nametoindex only reads it.
+        unsafe { libc::if_nametoindex(c.as_ptr()) }
+    }
+
+    /// A production Device on the TUN descriptor `fd`, handed over by its
+    /// decimal label through `DeviceHandle::new` (the embedder entry point),
+    /// with no facts override: per-interface facts come from the kernel.
+    fn dev_on_fd(fd: i32, process: &Arc<ProcessPmtu>) -> Dev {
+        let (uapi_end, uapi) = UnixStream::pair().unwrap();
+        uapi.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        uapi.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let handle = DeviceHandle::new(
+            &fd.to_string(),
+            DeviceConfig {
+                n_threads: 2,
+                use_connected_socket: false,
+                use_multi_queue: false,
+                uapi_fd: uapi_end.into_raw_fd(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        install_process(&handle, process);
+        assert_eq!(
+            handle.device.read().iface.name().unwrap(),
+            fd.to_string(),
+            "the UAPI label stays the descriptor"
+        );
+        let secret = StaticSecret::random_from_rng(OsRng);
+        let public = PublicKey::from(&secret);
+        // The fixture's own TUN end is unused: the Device owns a real TUN.
+        let (_unused, tun) = UnixDatagram::pair().unwrap();
+        let mut dev = Dev {
+            handle,
+            tun,
+            uapi,
+            public,
+        };
+        let setting = format!("private_key={}\nlisten_port=0", encode(secret.to_bytes()));
+        assert_eq!(dev.set(&setting), UAPI_OK);
+        dev
+    }
+
+    /// The facts the Device holds now.
+    fn held_facts(d: &Dev) -> crate::device::pmtu::TunFacts {
+        d.handle.device.read().pmtu.tun.lock().clone()
+    }
+
+    /// The bound inner source of `peer`'s echo adapter.
+    fn bound_source(d: &Dev, peer: &PublicKey) -> Option<IpAddr> {
+        let dv = d.handle.device.read();
+        let p = dv.peers.get(peer).expect("the peer").lock();
+        p.pmtu.as_ref().and_then(|o| o.echo_source_now())
+    }
+
+    /// PR #129 F3 follow-up, on a real kernel TUN: the Device is handed the
+    /// TUN's numeric descriptor, so its UAPI label is the decimal fd and no
+    /// interface has that name. The echo target is validated against the
+    /// attached interface the kernel reports (TUNGETIFF), on the first
+    /// configuration, and again after the interface is renamed, through
+    /// the same Device. A directed broadcast of its /24 is refused
+    /// atomically under preferred and when storing a disabled (inert)
+    /// echo; an ordinary routed target is accepted and its source is the
+    /// attached interface's address.
+    ///
+    /// Needs root (a fresh network namespace and a TUN), hence `#[ignore]`;
+    /// run it with `-- --ignored --exact`.
+    #[test]
+    #[ignore]
+    fn uapi_echo_real_tun_fd_reads_the_attached_interface() {
+        // Only this thread, and what it starts, enters the new namespace;
+        // the TUN and everything it carries go with it.
+        let ret = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        assert_eq!(ret, 0, "unshare: {}", std::io::Error::last_os_error());
+        ip(&["link", "set", "lo", "up"]);
+        let tun = crate::device::tun::TunSocket::new("wsbtf3a").unwrap();
+        ip(&["addr", "add", "10.97.0.1/24", "dev", "wsbtf3a"]);
+        ip(&["link", "set", "wsbtf3a", "up"]);
+        let index = ifindex("wsbtf3a");
+        assert_ne!(index, 0);
+        let fd = unsafe { libc::dup(std::os::unix::io::AsRawFd::as_raw_fd(&tun)) };
+        assert!(fd >= 0, "dup: {}", std::io::Error::last_os_error());
+        let label = fd.to_string();
+        println!(
+            "kernel before rename: ifindex {} name wsbtf3a, descriptor label {}: {}",
+            index,
+            label,
+            ip(&["-o", "addr", "show", "dev", "wsbtf3a"]).trim()
+        );
+        // Control: the label-based lookup finds no interface, so its facts
+        // hold no directed broadcast -- what the first configuration was
+        // validated against before.
+        let by_label = crate::device::pmtu::tun_facts_for(Some(&label));
+        assert!(!by_label.known && by_label.ipv4_broadcasts.is_empty());
+
+        let process = Arc::new(ProcessPmtu::new());
+        let mut d = dev_on_fd(fd, &process);
+        assert!(held_facts(&d).all.is_empty(), "nothing read before");
+        assert!(d.handle.device.read().pmtu.owners.is_empty());
+        let routed = "allowed_ip=10.97.0.0/24";
+        let with = |peer: &PublicKey, extra: &str| {
+            format!(
+                "public_key={}\n{}\n{}",
+                encode(peer.as_bytes()),
+                routed,
+                extra
+            )
+        };
+        let echo = |policy: &str, target: &str| {
+            format!(
+                "pmtu_policy={}\npmtu_secondary=echo\npmtu_secondary_target={}",
+                policy, target
+            )
+        };
+        // The state a refused section must leave as it was: a disabled
+        // peer storing a valid echo inert.
+        let kept = key();
+        assert_eq!(d.set(&with(&kept, &echo("disabled", "10.97.0.2"))), UAPI_OK);
+        let refuse_broadcast = |d: &mut Dev, when: &str| {
+            for policy in ["disabled", "endpoint_preferred"] {
+                let fresh = key();
+                assert_eq!(
+                    d.set(&with(&fresh, &echo(policy, "10.97.0.255"))),
+                    EINVAL,
+                    "{}: {} directed broadcast",
+                    when,
+                    policy
+                );
+                assert!(!has_peer(d, &fresh), "{}: {} nothing applied", when, policy);
+                assert_eq!(
+                    d.set(&with(&kept, &echo(policy, "10.97.0.255"))),
+                    EINVAL,
+                    "{}: {} update to the directed broadcast",
+                    when,
+                    policy
+                );
+                let st = d.status(&kept);
+                assert_eq!(
+                    st.get("pmtu_secondary_target"),
+                    Some("10.97.0.2"),
+                    "{}",
+                    when
+                );
+                assert_eq!(st.get("pmtu_secondary_state"), Some("inert"), "{}", when);
+                assert!(d.handle.device.read().pmtu.owners.is_empty(), "{}", when);
+            }
+            let facts = held_facts(d);
+            assert!(facts.known, "{}: the attached interface was read", when);
+            assert_eq!(facts.ipv4, Some(Ipv4Addr::new(10, 97, 0, 1)), "{}", when);
+            assert_eq!(facts.ipv4_broadcasts, vec![Ipv4Addr::new(10, 97, 0, 255)]);
+        };
+        refuse_broadcast(&mut d, "first configuration");
+
+        // Rename the attached interface; the Device keeps its descriptor.
+        ip(&["link", "set", "wsbtf3a", "down"]);
+        ip(&["link", "set", "wsbtf3a", "name", "wsbtf3b"]);
+        ip(&["link", "set", "wsbtf3b", "up"]);
+        assert_eq!(ifindex("wsbtf3b"), index, "the same kernel interface");
+        assert_eq!(ifindex("wsbtf3a"), 0, "the old name is gone");
+        println!(
+            "kernel after rename: ifindex {} name wsbtf3b: {}",
+            ifindex("wsbtf3b"),
+            ip(&["-o", "addr", "show", "dev", "wsbtf3b"]).trim()
+        );
+        // Control: a name saved before the rename now finds nothing.
+        assert!(!crate::device::pmtu::tun_facts_for(Some("wsbtf3a")).known);
+        refuse_broadcast(&mut d, "after rename");
+
+        // An ordinary routed target, through the same Device: accepted, and
+        // its source is the address of the attached interface.
+        let peer = key();
+        assert_eq!(
+            d.set(&with(&peer, &echo("endpoint_preferred", "10.97.0.2"))),
+            UAPI_OK
+        );
+        assert_eq!(
+            d.status(&peer).get("pmtu_secondary_state"),
+            Some("configured")
+        );
+        assert_eq!(
+            bound_source(&d, &peer),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 97, 0, 1)))
+        );
+        assert!(ip(&["-o", "addr", "show", "dev", "wsbtf3b"]).contains("inet 10.97.0.1/24"));
+        assert_eq!(ifindex("wsbtf3b"), index);
+        println!(
+            "source of the routed target 10.97.0.2: 10.97.0.1 on ifindex {}",
+            index
+        );
+        drop(d);
+        drop(tun);
+    }
 }

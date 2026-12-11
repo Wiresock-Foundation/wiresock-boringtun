@@ -349,9 +349,33 @@ pub(super) struct EchoCheck<'a> {
     pub(super) routed: &'a dyn Fn(IpAddr) -> bool,
 }
 
+/// Whether the TUN facts show `target` as an address of this host or a
+/// directed broadcast of one of the TUN's prefixes (contract section 7.1).
+fn local_or_broadcast(tun: &TunFacts, target: IpAddr) -> bool {
+    tun.all.contains(&target)
+        || Some(target) == tun.ipv4.map(IpAddr::V4)
+        || Some(target) == tun.ipv6.map(IpAddr::V6)
+        || matches!(target, IpAddr::V4(a) if tun.ipv4_broadcasts.contains(&a))
+}
+
 /// The inner source of a request to `target` (contract section 4.3): the
 /// validated override of its family, else the TUN's feedback source.
-fn echo_source(settings: &PmtuSettings, tun: &TunFacts, target: IpAddr) -> Option<IpAddr> {
+///
+/// None -- the secondary is unavailable (`config`), as with no source at
+/// all -- unless the attached interface's facts were read (`known`) and
+/// show `target` as neither local nor a directed broadcast of its prefixes.
+/// A failed lookup is no evidence that a target is safe: empty facts would
+/// read as "no broadcast", so they never let a request out. The check runs
+/// against the facts of every owner entry, so an address change after the
+/// configuration was accepted stops requests the same way.
+pub(super) fn echo_source(
+    settings: &PmtuSettings,
+    tun: &TunFacts,
+    target: IpAddr,
+) -> Option<IpAddr> {
+    if !tun.known || local_or_broadcast(tun, target) {
+        return None;
+    }
     match target {
         IpAddr::V4(_) => settings.local_ipv4.or(tun.ipv4).map(IpAddr::V4),
         IpAddr::V6(_) => settings.local_ipv6.or(tun.ipv6).map(IpAddr::V6),
@@ -382,12 +406,15 @@ fn validate_echo(settings: &PmtuSettings, check: &EchoCheck) -> Result<(), Confi
                 || a.to_ipv4_mapped().is_some()
         }
     };
-    let local = check.tun.all.contains(&e.target)
-        || Some(e.target) == check.tun.ipv4.map(IpAddr::V4)
-        || Some(e.target) == check.tun.ipv6.map(IpAddr::V6);
-    let broadcast = matches!(e.target, IpAddr::V4(a) if check.tun.ipv4_broadcasts.contains(&a));
-    let same = echo_source(settings, check.tun, e.target) == Some(e.target);
-    if unusable || local || broadcast || same || !(check.routed)(e.target) {
+    // Refused on evidence: the facts show the target local or a directed
+    // broadcast. Facts that could not be read are not evidence either way;
+    // the configuration is kept, but `echo_source` lets no request out
+    // until facts that clear the target are read.
+    let local = local_or_broadcast(check.tun, e.target);
+    let same = settings.local_ipv4.map(IpAddr::V4) == Some(e.target)
+        || settings.local_ipv6.map(IpAddr::V6) == Some(e.target)
+        || echo_source(settings, check.tun, e.target) == Some(e.target);
+    if unusable || local || same || !(check.routed)(e.target) {
         return Err(ConfigRefusal::Invalid);
     }
     Ok(())
@@ -637,6 +664,21 @@ pub(super) struct TunFacts {
     pub(super) known: bool,
     /// Every local address (all interfaces), for override validation.
     pub(super) all: Vec<IpAddr>,
+}
+
+/// The facts of the interface `name` reports, read under that name and kept
+/// only if `name` still reports it afterwards. A failed lookup, or a rename
+/// while the facts were read, gives unknown facts (every local address, no
+/// per-interface fact) rather than another interface's or empty ones.
+pub(super) fn attached_tun_facts(name: impl Fn() -> Option<String>) -> TunFacts {
+    let Some(before) = name() else {
+        return tun_facts_for(None);
+    };
+    let facts = tun_facts_for(Some(&before));
+    if name().as_deref() != Some(before.as_str()) {
+        return tun_facts_for(None);
+    }
+    facts
 }
 
 /// Read the facts of interface `tun` (all interfaces' addresses always).
@@ -1850,6 +1892,11 @@ impl PeerPmtu {
     }
     pub(super) fn outstanding(&self) -> usize {
         self.outputs.iter().filter(|o| o.is_some()).count()
+    }
+    /// The tier-I adapter's inner source as last bound (contract 4.3).
+    #[cfg(test)]
+    pub(super) fn echo_source_now(&self) -> Option<IpAddr> {
+        self.echo.as_ref().and_then(|a| a.source)
     }
     /// The live outputs' identities and kinds, indexed by class.
     #[cfg(test)]
@@ -4625,14 +4672,17 @@ impl DevicePmtu {
         }
     }
 
-    /// Re-read the TUN facts of interface `name`.
-    pub(super) fn refresh_tun(&self, name: &str) {
+    /// Re-read the facts of the interface attached to `iface`, under the
+    /// name the kernel gives it now (`TunSocket::interface_name`), never the
+    /// UAPI label: for an embedder-provided descriptor that label is the
+    /// decimal fd, and a saved name goes stale on a rename.
+    pub(super) fn refresh_tun(&self, iface: &super::tun::TunSocket) {
         #[cfg(test)]
         if let Some(facts) = self.tun_override.lock().clone() {
             *self.tun.lock() = facts;
             return;
         }
-        *self.tun.lock() = tun_facts_for(Some(name));
+        *self.tun.lock() = attached_tun_facts(|| iface.interface_name().ok());
     }
 
     /// Arrange `p`'s next wakeup from its owner's next due time, no earlier
@@ -5167,9 +5217,7 @@ impl super::Device {
             for ip in allowed_ips {
                 index.insert(ip.addr, u32::from(ip.cidr), true);
             }
-            if let Ok(name) = self.iface.name() {
-                self.pmtu.refresh_tun(&name);
-            }
+            self.pmtu.refresh_tun(&self.iface);
         }
         let routed = |a: IpAddr| index.find(a).copied().unwrap_or(false);
         let tun = self.pmtu.tun.lock().clone();
@@ -5274,9 +5322,7 @@ impl super::Device {
                     }
                 }
                 self.pmtu.owners.insert(id, Arc::clone(&peer));
-                if let Ok(name) = self.iface.name() {
-                    self.pmtu.refresh_tun(&name);
-                }
+                self.pmtu.refresh_tun(&self.iface);
             }
             Plan::Update(prepared, activate) => {
                 if let Some(o) = p.pmtu.as_mut() {

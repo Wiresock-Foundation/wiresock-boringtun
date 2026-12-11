@@ -120,6 +120,24 @@ impl TunSocket {
         Ok(self.name.clone())
     }
 
+    /// The name the kernel gives the attached interface now: recovered from
+    /// the fd (TUNGETIFF), so it follows a rename and names the interface
+    /// behind an embedder-provided descriptor, whose `name()` is only the
+    /// decimal fd. Per-interface facts (its addresses, prefixes and directed
+    /// broadcasts) are read under this name, never under `name()`.
+    ///
+    /// A named device whose fd refuses TUNGETIFF falls back to the name it
+    /// was built with, as [`Self::mtu`] does. A provided descriptor has no
+    /// such fallback: its decimal label names no interface, so the lookup
+    /// failure is reported and the caller treats the facts as unknown.
+    pub fn interface_name(&self) -> Result<String, Error> {
+        match self.attached_interface_name() {
+            Ok(name) => Ok(String::from_utf8_lossy(&name).into_owned()),
+            Err(e) if self.name.parse::<i32>().is_ok() => Err(e),
+            Err(_) => Ok(self.name.clone()),
+        }
+    }
+
     /// Whether `TunSocket::new(self.name())` can attach an additional
     /// multi-queue reader. An embedder-provided fd cannot: its name IS the
     /// fd in decimal, so re-parsing it aliases the same descriptor -- no

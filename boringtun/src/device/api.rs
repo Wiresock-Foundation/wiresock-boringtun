@@ -509,9 +509,7 @@ impl Device {
                 // build source feedback from; others read nothing.
                 #[cfg(target_os = "linux")]
                 if !d.pmtu.owners.is_empty() {
-                    if let Ok(name) = d.iface.name() {
-                        d.pmtu.refresh_tun(&name);
-                    }
+                    d.pmtu.refresh_tun(&d.iface);
                 }
 
                 if let Ok(mtu) = d.iface.mtu() {

@@ -3735,6 +3735,68 @@ fn pmtu_tun_facts_known_only_for_an_existing_interface() {
     assert!(!tun_facts_for(None).known);
 }
 
+/// PR #129 F3 follow-up: per-interface facts are read under the name the
+/// kernel reports for the attached interface, and kept only while it still
+/// reports that name. No name (a lookup that failed: a provided descriptor
+/// that is not a TUN, or whose interface this namespace cannot see), or a
+/// rename between the two reads, gives unknown facts -- never another
+/// interface's facts and never empty facts that read as safe.
+#[test]
+fn pmtu_attached_tun_facts_follow_the_kernel_name() {
+    let stable = attached_tun_facts(|| Some("lo".to_string()));
+    assert!(stable.known);
+    assert_eq!(stable, tun_facts_for(Some("lo")));
+    let failed = attached_tun_facts(|| None);
+    assert!(!failed.known);
+    assert_eq!(failed, tun_facts_for(None));
+    let names = RefCell::new(vec!["pmtu-renamed".to_string(), "lo".to_string()]);
+    let renamed = attached_tun_facts(|| names.borrow_mut().pop());
+    assert!(
+        !renamed.known,
+        "renamed while read: unknown, not lo's facts"
+    );
+    assert_eq!(renamed.ipv4_broadcasts, Vec::<Ipv4Addr>::new());
+}
+
+/// PR #129 F3 follow-up: an echo request has a source only under facts
+/// that were read and clear its target. Unknown facts give none even with
+/// a validated override (they are no evidence the target is not a directed
+/// broadcast of the TUN's prefixes), and facts that show the target local
+/// or a directed broadcast give none either, whenever they are read.
+#[test]
+fn pmtu_echo_source_needs_facts_that_clear_the_target() {
+    let target = IpAddr::V4(Ipv4Addr::new(10, 9, 0, 2));
+    let mut settings = PmtuSettings {
+        secondary: Some(EchoSettings {
+            target,
+            scope: crate::pmtu::SecondaryScope::TunnelHost,
+        }),
+        ..PmtuSettings::default()
+    };
+    let mut known = truthful_tun();
+    known.ipv4_broadcasts = vec![Ipv4Addr::new(10, 9, 0, 255)];
+    assert_eq!(
+        echo_source(&settings, &known, target),
+        Some(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1)))
+    );
+    let unknown = TunFacts {
+        known: false,
+        ..known.clone()
+    };
+    assert_eq!(echo_source(&settings, &unknown, target), None);
+    settings.local_ipv4 = Some(Ipv4Addr::new(10, 9, 0, 7));
+    assert_eq!(
+        echo_source(&settings, &known, target),
+        Some(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 7)))
+    );
+    assert_eq!(echo_source(&settings, &unknown, target), None, "override");
+    assert_eq!(echo_source(&settings, &TunFacts::default(), target), None);
+    let broadcast = IpAddr::V4(Ipv4Addr::new(10, 9, 0, 255));
+    assert_eq!(echo_source(&settings, &known, broadcast), None);
+    let local = IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1));
+    assert_eq!(echo_source(&settings, &known, local), None);
+}
+
 // ================================================================ follow-up R2: waits follow blocked work
 
 /// A writable wait lasts exactly as long as blocked work on its socket.
