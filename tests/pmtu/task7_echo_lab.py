@@ -442,11 +442,110 @@ def forwarded_copies(path, source, target, b_addrs, window=HAIRPIN_S):
 
 def carrier_us(length, s4):
     """Every U a WireGuard data datagram carrying an inner packet of
-    `length` bytes can have: the exact seal the echo uses, the standard
-    padding to a multiple of 16, or that padding capped at the sender's
-    interface MTU (wireguard-go `calculatePaddingSize`), which can end
-    anywhere in between -- the MTU is the sender's and is not recorded."""
+    `length` bytes could have from any sender at any MTU: the exact seal
+    the echo uses, the standard padding to a multiple of 16, or that padding
+    capped at an MTU anywhere in between. Competing traffic is accounted
+    over this whole range (conservative: it can only withhold a witness);
+    a return is attributed only at the one U its sender produces
+    (`sender_return_us`)."""
     return set(range(length + 32 + s4, 32 + -(-length // 16) * 16 + s4 + 1))
+
+
+# The unchanged peer each cell's `peer` names: its lab identity label and
+# implementation. All three pad the plaintext they seal with wireguard-go's
+# `calculatePaddingSize` when no AmneziaWG padding range is configured
+# (`wg_padded`): amneziawg-go reads its TUN MTU per packet, the legacy
+# BoringTun keeps a snapshot of it refreshed every second
+# (`content_padding_mtu`).
+SENDERS = {"old": ("old_boringtun", "legacy-boringtun"),
+           "awg": ("awg_go", "amneziawg-go"),
+           "awg31": ("awg31_go", "amneziawg-go")}
+# Device keys that leave that padding rule as it is: S4 moves the message
+# behind its junk prefix but pads nothing. Any other key (a padding range,
+# random trailers, header protection...) leaves the return size open, and
+# the cell's returns are not attributed.
+PADDING_NEUTRAL_KEYS = ("s4",)
+
+
+def wg_padded(length, mtu):
+    """The plaintext length a sender seals an inner packet of `length`
+    bytes as, at TUN MTU `mtu` (wireguard-go `calculatePaddingSize`, which
+    the legacy BoringTun's `content_padding` mirrors): rounded up to a
+    multiple of 16, never past the MTU, measured on the last MTU unit."""
+    last = length % mtu if mtu and length > mtu else length
+    padded = -(-last // 16) * 16
+    if mtu and padded > mtu:
+        padded = mtu
+    return length + padded - last
+
+
+def _link(raw, ifname, when):
+    """The (ifindex, MTU) of `ifname` from `ip -j -d link show dev` output
+    `raw`; raises SetupError when it is not exactly that interface."""
+    try:
+        links = json.loads(raw)
+    except (TypeError, ValueError):
+        raise SetupError("sender.json: B's TUN %s is not a readable kernel record" % when)
+    if (not isinstance(links, list) or len(links) != 1 or not isinstance(links[0], dict)
+            or links[0].get("ifname") != ifname):
+        raise SetupError("sender.json: B's TUN %s is not interface %s alone" % (when, ifname))
+    index, mtu = links[0].get("ifindex"), links[0].get("mtu")
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in (index, mtu)):
+        raise SetupError("sender.json: B's TUN %s has no index and MTU" % when)
+    return index, mtu
+
+
+def sender_return_us(spec, cell, sender, tun_b_report):
+    """The returning datagram's U for an echo reply of `length` bytes, as
+    a function of `length`: the one U the cell's actual sender seals it as
+    (`wg_padded` at its TUN MTU, plus 32 and S4). Every input is in the
+    cell's own witnesses: `sender` (sender.json: the peer's identity, the
+    device keys it was given, and the kernel's record of B's TUN when the
+    run began and when it stopped) and B's tunnel capture report, which
+    names the interface it captured. Raises SetupError -- the cell is
+    INCOMPLETE -- when a fact is missing, inconsistent or leaves the size
+    open: another peer, unknown device keys, an interface that is not the
+    captured one, or an MTU that changed during the cell."""
+    if not isinstance(sender, dict):
+        raise SetupError("sender.json is not a record")
+    peer = spec["peer"]
+    if sender.get("peer") != peer or (sender.get("label"), sender.get("kind")) != \
+            SENDERS.get(peer, (None, None)):
+        raise SetupError("sender.json does not name cell peer %r (%s)" % (peer, SENDERS.get(peer)))
+    if not isinstance(sender.get("binary_sha256"), str) or \
+            not SHA256_HEX.match(sender["binary_sha256"]):
+        raise SetupError("sender.json binds no peer binary digest")
+    keys = sender.get("device_keys")
+    if keys != spec["awg"]:
+        raise SetupError("sender.json records device keys %r, not the cell's %r"
+                         % (keys, spec["awg"]))
+    s4 = 0
+    for line in keys.split("\n"):
+        if not line:
+            continue
+        k, _, v = line.partition("=")
+        if k not in PADDING_NEUTRAL_KEYS:
+            raise SetupError("device key %r leaves the sender's padding open" % k)
+        if not v.isdigit():
+            raise SetupError("device key %r has no numeric value" % k)
+        s4 = int(v)
+    if s4 != cell["s4"]:
+        raise SetupError("sender.json gives S4 %d, the cell %r" % (s4, cell["s4"]))
+    ifname = sender.get("ifname")
+    if not isinstance(ifname, str) or not ifname:
+        raise SetupError("sender.json names no TUN interface")
+    if not re.search(r"listening on %s," % re.escape(ifname), tun_b_report):
+        raise SetupError("B's tunnel capture is not of interface %s" % ifname)
+    before = _link(sender.get("link_before"), ifname, "record at the start")
+    after = _link(sender.get("link_after"), ifname, "record at the stop")
+    if before[0] != after[0]:
+        raise SetupError("B's TUN %s is not one interface from start to stop (index %d, %d)"
+                         % (ifname, before[0], after[0]))
+    if before[1] != after[1]:
+        raise SetupError("B's TUN MTU changed during the cell (%d, %d): the sender's padding "
+                         "is not determined" % (before[1], after[1]))
+    mtu = before[1]
+    return lambda length: {wg_padded(length, mtu) + 32 + s4}
 
 
 def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG_B,
@@ -568,17 +667,18 @@ def exchanges(path, source, target):
     return out
 
 
-def returning(ra, rb, t_reply, length, s4, type_known, used, a_port=WG_A, b_port=WG_B,
-              a_addr=None, b_addr=None, window=MAP_WINDOW_S, reverse=(), reply_digest=None):
+def returning(ra, rb, t_reply, length, s4, type_known, used, *, sent_us, a_port=WG_A,
+              b_port=WG_B, a_addr=None, b_addr=None, window=MAP_WINDOW_S, reverse=(),
+              reply_digest=None):
     """The B -> A datagram that carried a reply B's tunnel showed at
     `t_reply` back across R, under the isolation rule `mapping` applies to a
     forward carrier. An outer payload digest identifies one datagram across
     R, but nothing in it names the inner packet inside, so:
 
     - candidates: B -> A datagrams on R's B side (`rb`, by ports and, when
-      given, outer addresses) within `window` after `t_reply`, of a U a reply
-      of `length` bytes can have (`carrier_us`: the exact seal or the
-      standard padding, S4 included), a WireGuard data message when the
+      given, outer addresses) within `window` after `t_reply`, of the U the
+      sender seals a reply of `length` bytes as (`sent_us`, from
+      `sender_return_us`), a WireGuard data message when the
       header is readable, not already taken for another reply (`used`,
       indices into `rb`), whose bytes R's A side (`ra`) shows within
       `window` after;
@@ -594,7 +694,7 @@ def returning(ra, rb, t_reply, length, s4, type_known, used, a_port=WG_A, b_port
     datagram is taken (`used`). No candidate: None. Several candidates, or a
     competing inner packet: "ambiguous" -- the return is not attributed, so
     the exchange is no witness."""
-    us = carrier_us(length, s4)
+    us = set(sent_us)
     seen_ra = {}
     for d in ra:
         if d["sport"] == b_port and d["dport"] == a_port:
@@ -801,9 +901,10 @@ ROLE_FILES = {
     "rb-report": "rb.pcap.txt", "tun-a": "tun-a.pcap", "tun-a-report": "tun-a.pcap.txt",
     "tun-b": "tun-b.pcap", "tun-b-report": "tun-b.pcap.txt", "s": "s.pcap",
     "s-report": "s.pcap.txt", "ping": "ping-a.json", "idle-status": "status-after-idle.json",
+    "sender": "sender.json",
 }
 BASE_ROLES = ("cell", "phases", "status", "app-b", "ra", "ra-report", "rb", "rb-report",
-              "tun-a", "tun-a-report", "tun-b", "tun-b-report")
+              "tun-a", "tun-a-report", "tun-b", "tun-b-report", "sender")
 
 
 def spec_of(cid):
@@ -961,7 +1062,8 @@ def _form(addr):
 def derive(ev, cid):
     """Every decisive observation of cell `cid`, recomputed from its own
     witness files in `ev` -- status samples, captures with tcpdump's final
-    reports, the application receiver, the ping and idle records -- never
+    reports, the application receiver, the ping and idle records, the
+    sender's identity and the kernel's record of B's TUN -- never
     from a summary. Raises (SetupError, task6_pcap.CaptureError, OSError,
     ValueError, KeyError, TypeError) when a witness is missing, unreadable
     or not this cell's."""
@@ -1026,6 +1128,8 @@ def derive(ev, cid):
         obs["s_oracle"] = s_oracle(path("s"), source, target, reqs)
         at_s = {e["key"]: e for e in exchanges(path("s"), source, target)
                 if e["t_reply"] is not None}
+    with open(path("tun-b-report")) as f:
+        reply_us = sender_return_us(spec, cell, _load(path("sender")), f.read())
     exch, used = exchanges(path("tun-b"), source, target), set()
     reverse = inner_packets_to(path("tun-b"), {_form(a) for a in cell["a_routed"]})
     for e in sorted(exch, key=lambda e: e["t_reply"] or 0):
@@ -1040,7 +1144,8 @@ def derive(ev, cid):
             # exchange S's capture does not order is none.
             trial = set(used)
             back = returning(ra_d, rb_d, e["t_reply"], e["len"], cell["s4"], type_known, trial,
-                             a_addr=cell["outer_a"], b_addr=cell["outer_b"], reverse=reverse,
+                             sent_us=reply_us(e["len"]), a_addr=cell["outer_a"],
+                             b_addr=cell["outer_b"], reverse=reverse,
                              reply_digest=e["reply_digest"])
             if back == "ambiguous":
                 e["missing"] = ("its returning datagram at R is not attributable: several "
@@ -1053,7 +1158,8 @@ def derive(ev, cid):
             if late:
                 e["missing"] = late
             elif back is None:
-                e["missing"] = "no returning datagram at R's A side"
+                e["missing"] = ("no returning datagram at R's A side (U %d, the sender's seal)"
+                                % min(reply_us(e["len"])))
             else:
                 used |= trial
                 e["t_returned_rb"], e["t_returned"] = back
@@ -1201,6 +1307,7 @@ class Lab7I(task6_lab.Lab):
         phases = {"t_send": None, "t_app": None, "t_observe_end": None, "t_idle_start": None,
                   "t_idle_end": None, "t_stop": None}
         samples = []
+        sender = None
         try:
             c.topology()
             c.clamps(spec["fwd"] if spec["fwd"] < 1472 else None,
@@ -1256,6 +1363,10 @@ class Lab7I(task6_lab.Lab):
                     % (dst, spec["scope"], extra_ips,
                        "pmtu_fallback_u=%d\n" % fallback if fallback else ""))
             c.configure("a", 4, keys)
+            # The sender's facts, read from the kernel once B is configured
+            # and again before it stops (`sender_return_us`).
+            sender = self.sender_record(c, spec)
+            sender["link_before"] = self.link_record(c)
             if spec["ping"]:
                 # A user ping toward the target before E fails: delivered,
                 # never claimed.
@@ -1281,6 +1392,10 @@ class Lab7I(task6_lab.Lab):
                     json.dump(c.status("a"), f, indent=1, sort_keys=True)
         finally:
             phases["t_stop"] = time.time()
+            if sender is not None:
+                sender["link_after"] = self.link_record(c)
+                with open(os.path.join(c.dir, ROLE_FILES["sender"]), "w") as f:
+                    json.dump(sender, f, indent=1, sort_keys=True)
             c.stop()
             with open(os.path.join(c.dir, ROLE_FILES["status"]), "w") as f:
                 json.dump({"samples": samples}, f)
@@ -1289,6 +1404,27 @@ class Lab7I(task6_lab.Lab):
         obs = derive(self.ev, cid)
         self.witnesses[cid] = inventory(self.ev, cid)
         return cid, obs
+
+    def sender_record(self, c, spec):
+        """B's sender identity for sender.json: the peer the cell names, the
+        digest of the very binary run (checked against the one recorded
+        before use), and the device keys B was given."""
+        label, kind = SENDERS[spec["peer"]]
+        peer = self.meta["peers"][label]
+        with open(peer["path"], "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        if digest != peer["sha256"]:
+            raise SetupError("peer %s is not the binary recorded before use" % label)
+        return {"peer": spec["peer"], "label": label, "kind": kind, "binary_sha256": digest,
+                "device_keys": spec["awg"], "ifname": c.ifname["b"], "link_before": None,
+                "link_after": None}
+
+    @staticmethod
+    def link_record(c):
+        """The kernel's record of B's TUN (`ip -j -d link show`), verbatim;
+        None when it cannot be read."""
+        r = c.ex("b", "ip", "-j", "-d", "link", "show", "dev", c.ifname["b"], check=False)
+        return r.stdout if r.returncode == 0 else None
 
     def observe(self, c, spec, samples):
         """Sample A's status every second for at most the cell's `limit`

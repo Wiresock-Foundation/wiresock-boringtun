@@ -1193,8 +1193,9 @@ def _udp(family, src, dst, sport, dport, payload):
                + payload)
 
 
-def write_capture(path, packets, report=True):
-    """A classic RAW-IP pcap of (ts, ip) and tcpdump's final report."""
+def write_capture(path, packets, report=True, iface=None):
+    """A classic RAW-IP pcap of (ts, ip) and tcpdump's final report (naming
+    the captured interface `iface` as tcpdump does, when given)."""
     with open(path, "wb") as f:
         f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 101))
         for ts, data in sorted(packets, key=lambda p: p[0]):
@@ -1202,10 +1203,12 @@ def write_capture(path, packets, report=True):
             f.write(struct.pack("<IIII", sec, int(round((ts - sec) * 1e6)), len(data), len(data)))
             f.write(data)
     if report:
+        head = ("tcpdump: listening on %s, link-type RAW (Raw IP), snapshot length 262144 "
+                "bytes" % iface if iface else "tcpdump: listening, link-type RAW")
         with open(path + ".txt", "w") as f:
-            f.write("tcpdump: listening, link-type RAW\n%d packets captured\n"
+            f.write("%s\n%d packets captured\n"
                     "%d packets received by filter\n0 packets dropped by kernel\n"
-                    % (len(packets), len(packets)))
+                    % (head, len(packets), len(packets)))
 
 
 def raw_status(state, tier, scope=None, confirmed=None, operational=1200,
@@ -1239,7 +1242,7 @@ def _fallback():
 # Each cell's synthetic story: requests at B's tunnel as (L, answered at
 # B, reply passes the reverse direction), the status samples, extras.
 ECHO_STORIES = {
-    "t7-i-tunnel-host-v4-asym-a": dict(reqs=[(64, 1, 1), (1168, 1, 1), (1220, 1, 1), (1440, 1, 0)],
+    "t7-i-tunnel-host-v4-asym-a": dict(reqs=[(64, 1, 1), (1168, 1, 1), (1216, 1, 1), (1440, 1, 0)],
                                        samples=_ready()),
     "t7-i-tunnel-host-v4-asym-b": dict(reqs=[(64, 1, 1), (1168, 1, 1), (1220, 1, 1)],
                                        samples=_ready()),
@@ -1280,6 +1283,36 @@ def app_records(k, count=3, t0=None):
     return out
 
 
+# B's TUN MTU as each unchanged peer leaves it in the lab (it is never set
+# there): the kernel's default 1500 for the legacy BoringTun, amneziawg-go's
+# DefaultMTU 1420 for both amneziawg-go builds.
+PEER_MTU = {"old": 1500, "awg": 1420, "awg31": 1420}
+PEER_LABEL = {"old": ("old_boringtun", "legacy-boringtun"), "awg": ("awg_go", "amneziawg-go"),
+              "awg31": ("awg31_go", "amneziawg-go")}
+
+
+def sealed_u(length, mtu, s4):
+    """U of the datagram a WireGuard sender at TUN MTU `mtu` seals an inner
+    packet of `length` (<= mtu) bytes in: the plaintext padded to a multiple
+    of 16 but not past the MTU, plus 32 and S4."""
+    return min(-(-length // 16) * 16, mtu) + 32 + s4
+
+
+def ip_link_json(index, ifname, mtu):
+    """`ip -j -d link show dev` output for a TUN, as the kernel reports it."""
+    return json.dumps([{
+        "ifindex": index, "ifname": ifname,
+        "flags": ["POINTOPOINT", "MULTICAST", "NOARP", "UP", "LOWER_UP"], "mtu": mtu,
+        "qdisc": "fq_codel", "operstate": "UNKNOWN", "linkmode": "DEFAULT",
+        "group": "default", "txqlen": 500, "link_type": "none", "promiscuity": 0,
+        "allmulti": 0, "min_mtu": 68, "max_mtu": 65535,
+        "linkinfo": {"info_kind": "tun", "info_data": {
+            "type": "tun", "pi": False, "vnet_hdr": False, "multi_queue": True,
+            "persist": False}},
+        "inet6_addr_gen_mode": "eui64", "num_tx_queues": 1, "num_rx_queues": 1,
+        "gso_max_size": 65536, "gso_max_segs": 65535}]) + "\n"
+
+
 def synth_cell(ev, cid, k, story):
     """Write cell `cid`'s witness files as a run would leave them. Story
     keys: `reqs` [(L, answered at B, reply passes back)], `samples`,
@@ -1304,7 +1337,13 @@ def synth_cell(ev, cid, k, story):
     twice; `back_u` {request index: U} gives that reply's B -> A datagram
     that U instead of the exact seal; `s_drop` {request index} keeps that exchange off S's capture;
     `s_shift` {request index: (request, reply)} moves S's request and reply
-    by those seconds (B, R and A unchanged).
+    by those seconds (B, R and A unchanged). Every reply's B -> A datagram
+    has, unless `back_u` says otherwise, the U the cell's peer seals it in
+    at its TUN MTU (`sealed_u`); sender.json records that peer and MTU as a
+    run does. `mtu` replaces B's MTU (both kernel records), `mtu_after` the
+    one read at the stop; `sender` {key: value} replaces sender.json fields
+    (None drops the file); `tun_iface` the interface B's capture report
+    names.
     """
     spec = echo_lab.spec_of(cid)
     d = os.path.join(ev, "lab", cid)
@@ -1326,6 +1365,19 @@ def synth_cell(ev, cid, k, story):
                    "outer_a": a4, "outer_b": b4,
                    "a_routed": ["10.250.%d.1" % k, "fd70:6:%s::1" % h],
                    "b_routed": ["10.250.%d.2" % k, "fd70:6:%s::2" % h]}, f, sort_keys=True)
+    ifname = "t7i%db" % k
+    mtu = story.get("mtu", PEER_MTU[spec["peer"]])
+    label, kind = PEER_LABEL[spec["peer"]]
+    sender = {"peer": spec["peer"], "label": label, "kind": kind,
+              "binary_sha256": hashlib.sha256(label.encode()).hexdigest(),
+              "device_keys": spec["awg"], "ifname": ifname,
+              "link_before": ip_link_json(100 + k, ifname, mtu),
+              "link_after": ip_link_json(100 + k, ifname, story.get("mtu_after", mtu))}
+    if "sender" in story and story["sender"] is not None:
+        sender.update(story["sender"])
+    if story.get("sender", {}) is not None:
+        with open(os.path.join(d, "sender.json"), "w") as f:
+            json.dump(sender, f, indent=1, sort_keys=True)
     t0 = 1000.0 * k
     phases = {"t_send": t0 + 0.4, "t_app": t0 + 0.45, "t_observe_end": t0 + 100,
               "t_idle_start": None, "t_idle_end": None, "t_stop": t0 + 100.5}
@@ -1396,7 +1448,7 @@ def synth_cell(ev, cid, k, story):
                 tun_b.append((t + 0.0001, _ip(4, "10.250.%d.2" % k, source, 1, bytes(body))))
         if back:
             back_outer = _outer(s4, 9, i + 1,
-                                story.get("back_u", {}).get(i, length + 32 + s4))
+                                story.get("back_u", {}).get(i, sealed_u(length, mtu, s4)))
             back_pkt = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, back_outer)
             rb.append((t + 0.005, back_pkt))
             ra.append((t + 0.01, back_pkt))
@@ -1437,7 +1489,7 @@ def synth_cell(ev, cid, k, story):
     write_capture(os.path.join(d, "ra.pcap"), ra)
     write_capture(os.path.join(d, "rb.pcap"), rb)
     write_capture(os.path.join(d, "tun-a.pcap"), [])
-    write_capture(os.path.join(d, "tun-b.pcap"), tun_b)
+    write_capture(os.path.join(d, "tun-b.pcap"), tun_b, iface=story.get("tun_iface", ifname))
     if spec["target"] == "beyond":
         write_capture(os.path.join(d, "s.pcap"), at_s)
     if spec["ping"]:
@@ -2029,11 +2081,11 @@ class EchoConfirmationTests(unittest.TestCase):
 
     def test_reply_must_return_across_r(self):
         self.assertUnsupported("t7-i-tunnel-host-v4-asym-a", "no returning datagram at R's A side",
-                               reqs=[(64, 1, 1), (1168, 1, 0), (1220, 1, 1), (1440, 1, 0)],
+                               reqs=[(64, 1, 1), (1168, 1, 0), (1216, 1, 1), (1440, 1, 0)],
                                samples=_ready(verified=2))
         # a B -> A datagram of a size the reply cannot have is no return
         obs, st, why = self.judge("t7-i-tunnel-host-v4-asym-a",
-                                  reqs=[(64, 1, 1), (1168, 1, 0), (1220, 1, 1), (1440, 1, 0)],
+                                  reqs=[(64, 1, 1), (1168, 1, 0), (1216, 1, 1), (1440, 1, 0)],
                                   samples=_ready(verified=2),
                                   extra_outer=[(1, 1180, -0.004, 4, "ba")])
         self.assertEqual(st, "INCOMPLETE", why)
@@ -2044,7 +2096,7 @@ class EchoConfirmationTests(unittest.TestCase):
         # withheld; an unrelated B -> A inner packet of a size a U1200
         # datagram carries crosses R just after the reply.
         cid = "t7-i-tunnel-host-v4-asym-a"
-        lost = [(64, 1, 1), (1168, 1, 0), (1220, 1, 1), (1440, 1, 0)]
+        lost = [(64, 1, 1), (1168, 1, 0), (1216, 1, 1), (1440, 1, 0)]
         rival = [(1, 1168, -0.004, True)]
         needle = "its returning datagram at R is not attributable"
         self.assertUnsupported(cid, needle, reqs=lost, samples=_ready(verified=2), reverse=rival)
@@ -2064,15 +2116,14 @@ class EchoConfirmationTests(unittest.TestCase):
         # wireguard-go pads to a multiple of 16 but never past its interface
         # MTU: L1416 under MTU 1420 is sealed as U1452, between the exact
         # seal (1448) and the full padding (1456). Seen in a fresh 7.I run
-        # (stock-wg-plain, seq 16).
+        # (stock-wg-plain, seq 16). The recorded MTU decides: only 1452.
         cid = "t7-i-stock-wg-plain"
         reqs = [(64, 1, 1), (1416, 1, 1)]
         samples = _ready(confirmed=1448, verified=2)
-        for u in (1448, 1452, 1456):
-            obs, st, why = self.judge(cid, reqs=reqs, samples=samples, back_u={1: u})
-            self.assertEqual(st, "PASS", (u, why))
-        for u in (1447, 1457):
-            self.assertUnsupported(cid, "no returning datagram at R's A side", reqs=reqs,
+        obs, st, why = self.judge(cid, reqs=reqs, samples=samples, back_u={1: 1452})
+        self.assertEqual(st, "PASS", why)
+        for u in (1447, 1448, 1451, 1453, 1456, 1457):
+            self.assertUnsupported(cid, "no returning datagram at R's A side (U 1452", reqs=reqs,
                                    samples=samples, back_u={1: u})
 
     def test_beyond_peer_needs_the_exchange_at_s(self):
@@ -2146,6 +2197,97 @@ class EchoConfirmationTests(unittest.TestCase):
         obs, st, why = self.judge("t7-i-tunnel-host-v4-asym-a", samples=_ready(confirmed=1300))
         self.assertEqual(st, "FAIL", why)
         self.assertIn("observed.i_confirmed_max = 1300, not <= 1252", why)
+
+
+class EchoSenderPaddingCliTests(unittest.TestCase):
+    """PR #129 F7 follow-up through the sealed CLI: a reply's returning
+    datagram is attributed only at the U its actual sender seals it in --
+    the peer, device keys and TUN MTU recorded in the cell's own sender.json
+    and kernel records -- and a missing, inconsistent or open fact leaves the
+    cell INCOMPLETE."""
+
+    STOCK = "t7-i-stock-wg-plain"
+
+    def stock(self, back, **edit):
+        """The coordinator's fixed-MTU story: two L1416 replies from the
+        stock peer at TUN MTU 1420, returning at U `back`."""
+        story = dict(reqs=[(64, 1, 1), (1416, 1, 1), (1416, 1, 1)],
+                     samples=_ready(confirmed=1448, verified=3),
+                     back_u={1: back[0], 2: back[1]})
+        story.update(edit)
+        return self.verdict(self.STOCK, story)
+
+    def verdict(self, cid, story):
+        rec = EchoRecorded(self, stories={cid: story})
+        code, out = rec.cli()
+        line = next((ln for ln in out.splitlines() if ln.startswith(cid + " ")), "")
+        return rec.code, code, line.split()[1] if line else None, line
+
+    def assertPass(self, got):
+        self.assertEqual(got[:3], (0, 0, "PASS"), got[3])
+
+    def assertNoPass(self, got):
+        self.assertEqual(got[:3], (3, 3, "INCOMPLETE"), got[3])
+
+    def test_fixed_mtu_returns(self):
+        self.assertPass(self.stock((1452, 1452)))
+        self.assertNoPass(self.stock((1451, 1452)))
+        self.assertNoPass(self.stock((1457, 1452)))
+
+    def test_consistently_wrong_return_length(self):
+        for u in (1448, 1456):
+            self.assertNoPass(self.stock((u, u)))
+
+    def test_a_different_evidenced_mtu(self):
+        # MTU 1418: L1416 pads to 1418, U1450; MTU 1500: the full 16, U1456.
+        self.assertPass(self.stock((1450, 1450), mtu=1418))
+        self.assertNoPass(self.stock((1452, 1452), mtu=1418))
+        self.assertPass(self.stock((1456, 1456), mtu=1500))
+        self.assertNoPass(self.stock((1452, 1452), mtu=1500))
+
+    def test_competing_reverse_traffic(self):
+        # An unrelated B -> A inner packet that a U1452 datagram could carry
+        # (1412 bytes; any sender, any MTU) crosses just after the reply.
+        self.assertNoPass(self.stock((1452, 1452), reverse=[(1, 1412, -0.004, True)]))
+        self.assertNoPass(self.stock((1452, 1452), reverse=[(2, 1416, -0.004)]))
+        self.assertPass(self.stock((1452, 1452), reverse=[(1, 1412, 0.6, True)]))
+
+    def test_missing_or_inconsistent_sender_facts(self):
+        self.assertNoPass(self.stock((1452, 1452), sender=None))
+        self.assertNoPass(self.stock((1452, 1452), mtu_after=1500))
+        self.assertNoPass(self.stock((1452, 1452), sender={"label": "old_boringtun"}))
+        self.assertNoPass(self.stock((1452, 1452), sender={"peer": "old"}))
+        self.assertNoPass(self.stock((1452, 1452), sender={"device_keys": "s4=64\n"}))
+        self.assertNoPass(self.stock((1452, 1452), sender={"link_before": None}))
+        self.assertNoPass(self.stock((1452, 1452), sender={"link_after": "[]\n"}))
+        self.assertNoPass(self.stock((1452, 1452), sender={"binary_sha256": "x"}))
+        self.assertNoPass(self.stock((1452, 1452), tun_iface="t7i99b"))
+        moved = ip_link_json(999, "t7i8b", 1420)
+        self.assertNoPass(self.stock((1452, 1452), sender={"link_after": moved}))
+
+    def test_awg_and_old_peer_returns(self):
+        # AWG S4 64 at MTU 1420: L1104 seals as U1200 (S4 included).
+        awg = "t7-i-awg-s4-64"
+        self.assertPass(self.verdict(awg, dict(ECHO_STORIES[awg])))
+        self.assertNoPass(self.verdict(awg, dict(ECHO_STORIES[awg], back_u={1: 1136})))
+        # The legacy BoringTun at MTU 1500 pads L1220 to 1232: U1264, not
+        # the exact seal 1252.
+        old = "t7-i-tunnel-host-v4-asym-b"
+        self.assertPass(self.verdict(old, dict(ECHO_STORIES[old])))
+        self.assertNoPass(self.verdict(old, dict(ECHO_STORIES[old], back_u={2: 1252})))
+
+    def test_padding_rule_needs_known_device_keys(self):
+        spec = dict(echo_lab.spec_of(self.STOCK), awg="jc=3\n")
+        sender = {"peer": "awg", "label": "awg_go", "kind": "amneziawg-go",
+                  "binary_sha256": "0" * 64, "device_keys": "jc=3\n", "ifname": "t7i8b",
+                  "link_before": ip_link_json(5, "t7i8b", 1420),
+                  "link_after": ip_link_json(5, "t7i8b", 1420)}
+        report = "tcpdump: listening on t7i8b, link-type RAW (Raw IP)\n"
+        with self.assertRaisesRegex(echo_lab.SetupError, "leaves the sender's padding open"):
+            echo_lab.sender_return_us(spec, {"s4": 0}, sender, report)
+        sender["device_keys"] = spec["awg"] = ""
+        self.assertEqual(echo_lab.sender_return_us(spec, {"s4": 0}, sender, report)(1416),
+                         {1452})
 
 
 class EchoQ12CliTests(unittest.TestCase):
