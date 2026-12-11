@@ -273,7 +273,7 @@
   ],
   "echo": {
     "schema": 1,
-    "harness": "task7-echo/7",
+    "harness": "task7-echo/8",
     "stage": "7.I",
     "stage_feature": "echo",
     "named_tests": {

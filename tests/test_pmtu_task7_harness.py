@@ -1301,7 +1301,8 @@ def synth_cell(ev, cid, k, story):
     the cell's start; by default one a second after the last request);
     `bad_reply` {request index: "payload" | "length" | "seq"} makes that
     request's reply inexact; `dup_reply` {request index} shows its reply
-    twice; `s_drop` {request index} keeps that exchange off S's capture;
+    twice; `back_u` {request index: U} gives that reply's B -> A datagram
+    that U instead of the exact seal; `s_drop` {request index} keeps that exchange off S's capture;
     `s_shift` {request index: (request, reply)} moves S's request and reply
     by those seconds (B, R and A unchanged).
     """
@@ -1394,7 +1395,8 @@ def synth_cell(ev, cid, k, story):
                 body[2:4] = struct.pack("!H", _csum(bytes(body)))
                 tun_b.append((t + 0.0001, _ip(4, "10.250.%d.2" % k, source, 1, bytes(body))))
         if back:
-            back_outer = _outer(s4, 9, i + 1, length + 32 + s4)
+            back_outer = _outer(s4, 9, i + 1,
+                                story.get("back_u", {}).get(i, length + 32 + s4))
             back_pkt = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, back_outer)
             rb.append((t + 0.005, back_pkt))
             ra.append((t + 0.01, back_pkt))
@@ -2057,6 +2059,21 @@ class EchoConfirmationTests(unittest.TestCase):
         # The measured failure is unchanged: no datagram at all.
         self.assertUnsupported(cid, "no returning datagram at R's A side", reqs=lost,
                                samples=_ready(verified=2))
+
+    def test_return_padding_capped_at_the_sender_mtu(self):
+        # wireguard-go pads to a multiple of 16 but never past its interface
+        # MTU: L1416 under MTU 1420 is sealed as U1452, between the exact
+        # seal (1448) and the full padding (1456). Seen in a fresh 7.I run
+        # (stock-wg-plain, seq 16).
+        cid = "t7-i-stock-wg-plain"
+        reqs = [(64, 1, 1), (1416, 1, 1)]
+        samples = _ready(confirmed=1448, verified=2)
+        for u in (1448, 1452, 1456):
+            obs, st, why = self.judge(cid, reqs=reqs, samples=samples, back_u={1: u})
+            self.assertEqual(st, "PASS", (u, why))
+        for u in (1447, 1457):
+            self.assertUnsupported(cid, "no returning datagram at R's A side", reqs=reqs,
+                                   samples=samples, back_u={1: u})
 
     def test_beyond_peer_needs_the_exchange_at_s(self):
         self.assertUnsupported("t7-i-beyond-peer-segment", "S's capture does not show",

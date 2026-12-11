@@ -442,9 +442,11 @@ def forwarded_copies(path, source, target, b_addrs, window=HAIRPIN_S):
 
 def carrier_us(length, s4):
     """Every U a WireGuard data datagram carrying an inner packet of
-    `length` bytes can have: the exact seal the echo uses, or the standard
-    padding to a multiple of 16."""
-    return {length + 32 + s4, 32 + -(-length // 16) * 16 + s4}
+    `length` bytes can have: the exact seal the echo uses, the standard
+    padding to a multiple of 16, or that padding capped at the sender's
+    interface MTU (wireguard-go `calculatePaddingSize`), which can end
+    anywhere in between -- the MTU is the sender's and is not recorded."""
+    return set(range(length + 32 + s4, 32 + -(-length // 16) * 16 + s4 + 1))
 
 
 def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG_B,
