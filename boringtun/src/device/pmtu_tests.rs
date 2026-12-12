@@ -7948,6 +7948,282 @@ mod echo_device {
         u16::from_be_bytes([r[24], r[25]])
     }
 
+    // ------------------------------------------- held requests and facts
+
+    /// How the TUN facts change while a sealed request is held.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Change {
+        /// Unchanged: the control.
+        Valid,
+        /// The attached interface could not be read.
+        Unknown,
+        /// The target is now a directed broadcast of a TUN prefix.
+        Broadcast,
+        /// The target is now a local address.
+        Local,
+        /// The TUN source moved to another address.
+        Source,
+    }
+
+    const MOVED: Ipv4Addr = Ipv4Addr::new(10, 9, 0, 5);
+
+    fn change(net: &mut Net, c: Change) {
+        match c {
+            Change::Valid => {}
+            Change::Unknown => net.tun = TunFacts::default(),
+            Change::Broadcast => net.tun.ipv4_broadcasts.push(TARGET),
+            Change::Local => net.tun.all.push(TARGET.into()),
+            Change::Source => net.tun.ipv4 = Some(MOVED),
+        }
+    }
+
+    fn inner_source(r: &[u8]) -> Ipv4Addr {
+        Ipv4Addr::new(r[12], r[13], r[14], r[15])
+    }
+
+    /// Drive A until a tier-I request of `kind` is sealed and held on
+    /// EAGAIN: the readiness request (with application traffic for its
+    /// demand), or -- once readiness was answered -- a Base/probe request.
+    /// Returns the time reached and the held ciphertext.
+    fn hold(net: &Net, from: u64, kind: Kind) -> (u64, Vec<u8>) {
+        let mut now = from;
+        loop {
+            now += 250;
+            assert!(now < from + 200_000, "no held {:?}", kind);
+            net.diag.plan(vec![]);
+            if kind == Kind::EchoReadiness {
+                net.write(true, &ipv4(208, true), now);
+            }
+            // Pinned sends block only on a tick where the initiated class is
+            // free or its accepted request reaches its network deadline: the
+            // next request sealed there is the one held.
+            let frees = net.owner(true, |o| {
+                o.output_ids()[0].is_none()
+                    || o.initiated_network_deadline().is_some_and(|d| d <= now)
+            });
+            if frees {
+                fail_sends(
+                    net,
+                    Site::PmtuShared,
+                    (0..4).map(|_| Step::Fail(libc::EAGAIN)).collect(),
+                );
+            }
+            net.tick(now);
+            net.diag.plan(vec![]);
+            let (blocked, kind_now) = net.owner(true, |o| {
+                (
+                    o.output_blocked(Class::Initiated),
+                    o.output_ids()[0].map(|(_, k)| k),
+                )
+            });
+            if blocked && kind_now == Some(kind) {
+                assert!(requests(net).is_empty(), "nothing of it left yet");
+                let held = net.owner(true, |o| o.output_bytes(Class::Initiated).unwrap().to_vec());
+                return (now, held);
+            }
+            // Anything else blocked on the way (a capability request, data)
+            // is let go at once.
+            if blocked || net.owner(true, |o| o.output_blocked(Class::Ordinary)) {
+                net.writable(true, now);
+                net.tick(now);
+            }
+        }
+    }
+
+    /// One held request, one change of facts, and the same socket's
+    /// writable event a millisecond later. A request whose sealed flow the
+    /// facts no longer give never leaves: it is released once, locally --
+    /// codec slot, tracked request, controller (a local refusal: no Sent,
+    /// no loss, no confirmation) and writable wait -- and nothing of it
+    /// reaches B. With unchanged facts the same bytes leave exactly once.
+    fn held_case(kind: Kind, c: Change) -> (Net, u64) {
+        let mut net = echo_net(Some(1200));
+        let t = net.establish(&ipv4(200, true));
+        let now = if kind == Kind::EchoReadiness {
+            t
+        } else {
+            let (sent, req) = first_request(&net, t);
+            host_send(&net, &host_reply(&req), sent + 40);
+            assert_eq!(net.status(true).secondary, SecondaryOutcome::Ready);
+            sent + 50
+        };
+        let (now, held) = hold(&net, now, kind);
+        let handle = net.owner(true, |o| o.output_internal(Class::Initiated).unwrap());
+        assert_eq!(
+            net.owner(true, |o| o.codec().initiated_handle()),
+            Some(handle)
+        );
+        assert_eq!(net.owner(true, |o| o.echo_track()), Some((handle, false)));
+        let before = (net.counters(true), net.status(true));
+        change(&mut net, c);
+        let f = net.writable(true, now + 1);
+        let wire: Vec<Vec<u8>> = net.take(false).into_iter().map(|(d, _, _)| d).collect();
+        let resent = wire.iter().filter(|d| **d == held).count();
+        let source = net.owner(true, |o| o.echo_source_now());
+        let (counters, status) = (net.counters(true), net.status(true));
+        if c == Change::Valid {
+            assert_eq!(resent, 1, "the held bytes leave once");
+            assert_eq!(source, Some(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1))));
+            assert_eq!(counters.sent, before.0.sent + 1);
+            assert_eq!(counters.canceled, before.0.canceled);
+        } else {
+            assert_eq!(resent, 0, "{c:?}: the held bytes never leave");
+            assert_ne!(
+                net.owner(true, |o| o.output_internal(Class::Initiated)),
+                Some(handle),
+                "{c:?}: the output is gone"
+            );
+            let cancel = net.owner(true, |o| o.last_cancel()).unwrap();
+            assert_eq!(
+                (cancel.class, cancel.reason),
+                (Class::Initiated, Cause::EchoFlowChanged),
+                "{c:?}"
+            );
+            assert_eq!(counters.canceled, before.0.canceled + 1, "{c:?}: once");
+            assert_eq!(counters.sent, before.0.sent, "{c:?}: no Sent receipt");
+            assert_ne!(
+                net.owner(true, |o| o.codec().initiated_handle()),
+                Some(handle),
+                "{c:?}: the codec slot is released"
+            );
+            assert_eq!(
+                net.owner(true, |o| o.echo_track())
+                    .map(|(h, r)| (h == handle, r)),
+                Some((true, true)),
+                "{c:?}: the tracked request is retired"
+            );
+            assert!(f.unwait.is_some(), "{:?}: the writable wait is given up", c);
+            assert_eq!(status.network_timeouts, before.1.network_timeouts, "{c:?}");
+            assert_eq!(
+                status.candidate_failures, before.1.candidate_failures,
+                "{c:?}"
+            );
+            assert_eq!(
+                status.confirmed, before.1.confirmed,
+                "{c:?}: no confirmation"
+            );
+            assert_eq!(status.reason, Reason::ConfirmationDeferred, "{c:?}");
+            match c {
+                Change::Source => {
+                    assert_eq!(source, Some(IpAddr::V4(MOVED)));
+                }
+                _ => assert_eq!(source, None, "{c:?}"),
+            }
+        }
+        assert!(f.arm_writable.is_none(), "{:?}: nothing is left blocked", c);
+        for d in &wire {
+            net.ingress(false, d, net.a.addr, false, now + 2);
+        }
+        let delivered = requests(&net);
+        match c {
+            Change::Valid => {
+                assert_eq!(delivered.len(), 1);
+                assert_eq!(delivered[0].len(), held.len() - 32, "L = U - 32");
+                assert_eq!(inner_source(&delivered[0]), Ipv4Addr::new(10, 9, 0, 1));
+            }
+            Change::Source => {
+                // A fresh request may follow under the new facts; nothing
+                // sealed for the old source arrives.
+                assert!(
+                    delivered.iter().all(|r| inner_source(r) == MOVED),
+                    "{:?}",
+                    c
+                );
+            }
+            _ => assert!(delivered.is_empty(), "{:?}: B received {:?}", c, delivered),
+        }
+        (net, now + 2)
+    }
+
+    #[test]
+    fn secondary_held_readiness_follows_the_facts() {
+        for c in [
+            Change::Valid,
+            Change::Unknown,
+            Change::Broadcast,
+            Change::Local,
+            Change::Source,
+        ] {
+            held_case(Kind::EchoReadiness, c);
+        }
+    }
+
+    #[test]
+    fn secondary_held_probe_follows_the_facts() {
+        for c in [
+            Change::Valid,
+            Change::Unknown,
+            Change::Broadcast,
+            Change::Local,
+            Change::Source,
+        ] {
+            held_case(Kind::EchoProbe, c);
+        }
+    }
+
+    /// The coordinator's PR #129 reproducer, ported: a Base/probe request at
+    /// U1200 held on EAGAIN, the facts changed, the same socket woken a
+    /// millisecond later. Only the valid case may deliver L1168 to B.
+    #[test]
+    fn secondary_held_echo_facts() {
+        let mut leaked = Vec::new();
+        for case in ["valid", "unknown", "broadcast"] {
+            let mut net = echo_net(Some(1200));
+            let t = net.establish(&ipv4(200, true));
+            let (sent, req) = first_request(&net, t);
+            host_send(&net, &host_reply(&req), sent + 40);
+            assert_eq!(net.status(true).secondary, SecondaryOutcome::Ready);
+            let mut now = sent + 50;
+            loop {
+                now += 250;
+                assert!(now < sent + 16000, "no held probe");
+                fail_sends(&net, Site::PmtuShared, vec![Step::Fail(libc::EAGAIN)]);
+                net.tick(now);
+                if net.owner(true, |o| o.output_blocked(Class::Initiated)) {
+                    break;
+                }
+            }
+            let held = net.owner(true, |o| o.output_bytes(Class::Initiated).unwrap().to_vec());
+            assert_eq!(held.len(), 1200);
+            assert!(requests(&net).is_empty());
+            net.diag.plan(vec![]);
+            match case {
+                "unknown" => net.tun = TunFacts::default(),
+                "broadcast" => net.tun.ipv4_broadcasts.push(TARGET),
+                _ => {}
+            }
+            net.writable(true, now + 1);
+            let source = net.owner(true, |o| o.echo_source_now());
+            net.deliver(false, now + 2);
+            let delivered: Vec<usize> = requests(&net).iter().map(Vec::len).collect();
+            if case == "valid" {
+                assert_eq!(delivered, vec![1168]);
+            } else {
+                assert_eq!(source, None);
+                if !delivered.is_empty() {
+                    leaked.push(case);
+                }
+            }
+        }
+        assert!(leaked.is_empty(), "sent held echo in {:?}", leaked);
+    }
+
+    /// After a held request was released for unknown facts, good facts
+    /// bring the adapter back on the same owner: a fresh request (new bytes)
+    /// under the attached source, answered and verified.
+    #[test]
+    fn secondary_held_release_recovers_with_good_facts() {
+        for kind in [Kind::EchoReadiness, Kind::EchoProbe] {
+            let (mut net, now) = held_case(kind, Change::Unknown);
+            let verified = counters(&net).verified;
+            net.tun = truthful_tun();
+            let (sent, req) = first_request(&net, now);
+            assert_eq!(inner_source(&req), Ipv4Addr::new(10, 9, 0, 1), "{kind:?}");
+            host_send(&net, &host_reply(&req), sent + 40);
+            assert_eq!(counters(&net).verified, verified + 1, "{kind:?}");
+        }
+    }
+
     /// RX-7: a valid reply arriving exactly at `accepted_at + T` is claimed
     /// and late (deadlines are processed first); one millisecond earlier it
     /// is evidence and readiness completes.

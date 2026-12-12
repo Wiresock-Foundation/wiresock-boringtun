@@ -1004,6 +1004,12 @@ pub(super) enum Cause {
     /// No writable wait could be arranged for a blocked output (descriptor
     /// clone or poller registration refused, or the Device's bound reached).
     WaitUnavailable,
+    /// An unsent tier-I request whose sealed inner flow -- the TUN source and
+    /// the target it was written for -- is no longer the flow the current
+    /// facts give: unknown facts, a target now local or a directed
+    /// broadcast, a new source, or another target. A local refusal: never a
+    /// Sent receipt, loss or confirmation.
+    EchoFlowChanged,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1897,6 +1903,12 @@ impl PeerPmtu {
     #[cfg(test)]
     pub(super) fn echo_source_now(&self) -> Option<IpAddr> {
         self.echo.as_ref().and_then(|a| a.source)
+    }
+    /// The tracked tier-I request: its handle, and whether it was retired.
+    #[cfg(test)]
+    pub(super) fn echo_track(&self) -> Option<(SendHandle, bool)> {
+        let t = self.echo.as_ref()?.pending.as_ref()?;
+        Some((t.pending.probe.handle, t.retired))
     }
     /// The live outputs' identities and kinds, indexed by class.
     #[cfg(test)]
@@ -2924,7 +2936,60 @@ impl PeerPmtu {
         if out.bytes.len() > cap as usize {
             return Some(Cause::CapReduced);
         }
+        if matches!(out.kind, Kind::EchoReadiness | Kind::EchoProbe) && !self.echo_flow_holds(out) {
+            return Some(Cause::EchoFlowChanged);
+        }
         None
+    }
+
+    /// Whether an unsent tier-I request may still leave: the adapter is live,
+    /// the current facts give it a flow (a known source that clears the
+    /// target), and that flow is the one the tracked request was sealed for.
+    /// Retained bytes are never sent for a flow the facts no longer allow.
+    fn echo_flow_holds(&self, out: &Output) -> bool {
+        let Some(a) = self.echo.as_ref().filter(|a| a.stopped.is_none()) else {
+            return false;
+        };
+        let current = a.source.and_then(|s| EchoFlow::new(s, a.settings.target));
+        let sealed = a
+            .pending
+            .as_ref()
+            .filter(|t| !t.retired && out.internal == Some(t.pending.probe.handle))
+            .map(|t| t.pending.request.flow);
+        current.is_some() && current == sealed
+    }
+
+    /// Release an output whose bindings no longer hold. Every cause but a
+    /// changed echo flow is one the controller already knows (a path,
+    /// profile or session change, a lease); an echo flow is the owner's own
+    /// facts, so the controller is told once, as a local refusal -- local
+    /// pressure, never a loss -- after the codec slot and the bytes went.
+    fn invalidate(&mut self, class: Class, cause: Cause, now: u64) {
+        let (internal, binding) = self.outputs[class.index()]
+            .as_ref()
+            .map_or((None, None), |o| (o.internal, o.binding));
+        self.cancel_output(class, cause, now);
+        if cause == Cause::EchoFlowChanged {
+            if let (Class::Initiated, Some(handle), Some(binding)) = (class, internal, binding) {
+                // Its tracked request never left: a reply to it is late.
+                if let Some(t) = self
+                    .echo
+                    .as_mut()
+                    .and_then(|e| e.pending.as_mut())
+                    .filter(|t| t.pending.probe.handle == handle)
+                {
+                    t.retired = true;
+                }
+                self.event(
+                    now,
+                    Event::LocalFailure {
+                        binding,
+                        handle,
+                        failure: LocalFailure::Refused,
+                    },
+                );
+            }
+        }
     }
 
     /// The finite candidate budget a PROBE is sent under (see [`Self::limits`]).
@@ -2958,7 +3023,7 @@ impl PeerPmtu {
                 }
                 _ => {
                     if let Some(cause) = self.output_invalid(peer, class) {
-                        self.cancel_output(class, cause, now);
+                        self.invalidate(class, cause, now);
                     }
                 }
             }
@@ -2976,7 +3041,7 @@ impl PeerPmtu {
             return follow;
         }
         if let Some(cause) = self.output_invalid(peer, class) {
-            self.cancel_output(class, cause, now);
+            self.invalidate(class, cause, now);
             return follow;
         }
         if now >= out.deadline {
@@ -3528,10 +3593,13 @@ impl PeerPmtu {
         // Whether the pinned connected socket carries the error option: read
         // back once per socket, before anything is sent on it.
         let _ = self.connected_hint_socket(peer);
-        let now = self.advance(peer, now);
+        // The echo source from the current facts first: expiry rechecks
+        // every unsent tier-I request against it, so retained bytes never
+        // outlive the flow they were sealed for.
         if let Some(a) = self.echo.as_mut() {
             a.source = echo_source(&self.settings, env.tun, a.settings.target);
         }
+        let now = self.advance(peer, now);
         self.ensure_echo_epoch();
         now
     }
