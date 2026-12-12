@@ -1289,6 +1289,22 @@ def app_records(k, count=3, t0=None):
 PEER_MTU = {"old": 1500, "awg": 1420, "awg31": 1420}
 PEER_LABEL = {"old": ("old_boringtun", "legacy-boringtun"), "awg": ("awg_go", "amneziawg-go"),
               "awg31": ("awg31_go", "amneziawg-go")}
+# The run's record of the unchanged peers (`meta.lab.peers`) as the lab
+# writes it: each executable hashed before use (the approved binaries'
+# digests); both amneziawg-go labels name the one build.
+OLD_SHA = "ac5637c6653808a3fd884aeacb1787df65f1e91ef14bb25f9743c232ef34068a"
+AWG_SHA = "b36fcc9a5fba12595f1a7e3142e0fbd075409ff978b7b6062a1c222e1bd6906d"
+_AWG_GO = {"path": "/root/ref/amneziawg-go-v3.1.20260828", "sha256": AWG_SHA,
+           "go_version_m": "/root/ref/amneziawg-go-v3.1.20260828: go1.27.1\n"
+                           "\tpath\tgithub.com/amnezia-vpn/amneziawg-go/v3\n"
+                           "\tmod\tgithub.com/amnezia-vpn/amneziawg-go/v3\tv3.1.20260828\t\n"}
+SYNTH_PEERS = {
+    "old_boringtun": {"path": "/root/t7i-oldbt-ea0f5f85946ed69fcb0ad2f4dadfb46a672e1c0d"
+                              "/target/release/boringtun-cli",
+                      "revision": "ea0f5f85946ed69fcb0ad2f4dadfb46a672e1c0d", "sha256": OLD_SHA},
+    "awg_go": dict(_AWG_GO),
+    "awg31_go": dict(_AWG_GO),
+}
 
 
 def sealed_u(length, mtu, s4):
@@ -1369,7 +1385,7 @@ def synth_cell(ev, cid, k, story):
     mtu = story.get("mtu", PEER_MTU[spec["peer"]])
     label, kind = PEER_LABEL[spec["peer"]]
     sender = {"peer": spec["peer"], "label": label, "kind": kind,
-              "binary_sha256": hashlib.sha256(label.encode()).hexdigest(),
+              "binary_sha256": SYNTH_PEERS[label]["sha256"],
               "device_keys": spec["awg"], "ifname": ifname,
               "link_before": ip_link_json(100 + k, ifname, mtu),
               "link_after": ip_link_json(100 + k, ifname, story.get("mtu_after", mtu))}
@@ -1508,8 +1524,11 @@ class EchoRecorded:
     `stories` replaces cells' stories (a measured failure is a consistent
     story whose witnesses miss a check)."""
 
-    def __init__(self, test, stories=None, failed_named=()):
+    def __init__(self, test, stories=None, failed_named=(), peers=SYNTH_PEERS):
+        """`peers` is the run's record of the peer binaries (`meta.lab.peers`;
+        None: the run recorded none)."""
         self.repo, self.candidate, self.tree = echo_candidate_repo()
+        peers = copy.deepcopy(peers)
         self.dir = tempfile.mkdtemp(prefix="t7i-")
         test.addCleanup(shutil.rmtree, self.dir, True)
         sec = echo_section()
@@ -1521,7 +1540,7 @@ class EchoRecorded:
         for k, c in enumerate(sec["cells"], 1):
             synth_cell(self.dir, c["id"], k, all_stories[c["id"]])
             try:
-                cells[c["id"]] = echo_lab.derive(self.dir, c["id"])
+                cells[c["id"]] = echo_lab.derive(self.dir, c["id"], peers)
                 wit[c["id"]] = echo_lab.inventory(self.dir, c["id"])
             except echo_stage.WITNESS_FAILURES as e:
                 # As the runner records a cell whose witnesses do not derive.
@@ -1544,7 +1563,10 @@ class EchoRecorded:
                 "candidate": self.candidate, "base": "b" * 40, "candidate_tree": self.tree,
                 "identity": ident, "identity_candidate": self.candidate,
                 "identity_verified": True, "manifest_sha256": sha(MANIFEST),
-                "named_tests": named_info(len(names), 101 if failed_named else 0)}
+                "named_tests": named_info(len(names), 101 if failed_named else 0),
+                "lab": {"tag": "t7i"}}
+        if peers is not None:
+            meta["lab"]["peers"] = peers
         with contextlib.redirect_stdout(io.StringIO()):
             self.code = echo_stage.finish(self.dir, sec, meta)
         self.seal(self.code, self.code)
@@ -1824,7 +1846,7 @@ def cell_verdict(ev, cid):
     """The production derivation and the manifest cell evaluator."""
     cell = {c["id"]: c for c in echo_section()["cells"]}[cid]
     try:
-        obs = echo_lab.derive(ev, cid)
+        obs = echo_lab.derive(ev, cid, SYNTH_PEERS)
     except echo_stage.WITNESS_FAILURES as e:
         return None, matrix.evaluate_cell(cell, {"incomplete": str(e)})
     return obs, matrix.evaluate_cell(cell, obs)
@@ -2279,15 +2301,121 @@ class EchoSenderPaddingCliTests(unittest.TestCase):
     def test_padding_rule_needs_known_device_keys(self):
         spec = dict(echo_lab.spec_of(self.STOCK), awg="jc=3\n")
         sender = {"peer": "awg", "label": "awg_go", "kind": "amneziawg-go",
-                  "binary_sha256": "0" * 64, "device_keys": "jc=3\n", "ifname": "t7i8b",
+                  "binary_sha256": AWG_SHA, "device_keys": "jc=3\n", "ifname": "t7i8b",
                   "link_before": ip_link_json(5, "t7i8b", 1420),
                   "link_after": ip_link_json(5, "t7i8b", 1420)}
         report = "tcpdump: listening on t7i8b, link-type RAW (Raw IP)\n"
         with self.assertRaisesRegex(echo_lab.SetupError, "leaves the sender's padding open"):
-            echo_lab.sender_return_us(spec, {"s4": 0}, sender, report)
+            echo_lab.sender_return_us(spec, {"s4": 0}, sender, report, SYNTH_PEERS)
         sender["device_keys"] = spec["awg"] = ""
-        self.assertEqual(echo_lab.sender_return_us(spec, {"s4": 0}, sender, report)(1416),
+        self.assertEqual(echo_lab.sender_return_us(spec, {"s4": 0}, sender, report,
+                                                   SYNTH_PEERS)(1416),
                          {1452})
+
+
+class EchoSenderDigestCliTests(unittest.TestCase):
+    """PR #129 F7 follow-up through the sealed CLI: a cell's sender.json
+    digest must be the binary the run recorded for the peer its scenario
+    names (`meta.lab.peers[label].sha256`), in the production verdict and
+    in the offline replay. A different valid digest, a missing, malformed
+    or contradictory record, leaves that cell INCOMPLETE for the identity
+    itself -- the run is produced and sealed consistently, so the replay
+    reaches the cell and names the mismatch."""
+
+    STOCK = "t7-i-stock-wg-plain"
+    OLD = "t7-i-tunnel-host-v4-asym-b"
+    AWG31 = "t7-i-awg-s4-64"
+    DIAG = "t7-i-remote-handshake-observation"
+
+    def run_of(self, stories=None, peers=SYNTH_PEERS):
+        rec = EchoRecorded(self, stories=stories, peers=peers)
+        code, out = rec.cli()
+        lines = {ln.split()[0]: ln for ln in out.splitlines() if ln.startswith("t7-i-")}
+        self.assertNotIn("not what the bound inputs give", out)
+        self.assertNotIn("not a qualification evaluation", out)
+        return rec.code, code, lines, out
+
+    def story(self, cid, **sender):
+        return {cid: dict(ECHO_STORIES[cid], sender=sender)}
+
+    def assertCell(self, lines, cid, status, why=None):
+        self.assertIn(cid, lines)
+        self.assertEqual(lines[cid].split()[1], status, lines[cid])
+        if why:
+            self.assertIn(why, lines[cid])
+
+    def test_matching_records_for_each_sender(self):
+        produced, code, lines, _ = self.run_of()
+        self.assertEqual((produced, code), (0, 0))
+        for cid in (self.STOCK, self.OLD, self.AWG31):
+            self.assertCell(lines, cid, "PASS")
+
+    def test_a_different_valid_digest(self):
+        # The coordinator's case: the stock cell's sender bound to the run's
+        # valid old_boringtun digest, its AWG identity and traffic kept.
+        produced, code, lines, _ = self.run_of(self.story(self.STOCK, binary_sha256=OLD_SHA))
+        self.assertEqual((produced, code), (3, 3))
+        self.assertCell(lines, self.STOCK, "INCOMPLETE",
+                        "sender.json binds binary %s, the run recorded %s for peer awg_go"
+                        % (OLD_SHA, AWG_SHA))
+        self.assertCell(lines, self.OLD, "PASS")
+        produced, code, lines, _ = self.run_of(self.story(self.OLD, binary_sha256=AWG_SHA))
+        self.assertEqual((produced, code), (3, 3))
+        self.assertCell(lines, self.OLD, "INCOMPLETE", "for peer old_boringtun")
+        self.assertCell(lines, self.STOCK, "PASS")
+
+    def test_malformed_digest(self):
+        for bad in ("x", "B36FCC9A" + AWG_SHA[8:], AWG_SHA[:-1], None):
+            produced, code, lines, _ = self.run_of(self.story(self.STOCK, binary_sha256=bad))
+            self.assertEqual((produced, code), (3, 3), bad)
+            self.assertCell(lines, self.STOCK, "INCOMPLETE", "binds no peer binary digest")
+
+    def test_wrong_or_missing_peer_entry(self):
+        def peers(**edit):
+            out = copy.deepcopy(SYNTH_PEERS)
+            for label, entry in edit.items():
+                if entry is None:
+                    out.pop(label)
+                else:
+                    out[label] = entry
+            return out
+        other = hashlib.sha256(b"another build").hexdigest()
+        for edited, why in (
+                (peers(awg_go=None), "the run recorded no peer awg_go"),
+                (peers(awg_go="b36f"), "the run recorded no peer awg_go"),
+                (peers(awg_go=dict(SYNTH_PEERS["awg_go"], sha256="x")),
+                 "the run recorded no sha256 for peer awg_go"),
+                (peers(awg_go=dict(SYNTH_PEERS["awg_go"], sha256=other)),
+                 "sender.json binds binary %s, the run recorded %s" % (AWG_SHA, other)),
+                # One binary recorded for two implementations: contradictory,
+                # whichever entry the sender matches.
+                (peers(old_boringtun=dict(SYNTH_PEERS["old_boringtun"], sha256=AWG_SHA)),
+                 "the run recorded one binary for peers awg_go and old_boringtun")):
+            produced, code, lines, _ = self.run_of(peers=edited)
+            self.assertEqual((produced, code), (3, 3), why)
+            self.assertCell(lines, self.STOCK, "INCOMPLETE", why)
+        produced, code, lines, _ = self.run_of(peers=peers(awg_go=None))
+        self.assertCell(lines, self.AWG31, "PASS")
+        self.assertCell(lines, self.OLD, "PASS")
+        produced, code, lines, _ = self.run_of(peers=None)
+        self.assertEqual((produced, code), (3, 3))
+        for cid in (self.STOCK, self.OLD, self.AWG31):
+            self.assertCell(lines, cid, "INCOMPLETE", "recorded no peer binaries")
+
+    def test_diagnostic_cell_keeps_its_effect(self):
+        # A mismatch in the diagnostic-only cell leaves it INCOMPLETE and,
+        # as before, does not decide the run.
+        produced, code, lines, _ = self.run_of(self.story(self.DIAG, binary_sha256=AWG_SHA))
+        self.assertEqual((produced, code), (0, 0))
+        self.assertCell(lines, self.DIAG, "INCOMPLETE", "for peer old_boringtun")
+        self.assertIn("(diagnostic)", lines[self.DIAG])
+
+    def test_digest_rule_offline_from_the_record(self):
+        # The check reads the run's record only: no peer executable exists.
+        for label, digest in (("old_boringtun", OLD_SHA), ("awg_go", AWG_SHA),
+                              ("awg31_go", AWG_SHA)):
+            self.assertIsNone(echo_lab.sender_digest_error(label, digest, SYNTH_PEERS))
+        self.assertIn("awg31_go", echo_lab.sender_digest_error("awg31_go", OLD_SHA, SYNTH_PEERS))
 
 
 class EchoQ12CliTests(unittest.TestCase):
@@ -2658,7 +2786,7 @@ class EchoWitnessTests(unittest.TestCase):
         with open(rec.path(echo_stage.WITNESSES)) as f:
             cells, wit = obs, json.load(f)
         res = echo_stage.evaluate(echo_section(), echo_stage.witnessed(
-            rec.dir, echo_section(), cells, wit, rec.candidate),
+            rec.dir, echo_section(), cells, wit, rec.candidate, SYNTH_PEERS),
             {n: "passed" for n in echo_section()["named_tests"]["names"]})
         self.assertEqual(res["cells"]["t7-i-beyond-peer-segment"]["status"], "INCOMPLETE")
         self.assertEqual(res["exit"], 3)

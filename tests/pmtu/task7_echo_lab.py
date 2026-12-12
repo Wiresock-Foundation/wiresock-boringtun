@@ -460,6 +460,8 @@ def carrier_us(length, s4):
 SENDERS = {"old": ("old_boringtun", "legacy-boringtun"),
            "awg": ("awg_go", "amneziawg-go"),
            "awg31": ("awg31_go", "amneziawg-go")}
+# The implementation behind each lab label: one binary is never two kinds.
+PEER_KINDS = {label: kind for label, kind in SENDERS.values()}
 # Device keys that leave that padding rule as it is: S4 moves the message
 # behind its junk prefix but pads nothing. Any other key (a padding range,
 # random trailers, header protection...) leaves the return size open, and
@@ -495,17 +497,44 @@ def _link(raw, ifname, when):
     return index, mtu
 
 
-def sender_return_us(spec, cell, sender, tun_b_report):
+def sender_digest_error(label, digest, peers):
+    """Why `digest` is not the binary the run recorded for peer `label`
+    before use (`peers`: the run's `meta.lab.peers`, as `Lab7I.peers`
+    hashed each executable), or None. Offline, from the record alone: a
+    missing or malformed record, a digest the run also recorded for a peer
+    of another implementation, or another binary than the label's."""
+    if not isinstance(peers, dict):
+        return "the run recorded no peer binaries (meta.lab.peers)"
+    entry = peers.get(label)
+    if not isinstance(entry, dict):
+        return "the run recorded no peer %s" % label
+    want = entry.get("sha256")
+    if not isinstance(want, str) or not SHA256_HEX.match(want):
+        return "the run recorded no sha256 for peer %s" % label
+    for other in sorted(k for k in peers if k != label):
+        rec = peers[other]
+        if isinstance(rec, dict) and rec.get("sha256") == want and \
+                PEER_KINDS.get(other) != PEER_KINDS.get(label):
+            return "the run recorded one binary for peers %s and %s" % (label, other)
+    if digest != want:
+        return "sender.json binds binary %s, the run recorded %s for peer %s" \
+            % (digest, want, label)
+    return None
+
+
+def sender_return_us(spec, cell, sender, tun_b_report, peers):
     """The returning datagram's U for an echo reply of `length` bytes, as
     a function of `length`: the one U the cell's actual sender seals it as
     (`wg_padded` at its TUN MTU, plus 32 and S4). Every input is in the
     cell's own witnesses: `sender` (sender.json: the peer's identity, the
     device keys it was given, and the kernel's record of B's TUN when the
     run began and when it stopped) and B's tunnel capture report, which
-    names the interface it captured. Raises SetupError -- the cell is
-    INCOMPLETE -- when a fact is missing, inconsistent or leaves the size
-    open: another peer, unknown device keys, an interface that is not the
-    captured one, or an MTU that changed during the cell."""
+    names the interface it captured. The binary digest must be the one the
+    run recorded for that peer (`peers`, `sender_digest_error`). Raises
+    SetupError -- the cell is INCOMPLETE -- when a fact is missing,
+    inconsistent or leaves the size open: another peer or binary, unknown
+    device keys, an interface that is not the captured one, or an MTU that
+    changed during the cell."""
     if not isinstance(sender, dict):
         raise SetupError("sender.json is not a record")
     peer = spec["peer"]
@@ -515,6 +544,9 @@ def sender_return_us(spec, cell, sender, tun_b_report):
     if not isinstance(sender.get("binary_sha256"), str) or \
             not SHA256_HEX.match(sender["binary_sha256"]):
         raise SetupError("sender.json binds no peer binary digest")
+    why = sender_digest_error(sender["label"], sender["binary_sha256"], peers)
+    if why:
+        raise SetupError(why)
     keys = sender.get("device_keys")
     if keys != spec["awg"]:
         raise SetupError("sender.json records device keys %r, not the cell's %r"
@@ -1059,12 +1091,13 @@ def _form(addr):
     return a.packed.hex() if a.version == 6 else str(a)
 
 
-def derive(ev, cid):
+def derive(ev, cid, peers):
     """Every decisive observation of cell `cid`, recomputed from its own
     witness files in `ev` -- status samples, captures with tcpdump's final
     reports, the application receiver, the ping and idle records, the
     sender's identity and the kernel's record of B's TUN -- never
-    from a summary. Raises (SetupError, task6_pcap.CaptureError, OSError,
+    from a summary; `peers` is the run's record of the peer binaries
+    (`meta.lab.peers`) the sender's digest must match. Raises (SetupError, task6_pcap.CaptureError, OSError,
     ValueError, KeyError, TypeError) when a witness is missing, unreadable
     or not this cell's."""
     spec = spec_of(cid)
@@ -1129,7 +1162,7 @@ def derive(ev, cid):
         at_s = {e["key"]: e for e in exchanges(path("s"), source, target)
                 if e["t_reply"] is not None}
     with open(path("tun-b-report")) as f:
-        reply_us = sender_return_us(spec, cell, _load(path("sender")), f.read())
+        reply_us = sender_return_us(spec, cell, _load(path("sender")), f.read(), peers)
     exch, used = exchanges(path("tun-b"), source, target), set()
     reverse = inner_packets_to(path("tun-b"), {_form(a) for a in cell["a_routed"]})
     for e in sorted(exch, key=lambda e: e["t_reply"] or 0):
@@ -1401,7 +1434,7 @@ class Lab7I(task6_lab.Lab):
                 json.dump({"samples": samples}, f)
             with open(os.path.join(c.dir, ROLE_FILES["phases"]), "w") as f:
                 json.dump(phases, f, indent=1, sort_keys=True)
-        obs = derive(self.ev, cid)
+        obs = derive(self.ev, cid, self.meta.get("peers"))
         self.witnesses[cid] = inventory(self.ev, cid)
         return cid, obs
 

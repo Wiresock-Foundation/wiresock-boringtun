@@ -41,7 +41,7 @@ sys.path.insert(0, HERE)
 import task7_matrix as m  # noqa: E402
 import task7_echo_lab as lab  # noqa: E402
 
-HARNESS_VERSION = "task7-echo/9"
+HARNESS_VERSION = "task7-echo/10"
 SCHEMA_VERSION = 1
 STAGE = "7.I"
 MANDATORY_CELLS = (
@@ -262,14 +262,22 @@ def input_digests(ev):
     return out
 
 
-def witnessed(ev, sec, recorded, doc, candidate):
+def run_peers(meta):
+    """The run's record of the peer binaries (`meta.lab.peers`), or None."""
+    lab_meta = meta.get("lab") if isinstance(meta, dict) else None
+    return lab_meta.get("peers") if isinstance(lab_meta, dict) else None
+
+
+def witnessed(ev, sec, recorded, doc, candidate, peers):
     """Every cell's observation as its bound witness files give it.
     `recorded` is the run's summary (lab-observations.json), `doc` the
     witness inventory (witnesses.json). A cell the run recorded as
     incomplete stays so; otherwise the inventory must bind exactly the
     cell's witnesses, each intact, the derivation must succeed, and the
     summary must equal the derived observation -- else the cell is
-    incomplete. Only derived observations are judged."""
+    incomplete. `peers` is the run's record of the peer binaries, which
+    each cell's sender digest must match. Only derived observations are
+    judged."""
     out = {}
     why = None
     if not isinstance(doc, dict):
@@ -295,7 +303,7 @@ def witnessed(ev, sec, recorded, doc, candidate):
         bad = lab.witness_errors(ev, cid, doc["cells"].get(cid))
         if bad is None:
             try:
-                derived = lab.derive(ev, cid)
+                derived = lab.derive(ev, cid, peers)
             except WITNESS_FAILURES as e:
                 bad = "%s: %s" % (type(e).__name__, e)
         if bad is not None:
@@ -312,7 +320,7 @@ def witnessed(ev, sec, recorded, doc, candidate):
     return out
 
 
-def read_inputs(ev, names, candidate):
+def read_inputs(ev, names, candidate, peers):
     try:
         recorded = m.load(m.input_path(ev, "lab-observations.json"))
     except (OSError, ValueError):
@@ -324,7 +332,7 @@ def read_inputs(ev, names, candidate):
     cells = None
     if isinstance(recorded, dict):
         sec = {"cells": [{"id": cid} for cid in MANDATORY_CELLS + DIAGNOSTIC_CELLS]}
-        cells = witnessed(ev, sec, recorded, doc, candidate)
+        cells = witnessed(ev, sec, recorded, doc, candidate, peers)
     try:
         with open(m.input_path(ev, NAMED_STDOUT)) as f:
             text = f.read()
@@ -348,7 +356,8 @@ def completion_errors(meta, sec, text):
 def finish(ev, sec, meta, forced=None):
     meta["inputs"] = input_digests(ev)
     if forced is None:
-        cells, named, text = read_inputs(ev, sec["named_tests"]["names"], meta.get("candidate"))
+        cells, named, text = read_inputs(ev, sec["named_tests"]["names"], meta.get("candidate"),
+                                         run_peers(meta))
         incomplete = completion_errors(meta, sec, text)
         meta["completion"] = incomplete
         result = evaluate(sec, cells, named, incomplete)
@@ -463,7 +472,7 @@ def replay_errors(args, sec, old):
     if errors:
         return errors, None
     cells, named, text = read_inputs(args.evidence_dir, sec["named_tests"]["names"],
-                                     args.candidate)
+                                     args.candidate, run_peers(meta))
     incomplete = completion_errors(meta, sec, text)
     res = evaluate(sec, cells, named, incomplete)
     for key in ("cells", "named_tests", "exit"):
