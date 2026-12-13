@@ -368,10 +368,12 @@ def inner_packets(path, sources):
 
 
 def inner_packets_to(path, dests):
-    """Every packet to one of the inner addresses `dests` (as
-    `inner_packets`, by destination) on a complete tunnel capture: on B's
-    tunnel, everything B's tunnel sends toward A, which only datagrams B -> A
-    can carry."""
+    """Every packet to one of the inner addresses `dests` (in `_form`
+    notation, both families) on a complete tunnel capture -- on B's tunnel,
+    everything B's tunnel sends toward A, which only datagrams B -> A can
+    carry, valid or not: (timestamp, IP length, SHA-256 of the whole
+    captured IP packet). The digest is the raw one, nothing normalized: it
+    tells a byte-identical copy of a reply from any other packet."""
     dests = {dests} if isinstance(dests, str) else set(dests)
     out = []
     for ts, ip in raw_ips(path):
@@ -383,7 +385,7 @@ def inner_packets_to(path, dests):
         else:
             continue
         if dst in dests:
-            out.append((ts, len(ip), forwarding_digest(ip)))
+            out.append((ts, len(ip), hashlib.sha256(ip).hexdigest()))
     return out
 
 
@@ -601,12 +603,20 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
       (`carrier_us`), in either family, another echo request or an
       identical repeat included.
 
-    Exactly one candidate, unused by another request, and no competitor:
-    proven, and the carrier is named. No candidate at all: the request did
-    not travel sealed as U -- a measured failure (`mapped` false).
-    Otherwise (several candidates, or competing inner traffic of that size)
-    the carrier is unproven: `mapped` is withheld, so a check on it is
-    incomplete, never a pass. `copies` are the observations
+    A candidate is an outer payload identity -- the SHA-256 of the whole
+    datagram payload -- not a capture row: rows carrying the same bytes are
+    one datagram seen again, and one datagram carries one request. Requests
+    are taken in time order; an identity an earlier request's carrier
+    already is cannot carry another.
+
+    Exactly one candidate identity, unused by another request, and no
+    competitor: proven, and the carrier is named. No candidate row at all:
+    the request did not travel sealed as U -- a measured failure (`mapped`
+    false). Otherwise (several identities, only identities another request
+    already used -- a repeated payload cannot stand in for a missing
+    carrier --, or competing inner traffic of that size) the carrier is
+    unproven: `mapped` is withheld, so a check on it is incomplete, never a
+    pass. `copies` are the observations
     `forwarded_copies` established as B forwarding a request back out
     (keys (time, digest)); they are reported apart and need no carrier.
     Nothing else is discounted. `proven_out`, a set, receives the (time,
@@ -632,20 +642,24 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
     used, missing, unproven, carriers = set(), [], [], []
     for ts, length, digest in real:
         u = length + 32 + s4
-        here = [i for i, d in enumerate(cands)
-                if d["u"] == u and ts - window <= d["ts"] <= ts and i not in used]
+        rows = [d for d in cands if d["u"] == u and ts - window <= d["ts"] <= ts]
+        free = sorted({d["digest"] for d in rows} - used)
+        reused = len({d["digest"] for d in rows} & used)
         rivals = [x for x in inner
                   if abs(x[0] - ts) <= window and (x[0], x[2]) != (ts, digest)
                   and (x[0], x[2]) not in copy_keys and u in carrier_us(x[1], s4)]
-        if not here:
+        if not rows:
             missing.append(length)
-        elif len(here) > 1 or rivals:
-            unproven.append({"len": length, "candidates": len(here), "competing_inner": len(rivals)})
+        elif len(free) != 1 or rivals:
+            why = {"len": length, "candidates": len(free), "competing_inner": len(rivals)}
+            if reused:
+                why["reused_outer"] = reused
+            unproven.append(why)
         else:
-            used.add(here[0])
+            used.add(free[0])
             if proven_out is not None:
                 proven_out.add((ts, digest))
-            d = cands[here[0]]
+            d = min((d for d in rows if d["digest"] == free[0]), key=lambda d: d["ts"])
             carriers.append({"len": length, "dt_ms": round((ts - d["ts"]) * 1000, 3),
                              "outer_sha256_prefix": d["digest"][:12]})
     out = {"observed": len(requests), "requests": len(real), "proven": len(carriers),
@@ -675,7 +689,10 @@ def exchanges(path, source, target):
     capture shows -- a byte-identical repeat or a forwarded copy of one
     request is the same request, keyed by identifier, sequence and payload
     -- with the time of the first exact reply from `target` that follows
-    it (None when there is none), in request order."""
+    it (None when there is none) and that reply's whole captured IP packet
+    digest (`reply_sha256`, raw: only a byte-identical copy shares it), in
+    request order. A request's `digest` is its `forwarding_digest`, the key
+    the forward mapping names it by."""
     reqs, reps = [], []
     for ts, ip in raw_ips(path):
         f = echo_fields(ip)
@@ -684,7 +701,7 @@ def exchanges(path, source, target):
         if f["type"] == "request" and f["src"] == source and f["dst"] == target:
             reqs.append((ts, f, forwarding_digest(ip)))
         elif f["type"] == "reply" and f["src"] == target and f["dst"] == source:
-            reps.append((ts, f, forwarding_digest(ip)))
+            reps.append((ts, f, hashlib.sha256(ip).hexdigest()))
     out, seen = [], set()
     for ts, f, digest in reqs:
         key = (f["id"], f["seq"], f["payload"])
@@ -695,13 +712,13 @@ def exchanges(path, source, target):
                      (None, None))
         out.append({"t_request": ts, "len": f["len"], "digest": digest, "key": key,
                     "id": f["id"], "seq": f["seq"], "t_reply": reply[0],
-                    "reply_digest": reply[1]})
+                    "reply_sha256": reply[1]})
     return out
 
 
 def returning(ra, rb, t_reply, length, s4, type_known, used, *, sent_us, a_port=WG_A,
               b_port=WG_B, a_addr=None, b_addr=None, window=MAP_WINDOW_S, reverse=(),
-              reply_digest=None):
+              reply_sha256=None):
     """The B -> A datagram that carried a reply B's tunnel showed at
     `t_reply` back across R, under the isolation rule `mapping` applies to a
     forward carrier. An outer payload digest identifies one datagram across
@@ -711,29 +728,37 @@ def returning(ra, rb, t_reply, length, s4, type_known, used, *, sent_us, a_port=
       given, outer addresses) within `window` after `t_reply`, of the U the
       sender seals a reply of `length` bytes as (`sent_us`, from
       `sender_return_us`), a WireGuard data message when the
-      header is readable, not already taken for another reply (`used`,
-      indices into `rb`), whose bytes R's A side (`ra`) shows within
-      `window` after;
+      header is readable, whose bytes R's A side (`ra`) shows within
+      `window` after. A candidate is an outer payload identity -- the
+      SHA-256 of the whole datagram payload -- not a capture row: rows
+      carrying the same bytes are one datagram seen again, and an identity
+      already taken for another reply (`used`, payload digests) carries no
+      other;
     - competitors: any other packet B's tunnel sends toward A (`reverse`,
-      from `inner_packets_to`), in either family, that a candidate could
-      carry: of a size whose `carrier_us` include the candidate's U, read
-      no later than the candidate crossed R's B side and at most `window`
-      before it (the delay a candidate may have after the reply itself). A
-      byte-identical copy of this reply (`reply_digest`) is the same reply
-      and competes with nothing.
+      from `inner_packets_to`: every packet to A's routed addresses, a
+      packet no exact reply included), in either family, that a candidate
+      could carry: of a size whose `carrier_us` include the candidate's U,
+      read no later than the candidate crossed R's B side and at most
+      `window` before it (the delay a candidate may have after the reply
+      itself). Only a byte-identical copy of this reply (`reply_sha256`,
+      the SHA-256 of its whole captured IP packet) is the same reply and
+      competes with nothing; a packet differing in any byte -- TTL or hop
+      limit, a header checksum -- is another packet.
 
-    Exactly one candidate and no competitor: (rb time, ra time), and the
-    datagram is taken (`used`). No candidate: None. Several candidates, or a
-    competing inner packet: "ambiguous" -- the return is not attributed, so
-    the exchange is no witness."""
+    Exactly one candidate identity and no competitor: (rb time, ra time) of
+    its first row, and the identity is taken (`used`). No candidate row:
+    None. Only identities another reply already took: "reused" -- a
+    repeated payload cannot stand in for a missing return. Several
+    identities, or a competing inner packet: "ambiguous". Either way the
+    return is not attributed, so the exchange is no witness."""
     us = set(sent_us)
     seen_ra = {}
     for d in ra:
         if d["sport"] == b_port and d["dport"] == a_port:
             seen_ra.setdefault(d["digest"], []).append(d["ts"])
     found = []
-    for i, d in enumerate(rb):
-        if i in used or d["sport"] != b_port or d["dport"] != a_port:
+    for d in rb:
+        if d["sport"] != b_port or d["dport"] != a_port:
             continue
         if a_addr and (d.get("src"), d.get("dst")) != (b_addr, a_addr):
             continue
@@ -745,16 +770,19 @@ def returning(ra, rb, t_reply, length, s4, type_known, used, *, sent_us, a_port=
                 continue
         later = [t for t in seen_ra.get(d["digest"], ()) if d["ts"] <= t <= d["ts"] + window]
         if later:
-            found.append((i, d["ts"], min(later)))
+            found.append((d["digest"], d["u"], d["ts"], min(later)))
     if not found:
         return None
-    rivals = [x for x in reverse if x[2] != reply_digest
-              and any(x[0] <= t <= x[0] + window and rb[i]["u"] in carrier_us(x[1], s4)
-                      for i, t, _ in found)]
-    if len(found) > 1 or rivals:
+    free = [f for f in found if f[0] not in used]
+    if not free:
+        return "reused"
+    rivals = [x for x in reverse if x[2] != reply_sha256
+              and any(x[0] <= t <= x[0] + window and u in carrier_us(x[1], s4)
+                      for _, u, t, _ in free)]
+    if len({f[0] for f in free}) != 1 or rivals:
         return "ambiguous"
-    i, t_rb, t_ra = found[0]
-    used.add(i)
+    digest, _, t_rb, t_ra = min(free, key=lambda f: f[2])
+    used.add(digest)
     return t_rb, t_ra
 
 
@@ -1179,7 +1207,11 @@ def derive(ev, cid, peers):
             back = returning(ra_d, rb_d, e["t_reply"], e["len"], cell["s4"], type_known, trial,
                              sent_us=reply_us(e["len"]), a_addr=cell["outer_a"],
                              b_addr=cell["outer_b"], reverse=reverse,
-                             reply_digest=e["reply_digest"])
+                             reply_sha256=e["reply_sha256"])
+            if back == "reused":
+                e["missing"] = ("its returning datagram at R is not attributable: every "
+                                "candidate repeats the outer payload of another reply's return")
+                continue
             if back == "ambiguous":
                 e["missing"] = ("its returning datagram at R is not attributable: several "
                                 "candidates or competing reverse inner traffic")

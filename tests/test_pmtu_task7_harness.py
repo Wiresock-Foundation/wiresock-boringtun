@@ -1359,7 +1359,10 @@ def synth_cell(ev, cid, k, story):
     run does. `mtu` replaces B's MTU (both kernel records), `mtu_after` the
     one read at the stop; `sender` {key: value} replaces sender.json fields
     (None drops the file); `tun_iface` the interface B's capture report
-    names.
+    names; `captures` {capture file name: fn(rows) -> rows} changes a
+    capture's (timestamp, raw IP packet) rows just before it is written --
+    the only input it varies, so every observation is still derived from
+    the files as written.
     """
     spec = echo_lab.spec_of(cid)
     d = os.path.join(ev, "lab", cid)
@@ -1502,12 +1505,15 @@ def synth_cell(ev, cid, k, story):
         pkt = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, init)
         ra.append((t0 + when, pkt))
         rb.append((t0 + when - 0.001, pkt))
-    write_capture(os.path.join(d, "ra.pcap"), ra)
-    write_capture(os.path.join(d, "rb.pcap"), rb)
-    write_capture(os.path.join(d, "tun-a.pcap"), [])
-    write_capture(os.path.join(d, "tun-b.pcap"), tun_b, iface=story.get("tun_iface", ifname))
+    edit = story.get("captures", {})
+    rows = lambda name, packets: edit.get(name, list)(list(packets))  # noqa: E731
+    write_capture(os.path.join(d, "ra.pcap"), rows("ra.pcap", ra))
+    write_capture(os.path.join(d, "rb.pcap"), rows("rb.pcap", rb))
+    write_capture(os.path.join(d, "tun-a.pcap"), rows("tun-a.pcap", []))
+    write_capture(os.path.join(d, "tun-b.pcap"), rows("tun-b.pcap", tun_b),
+                  iface=story.get("tun_iface", ifname))
     if spec["target"] == "beyond":
-        write_capture(os.path.join(d, "s.pcap"), at_s)
+        write_capture(os.path.join(d, "s.pcap"), rows("s.pcap", at_s))
     if spec["ping"]:
         with open(os.path.join(d, "ping-a.json"), "w") as f:
             json.dump({"rc": 0, "stdout": "64 bytes from x\n" * 3,
@@ -1776,6 +1782,31 @@ class EchoMappingTests(unittest.TestCase):
                              copies={(10.0005, "h")})
         self.assertEqual((m["mapped"], m["observed"], m["requests"], m["hairpin_copies"]),
                          (True, 2, 1, 1))
+
+    def test_one_outer_payload_carries_one_request(self):
+        # PR #129 F7-A: two requests a second apart; the second's only
+        # candidate repeats the first's outer payload (a delayed copy seen
+        # on both sides of R). One datagram cannot carry both: unproven,
+        # not a measured failure and not a second carrier.
+        reqs = [req(10.0, 516, "r1"), req(11.0, 516, "r2")]
+        inner = [(10.0, 516, "r1"), (11.0, 516, "r2")]
+        m = echo_lab.mapping([dgram(9.98, 548, "x"), dgram(10.98, 548, "x")],
+                             [dgram(9.99, 548, "x"), dgram(10.99, 548, "x")], reqs, inner, 0)
+        self.assertNotIn("mapped", m)
+        self.assertEqual((m["proven"], m["unproven"]),
+                         (1, [{"len": 516, "candidates": 0, "competing_inner": 0,
+                               "reused_outer": 1}]))
+        # Distinct payloads of the same size: both proven.
+        m = echo_lab.mapping([dgram(9.98, 548, "x"), dgram(10.98, 548, "y")],
+                             [dgram(9.99, 548, "x"), dgram(10.99, 548, "y")], reqs, inner, 0)
+        self.assertEqual((m["mapped"], m["proven"]), (True, 2))
+        # One datagram seen twice before its own request is one candidate.
+        m = echo_lab.mapping([dgram(9.98, 548, "x")], [dgram(9.99, 548, "x"), dgram(9.995, 548, "x")],
+                             [self.request], self.inner, 0)
+        self.assertEqual((m["mapped"], m["proven"], m["carriers"][0]["dt_ms"]), (True, 1, 10.0))
+        # No candidate row at all stays a measured failure.
+        m = echo_lab.mapping([dgram(9.98, 548, "x")], [dgram(9.99, 548, "x")], reqs, inner, 0)
+        self.assertEqual((m["mapped"], m["unmapped_lens"]), (False, [516]))
 
     def test_other_family_traffic_competes(self):
         # The IPv6 echo's carrier withheld; a same-flow IPv4 packet of that
@@ -2416,6 +2447,203 @@ class EchoSenderDigestCliTests(unittest.TestCase):
                               ("awg31_go", AWG_SHA)):
             self.assertIsNone(echo_lab.sender_digest_error(label, digest, SYNTH_PEERS))
         self.assertIn("awg31_go", echo_lab.sender_digest_error("awg31_go", OLD_SHA, SYNTH_PEERS))
+
+
+def _outer_rows(rows, u):
+    """Indices, in time order, of a router capture's datagrams of U `u`
+    (IPv4 UDP: 28 header bytes before the payload)."""
+    return [k for k, (_, ip) in sorted(enumerate(rows), key=lambda r: r[1][0])
+            if len(ip) == 28 + u]
+
+
+def second_as_first(u):
+    """Router capture edit: the second datagram of U `u` is gone and a
+    delayed copy of the first -- its very bytes -- crosses at its time."""
+    def edit(rows):
+        i, j = _outer_rows(rows, u)
+        rows[j] = (rows[j][0], rows[i][1])
+        return rows
+    return edit
+
+
+def drop_second(u):
+    """Router capture edit: the second datagram of U `u` never crossed."""
+    def edit(rows):
+        rows.pop(_outer_rows(rows, u)[1])
+        return rows
+    return edit
+
+
+def copy_of(u, which, dt):
+    """Router capture edit: datagram `which` (0: the first) of U `u` crosses
+    again, byte for byte, `dt` seconds later; the originals stay."""
+    def edit(rows):
+        t, ip = rows[_outer_rows(rows, u)[which]]
+        return rows + [(t + dt, ip)]
+    return edit
+
+
+def reply_copy(length, seq, change=None, dt=0.001):
+    """Tunnel capture edit: the echo reply of `length` and sequence `seq` is
+    shown again `dt` seconds later, changed in place by `change` (None: an
+    exact copy)."""
+    def edit(rows):
+        (t, ip), = [(t, ip) for t, ip in rows if (echo_lab.echo_fields(ip) or {}).get("type")
+                    == "reply" and len(ip) == length and echo_lab.echo_fields(ip)["seq"] == seq]
+        other = bytearray(ip)
+        if change:
+            change(other)
+        return rows + [(t + dt, bytes(other))]
+    return edit
+
+
+def flip(offset):
+    def change(b):
+        b[offset] ^= 1
+    return change
+
+
+def ttl_down(b):
+    """IPv4 TTL one lower with the header checksum recomputed: a valid
+    packet, and a valid exact reply, that is not byte-identical."""
+    b[8] -= 1
+    b[10:12] = bytes(2)
+    b[10:12] = struct.pack("!H", _csum(bytes(b[:20])))
+
+
+def hop_limit_down(b):
+    b[7] -= 1
+
+
+class EchoOuterIdentityCliTests(unittest.TestCase):
+    """PR #129 F7-A and F7-B through the sealed CLI. Only capture rows
+    change, before the producer derives anything; witness inventory,
+    verdict and cleanup record are produced and sealed anew, and every
+    negative is the cell's own verdict -- never a stale summary, broken
+    identity or failed cleanup check.
+
+    F7-A: one outer payload -- its whole SHA-256, wherever and however often
+    it is captured -- carries at most one exchange per direction; a
+    repeated payload cannot stand in for a missing carrier or return.
+    F7-B: only a byte-identical copy of the reply is exempt from competing
+    for its return; any other packet toward A may be inside it."""
+
+    STOCK = "t7-i-stock-wg-plain"
+    V6 = "t7-i-ipv6-inner"
+    AWAY = "repeats the outer payload of another reply's return"
+    RIVAL = "several candidates or competing reverse inner traffic"
+
+    def stock(self, captures=None, **edit):
+        """The independent review's stock fixture: readiness and two
+        distinct L1416 exchanges a second apart at TUN MTU 1420, each reply
+        returning at U1452; three verified claims, U1448 confirmed."""
+        story = dict(reqs=[(64, 1, 1), (1416, 1, 1), (1416, 1, 1)],
+                     samples=_ready(confirmed=1448, verified=3), back_u={1: 1452, 2: 1452},
+                     captures=captures or {})
+        story.update(edit)
+        return self.run_cell(self.STOCK, story)
+
+    def run_cell(self, cid, story):
+        rec = EchoRecorded(self, stories={cid: story})
+        code, out = rec.cli()
+        lines = out.splitlines()
+        self.assertEqual([ln for ln in lines if ln.startswith("INCOMPLETE:")], [], out)
+        self.assertIn("offline evaluation exit %d" % code, lines, out)
+        self.assertEqual(rec.code, code, out)
+        line = next(ln for ln in lines if ln.startswith(cid + " "))
+        with open(rec.path("lab-observations.json")) as f:
+            obs = json.load(f)[cid]
+        return code, line.split()[1], line, obs
+
+    def assertPass(self, got, witnessed):
+        code, status, line, obs = got
+        self.assertEqual((code, status), (0, "PASS"), line)
+        self.assertEqual(obs["confirmations"]["witnessed"], witnessed, obs["confirmations"])
+
+    def assertNoPass(self, got, witnessed, seq, needle):
+        code, status, line, obs = got
+        self.assertEqual((code, status), (3, "INCOMPLETE"), line)
+        c = obs["confirmations"]
+        self.assertEqual(c["witnessed"], witnessed, c)
+        self.assertIn("missing metric confirmations.supported", line)
+        self.assertIn(needle, {u["seq"]: u["missing"] for u in c["unwitnessed"]}[seq])
+
+    def both_sides(self, edit):
+        return {"ra.pcap": edit, "rb.pcap": edit}
+
+    def test_distinct_pair_passes(self):
+        got = self.stock()
+        self.assertPass(got, 3)
+        carriers = got[3]["mapping"]["carriers"]
+        self.assertEqual(len({c["outer_sha256_prefix"] for c in carriers}), 3)
+
+    def test_repeated_return_cannot_replace_a_missing_one(self):
+        self.assertNoPass(self.stock(self.both_sides(drop_second(1452))), 2, 3,
+                          "no returning datagram at R's A side (U 1452")
+        self.assertNoPass(self.stock(self.both_sides(second_as_first(1452))), 2, 3, self.AWAY)
+        self.assertPass(self.stock(), 3)
+
+    def test_repeated_forward_payload_is_ambiguous_not_a_carrier(self):
+        got = self.stock(self.both_sides(second_as_first(1448)))
+        self.assertNoPass(got, 2, 3, "its forward carrier is not proven")
+        self.assertIn("missing metric mapping.mapped", got[2])
+        mp = got[3]["mapping"]
+        self.assertNotIn("mapped", mp)
+        self.assertEqual((mp["proven"], mp["unproven"]),
+                         (2, [{"len": 1416, "candidates": 0, "competing_inner": 0,
+                               "reused_outer": 1}]))
+        # A carrier genuinely absent stays a measured failure.
+        code, status, line, obs = self.stock(withhold={2})
+        self.assertEqual((code, status), (1, "FAIL"), line)
+        self.assertIn("mapping.mapped = False", line)
+        self.assertEqual(obs["mapping"]["unmapped_lens"], [1416])
+        self.assertPass(self.stock(), 3)
+
+    def test_duplicate_rows_neither_add_a_claim_nor_hide_a_competitor(self):
+        # A reply's own datagram seen twice is one return: still three.
+        self.assertPass(self.stock(self.both_sides(copy_of(1452, 1, 0.002))), 3)
+        # A delayed copy of the first return beside the second's own: the
+        # copy adds nothing and takes nothing.
+        self.assertPass(self.stock(self.both_sides(copy_of(1452, 0, 1.001))), 3)
+        # A request's own carrier seen twice is one carrier.
+        got = self.stock(self.both_sides(copy_of(1448, 1, 0.002)))
+        self.assertPass(got, 3)
+        self.assertEqual(got[3]["mapping"]["proven"], 3)
+        # The duplicate does not hide a competing B -> A inner packet read
+        # just after the second reply ...
+        self.assertNoPass(self.stock(self.both_sides(copy_of(1452, 1, 0.002)),
+                                     reverse=[(2, 1416, -0.004)]), 2, 3, self.RIVAL)
+        # ... nor same-flow ordinary data before the second request.
+        got = self.stock(self.both_sides(copy_of(1448, 2, 0.002)), ordinary=[(2, 1416, 0.2)])
+        self.assertNoPass(got, 2, 3, "its forward carrier is not proven")
+        self.assertEqual(got[3]["mapping"]["unproven"],
+                         [{"len": 1416, "candidates": 2, "competing_inner": 1}])
+
+    def test_only_an_exact_reply_copy_is_exempt(self):
+        tun = lambda change: {"tun-b.pcap": reply_copy(1416, 2, change)}  # noqa: E731
+        self.assertPass(self.stock(tun(None)), 3)
+        for name, change in (("ICMP checksum", flip(22)), ("IPv4 header checksum", flip(10)),
+                             ("TTL, checksum recomputed", ttl_down)):
+            with self.subTest(name):
+                self.assertNoPass(self.stock(tun(change)), 2, 2, self.RIVAL)
+        self.assertPass(self.stock(), 3)
+
+    def test_ipv6_hop_limit_copy_competes(self):
+        story = dict(ECHO_STORIES[self.V6])
+        tun = lambda change: dict(story, captures={  # noqa: E731
+            "tun-b.pcap": reply_copy(1168, 2, change)})
+        self.assertPass(self.run_cell(self.V6, tun(None)), 2)
+        self.assertNoPass(self.run_cell(self.V6, tun(hop_limit_down)), 1, 2, self.RIVAL)
+        self.assertPass(self.run_cell(self.V6, story), 2)
+
+    def test_forwarded_copies_still_normalized(self):
+        # The hairpin rule keeps its TTL/checksum normalization: B's
+        # forwarded copies (TTL - 1, redirect) are still discounted.
+        cid = "t7-i-no-responder"
+        code, status, line, obs = self.run_cell(cid, dict(ECHO_STORIES[cid], hairpin="forwarded"))
+        self.assertEqual((code, status), (0, "PASS"), line)
+        mp = obs["mapping"]
+        self.assertEqual((mp["requests"], mp["proven"], mp["hairpin_copies"]), (3, 3, 3))
 
 
 class EchoQ12CliTests(unittest.TestCase):
