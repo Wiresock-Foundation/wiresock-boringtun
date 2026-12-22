@@ -582,6 +582,19 @@ def sender_return_us(spec, cell, sender, tun_b_report, peers):
     return lambda length: {wg_padded(length, mtu) + 32 + s4}
 
 
+def flow_times(packets, sport, dport, src=None, dst=None):
+    """{payload digest: every time a capture's `packets` show it, in order}
+    on one outer flow and direction: these ports and, when given, exactly
+    these source and destination addresses. The same bytes on any other flow
+    are no observation of the datagram, neither for nor against it."""
+    seen = {}
+    for d in packets:
+        if (d["sport"], d["dport"]) == (sport, dport) and \
+                (not src or (d.get("src"), d.get("dst")) == (src, dst)):
+            seen.setdefault(d["digest"], []).append(d["ts"])
+    return {digest: sorted(ts) for digest, ts in seen.items()}
+
+
 def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG_B,
             a_addr=None, b_addr=None, window=MAP_WINDOW_S, copies=(), proven_out=None):
     """Which outer datagram carried each echo request B's tunnel showed.
@@ -593,9 +606,10 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
     names the inner packet inside, so a carrier is accepted only under
     verified isolation:
 
-    - candidates: A -> B datagrams on R's B side (`rb`, by ports and, when
-      given, outer addresses) of U = L + 32 + S4, in [t - window, t], whose
-      bytes R received from A (`ra`) no later, and -- when the profile
+    - candidates: A -> B datagrams on R's B side (`rb`) of U = L + 32 + S4,
+      in [t - window, t], whose bytes R received from A (`ra`) no later --
+      on both sides by ports and, when given, outer addresses
+      (`flow_times`) --, and -- when the profile
       leaves the header readable (`type_known`: no header protection or
       custom H4) -- a WireGuard data message at offset S4;
     - competitors: any other inner packet from the peer on B's tunnel
@@ -607,24 +621,28 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
     datagram payload -- not a capture row: rows carrying the same bytes are
     one datagram seen again, and one datagram carries one request. Requests
     are taken in time order; an identity an earlier request's carrier
-    already is cannot carry another.
+    already is cannot carry another. An identity crossed R when the whole
+    captures first show it, whether or not any request was credited with
+    it: one R's B side showed before t - window, or R received from A more
+    than `window` before that first crossing, is a repeat of an earlier
+    datagram and no candidate.
 
-    Exactly one candidate identity, unused by another request, and no
-    competitor: proven, and the carrier is named. No candidate row at all:
-    the request did not travel sealed as U -- a measured failure (`mapped`
+    Exactly one candidate identity, unused by another request, whose first
+    crossing R's two sides show in order, and no competitor: proven, and the
+    carrier is named by that first crossing. No candidate row at all: the
+    request did not travel sealed as U -- a measured failure (`mapped`
     false). Otherwise (several identities, only identities another request
-    already used -- a repeated payload cannot stand in for a missing
-    carrier --, or competing inner traffic of that size) the carrier is
-    unproven: `mapped` is withheld, so a check on it is incomplete, never a
-    pass. `copies` are the observations
-    `forwarded_copies` established as B forwarding a request back out
-    (keys (time, digest)); they are reported apart and need no carrier.
-    Nothing else is discounted. `proven_out`, a set, receives the (time,
-    digest) of every request whose carrier is proven."""
-    seen_ra = {}
-    for d in ra:
-        if d["sport"] == a_port and d["dport"] == b_port:
-            seen_ra.setdefault(d["digest"], []).append(d["ts"])
+    already used (`reused_outer`) or that crossed earlier (`earlier_outer`)
+    -- a repeated payload cannot stand in for a missing carrier --, one
+    R's B side showed before R received it (`out_of_order`), or competing
+    inner traffic of that size) the carrier is unproven: `mapped` is
+    withheld, so a check on it is incomplete, never a pass. `copies` are the
+    observations `forwarded_copies` established as B forwarding a request
+    back out (keys (time, digest)); they are reported apart and need no
+    carrier. Nothing else is discounted. `proven_out`, a set, receives the
+    (time, digest) of every request whose carrier is proven."""
+    at_a = flow_times(ra, a_port, b_port, a_addr, b_addr)
+    at_b = flow_times(rb, a_port, b_port, a_addr, b_addr)
 
     def forward(d):
         if d["sport"] != a_port or d["dport"] != b_port:
@@ -635,7 +653,7 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
             head = bytes.fromhex(d.get("head", ""))
             if len(head) <= s4 or head[s4] != WG_DATA:
                 return False
-        return any(t <= d["ts"] for t in seen_ra.get(d["digest"], ()))
+        return d["digest"] in at_a and at_a[d["digest"]][0] <= d["ts"]
     cands = [d for d in rb if forward(d)]
     copy_keys = set(copies)
     real = [r for r in sorted(requests) if (r[0], r[2]) not in copy_keys]
@@ -643,25 +661,29 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
     for ts, length, digest in real:
         u = length + 32 + s4
         rows = [d for d in cands if d["u"] == u and ts - window <= d["ts"] <= ts]
-        free = sorted({d["digest"] for d in rows} - used)
-        reused = len({d["digest"] for d in rows} & used)
+        ids = {d["digest"] for d in rows}
+        earlier = {x for x in ids if at_b[x][0] < ts - window or at_a[x][0] < at_b[x][0] - window}
+        free = sorted(ids - used - earlier)
+        reused, repeated = len(ids & used), len(earlier - used)
+        disordered = len([x for x in free if at_a[x][0] > at_b[x][0]])
         rivals = [x for x in inner
                   if abs(x[0] - ts) <= window and (x[0], x[2]) != (ts, digest)
                   and (x[0], x[2]) not in copy_keys and u in carrier_us(x[1], s4)]
         if not rows:
             missing.append(length)
-        elif len(free) != 1 or rivals:
+        elif len(free) != 1 or rivals or disordered:
             why = {"len": length, "candidates": len(free), "competing_inner": len(rivals)}
-            if reused:
-                why["reused_outer"] = reused
+            for key, n in (("reused_outer", reused), ("earlier_outer", repeated),
+                           ("out_of_order", disordered)):
+                if n:
+                    why[key] = n
             unproven.append(why)
         else:
             used.add(free[0])
             if proven_out is not None:
                 proven_out.add((ts, digest))
-            d = min((d for d in rows if d["digest"] == free[0]), key=lambda d: d["ts"])
-            carriers.append({"len": length, "dt_ms": round((ts - d["ts"]) * 1000, 3),
-                             "outer_sha256_prefix": d["digest"][:12]})
+            carriers.append({"len": length, "dt_ms": round((ts - at_b[free[0]][0]) * 1000, 3),
+                             "outer_sha256_prefix": free[0][:12]})
     out = {"observed": len(requests), "requests": len(real), "proven": len(carriers),
            "unmapped_lens": sorted(set(missing))[:8], "unproven": unproven[:8],
            "unproven_count": len(unproven), "hairpin_copies": len(requests) - len(real),
@@ -724,16 +746,18 @@ def returning(ra, rb, t_reply, length, s4, type_known, used, *, sent_us, a_port=
     forward carrier. An outer payload digest identifies one datagram across
     R, but nothing in it names the inner packet inside, so:
 
-    - candidates: B -> A datagrams on R's B side (`rb`, by ports and, when
-      given, outer addresses) within `window` after `t_reply`, of the U the
-      sender seals a reply of `length` bytes as (`sent_us`, from
-      `sender_return_us`), a WireGuard data message when the
-      header is readable, whose bytes R's A side (`ra`) shows within
-      `window` after. A candidate is an outer payload identity -- the
+    - candidates: B -> A datagrams on R's B side (`rb`) within `window`
+      after `t_reply`, of the U the sender seals a reply of `length` bytes
+      as (`sent_us`, from `sender_return_us`), a WireGuard data message when
+      the header is readable, whose bytes R's A side (`ra`) shows within
+      `window` after -- on both sides by ports and, when given, outer
+      addresses (`flow_times`). A candidate is an outer payload identity -- the
       SHA-256 of the whole datagram payload -- not a capture row: rows
       carrying the same bytes are one datagram seen again, and an identity
       already taken for another reply (`used`, payload digests) carries no
-      other;
+      other. Nor does one either side of R showed before `t_reply`: the
+      whole captures decide when a datagram first crossed, credited to a
+      reply or not, and one that existed before this reply cannot hold it;
     - competitors: any other packet B's tunnel sends toward A (`reverse`,
       from `inner_packets_to`: every packet to A's routed addresses, a
       packet no exact reply included), in either family, that a candidate
@@ -746,16 +770,16 @@ def returning(ra, rb, t_reply, length, s4, type_known, used, *, sent_us, a_port=
       limit, a header checksum -- is another packet.
 
     Exactly one candidate identity and no competitor: (rb time, ra time) of
-    its first row, and the identity is taken (`used`). No candidate row:
-    None. Only identities another reply already took: "reused" -- a
-    repeated payload cannot stand in for a missing return. Several
-    identities, or a competing inner packet: "ambiguous". Either way the
-    return is not attributed, so the exchange is no witness."""
+    its first crossing, and the identity is taken (`used`). No candidate
+    row: None. Only identities another reply already took: "reused"; only
+    such and ones that crossed before the reply: "earlier" -- a repeated
+    payload cannot stand in for a missing return. Several identities, or a
+    competing inner packet: "ambiguous". A first crossing R's two sides do
+    not show in order within `window`: "disordered". Each way the return is
+    not attributed, so the exchange is no witness."""
     us = set(sent_us)
-    seen_ra = {}
-    for d in ra:
-        if d["sport"] == b_port and d["dport"] == a_port:
-            seen_ra.setdefault(d["digest"], []).append(d["ts"])
+    at_a = flow_times(ra, b_port, a_port, b_addr, a_addr)
+    at_b = flow_times(rb, b_port, a_port, b_addr, a_addr)
     found = []
     for d in rb:
         if d["sport"] != b_port or d["dport"] != a_port:
@@ -768,22 +792,37 @@ def returning(ra, rb, t_reply, length, s4, type_known, used, *, sent_us, a_port=
             head = bytes.fromhex(d.get("head", ""))
             if len(head) <= s4 or head[s4] != WG_DATA:
                 continue
-        later = [t for t in seen_ra.get(d["digest"], ()) if d["ts"] <= t <= d["ts"] + window]
-        if later:
-            found.append((d["digest"], d["u"], d["ts"], min(later)))
+        if any(d["ts"] <= t <= d["ts"] + window for t in at_a.get(d["digest"], ())):
+            found.append((d["digest"], d["u"], d["ts"]))
     if not found:
         return None
-    free = [f for f in found if f[0] not in used]
-    if not free:
+    unused = [f for f in found if f[0] not in used]
+    if not unused:
         return "reused"
+    free = [f for f in unused if min(at_b[f[0]][0], at_a[f[0]][0]) >= t_reply]
+    if not free:
+        return "earlier"
     rivals = [x for x in reverse if x[2] != reply_sha256
               and any(x[0] <= t <= x[0] + window and u in carrier_us(x[1], s4)
-                      for _, u, t, _ in free)]
+                      for _, u, t in free)]
     if len({f[0] for f in free}) != 1 or rivals:
         return "ambiguous"
-    digest, _, t_rb, t_ra = min(free, key=lambda f: f[2])
+    digest = free[0][0]
+    t_rb, t_ra = at_b[digest][0], at_a[digest][0]
+    if not t_rb <= t_ra <= t_rb + window:
+        return "disordered"
     used.add(digest)
     return t_rb, t_ra
+
+
+# Why an exchange whose return `returning` did not attribute is no witness.
+UNATTRIBUTED = {
+    "reused": "every candidate repeats the outer payload of another reply's return",
+    "earlier": "every candidate repeats an outer payload that crossed R before the reply "
+               "or in another reply's return",
+    "ambiguous": "several candidates or competing reverse inner traffic",
+    "disordered": "R's two sides do not show the candidate's first crossing in order",
+}
 
 
 def s_order(e, s, back, t_app):
@@ -1208,13 +1247,9 @@ def derive(ev, cid, peers):
                              sent_us=reply_us(e["len"]), a_addr=cell["outer_a"],
                              b_addr=cell["outer_b"], reverse=reverse,
                              reply_sha256=e["reply_sha256"])
-            if back == "reused":
-                e["missing"] = ("its returning datagram at R is not attributable: every "
-                                "candidate repeats the outer payload of another reply's return")
-                continue
-            if back == "ambiguous":
-                e["missing"] = ("its returning datagram at R is not attributable: several "
-                                "candidates or competing reverse inner traffic")
+            if back in UNATTRIBUTED:
+                e["missing"] = ("its returning datagram at R is not attributable: "
+                                + UNATTRIBUTED[back])
                 continue
             s = at_s.get(e["key"])
             if s:

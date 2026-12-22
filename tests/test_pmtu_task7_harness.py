@@ -1808,6 +1808,36 @@ class EchoMappingTests(unittest.TestCase):
         m = echo_lab.mapping([dgram(9.98, 548, "x")], [dgram(9.99, 548, "x")], reqs, inner, 0)
         self.assertEqual((m["mapped"], m["unmapped_lens"]), (False, [516]))
 
+    def test_first_crossing_decides(self):
+        # A payload R's B side showed, or R received, long before the window
+        # is a repeat; one R's B side showed before R received it is a
+        # candidate that proves nothing.
+        case = lambda ra, rb: echo_lab.mapping(  # noqa: E731
+            [dgram(t, 548, "x") for t in ra], [dgram(t, 548, "x") for t in rb],
+            [self.request], self.inner, 0)
+        for ra, rb, why in (
+                ([7.0, 9.98], [7.01, 9.99], {"candidates": 0, "earlier_outer": 1}),
+                ([7.0, 9.98], [9.99], {"candidates": 0, "earlier_outer": 1}),
+                ([9.98], [7.01, 9.99], {"candidates": 0, "earlier_outer": 1}),
+                ([9.985], [9.98, 9.99], {"candidates": 1, "out_of_order": 1})):
+            m = case(ra, rb)
+            self.assertNotIn("mapped", m)
+            self.assertEqual(m["unproven"], [dict(why, len=516, competing_inner=0)])
+        self.assertEqual(case([9.98, 11.0], [9.99, 11.01])["carriers"][0]["dt_ms"], 10.0)
+        self.assertIs(case([7.0], [7.01])["mapped"], False)
+
+    def test_addresses_bind_both_sides_when_given(self):
+        own = {"src": "192.0.2.1", "dst": "192.0.2.2"}
+        for ra, rb, mapped in ((own, own, True), (dict(own, dst="192.0.2.9"), own, False),
+                               (dict(own, src="192.0.2.9"), own, False),
+                               (own, dict(own, dst="192.0.2.9"), False),
+                               (own, dict(own, src="192.0.2.9"), False)):
+            rows = [dict(dgram(9.98, 548, "x"), **ra)], [dict(dgram(9.99, 548, "x"), **rb)]
+            m = echo_lab.mapping(*rows, [self.request], self.inner, 0, a_addr="192.0.2.1",
+                                 b_addr="192.0.2.2")
+            self.assertIs(m["mapped"], mapped)
+            self.assertTrue(echo_lab.mapping(*rows, [self.request], self.inner, 0)["mapped"])
+
     def test_other_family_traffic_competes(self):
         # The IPv6 echo's carrier withheld; a same-flow IPv4 packet of that
         # size and its delivery inside the window: unproven.
@@ -2474,12 +2504,65 @@ def drop_second(u):
     return edit
 
 
-def copy_of(u, which, dt):
+def copy_of(u, which, *dts):
     """Router capture edit: datagram `which` (0: the first) of U `u` crosses
-    again, byte for byte, `dt` seconds later; the originals stay."""
+    again, byte for byte, `dts` seconds later (negative: earlier); the
+    originals stay."""
     def edit(rows):
         t, ip = rows[_outer_rows(rows, u)[which]]
-        return rows + [(t + dt, ip)]
+        return rows + [(t + dt, ip) for dt in dts]
+    return edit
+
+
+def moved(u, which, dt):
+    """Router capture edit: datagram `which` of U `u` crosses `dt` seconds
+    later (negative: earlier) instead of at its own time."""
+    def edit(rows):
+        i = _outer_rows(rows, u)[which]
+        rows[i] = (rows[i][0] + dt, rows[i][1])
+        return rows
+    return edit
+
+
+def _reflow(ip, src=None, dst=None, payload=None):
+    """An outer datagram with its addresses or its payload replaced; the
+    ports, and whatever is not named, stay."""
+    return _udp(4, src or socket.inet_ntoa(ip[12:16]), dst or socket.inet_ntoa(ip[16:20]),
+                *struct.unpack("!HH", ip[20:24]), ip[28:] if payload is None else payload)
+
+
+def stray(u, *dts):
+    """Router capture edit: another datagram of U `u` on the last one's flow,
+    a payload of its own, crosses at each of `dts` seconds from it."""
+    def edit(rows):
+        t, ip = rows[_outer_rows(rows, u)[-1]]
+        return rows + [(t + dt, _reflow(ip, payload=_outer(0, 12, 1, u))) for dt in dts]
+    return edit
+
+
+def readdressed(u, **addr):
+    """Router capture edit: every row of the last datagram of U `u` names
+    another source (`src`) or destination (`dst`); same ports and bytes."""
+    def edit(rows):
+        last = rows[_outer_rows(rows, u)[-1]][1]
+        return [(t, _reflow(ip, **addr) if ip == last else ip) for t, ip in rows]
+    return edit
+
+
+def other_flow(u, dt, **addr):
+    """Router capture edit: the last datagram's bytes of U `u` also appear on
+    another flow, `dt` seconds from it; the genuine row stays."""
+    def edit(rows):
+        t, ip = rows[_outer_rows(rows, u)[-1]]
+        return rows + [(t + dt, _reflow(ip, **addr))]
+    return edit
+
+
+def chain(*edits):
+    def edit(rows):
+        for e in edits:
+            rows = e(rows)
+        return rows
     return edit
 
 
@@ -2515,22 +2598,17 @@ def hop_limit_down(b):
     b[7] -= 1
 
 
-class EchoOuterIdentityCliTests(unittest.TestCase):
-    """PR #129 F7-A and F7-B through the sealed CLI. Only capture rows
-    change, before the producer derives anything; witness inventory,
-    verdict and cleanup record are produced and sealed anew, and every
-    negative is the cell's own verdict -- never a stale summary, broken
-    identity or failed cleanup check.
-
-    F7-A: one outer payload -- its whole SHA-256, wherever and however often
-    it is captured -- carries at most one exchange per direction; a
-    repeated payload cannot stand in for a missing carrier or return.
-    F7-B: only a byte-identical copy of the reply is exempt from competing
-    for its return; any other packet toward A may be inside it."""
+class EchoStockCliCase(unittest.TestCase):
+    """The stock fixture through the sealed CLI. Only capture rows (or named
+    story inputs) change, before the producer derives anything; witness
+    inventory, verdict and cleanup record are produced and sealed anew, and
+    every negative is the cell's own verdict -- never a stale summary, broken
+    identity or failed cleanup check."""
 
     STOCK = "t7-i-stock-wg-plain"
     V6 = "t7-i-ipv6-inner"
     AWAY = "repeats the outer payload of another reply's return"
+    EARLIER = "crossed R before the reply or in another reply's return"
     RIVAL = "several candidates or competing reverse inner traffic"
 
     def stock(self, captures=None, **edit):
@@ -2568,8 +2646,42 @@ class EchoOuterIdentityCliTests(unittest.TestCase):
         self.assertIn("missing metric confirmations.supported", line)
         self.assertIn(needle, {u["seq"]: u["missing"] for u in c["unwitnessed"]}[seq])
 
+    def assertUnmapped(self, got, unproven):
+        """INCOMPLETE because the last request's carrier is unproven for
+        exactly the reason `unproven`; two witnesses remain."""
+        self.assertNoPass(got, 2, 3, "its forward carrier is not proven")
+        self.assertIn("missing metric mapping.mapped", got[2])
+        mp = got[3]["mapping"]
+        self.assertNotIn("mapped", mp)
+        self.assertEqual((mp["proven"], mp["unproven"]), (2, [dict(unproven, len=1416)]))
+
+    def assertNoCarrier(self, got):
+        """The measured failure: no carrier of the last request at all."""
+        code, status, line, obs = got
+        self.assertEqual((code, status), (1, "FAIL"), line)
+        self.assertIn("mapping.mapped = False", line)
+        self.assertEqual(obs["mapping"]["unmapped_lens"], [1416])
+        self.assertEqual(obs["confirmations"]["witnessed"], 2)
+
+    def assertCountedTooEarly(self, got):
+        """INCOMPLETE because the count was shown before the third reply had
+        returned; every exchange is witnessed."""
+        code, status, line, obs = got
+        self.assertEqual((code, status), (3, "INCOMPLETE"), line)
+        self.assertEqual(obs["confirmations"]["witnessed"], 3)
+        self.assertIn("but only 2 witnessed exact replies had returned by then", line)
+
     def both_sides(self, edit):
         return {"ra.pcap": edit, "rb.pcap": edit}
+
+class EchoOuterIdentityCliTests(EchoStockCliCase):
+    """PR #129 F7-A and F7-B.
+
+    F7-A: one outer payload -- its whole SHA-256, wherever and however often
+    it is captured -- carries at most one exchange per direction; a
+    repeated payload cannot stand in for a missing carrier or return.
+    F7-B: only a byte-identical copy of the reply is exempt from competing
+    for its return; any other packet toward A may be inside it."""
 
     def test_distinct_pair_passes(self):
         got = self.stock()
@@ -2644,6 +2756,184 @@ class EchoOuterIdentityCliTests(unittest.TestCase):
         self.assertEqual((code, status), (0, "PASS"), line)
         mp = obs["mapping"]
         self.assertEqual((mp["requests"], mp["proven"], mp["hairpin_copies"]), (3, 3, 3))
+
+
+class EchoPayloadChronologyCliTests(EchoStockCliCase):
+    """A payload first crossed R when the whole captures first show it,
+    whatever exchange window it is asked about and whether or not an
+    exchange was ever credited with it. The stock fixture's last request and
+    reply are at 8012.000 and 8012.003; its carrier crosses R at 8011.980
+    and .990, its return at 8012.005 and .010."""
+
+    def test_return_that_crossed_before_its_reply_existed(self):
+        # The same U1452 bytes at 8009.005/.010, alone or with a further pair.
+        for dts in ((-3.0,), (-3.0, 0.002)):
+            edit = copy_of(1452, 1, *dts)
+            with self.subTest(dts):
+                self.assertNoPass(self.stock(self.both_sides(edit)), 2, 3, self.EARLIER)
+        # An ordinary packet B sent then could be inside: still no witness.
+        self.assertNoPass(self.stock(self.both_sides(edit), reverse=[(2, 1416, 2.996)]),
+                          2, 3, self.EARLIER)
+        # One side of R having shown it is enough.
+        for side in ("ra.pcap", "rb.pcap"):
+            with self.subTest(side):
+                self.assertNoPass(self.stock({side: copy_of(1452, 1, -3.0)}), 2, 3, self.EARLIER)
+        # Another payload of that size at that time says nothing about it.
+        self.assertPass(self.stock(self.both_sides(stray(1452, -3.0))), 3)
+        self.assertPass(self.stock(), 3)
+
+    def test_forward_payload_that_crossed_before_its_window(self):
+        why = {"candidates": 0, "competing_inner": 0, "earlier_outer": 1}
+        for dts in ((-3.0,), (-3.0, 0.002)):
+            edit = copy_of(1448, 1, *dts)
+            with self.subTest(dts):
+                self.assertUnmapped(self.stock(self.both_sides(edit)), why)
+        ordinary = lambda rows: rows + [(8009.0, _udp(  # noqa: E731
+            4, "10.250.8.1", "10.250.8.2", 40005, 40006, bytes(1416 - 28)))]
+        self.assertUnmapped(self.stock(dict(self.both_sides(edit), **{"tun-b.pcap": ordinary})),
+                            why)
+        for side in ("ra.pcap", "rb.pcap"):
+            with self.subTest(side):
+                self.assertUnmapped(self.stock({side: copy_of(1448, 1, -3.0)}), why)
+        # Only the early crossing, none in the window: no carrier at all.
+        self.assertNoCarrier(self.stock(self.both_sides(moved(1448, 1, -3.0))))
+        self.assertPass(self.stock(self.both_sides(stray(1448, -3.0))), 3)
+        self.assertPass(self.stock(), 3)
+
+    def test_uncredited_exchange_still_dates_its_return(self):
+        # Beyond the peer, S's reply to sequence 2 is late: that exchange is
+        # no witness and takes no datagram. Sequence 3's own return stands;
+        # sequence 2's bytes in its place do not.
+        cid = "t7-i-beyond-peer-segment"
+        story = dict(reqs=[(64, 1, 1), (968, 1, 1), (968, 1, 1), (1168, 0, 0)],
+                     samples=_ready("echo_tunnel_plus_path", 1000, verified=2),
+                     s_shift={1: (0, 0.1)})
+        got = self.run_cell(cid, story)
+        self.assertPass(got, 2)
+        self.assertIn("S's reply at", {u["seq"]: u["missing"] for u in
+                                       got[3]["confirmations"]["unwitnessed"]}[2])
+        got = self.run_cell(cid, dict(story, captures=self.both_sides(second_as_first(1008))))
+        self.assertNoPass(got, 1, 3, self.EARLIER)
+        self.assertPass(self.run_cell(cid, story), 2)
+
+    def test_delayed_repeat_beside_the_genuine_datagram(self):
+        # A datagram no exchange was credited with, seen earlier and again
+        # inside the window: it neither carries nor competes. Seen only
+        # inside the window it is a second candidate.
+        self.assertPass(self.stock(self.both_sides(stray(1452, -3.0, 0.002))), 3)
+        self.assertNoPass(self.stock(self.both_sides(stray(1452, 0.002))), 2, 3, self.RIVAL)
+        got = self.stock(self.both_sides(stray(1448, -3.0, 0.002)))
+        self.assertPass(got, 3)
+        self.assertEqual(got[3]["mapping"]["proven"], 3)
+        self.assertUnmapped(self.stock(self.both_sides(stray(1448, 0.002))),
+                            {"candidates": 2, "competing_inner": 0})
+
+    def test_duplicate_return_counts_from_its_first_arrival(self):
+        twice = self.both_sides(copy_of(1452, 1, 0.002))
+        self.assertPass(self.stock(twice, times=[10.2, 11.25, 12.010]), 3)
+        self.assertCountedTooEarly(self.stock(twice, times=[10.2, 11.25, 12.009999]))
+
+    def test_rival_competes_up_to_the_last_eligible_row(self):
+        # The return is seen at 8012.005 and .007 on R's B side; a valid
+        # reply copy with another TTL is read at the given time.
+        for dt, competes in ((0.003, True), (0.004, True), (0.004001, False)):
+            got = self.stock(dict(self.both_sides(copy_of(1452, 1, 0.002)), **{
+                "tun-b.pcap": reply_copy(1416, 3, ttl_down, dt)}))
+            with self.subTest(dt):
+                if competes:
+                    self.assertNoPass(got, 2, 3, self.RIVAL)
+                else:
+                    self.assertPass(got, 3)
+
+
+class EchoOuterFlowCliTests(EchoStockCliCase):
+    """Both of R's captures are read on the cell's own outer flow: ports and
+    addresses, each direction. The same bytes on another flow are neither a
+    witness nor a time."""
+
+    AWAY_IP = "192.0.2.77"
+
+    def wrong_address(self, u, side):
+        """Source alone and destination alone wrong on `side`, the datagram
+        seen once and twice: with no other candidate, no carrier (a measured
+        failure) or no return (a missing witness)."""
+        for field in ("src", "dst"):
+            for rows in (1, 2):
+                captures = self.both_sides(copy_of(u, 1, 0.002) if rows == 2 else list)
+                captures[side] = chain(captures[side], readdressed(u, **{field: self.AWAY_IP}))
+                with self.subTest(field=field, rows=rows):
+                    got = self.stock(captures)
+                    if u == 1448:
+                        self.assertNoCarrier(got)
+                    else:
+                        self.assertNoPass(got, 2, 3, "no returning datagram at R's A side")
+
+    def test_forward_wrong_address_on_the_a_side(self):
+        self.wrong_address(1448, "ra.pcap")
+
+    def test_forward_wrong_address_on_the_b_side(self):
+        self.wrong_address(1448, "rb.pcap")
+
+    def test_return_wrong_address_on_the_a_side(self):
+        self.wrong_address(1452, "ra.pcap")
+
+    def test_return_wrong_address_on_the_b_side(self):
+        self.wrong_address(1452, "rb.pcap")
+
+    def test_unrelated_row_gives_the_genuine_match_no_time(self):
+        away = lambda u, dt: other_flow(u, dt, dst=self.AWAY_IP)  # noqa: E731
+        self.assertPass(self.stock(), 3)
+        # On R's A side between the return's own two times: the reply still
+        # returned at .010, not at .007.
+        early = {"ra.pcap": away(1452, -0.003)}
+        got = self.stock(early, times=[10.2, 11.25, 12.010])
+        self.assertPass(got, 3)
+        line = got[3]["confirmations"]["episodes"][-1]["timeline"]
+        self.assertEqual((line["r_b_side"], line["r_a_side"]), (11.555, 11.56))
+        self.assertCountedTooEarly(self.stock(early, times=[10.2, 11.25, 12.009999]))
+        # Seconds before, on both sides: not an earlier crossing either.
+        for u in (1448, 1452):
+            with self.subTest(u):
+                self.assertPass(self.stock(self.both_sides(away(u, -3.0))), 3)
+        # The carrier keeps its own crossing time.
+        got = self.stock(self.both_sides(away(1448, -0.003)))
+        self.assertPass(got, 3)
+        self.assertEqual(got[3]["mapping"]["carriers"][-1]["dt_ms"], 10.0)
+
+
+class EchoReturnTests(unittest.TestCase):
+    """`returning` alone: what each capture's first sight of a payload says."""
+
+    def back(self, ra, rb, used=(), **kw):
+        ports = dict(sport=task6_lab.WG_B, dport=task6_lab.WG_A)
+        rows = lambda ts: [dgram(t, 96, "x", **ports) for t in ts]  # noqa: E731
+        ra, rb = rows(ra), rows(rb)
+        for d in ra + rb:
+            d.update(kw.get("seen", {}))
+        return echo_lab.returning(ra, rb, 10.0, 64, 0, True, set(used), sent_us={96},
+                                  a_addr=kw.get("a"), b_addr=kw.get("b"))
+
+    def test_first_crossing(self):
+        self.assertEqual(self.back([10.005], [10.002]), (10.002, 10.005))
+        self.assertEqual(self.back([10.005, 10.3], [10.002, 10.2]), (10.002, 10.005))
+        self.assertIsNone(self.back([10.005], []))
+        self.assertIsNone(self.back([10.6], [10.002]))
+        self.assertEqual(self.back([10.005], [10.002], used={"x"}), "reused")
+        for ra, rb in (([9.0, 10.005], [10.002]), ([10.005], [9.0, 10.002]),
+                       ([9.005, 10.005], [9.0, 10.002])):
+            self.assertEqual(self.back(ra, rb), "earlier")
+        # R's A side first, or half a second behind the first crossing.
+        self.assertEqual(self.back([10.001, 10.005], [10.002]), "disordered")
+        self.assertEqual(self.back([10.6], [10.002, 10.4]), "disordered")
+
+    def test_addresses_bind_only_when_given(self):
+        seen = {"src": "192.0.2.2", "dst": "192.0.2.1"}
+        at = ([10.005], [10.002])
+        self.assertEqual(self.back(*at, seen=seen), (10.002, 10.005))
+        self.assertEqual(self.back(*at, seen=seen, a="192.0.2.1", b="192.0.2.2"),
+                         (10.002, 10.005))
+        self.assertIsNone(self.back(*at, seen=seen, a="192.0.2.1", b="192.0.2.3"))
+        self.assertIsNone(self.back(*at, seen=seen, a="192.0.2.3", b="192.0.2.2"))
 
 
 class EchoQ12CliTests(unittest.TestCase):
