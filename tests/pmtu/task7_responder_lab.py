@@ -294,16 +294,25 @@ def request_verdict(payload, keys, header=28):
     return why if why in (None, "tag") else "fields"
 
 
+def described(payload):
+    """The request fields a log record of `payload` names, read from the bytes."""
+    if len(payload) < 64 or payload[:8] != codec.R_MAGIC:
+        return {}
+    return {"kind": payload[9], "key_id": int.from_bytes(payload[12:16], "little"),
+            "epoch": payload[16:32].hex(), "seq": int.from_bytes(payload[48:56], "little")}
+
+
 def service_join(log_path, wire_path, source, target, service_keys, t_stop):
     """The service's record against its own segment's capture. Every
     datagram it logged arrived there and every one that arrived is logged, in
     order; each verdict is the one its bytes give (`request_verdict`) under
     the keys the service held then, where `replay` needs an earlier
     acceptance it could repeat and `rate` one that could have used the
-    allowance; each acceptance has exactly one ACK on the wire, the
-    logged one, authentic for that request; no other datagram leaves the
-    service. Anything that does not join makes the evidence unusable
-    (SetupError): a log is not a witness by itself."""
+    allowance; every other field of a record is its datagram's own; each
+    acceptance has exactly one ACK on the wire, the logged one, authentic for
+    that request; no other datagram leaves the service. Anything that does
+    not join makes the evidence unusable (SetupError): a log is not a witness
+    by itself."""
     events, data = service_record(log_path)
     if (events[0]["bind"], events[0]["port"]) != (target, PORT):
         raise SetupError("the service log is of %s:%s" % (events[0]["bind"], events[0]["port"]))
@@ -336,6 +345,12 @@ def service_join(log_path, wire_path, source, target, service_keys, t_stop):
         if verdict == "rate" and sum(1 for t, k, _ in accepted if k == r["f"]["key_id"]
                                      and r["ts"] - t < 1.1) < 10:
             raise SetupError("the service refused a request for a rate that was not used")
+        says = dict(dict.fromkeys(("kind", "key_id", "epoch", "seq")), **described(r["payload"]))
+        says.update(src=source, sport=r["sport"], len=len(r["payload"]),
+                    ack_len=codec.R_ACK_LEN if verdict == "accepted" else None)
+        if {k: e.get(k) for k in says} != says \
+                or (e.get("ack_sha256") is not None) != (verdict == "accepted"):
+            raise SetupError("a service record contradicts its datagram")
         if verdict == "accepted":
             acks = [a for a in left if a["sha"] == e["ack_sha256"]]
             if len(acks) != 1 or not r["ts"] <= acks[0]["ts"] <= r["ts"] + 1 \
@@ -599,8 +614,8 @@ def derive(ev, cid, peers):
                 for k in (KEY, NEW_KEY)}
         events, accepted, obs["service"] = service_join(
             path("service"), service_side, source, target, held, phases["t_stop"])
-        # The service's own events against the run's: up before the client is
-        # configured, down after the observation, reloaded around the switch.
+        # The service's own events against the run's: up before the traffic
+        # starts, down after the observation, reloaded around the switch.
         at = {n: [e["t"] for e in events if e["event"] == n] for n in ("start", "reload", "stop")}
         edges = at["start"] + [phases["t_send"], phases["t_stop"]] + at["stop"]
         if spec["then"] == "rotate" and len(at["reload"]) == 2:

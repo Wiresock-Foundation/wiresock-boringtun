@@ -4028,6 +4028,19 @@ class ResponderCellTests(unittest.TestCase):
             return edit
         k = 1000.0 * (rlab.MANDATORY.index(cid) + 1)
 
+        def field(name, value, verdict="accepted"):
+            def edit(events):
+                next(e for e in events if e.get("verdict") == verdict)[name] = value
+                return events
+            return edit
+        for log in [field(*x) for x in (
+                ("seq", 999), ("sport", 1), ("len", 1), ("src", "10.77.0.9"), ("kind", 2),
+                ("key_id", 8), ("epoch", "00" * 16), ("ack_len", 145), ("ack_sha256", None))]:
+            self.check(cid, "INCOMPLETE", "contradicts its datagram", log=log)
+        for name, value in (("ack_len", 144), ("ack_sha256", "0" * 64), ("seq", 1)):
+            self.check("t7-r-tunnel-host", "INCOMPLETE", "contradicts its datagram",
+                       log=field(name, value, "header"))
+
         def swap(events):
             i = [i for i, e in enumerate(events) if e["event"] == "datagram"][:2]
             events[i[0]], events[i[1]] = events[i[1]], events[i[0]]
