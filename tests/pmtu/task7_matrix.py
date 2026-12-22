@@ -1072,9 +1072,16 @@ def main(argv=None):
     ap.add_argument("--awg31-go")
     ap.add_argument("--old-boringtun")
     ap.add_argument("--old-revision")
+    # Stage 7.R (`--stage responder`): the TEST-ONLY service.
+    ap.add_argument("--responder")
     a = ap.parse_args(argv)
     if a.stage == "echo":
-        return echo_main(a)
+        import task7_echo
+        return later_main(a, task7_echo.ECHO, ("awg_go", "awg31_go", "old_boringtun"))
+    if a.stage == "responder":
+        import task7_responder_stage
+        return later_main(a, task7_responder_stage.RESPONDER,
+                          ("awg_go", "awg31_go", "responder"))
     if a.validate:
         try:
             errors = validate(load(a.scenarios))
@@ -1085,19 +1092,12 @@ def main(argv=None):
         if not errors:
             print("manifest valid: %d cells" % len(load(a.scenarios)["cells"]))
         if a.stage is None:
-            # The manifest also carries the 7.I section: one validation
-            # covers both stages.
+            # The manifest also carries the 7.I and 7.R sections: one
+            # validation covers every stage.
             import task7_echo
-            try:
-                echo_errors = task7_echo.validate(load(a.scenarios))
-            except (OSError, ValueError) as e:
-                echo_errors = [str(e)]
-            for e in echo_errors:
-                print("INVALID: " + e)
-            if not echo_errors:
-                print("echo section valid: %d cells"
-                      % len(task7_echo.section(load(a.scenarios))["cells"]))
-            errors = errors + echo_errors
+            import task7_responder_stage
+            for st in (task7_echo.ECHO, task7_responder_stage.RESPONDER):
+                errors = errors + validate_section(a, st)
         return 3 if errors else 0
     if a.run:
         need = ("stage", "candidate", "base", "repo", "evidence_dir", "work_dir")
@@ -1119,28 +1119,35 @@ def main(argv=None):
         return 3
 
 
-def echo_main(a):
-    """Stage 7.I: the same three modes, through task7_echo."""
+def validate_section(a, st):
+    """Validate stage `st`'s section of the manifest and print the result."""
+    import task7_echo
+    try:
+        errors = task7_echo.validate(load(a.scenarios), st)
+    except (OSError, ValueError) as e:
+        errors = [str(e)]
+    for e in errors:
+        print("INVALID: " + e)
+    if not errors:
+        print("%s section valid: %d cells"
+              % (st.feature, len(task7_echo.section(load(a.scenarios), st)["cells"])))
+    return errors
+
+
+def later_main(a, st, inputs):
+    """Stage `st` (7.I, 7.R): the same three modes, through task7_echo;
+    `inputs` are the lab inputs its run needs besides the common ones."""
     import task7_echo
     if a.validate:
-        try:
-            errors = task7_echo.validate(load(a.scenarios))
-        except (OSError, ValueError) as e:
-            errors = [str(e)]
-        for e in errors:
-            print("INVALID: " + e)
-        if not errors:
-            print("echo section valid: %d cells"
-                  % len(task7_echo.section(load(a.scenarios))["cells"]))
-        return 3 if errors else 0
+        return 3 if validate_section(a, st) else 0
     if a.run:
-        need = ("candidate", "base", "repo", "evidence_dir", "work_dir", "awg_go", "awg31_go",
-                "old_boringtun")
+        need = ("candidate", "base", "repo", "evidence_dir", "work_dir") + inputs
         if any(not getattr(a, k) for k in need):
-            print("INVALID: --run --stage echo needs every input, the unchanged peers included")
+            print("INVALID: --run --stage %s needs every input, the unchanged peers included"
+                  % st.feature)
             return 3
         try:
-            return task7_echo.run(a)
+            return task7_echo.run(a, st)
         except Exception as e:  # never a verdict: an aborted run qualifies nothing
             print("INCOMPLETE: the run aborted: %s: %s" % (type(e).__name__, e))
             return 3
@@ -1148,7 +1155,7 @@ def echo_main(a):
         print("INVALID: --evaluate needs --candidate, --repo and --evidence-dir")
         return 3
     try:
-        return task7_echo.evaluate_only(a)
+        return task7_echo.evaluate_only(a, st)
     except Exception as e:  # malformed evidence is INCOMPLETE, never a crash or a PASS
         print("INCOMPLETE: the evidence cannot be evaluated: %s: %s" % (type(e).__name__, e))
         return 3

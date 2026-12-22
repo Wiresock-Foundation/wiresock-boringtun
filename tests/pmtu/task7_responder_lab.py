@@ -1,0 +1,771 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Vadim Smirnov (doing business as WireSock). All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Real-kernel DPLPMTUD stage 7.R lab driver: the configured BTPR1 responder
+(root, disposable namespaces only). Driven by task7_responder_stage.py; never
+run on a live network.
+
+The topology, clamps, captures and attribution rules are stage 7.I's
+(task7_echo_lab.py): A -- R -- B with X -- S behind B, every outer ICMP error
+dropped on R, one namespace set per cell. A runs the candidate with
+`pmtu_secondary=responder`; B is an unchanged, pinned amneziawg-go, so E
+stays silent and fails terminally before R may start. The TEST-ONLY service
+(task7_responder.py) listens on B's tunnel address 10.77.0.1:4797, or on
+S's 10.78.0.10:4797 behind the MTU-1000 segment.
+
+Three separate statements are kept apart and joined, never substituted:
+
+- the product's claim: A's UAPI status samples;
+- the service's record: what it received, accepted and answered;
+- the wire: complete captures on both sides of R, on A's and B's tunnels and
+  at S, decoded by task6_pcap.py and by the stdlib BTPR1 codec of
+  task7_vectors.py, which shares no code with the product or the service.
+
+A confirmation of U counts only with its own exchange on the wire: an
+authentic request of L = U - 32 - S4 on B's tunnel, carried by one attributed
+outer datagram of exactly U; its one authentic 144-byte ACK; and the one
+returning datagram R's A side shows for it before the status shows the
+confirmation. A service record of an accepted request is not such evidence:
+`t7-r-tunnel-host` ends with the ACKs blocked on R, where the service goes on
+accepting and the client must confirm nothing.
+
+Credentials are disposable and derived here from the cell's name
+(`credential`), so the offline evaluator can verify every tag without any
+file of the run holding a secret. The service reads them from a private file
+outside the evidence directory; `exposed` searches every witness of the cell
+for them.
+"""
+
+import hashlib
+import json
+import os
+import signal
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import task6_pcap  # noqa: E402
+import task7_echo_lab as base  # noqa: E402
+import task7_vectors as codec  # noqa: E402
+
+from task6_lab import APP_PORT, WG_A, WG_B, SetupError, payload  # noqa: E402
+from task7_echo_lab import norm, summarize  # noqa: E402
+
+LAB_TAG = "t7r"
+SERVICE = "task7_responder.py"
+PORT = 4797
+KEY, NEW_KEY = 7, 8
+# The section-6 addresses: A's and B's tunnels, B -- X -- S.
+INNER4 = {"a": "10.77.0.2", "b": "10.77.0.1"}
+INNER6 = {"a": "fd00:77::2", "b": "fd00:77::1"}
+SEGMENT = {"b": "10.78.1.2", "x": "10.78.1.1", "xs": "10.78.0.1", "s": "10.78.0.10"}
+SEGMENT_NET = "10.78.0.0/24"
+ACK_L = 172
+# A clamp that passes keepalives and handshakes and drops every ACK (U 208).
+ACK_BLOCK_U = 200
+GARBAGE = {"len": 200, "tag": 9}
+# What B sends A while the ACKs are blocked (U 128). Without it the blocked
+# ACKs are all B has to send -- each also replaces the keepalive B owes --
+# and A renews its silent session, restarting E, before R fails three times.
+REVERSE = {"len": 64, "tag": 3, "interval": 2.0, "count": 300, "port": APP_PORT}
+UNMATCHED = ("fragment", "header", "ip_checksum", "length", "source", "identifier", "sequence",
+             "payload", "nonce", "stale_session", "inexact", "late", "stale_path", "duplicate",
+             "previous_epoch", "udp", "key_id", "epoch", "mapping", "received_length",
+             "request_tag", "ack_tag")
+MANDATORY = (
+    "t7-r-tunnel-host",
+    "t7-r-beyond-peer",
+    "t7-r-no-service",
+    "t7-r-wrong-credential",
+    "t7-r-rotation",
+    "t7-r-awg31-envelope",
+)
+# `service`: the credential it holds (`right`, `wrong`, or None: no service).
+# `then`: what follows the first observation (`ack_block`, `rotate`).
+# `window`: how close in time two capture points show one datagram; tight
+# where random trailers leave a datagram's size open.
+DEFAULTS = dict(fwd=1472, rev=1472, peer="awg", target="tunnel", scope="tunnel_host", awg="",
+                fallback=None, until="confirm", goal=1200, limit=600, linger=60,
+                service="right", then=None, interval=2.0, window=base.MAP_WINDOW_S)
+CELLS = {
+    "t7-r-tunnel-host": dict(rev=1252, goal=1300, linger=10, fallback=1300, then="ack_block"),
+    "t7-r-beyond-peer": dict(target="beyond", scope="beyond_peer", goal=548),
+    "t7-r-no-service": dict(service=None, fallback=1300, until="fallback"),
+    "t7-r-wrong-credential": dict(service="wrong", fallback=1300, until="fallback"),
+    "t7-r-rotation": dict(linger=10, then="rotate"),
+    "t7-r-awg31-envelope": dict(peer="awg31", awg="s4=64\nrandom_trailers=1\n", fwd=1392,
+                                goal=1300, interval=8.7, window=0.02),
+}
+# Device keys that leave a sealed size open (padding up to the UDP window).
+OPEN_KEYS = ("random_trailers",)
+ROLE_FILES = dict(base.ROLE_FILES, service="service.jsonl", **{
+    "service-err": "service.err", "a-log": "a-candidate.log"})
+BASE_ROLES = base.BASE_ROLES + ("a-log",)
+
+
+def credential(cid, key_id, wrong=False):
+    """The disposable TEST-ONLY secret of key `key_id` in cell `cid`."""
+    label = "BTPMTUR1 TEST-ONLY lab credential|%s|%d|%s" % (cid, key_id, "wrong" if wrong else "")
+    return hashlib.sha256(label.encode()).digest()
+
+
+def spec_of(cid):
+    """A cell's parameters, every default resolved."""
+    return dict(DEFAULTS, **CELLS[cid])
+
+
+def app_of(spec):
+    """The application stream A sends to B: 7.I's, at the cell's interval."""
+    return dict(base.APP, interval=spec["interval"])
+
+
+def roles_for(cid):
+    spec = spec_of(cid)
+    roles = list(BASE_ROLES)
+    if spec["target"] == "beyond":
+        roles += ["s", "s-report"]
+    if spec["service"]:
+        roles += ["service", "service-err"]
+    return tuple(roles)
+
+
+def role_path(cid, role):
+    return "lab/%s/%s" % (cid, ROLE_FILES[role])
+
+
+def inventory(ev, cid):
+    return base.inventory(ev, cid, roles_for, role_path)
+
+
+def witness_errors(ev, cid, entries):
+    return base.witness_errors(ev, cid, entries, roles_for, role_path)
+
+
+def is_open(spec):
+    return any(line.partition("=")[0] in OPEN_KEYS for line in spec["awg"].split("\n"))
+
+
+def open_carriers(length, s4):
+    """Every U a sender with random trailers may seal `length` bytes as."""
+    return range(length + 32 + s4, 65508)
+
+
+# ---------------------------------------------------------------- the wire
+
+
+def rows(path, src, dst, sport=None, dport=None, local=False):
+    """The UDP datagrams src -> dst a complete capture shows, decoded
+    independently of the product: each with its inner packet's length and
+    digests and, when it is one, its BTPR1 fields. A datagram on those ports
+    that does not decode (options, fragment, bad checksum) raises: nothing
+    in this lab sends one. `local`: `src`'s host (or the segment it sends
+    on) is where the capture was taken, before a device completes the UDP
+    checksum, so the pseudo-header's sum alone passes too; only the
+    service's ACKs are read so, and their tag and log bind every byte."""
+    out = []
+    for ts, ip in base.raw_ips(path):
+        if ip[0] >> 4 != 4 or len(ip) < 28 or ip[9] != 17:
+            continue
+        ends = tuple(".".join(map(str, ip[a:a + 4])) for a in (12, 16))
+        if ends != (src, dst):
+            continue
+        parts = codec.udp_parts(ip, offload=local)
+        if parts is None:
+            raise SetupError("%s: an undecodable UDP packet %s -> %s" % (
+                os.path.basename(path), src, dst))
+        if (sport or parts["sport"]) != parts["sport"] or (dport or parts["dport"]) != parts["dport"]:
+            continue
+        payload = parts["payload"]
+        out.append({"ts": ts, "ip": ip, "len": len(ip), "sport": parts["sport"],
+                    "dport": parts["dport"], "payload": payload, "f": codec.r_fields(payload),
+                    "sha": hashlib.sha256(payload).hexdigest()})
+    return out
+
+
+def requests_of(packets):
+    return [r for r in packets if r["f"] and r["f"]["kind"] == 1]
+
+
+def exchanges(path, source, target, client_keys):
+    """Every distinct request a complete capture shows, in order, with its
+    first authentic ACK (section 8.6, judged with the client's own key) that
+    follows it. A byte-identical repeat is the same request."""
+    reqs = requests_of(rows(path, source, target, dport=PORT))
+    acks = rows(path, target, source, sport=PORT, local=True)
+    out, seen = [], set()
+    for r in reqs:
+        if r["sha"] in seen:
+            continue
+        seen.add(r["sha"])
+        k_ack = client_keys.get(r["f"]["key_id"], (None, None))[1]
+        back = next((a for a in acks if k_ack and a["ts"] >= r["ts"] and a["dport"] == r["sport"]
+                     and codec.r_ack_error(a["payload"], r["payload"], k_ack) is None), None)
+        out.append({"t_request": r["ts"], "len": r["len"], "key": r["sha"], "id": r["sport"],
+                    "seq": r["f"]["seq"], "digest": base.forwarding_digest(r["ip"]),
+                    "key_id": r["f"]["key_id"], "epoch": r["f"]["epoch"].hex(),
+                    "t_reply": back and back["ts"],
+                    "reply_sha256": back and hashlib.sha256(back["ip"]).hexdigest()})
+    return out
+
+
+def oracle(path, source, target, client_keys, s4):
+    """What B's tunnel shows of the client's half: every request's inner
+    header, layout, exact lengths and tag; per epoch one source port, one
+    key, increasing sequences, nonces never reused; and the replies."""
+    reqs = requests_of(rows(path, source, target, dport=PORT))
+    bad, epochs, nonces = [], {}, set()
+    for r in reqs:
+        f, ip = r["f"], r["ip"]
+        why = codec.r_request_error(r["payload"], client_keys.get(f["key_id"], (b"", b""))[0],
+                                    r["len"] + 32 + s4, r["len"])
+        if why is None and not (ip[4:8] == b"\0\0\x40\0" and ip[8] == 64):
+            why = "ip header"
+        if why is None and not 49152 <= r["sport"] <= 65535:
+            why = "source port"
+        e = epochs.setdefault(f["epoch"], {"sport": r["sport"], "key_id": f["key_id"], "seq": 0})
+        if why is None and (e["sport"], e["key_id"]) != (r["sport"], f["key_id"]):
+            why = "epoch identity"
+        if why is None and f["seq"] <= e["seq"]:
+            why = "sequence"
+        if why is None and f["nonce"] in nonces:
+            why = "nonce"
+        e["seq"] = max(e["seq"], f["seq"])
+        nonces.add(f["nonce"])
+        if why:
+            bad.append("L%d: %s" % (r["len"], why))
+    lens = [r["len"] for r in reqs]
+    answered = [e["len"] for e in exchanges(path, source, target, client_keys)
+                if e["t_reply"] is not None]
+    acks = rows(path, target, source, sport=PORT, local=True)
+    return {"requests": len(reqs), "request_lens": sorted(set(lens)),
+            "first_len": lens[0] if lens else None, "layout_ok": bool(reqs) and not bad,
+            "layout_bad": bad[:8], "epochs": len(epochs),
+            "answered": len(answered), "max_answered_len": max(answered, default=0),
+            "acks": len(acks), "ack_lens": sorted({a["len"] for a in acks})}
+
+
+def service_record(path):
+    """The service's log: a `start`, its events in time order, a `stop`."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if not raw.endswith(b"\n"):
+        raise SetupError("the service log is empty or ends in a partial line")
+    events = [json.loads(line) for line in raw.decode("utf-8").split("\n")[:-1]]
+    if [e["event"] for e in events].count("start") != 1 or events[0]["event"] != "start":
+        raise SetupError("the service log does not begin with its one start")
+    if events[-1]["event"] != "stop" or [e["event"] for e in events].count("stop") != 1:
+        raise SetupError("the service log has no final stop: it did not end in order")
+    data = [e for e in events if e["event"] == "datagram"]
+    counts = {}
+    for e in data:
+        counts[e["verdict"]] = counts.get(e["verdict"], 0) + 1
+    if counts != events[-1]["counts"]:
+        raise SetupError("the service log's records are not what its stop record counts")
+    return events, data
+
+
+def service_join(log_path, wire_path, source, target, service_keys, t_stop):
+    """The service's record against its own segment's capture. Every
+    datagram it logged arrived there and every one that arrived is logged, in
+    order; each verdict on a request is the one its bytes give under the
+    service's own key; each acceptance has exactly one ACK on the wire, the
+    logged one, authentic for that request; no other datagram leaves the
+    service. Anything that does not join makes the evidence unusable
+    (SetupError): a log is not a witness by itself."""
+    events, data = service_record(log_path)
+    if (events[0]["bind"], events[0]["port"]) != (target, PORT):
+        raise SetupError("the service log is of %s:%s" % (events[0]["bind"], events[0]["port"]))
+    came = rows(wire_path, source, target, dport=PORT)
+    went = rows(wire_path, target, source, sport=PORT, local=True)
+    # Only the last instants may differ: whatever crossed while both ended.
+    while len(came) > len(data) and came[-1]["ts"] > t_stop - 1:
+        came.pop()
+    while len(data) > len(came) and data[-1]["t_in"] > t_stop - 1:
+        data.pop()
+    if [r["sha"] for r in came] != [e["sha256"] for e in data]:
+        raise SetupError("the service log and its capture show different datagrams (%d, %d)"
+                         % (len(data), len(came)))
+    left, counts, accepted = list(went), {}, []
+    for r, e in zip(came, data):
+        if abs(e["t_in"] - r["ts"]) > 1:
+            raise SetupError("a service record is not of its datagram's time")
+        verdict = e["verdict"]
+        counts[verdict] = counts.get(verdict, 0) + 1
+        keys = service_keys.get(r["f"]["key_id"]) if r["f"] else None
+        q = len(r["payload"])
+        why = codec.r_request_error(r["payload"], keys[0], r["f"]["request_u"], q + 28) \
+            if keys else None
+        if verdict == "accepted":
+            if keys is None or why is not None:
+                raise SetupError("the service accepted a request that is not authentic (%s)" % why)
+            acks = [a for a in left if a["sha"] == e["ack_sha256"]]
+            if len(acks) != 1 or not r["ts"] <= acks[0]["ts"] <= r["ts"] + 1 \
+                    or acks[0]["dport"] != r["sport"]:
+                raise SetupError("an accepted request (seq %d) has %d ACKs on the wire"
+                                 % (e["seq"], len(acks)))
+            left.remove(acks[0])
+            if codec.r_ack_error(acks[0]["payload"], r["payload"], keys[1]) is not None:
+                raise SetupError("the ACK of seq %d is not authentic" % e["seq"])
+            accepted.append((r["ts"], r["f"]["key_id"], r["sha"]))
+        elif verdict == "tag" and why != "tag":
+            raise SetupError("the service rejected the tag of an authentic request")
+    if left:
+        raise SetupError("%d datagrams left the service without an accepted request" % len(left))
+    return events, accepted, {
+        "datagrams": len(data), "accepted": counts.get("accepted", 0),
+        "rejected": sum(n for v, n in counts.items() if v != "accepted"),
+        "header": counts.get("header", 0), "tag": counts.get("tag", 0), "verdicts": counts,
+        "max_accepted_len": max([r["len"] for r, e in zip(came, data)
+                                 if e["verdict"] == "accepted"] or [0]),
+        "reloads": [e["keys"] for e in events if e["event"] == "reload"]}
+
+
+def exposed(ev, cid):
+    """The witnesses of cell `cid` that show one of its secrets or derived
+    keys, raw or in hex."""
+    needles = []
+    for key_id in (KEY, NEW_KEY):
+        for wrong in (False, True):
+            secret = credential(cid, key_id, wrong)
+            for n in (secret,) + codec.r_keys(secret, key_id):
+                needles += [n, n.hex().encode()]
+    out = []
+    for role in roles_for(cid):
+        with open(base._abs(ev, role_path(cid, role)), "rb") as f:
+            data = f.read()
+        low = data.lower()
+        if any(n in data or n in low for n in needles):
+            out.append(role)
+    return out
+
+
+# ---------------------------------------------------------------- verdict inputs
+
+
+def standing(raw):
+    """What a standing confirmation belongs to: the session generation and
+    the credential in use; a change of either starts over from E."""
+    return "%s/%s" % (raw.get("pmtu_session_generation"), raw.get("pmtu_secondary_key_id"))
+
+
+def fold_of(spec, until=None, goal=None):
+    return base.Fold(until or spec["until"], goal or spec["goal"], "r", UNMATCHED)
+
+
+def folded(spec, samples, until=None):
+    fold = fold_of(spec, until)
+    for _, raw in samples:
+        fold.add(raw)
+    return fold.result()
+
+
+def attribute(cell, spec, exch, at_s, proven, ra_d, rb_d, tun_b, reply_us, t_app, outer):
+    """Mark each exchange as witnessed (`t_returned`) or say what is
+    `missing`: its ACK, its forward carrier, for a target beyond the peer S's
+    own order of events, or its one returning datagram (7.I's `returning`).
+    `u_returned` is that datagram's real outer size."""
+    beyond, s4 = spec["target"] == "beyond", cell["s4"]
+    reverse = base.inner_packets_to(tun_b, {base._form(a) for a in cell["a_routed"]})
+    sizes = {}
+    for d in rb_d:
+        if (d["sport"], d["dport"]) == (WG_B, WG_A):
+            sizes.setdefault(d["ts"], set()).add(d["u"])
+    used = set()
+    for e in sorted(exch, key=lambda e: e["t_reply"] or 0):
+        if e["t_reply"] is None:
+            e["missing"] = "no authentic ACK from the target on B's tunnel"
+        elif (e["t_request"], e["digest"]) not in proven:
+            e["missing"] = "its forward carrier is not proven"
+        elif beyond and e["key"] not in at_s:
+            e["missing"] = "S's capture does not show the exchange"
+        else:
+            trial = set(used)
+            back = base.returning(
+                ra_d, rb_d, e["t_reply"], ACK_L, s4, True, trial, sent_us=reply_us,
+                a_addr=outer[0], b_addr=outer[1], window=spec["window"], reverse=reverse,
+                reply_sha256=e["reply_sha256"],
+                carriers_of=open_carriers if is_open(spec) else base.carrier_us)
+            if back in base.UNATTRIBUTED:
+                e["missing"] = ("its returning datagram at R is not attributable: "
+                                + base.UNATTRIBUTED[back])
+                continue
+            s = at_s.get(e["key"])
+            if s:
+                e["s_request"], e["s_reply"] = s["t_request"], s["t_reply"]
+            late = s and base.s_order(e, s, back, t_app)
+            if late:
+                e["missing"] = late
+            elif back is None:
+                e["missing"] = "no returning datagram at R's A side"
+            else:
+                used |= trial
+                e["t_returned_rb"], e["t_returned"] = back
+                if len(sizes[back[0]]) == 1:
+                    e["u_returned"] = min(sizes[back[0]])
+
+
+def after_ack_block(samples, phases, ra_d, accepted, final, reverse):
+    """The tunnel-host cell's second half: R drops every datagram large
+    enough to carry an ACK, and nothing else: `reverse`, what B's own stream
+    delivered to A's tunnel, goes on. The service goes on accepting; the
+    client gains no evidence and ends unconfirmed."""
+    t0 = phases["t_then"]
+    came = [r["ts"] for r in reverse
+            if t0 < r["ts"] < phases["t_then_end"] and len(r["payload"]) == REVERSE["len"]
+            and r["payload"] == payload(REVERSE["tag"], int.from_bytes(r["payload"][4:8], "big"),
+                                        REVERSE["len"])]
+    edges = [t0] + came + [phases["t_then_end"]]
+    late = [(t, summarize(raw, UNMATCHED), standing(raw)) for t, raw in samples if t >= t0]
+    if not late:
+        raise SetupError("no status sample after the ACKs were blocked")
+    first = late[0]
+    return {"accepted_by_service": sum(1 for t, _, _ in accepted if t > t0),
+            "reverse_delivered": len(came),
+            "reverse_gap_max_s": round(max(b - a for a, b in zip(edges, edges[1:])), 3),
+            "ack_sized_at_ra": sum(1 for d in ra_d if d["ts"] > t0 and d["sport"] == WG_B
+                                   and d["u"] >= ACK_L + 32),
+            "verified_gain": late[-1][1]["claims"]["verified"] - first[1]["claims"]["verified"],
+            "new_confirmations": len({(g, s["confirmed_u"]) for _, s, g in late
+                                      if s["tier"] == "r" and s["confirmed_u"] is not None
+                                      and g != first[2]}),
+            "final_state": final["state"], "final_secondary": final["secondary_state"],
+            "final_confirmed_u": final["confirmed_u"]}
+
+
+def after_rotation(spec, samples, phases, exch, events):
+    """The rotation cell's second half: the client switched to a new
+    credential for the same target while the service holds both, then the old
+    key was removed. Nothing of the old key counts again, E runs first, and
+    the operational size does not rise until new evidence confirms it."""
+    t0, t1 = phases["t_then"], phases["t_switched"]
+    old = [(t, summarize(raw, UNMATCHED)) for t, raw in samples if t < t0]
+    new = [(t, summarize(raw, UNMATCHED), raw) for t, raw in samples if t >= t1]
+    if not old or not new:
+        raise SetupError("no status sample on one side of the rotation")
+    before = old[-1][1]
+    until_new = []
+    for t, s, raw in new:
+        if s["tier"] == "r" and s["confirmed_u"] is not None:
+            break
+        until_new.append((t, s))
+    fresh = [e for e in exch if e["key_id"] == NEW_KEY]
+    return {
+        "confirmed_before": before["confirmed_u"], "operational_before": before["operational_u"],
+        "first_after": {k: new[0][1][k] for k in ("state", "tier", "confirmed_u",
+                                                  "secondary_state")},
+        "key_ids_shown": sorted({raw.get("pmtu_secondary_key_id") for _, _, raw in new}),
+        "tiers_until_new_evidence": sorted({s["tier"] for _, s in until_new if s["tier"]}),
+        "operational_max_until_new_evidence": max([s["operational_u"] or 0
+                                                   for _, s in until_new] or [0]),
+        "operational_raised": max([s["operational_u"] or 0 for _, s in until_new] or [0])
+        > (before["operational_u"] or 0),
+        "old_key_requests_after": sum(1 for e in exch if e["key_id"] == KEY
+                                      and e["t_request"] > t1),
+        "new_key_requests_before": sum(1 for e in fresh if e["t_request"] < t0),
+        "new_key_requests": len(fresh),
+        "first_new_request_after_s": round(fresh[0]["t_request"] - t1, 3) if fresh else None,
+        "epochs_shared": len({e["epoch"] for e in fresh}
+                             & {e["epoch"] for e in exch if e["key_id"] == KEY}),
+        "confirmed_after": folded(spec, [(t, raw) for t, _, raw in new])["r_confirmed_max"],
+        "service_keys": [e["keys"] for e in events if e["event"] in ("start", "reload")]}
+
+
+def derive(ev, cid, peers):
+    """Every decisive observation of cell `cid`, recomputed from its own
+    witness files (task7_echo_lab.derive's rules); raises when one is
+    missing, unreadable, contradictory or not this cell's."""
+    spec = spec_of(cid)
+    path = lambda role: base._abs(ev, role_path(cid, role))  # noqa: E731
+    cell = base._load(path("cell"))
+    if not isinstance(cell, dict) or cell.get("cell") != cid or cell.get("spec") != norm(spec):
+        raise SetupError("cell.json is not cell %s's record" % cid)
+    if cell.get("app") != norm(app_of(spec)):
+        raise SetupError("cell.json does not record the configured application stream")
+    target = SEGMENT["s"] if spec["target"] == "beyond" else INNER4["b"]
+    if (cell.get("source"), cell.get("target"), cell.get("port")) != (INNER4["a"], target, PORT):
+        raise SetupError("cell.json does not record the cell's service endpoint")
+    if spec["service"] and cell.get("service_sha256") != service_digest():
+        raise SetupError("cell.json does not bind this candidate's test service")
+    with open(path("tun-a-report")) as f:
+        outer = base.outer_endpoints(cell, f.read(), LAB_TAG)
+    source, s4 = cell["source"], cell["s4"]
+    phases = base._load(path("phases"))
+    samples = base._load(path("status"))["samples"]
+    if not samples:
+        raise SetupError("no status sample was recorded")
+    client = {k: codec.r_keys(credential(cid, k), k) for k in (KEY, NEW_KEY)}
+    observed = folded(spec, [s for s in samples if s[0] < (phases["t_then"] or float("inf"))])
+    final = summarize(samples[-1][1], UNMATCHED)
+    obs = {"cell": cid, "fwd_u": spec["fwd"], "rev_u": spec["rev"], "observed": observed,
+           "completed": observed["condition_met"], "final": final,
+           "elapsed_ms": int((phases["t_observe_end"] - phases["t_app"]) * 1000)}
+    app = base.app_deliveries(path("app-b"), path("tun-b"), cell["app_source"], cell["app_dest"],
+                              phases, app_of(spec))
+    obs["delivered_b"], obs["app_b"] = app["delivered"], app
+    # What A's own tunnel shows: neither half of the protocol reaches it.
+    task6_pcap.evidence(path("tun-a"), full=True)
+    obs["protocol_on_a_tun"] = sum(
+        1 for r in rows(path("tun-a"), source, target, dport=PORT)
+        + rows(path("tun-a"), target, source, sport=PORT) if r["f"])
+    ra, rb = task6_pcap.packets(path("ra"), True), task6_pcap.packets(path("rb"), True)
+    obs["icmp_on_r"] = sum(1 for p in ra + rb if p.get("icmp_type") is not None
+                           and p["family"] == 4 and p["proto"] == 1)
+    obs["outer_fragments"] = sum(1 for p in ra if p["fragment"])
+    obs["max_u_rb"] = max([p.get("u") or 0 for p in rb if p.get("sport") == WG_A] or [0])
+    obs["max_u_ra"] = max([p.get("u") or 0 for p in ra if p.get("sport") == WG_B] or [0])
+    obs["oracle"] = oracle(path("tun-b"), source, target, client, s4)
+    exch = exchanges(path("tun-b"), source, target, client)
+    reqs = [(r["ts"], r["len"], base.forwarding_digest(r["ip"]))
+            for r in requests_of(rows(path("tun-b"), source, target, dport=PORT))]
+    ra_d, rb_d = base.datagrams(path("ra")), base.datagrams(path("rb"))
+    proven = set()
+    obs["mapping"] = base.mapping(
+        ra_d, rb_d, reqs, base.inner_packets(path("tun-b"),
+                                             {base._form(a) for a in cell["a_routed"]}),
+        s4, True, a_addr=outer[0], b_addr=outer[1], window=spec["window"], proven_out=proven,
+        carriers_of=open_carriers if is_open(spec) else base.carrier_us)
+    # Every request that has no datagram of exactly its U is a measured fault.
+    obs["mapping"]["without_carrier"] = len(obs["mapping"]["unmapped_lens"])
+    beyond, at_s, service_side = spec["target"] == "beyond", {}, path("tun-b")
+    if beyond:
+        service_side = path("s")
+        there = exchanges(path("s"), source, target, client)
+        at_s = {e["key"]: e for e in there if e["t_reply"] is not None}
+        reached = {e["len"] for e in there}
+        lost = sorted({r[1] for r in reqs} - reached)
+        obs["at_s"] = {"requests": len(there), "answered": len(at_s),
+                       "max_request_len": max(reached, default=0),
+                       "max_answered_len": max([e["len"] for e in at_s.values()] or [0]),
+                       "not_reached_max": max(lost, default=0), "not_reached_lens": lost[:8]}
+    events, accepted = [], []
+    if spec["service"]:
+        held = {k: codec.r_keys(credential(cid, k, spec["service"] == "wrong"), k)
+                for k in (KEY, NEW_KEY)}
+        events, accepted, obs["service"] = service_join(
+            path("service"), service_side, source, target, held, phases["t_stop"])
+        if os.path.getsize(path("service-err")):
+            raise SetupError("the service wrote to its error stream")
+    with open(path("tun-b-report")) as f:
+        sealed = base.sender_return_us(spec, cell, base._load(path("sender")), f.read(), peers,
+                                       base.PADDING_NEUTRAL_KEYS + OPEN_KEYS)
+    reply_us = set(open_carriers(ACK_L, s4)) if is_open(spec) else sealed(ACK_L)
+    attribute(cell, spec, exch, at_s, proven, ra_d, rb_d, path("tun-b"), reply_us,
+              phases["t_app"], outer)
+    obs["confirmations"] = base.confirmations(samples, exch, s4, phases["t_app"], beyond, "r",
+                                              UNMATCHED, standing)
+    back = [e for e in exch if e.get("u_returned")]
+    us = [e["u_returned"] for e in back]
+    obs["envelope"] = {"acks": len(us), "min_u": min(us, default=0), "max_u": max(us, default=0),
+                       "distinct": len(set(us)), "smallest_possible": ACK_L + 4 + 32 + s4,
+                       "requests_and_acks": [[e["len"] + 32 + s4, e["u_returned"]]
+                                             for e in back][:40]}
+    rr = [summarize(raw, UNMATCHED)["rr_upper_u"] for _, raw in samples]
+    obs["rr_upper_seen"] = sorted({u for u in rr if u is not None})
+    if spec["then"] == "ack_block":
+        obs["ack_block"] = after_ack_block(
+            samples, phases, ra_d, accepted, final,
+            rows(path("tun-a"), target, source, dport=REVERSE["port"]))
+        obs["ack_block"]["fallback_met"] = folded(
+            spec, [s for s in samples if s[0] >= phases["t_then"]], "fallback")["condition_met"]
+    if spec["then"] == "rotate":
+        obs["rotation"] = after_rotation(spec, samples, phases, exch, events)
+    obs["exposed"] = exposed(ev, cid)
+    return norm(obs)
+
+
+def service_digest():
+    with open(os.path.join(HERE, SERVICE), "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+# ---------------------------------------------------------------- cells
+
+
+class Cell7R(base.Cell7I):
+    """7.I's topology with the section-6 tunnel, segment and service
+    addresses; the outer addresses keep the lab's per-cell scheme."""
+
+    def __init__(self, lab, name, k):
+        super().__init__(lab, name, k)
+        self.inner4, self.inner6 = dict(INNER4), dict(INNER6)
+        self.seg, self.segnet = dict(SEGMENT), SEGMENT_NET
+
+
+class Lab7R(base.Lab7I):
+    CELLS = CELLS
+
+    def next_cell(self, name):
+        with self.lock:
+            self.k += 1
+            return Cell7R(self, name, self.k)
+
+    def peers(self):
+        """The unchanged peers' identities, recorded before use."""
+        out = {}
+        for key in ("awg_go", "awg31_go"):
+            path = getattr(self.args, key, None)
+            if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+                raise SetupError("missing prerequisite: %s is not an executable (%r)" % (key, path))
+            why = self.oracle_provenance(key)
+            if why:
+                raise SetupError(why)
+            with open(path, "rb") as f:
+                out[key] = {"path": path, "sha256": hashlib.sha256(f.read()).hexdigest(),
+                            "go_version_m": self.meta.get(key, {}).get("go_version_m")}
+        self.meta["peers"] = out
+        self.meta["service_sha256"] = service_digest()
+        return out
+
+    def fold(self, spec):
+        return fold_of(spec)
+
+    # ------------------------------------------------------------ the service
+
+    def provision(self, cid, wrong, *key_ids):
+        """The service's credential file: private, outside the evidence
+        directory, replaced whole."""
+        path = os.path.join(self.args.work_dir, "credentials-%s.json" % cid)
+        keys = [{"key_id": k, "secret_hex": credential(cid, k, wrong).hex()} for k in key_ids]
+        tmp = path + ".tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump({"keys": keys}, f)
+        os.replace(tmp, path)
+        return path
+
+    @staticmethod
+    def responder_keys(cid, key_id):
+        """A's UAPI lines for the credential. Sent over the socket only."""
+        return "pmtu_secondary_key_id=%d\npmtu_secondary_secret=%s\n" % (
+            key_id, credential(cid, key_id).hex())
+
+    def reload(self, c, service, count):
+        """SIGHUP the service and wait for its `count`-th reload record."""
+        service.send_signal(signal.SIGHUP)
+        path = os.path.join(c.dir, ROLE_FILES["service"])
+        for _ in range(100):
+            with open(path) as f:
+                if f.read().count('"event": "reload"') >= count:
+                    return
+            time.sleep(0.05)
+        raise SetupError("the service did not reload its credentials")
+
+    # ------------------------------------------------------------ one cell
+
+    def echo_cell(self, cid):
+        """Run cell `cid`, keep its witness files and derive its observation
+        from them (the same derivation the offline evaluator repeats)."""
+        spec, c = spec_of(cid), self.next_cell(cid)
+        s4 = 64 if "s4=64" in spec["awg"] else 0
+        phases = dict.fromkeys(("t_send", "t_app", "t_observe_end", "t_then", "t_switched",
+                                "t_then_end", "t_stop"))
+        samples, sender, creds, service = [], None, None, None
+        app, beyond = app_of(spec), spec["target"] == "beyond"
+        try:
+            c.topology()
+            c.clamps(spec["fwd"] if spec["fwd"] < 1472 else None,
+                     spec["rev"] if spec["rev"] < 1472 else None)
+            c.segment()
+            dst, side = (c.seg["s"], "s") if beyond else (c.inner4["b"], "b")
+            with open(os.path.join(c.dir, ROLE_FILES["cell"]), "w") as f:
+                json.dump({"cell": cid, "spec": spec, "k": c.k, "source": c.inner4["a"],
+                           "target": dst, "port": PORT, "family": 4, "s4": s4, "app": app,
+                           "app_source": c.inner4["a"], "app_dest": c.inner4["b"],
+                           "outer_a": c.addr4["a"], "outer_b": c.addr4["b"],
+                           "a_routed": [c.inner4["a"], c.inner6["a"]],
+                           "b_routed": [c.inner4["b"], c.inner6["b"]],
+                           "service_sha256": service_digest() if spec["service"] else None},
+                          f, indent=1, sort_keys=True)
+            c.full_capture("r", "ra", "ra")
+            c.full_capture("r", "rb", "rb")
+            if beyond:
+                c.full_capture("s", "eth0", "s")
+            c.start("a", self.cli, connected=True)
+            c.start_peer(getattr(self.args, base.SENDERS[spec["peer"]][0]), "amneziawg-go")
+            c.full_capture("a", c.ifname["a"], "tun-a")
+            c.full_capture("b", c.ifname["b"], "tun-b")
+            if spec["awg"]:
+                for end in "ab":  # device keys precede any peer section
+                    reply = c.uapi(end, "set=1\n%s\n" % spec["awg"])
+                    if "errno=0" not in reply:
+                        raise SetupError("AWG device keys refused on %s: %r" % (end, reply))
+            c.configure("b", 4)
+            if spec["service"]:
+                creds = self.provision(cid, spec["service"] == "wrong", KEY)
+                service = c.bg(side, ["python3", "-I", os.path.join(HERE, SERVICE), "--bind", dst,
+                                      "--port", str(PORT), "--credentials", creds, "--log",
+                                      os.path.join(c.dir, ROLE_FILES["service"])],
+                               os.path.join(c.dir, ROLE_FILES["service-err"]))
+                c.wait_listening(side, PORT)
+            c.configure("a", 4, (
+                "pmtu_policy=endpoint_preferred\npmtu_activate=true\npmtu_secondary=responder\n"
+                "pmtu_secondary_target=%s\npmtu_secondary_port=%d\npmtu_secondary_scope=%s\n%s%s%s"
+                % (dst, PORT, spec["scope"], self.responder_keys(cid, KEY),
+                   "allowed_ip=%s\n" % c.segnet if beyond else "",
+                   "pmtu_fallback_u=%d\n" % spec["fallback"] if spec["fallback"] else "")))
+            sender = self.sender_record(c, spec)
+            sender["link_before"] = self.link_record(c)
+            c.app_recv("b", 3600)
+            c.wait_listening("b", app["port"])
+            phases["t_send"] = time.time()
+            c.app_send("a", app["len"], count=app["count"], interval=app["interval"],
+                       tag=app["tag"], wait=False)
+            phases["t_app"] = time.time()
+            self.observe(c, spec, samples)
+            phases["t_observe_end"] = time.time()
+            if spec["then"]:
+                getattr(self, spec["then"])(c, cid, spec, samples, phases, service)
+                phases["t_then_end"] = time.time()
+        finally:
+            phases["t_stop"] = time.time()
+            if sender is not None:
+                sender["link_after"] = self.link_record(c)
+                with open(os.path.join(c.dir, ROLE_FILES["sender"]), "w") as f:
+                    json.dump(sender, f, indent=1, sort_keys=True)
+            c.stop()
+            if creds:
+                os.unlink(creds)
+            with open(os.path.join(c.dir, ROLE_FILES["status"]), "w") as f:
+                json.dump({"samples": samples}, f)
+            with open(os.path.join(c.dir, ROLE_FILES["phases"]), "w") as f:
+                json.dump(phases, f, indent=1, sort_keys=True)
+        obs = derive(self.ev, cid, self.meta.get("peers"))
+        self.witnesses[cid] = inventory(self.ev, cid)
+        return cid, obs
+
+    def ack_block(self, c, cid, spec, samples, phases, service):
+        """One datagram that is no request (the service must stay silent),
+        then every ACK dropped on R until the client gives up on R, while
+        B's own small stream keeps the tunnel's reverse direction alive."""
+        c.app_send("a", GARBAGE["len"], tag=GARBAGE["tag"], port=PORT)
+        path = os.path.join(c.dir, "ack-block.nft")
+        with open(path, "w") as f:
+            f.write("table inet t7rblock {\n chain c { type filter hook forward priority -20;"
+                    " policy accept;\n  iifname \"rb\" oifname \"ra\" meta l4proto udp ip length"
+                    " > %d drop\n }\n}\n" % (ACK_BLOCK_U + 28))
+        c.ex("r", "nft", "-f", path)
+        c.app_recv("a", 3600)
+        c.wait_listening("a", REVERSE["port"])
+        c.app_send("b", REVERSE["len"], count=REVERSE["count"], interval=REVERSE["interval"],
+                   tag=REVERSE["tag"], wait=False)
+        # An ACK that crossed just before counts for the client.
+        time.sleep(1)
+        phases["t_then"] = time.time()
+        self.observe(c, dict(spec, until="fallback", limit=420), samples)
+
+    def rotate(self, c, cid, spec, samples, phases, service):
+        """Section 8.7: the new key at the service, the client's switch, the
+        old key's removal."""
+        self.provision(cid, False, KEY, NEW_KEY)
+        self.reload(c, service, 1)
+        phases["t_then"] = time.time()
+        reply = c.uapi_set("a", "update_only=true\n" + self.responder_keys(cid, NEW_KEY))
+        phases["t_switched"] = time.time()
+        if "errno=0" not in reply:
+            raise SetupError("the credential change was refused: %r" % reply.strip())
+        self.provision(cid, False, NEW_KEY)
+        self.reload(c, service, 2)
+        self.observe(c, spec, samples)
+
+
+default = base.default

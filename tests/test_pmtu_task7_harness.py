@@ -3517,3 +3517,677 @@ class EchoWitnessTests(unittest.TestCase):
             {n: "passed" for n in echo_section()["named_tests"]["names"]})
         self.assertEqual(res["cells"]["t7-i-beyond-peer-segment"]["status"], "INCOMPLETE")
         self.assertEqual(res["exit"], 3)
+
+
+# ---------------------------------------------------------------- stage 7.R
+#
+# The same engine with the stage's own record: synthetic witnesses of the six
+# responder cells, their derivation, and the evaluator through its real CLI.
+
+import task7_responder_lab as rlab  # noqa: E402
+import task7_responder_stage as rstage  # noqa: E402
+import task7_vectors as codec  # noqa: E402
+
+R_STAGE = rstage.RESPONDER
+R_PEERS = {k: SYNTH_PEERS[k] for k in ("awg_go", "awg31_go")}
+_R_CANDIDATE = []
+
+
+def responder_candidate_repo():
+    """A disposable candidate holding every 7.R identity file."""
+    if not _R_CANDIDATE:
+        d = tempfile.mkdtemp(prefix="t7r-repo-")
+        atexit.register(shutil.rmtree, d, True)
+        pm = os.path.join(d, "tests", "pmtu")
+        os.makedirs(pm)
+        for n in R_STAGE.identity_files:
+            shutil.copyfile(os.path.join(PMTU, n), os.path.join(pm, n))
+        shutil.copyfile(MANIFEST, os.path.join(d, *matrix.CANDIDATE_MANIFEST.split("/")))
+        subprocess.run(GIT + ["init", "-q", d], check=True)
+        subprocess.run(GIT + ["-C", d, "add", "-A"], check=True)
+        subprocess.run(GIT + ["-C", d, "commit", "-q", "-m", "candidate"], check=True)
+        _R_CANDIDATE.append((d, git_out(d, "rev-parse", "HEAD"),
+                             git_out(d, "rev-parse", "HEAD^{tree}")))
+    return _R_CANDIDATE[0]
+
+
+def responder_section():
+    return echo_stage.section(manifest(), R_STAGE)
+
+
+def r_status(state, tier, confirmed=None, operational=1200, secondary="configured",
+             claims=(0, 0, 0, 0), generation=1, key=7, scope=None, rr=None):
+    st = raw_status(state, tier, scope if confirmed else None, confirmed, operational, secondary,
+                    claims, generation)
+    st.update({"pmtu_secondary": "responder", "pmtu_secondary_key_id": str(key),
+               "pmtu_rr_upper_u": "none" if rr is None else str(rr),
+               "pmtu_claimed_unmatched": ",".join("%s:0" % n for n in rlab.UNMATCHED)})
+    return st
+
+
+def r_up(sizes, scope="responder_tunnel_host", start=10, key=7, generation=1, verified=0, rr=None):
+    """Samples of one run: E, readiness, then each confirmed size, one a
+    second from `start` on (each half a second after its exchange)."""
+    out = [(start - 5, r_status("capability", "e", generation=generation, key=key,
+                                claims=(verified,) * 3 + (0,)))]
+    n = verified + 1
+    out.append((start + 0.5, r_status("base", "r", None, 1200, "ready", (n, n, n, 0),
+                                      generation, key)))
+    for i, u in enumerate(sizes, 1):
+        n = verified + 1 + i
+        out.append((start + i + 0.5, r_status("search", "r", u, u, "ready", (n, n, n, 0),
+                                              generation, key, scope, rr)))
+    return out
+
+
+def r_down(start, requests, generation=1, verified=0):
+    return [(start, r_status("local_fallback", "l", None, 1200, "unreachable",
+                             (requests, verified, verified, 0), generation))]
+
+
+def q(t, length, key=7, **kw):
+    """One request `t` seconds into the cell; `ack` False: none on B's
+    tunnel; `back` False: R drops the returning datagram; `back_u` its U."""
+    return dict({"t": t, "L": length, "key": key, "ack": True, "back": True}, **kw)
+
+
+R_STORIES = {
+    "t7-r-tunnel-host": dict(
+        reqs=[q(10, 176), q(11, 1168), q(12, 1440)] + [q(t, 176, back=False) for t in (40, 41, 42)],
+        samples=r_up((1200, 1472)) + [(30, r_status("complete", "r", 1472, 1472, "ready",
+                                                    (3, 3, 3, 0), 1, 7, "responder_tunnel_host"))]
+        + r_down(50, 6, 2, 3), then=(20, 20, 60), garbage=15),
+    "t7-r-beyond-peer": dict(
+        reqs=[q(10, 176), q(11, 1168, ack=False), q(12, 516), q(13, 968)],
+        samples=r_up((), "responder_tunnel_plus_path")
+        + [(12.5, r_status("search", "r", 548, 548, "ready", (3, 2, 2, 0), 1, 7,
+                           "responder_tunnel_plus_path")),
+           (13.5, r_status("search", "r", 1000, 1000, "ready", (4, 3, 3, 0), 1, 7,
+                           "responder_tunnel_plus_path"))]),
+    "t7-r-no-service": dict(reqs=[q(t, 176, ack=False) for t in (10, 11, 12)],
+                            samples=r_down(20, 3)),
+    "t7-r-wrong-credential": dict(reqs=[q(t, 176, ack=False) for t in (10, 11, 12)],
+                                  samples=r_down(20, 3)),
+    "t7-r-rotation": dict(
+        reqs=[q(10, 176), q(11, 1168), q(40, 176, 8), q(41, 1168, 8)],
+        samples=r_up((1200,)) + r_up((1200,), start=40, key=8, verified=2),
+        then=(20, 20.1, 60)),
+    "t7-r-awg31-envelope": dict(
+        reqs=[q(10, 176, back_u=300), q(11, 1104, back_u=777), q(12, 1232, back_u=640),
+              q(13, 1264, back_u=1100)],
+        samples=r_up((1200, 1328, 1360), rr=1391)),
+}
+
+
+def synth_r_cell(ev, cid, k, story):
+    """Write responder cell `cid`'s witness files as a run leaves them.
+    `story` edits: `captures` {file: fn(rows)}, `log` fn(events) -> events,
+    `cell` and `sender` {field: value}, `status` fn(samples) -> samples,
+    `files` {name: bytes to append}."""
+    spec = rlab.spec_of(cid)
+    d = os.path.join(ev, "lab", cid)
+    os.makedirs(d, exist_ok=True)
+    s4 = 64 if "s4=64" in spec["awg"] else 0
+    t0 = 1000.0 * k
+    a4, b4 = echo_lab.lab_endpoints(k)
+    source, beyond = "10.77.0.2", spec["target"] == "beyond"
+    target = "10.78.0.10" if beyond else "10.77.0.1"
+    pack = lambda x: socket.inet_aton(x)  # noqa: E731
+
+    def dump(name, obj):
+        with open(os.path.join(d, name), "w") as f:
+            json.dump(obj, f, indent=1, sort_keys=True)
+
+    dump("cell.json", dict({
+        "cell": cid, "spec": spec, "k": k, "source": source, "target": target, "port": 4797,
+        "family": 4, "s4": s4, "app": rlab.app_of(spec), "app_source": source,
+        "app_dest": "10.77.0.1", "outer_a": a4, "outer_b": b4,
+        "a_routed": ["10.77.0.2", "fd00:77::2"], "b_routed": ["10.77.0.1", "fd00:77::1"],
+        "service_sha256": rlab.service_digest() if spec["service"] else None},
+        **story.get("cell", {})))
+    ifname = "t7r%db" % k
+    label, kind = PEER_LABEL[spec["peer"]]
+    dump("sender.json", dict({
+        "peer": spec["peer"], "label": label, "kind": kind,
+        "binary_sha256": SYNTH_PEERS[label]["sha256"], "device_keys": spec["awg"],
+        "ifname": ifname, "link_before": ip_link_json(100 + k, ifname, 1420),
+        "link_after": ip_link_json(100 + k, ifname, 1420)}, **story.get("sender", {})))
+    then = story.get("then")
+    dump("phases.json", {
+        "t_send": t0 + 0.4, "t_app": t0 + 0.45, "t_observe_end": t0 + (then[0] if then else 90),
+        "t_then": then and t0 + then[0], "t_switched": then and t0 + then[1],
+        "t_then_end": then and t0 + then[2], "t_stop": t0 + 100})
+    tun_a = [(t0 + t, _udp(4, "10.77.0.1", source, 40003, 9000,
+                           task6_lab.payload(3, n, rlab.REVERSE["len"])))
+             for n, t in enumerate(range(21, 60, 2) if spec["then"] == "ack_block" else ())]
+    samples = story.get("status", list)([list(x) for x in story["samples"]])
+    dump("status-trace.json", {"samples": [[t0 + t, st] for t, st in samples]})
+    ra, rb, tun_b, at_s, log = [], [], [], [], []
+
+    def offloaded(ip):
+        """`ip` as its own host's capture shows it: the UDP checksum left to
+        the device, so the field holds the pseudo-header's sum alone."""
+        part = _csum(ip[12:20] + struct.pack("!HH", 17, len(ip) - 20)) ^ 0xFFFF
+        return ip[:26] + struct.pack("!H", part) + ip[28:]
+
+    def outer(ts, src, dst, sport, dport, payload, both=True):
+        pkt = _udp(4, src, dst, sport, dport, payload)
+        first, second = (ra, rb) if src == a4 else (rb, ra)
+        first.append((ts, pkt))
+        if both:
+            second.append((ts + 0.002, pkt))
+
+    def event(ts, payload, sport, verdict, ack):
+        f = codec.r_fields(payload)
+        log.append(dict({
+            "event": "datagram", "t_in": round(ts, 6), "t": round(ts + 0.0005, 6), "src": source,
+            "sport": sport, "len": len(payload), "verdict": verdict,
+            "sha256": hashlib.sha256(payload).hexdigest(), "ack_len": len(ack) if ack else None,
+            "ack_sha256": hashlib.sha256(ack).hexdigest() if ack else None},
+            **({"kind": f["kind"], "key_id": f["key_id"], "epoch": f["epoch"].hex(),
+                "seq": f["seq"]} if f else {})))
+
+    app = rlab.app_of(spec)
+    with open(os.path.join(d, "recv-b.jsonl"), "w") as f:
+        for seq in range(3):
+            ts, data = t0 + 3 + seq, task6_lab.payload(app["tag"], seq, app["len"])
+            ip = _udp(4, source, "10.77.0.1", 40000, app["port"], data)
+            outer(ts - 0.004, a4, b4, task6_lab.WG_A, task6_lab.WG_B,
+                  _outer(s4, 8, seq + 1, 160 + s4))
+            tun_b.append((ts, ip))
+            f.write(json.dumps({"t": ts + 0.002, "len": len(data), "tag": app["tag"], "seq": seq,
+                                "sha": hashlib.sha256(data).hexdigest()}) + "\n")
+    if "garbage" in story:
+        ts, data = t0 + story["garbage"], task6_lab.payload(9, 0, 200)
+        tun_b.append((ts, _udp(4, source, target, 40002, 4797, data)))
+        event(ts + 0.0002, data, 40002, "header", None)
+    sides = at_s if beyond else tun_b
+    for i, r in enumerate(story["reqs"], 1):
+        t, length, key = t0 + r["t"], r["L"], r["key"]
+        k_req, k_ack = codec.r_keys(rlab.credential(cid, key), key)
+        epoch, sport = bytes([key]) * 16, 50000 + key
+        req = codec.r_request(length - 28, length + 32 + s4, length, k_req, key, epoch,
+                              bytes([i]) * 16, i)
+        outer(t - 0.004, a4, b4, task6_lab.WG_A, task6_lab.WG_B,
+              _outer(s4, 7, i, length + 32 + s4))
+        tun_b.append((t, codec.udp_packet(pack(source), pack(target), sport, 4797, req)))
+        if beyond:
+            if length > echo_lab.SEGMENT_MTU:
+                continue
+            at_s.append((t + 0.001, codec.udp_packet(pack(source), pack(target), sport, 4797, req,
+                                                     ttl=62)))
+        if spec["service"] is None:
+            continue
+        if spec["service"] == "wrong":
+            event(t + 0.0012, req, sport, "tag", None)
+            continue
+        ack = codec.r_ack(req, k_ack)
+        event(t + 0.0012, req, sport, "accepted", ack)
+        reply = codec.udp_packet(pack(target), pack(source), 4797, sport, ack, ident=i)
+        sides.append((t + 0.0015, offloaded(reply)))
+        if beyond:
+            tun_b.append((t + 0.002, offloaded(codec.udp_packet(
+                pack(target), pack(source), 4797, sport, ack, ident=i, ttl=62))))
+        outer(t + 0.003, b4, a4, task6_lab.WG_B, task6_lab.WG_A,
+              _outer(s4, 9, i, r.get("back_u", sealed_u(172, 1420, s4))), r["back"])
+    if spec["service"]:
+        keys = [[7]] + ([[7, 8], [8]] if spec["then"] == "rotate" else [])
+        head = {"event": "start", "t": t0, "bind": target, "port": 4797, "keys": [7], "pid": 1}
+        extra = [{"event": "reload", "t": t0 + then[0], "keys": x} for x in keys[1:]]
+        counts = {}
+        for e in log:
+            counts[e["verdict"]] = counts.get(e["verdict"], 0) + 1
+        log = sorted([head] + extra + log, key=lambda e: e["t"])
+        log.append({"event": "stop", "t": t0 + 100, "counts": counts})
+        log = story.get("log", list)(log)
+        with open(os.path.join(d, "service.jsonl"), "w") as f:
+            f.write("".join(json.dumps(e, sort_keys=True) + "\n" for e in log))
+        open(os.path.join(d, "service.err"), "w").close()
+    with open(os.path.join(d, "a-candidate.log"), "w") as f:
+        f.write("candidate log\n")
+    edit = story.get("captures", {})
+    for name, packets, iface in (("ra", ra, "ra"), ("rb", rb, "rb"), ("tun-a", tun_a, "t7r%da" % k),
+                                 ("tun-b", tun_b, ifname)) + ((("s", at_s, "eth0"),) if beyond
+                                                              else ()):
+        write_capture(os.path.join(d, name + ".pcap"), edit.get(name, list)(packets), iface=iface)
+    for name, data in story.get("files", {}).items():
+        with open(os.path.join(d, name), "ab") as f:
+            f.write(data)
+
+
+class ResponderRecorded(EchoRecorded):
+    """A complete synthetic 7.R run, recorded by the engine's own `finish`
+    and sealed as the wrapper seals it; `stories` edits cells' stories."""
+
+    def __init__(self, test, stories=None):
+        self.repo, self.candidate, self.tree = responder_candidate_repo()
+        self.dir = tempfile.mkdtemp(prefix="t7r-")
+        test.addCleanup(shutil.rmtree, self.dir, True)
+        sec, cells, wit = responder_section(), {}, {}
+        for k, c in enumerate(sec["cells"], 1):
+            cid = c["id"]
+            synth_r_cell(self.dir, cid, k, dict(R_STORIES[cid], **(stories or {}).get(cid, {})))
+            try:
+                cells[cid] = rlab.derive(self.dir, cid, R_PEERS)
+                wit[cid] = rlab.inventory(self.dir, cid)
+            except echo_stage.WITNESS_FAILURES as e:
+                cells[cid] = {"cell": cid, "incomplete": "setup: %s: %s" % (type(e).__name__, e)}
+        self.dump("lab-observations.json", cells)
+        self.dump(echo_stage.WITNESSES, {
+            "schema": 1, "harness": R_STAGE.harness, "stage": R_STAGE.name,
+            "candidate": self.candidate, "cells": wit})
+        names = sec["named_tests"]["names"]
+        write_named(self.dir, named_log(names), "")
+        for n in ("host-state-before.txt", "host-state-after.txt"):
+            write_text(self.path(n), "same host\n")
+        ident, bad = echo_stage.verify_identity(MANIFEST, self.repo, self.candidate, R_STAGE)
+        test.assertEqual(bad, [])
+        self.finish({"harness": R_STAGE.harness, "stage": R_STAGE.name,
+                     "candidate": self.candidate, "base": "b" * 40, "candidate_tree": self.tree,
+                     "identity": ident, "identity_candidate": self.candidate,
+                     "identity_verified": True, "manifest_sha256": sha(MANIFEST),
+                     "named_tests": named_info(len(names)),
+                     "lab": {"tag": "t7r", "peers": R_PEERS}})
+
+    def dump(self, name, obj):
+        with open(self.path(name), "w") as f:
+            json.dump(obj, f, indent=1, sort_keys=True)
+
+    def finish(self, meta):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.code = echo_stage.finish(self.dir, responder_section(), meta, st=R_STAGE)
+        self.report = out.getvalue()
+        self.seal(self.code, self.code)
+
+    def cli(self, candidate=None, stage="responder", ev=None):
+        return super().cli(candidate, stage, ev)
+
+
+def r_verdict(test, cid, **edit):
+    """One synthetic cell with `edit`, derived and judged by its checks."""
+    ev = tempfile.mkdtemp(prefix="t7r-one-")
+    test.addCleanup(shutil.rmtree, ev, True)
+    synth_r_cell(ev, cid, rlab.MANDATORY.index(cid) + 1, dict(R_STORIES[cid], **edit))
+    cell = {c["id"]: c for c in responder_section()["cells"]}[cid]
+    try:
+        obs = rlab.derive(ev, cid, R_PEERS)
+    except echo_stage.WITNESS_FAILURES as e:
+        obs = {"incomplete": str(e)}
+    return (obs,) + matrix.evaluate_cell(cell, obs)
+
+
+class ResponderManifestTests(unittest.TestCase):
+    def test_section_valid_and_complete(self):
+        self.assertEqual(echo_stage.validate(manifest(), R_STAGE), [])
+        self.assertEqual([c["id"] for c in responder_section()["cells"]], list(rlab.MANDATORY))
+        self.assertTrue(all(c["mandatory"] for c in responder_section()["cells"]))
+        self.assertEqual(set(rlab.CELLS), set(rlab.MANDATORY))
+        # The other stages' sections are judged by their own records only.
+        self.assertEqual(echo_stage.validate(manifest()), [])
+        self.assertEqual(matrix.validate(manifest()), [])
+
+    def test_invalid_sections(self):
+        for edit, why in (
+                (lambda s: s["cells"].pop(0), "missing"),
+                (lambda s: s["cells"][0].update(mandatory=False), "mandatory"),
+                (lambda s: s["cells"][0].update(id="t7-r-other"), "unknown cell"),
+                (lambda s: s["named_tests"]["names"].remove(rstage.REQUIRED_NAMED[0]),
+                 "required named"),
+                (lambda s: s["cells"][0].update(expected_status="PASS"), "outcome key"),
+                (lambda s: s.update(stage="7.I"), "7.R"),
+                (lambda s: s.update(harness="task7-echo/13"), "harness")):
+            m = manifest()
+            edit(m["responder"])
+            errors = echo_stage.validate(m, R_STAGE)
+            self.assertTrue(any(why in e for e in errors), (why, errors))
+        m = manifest()
+        del m["responder"]
+        self.assertTrue(echo_stage.validate(m, R_STAGE))
+
+    def test_responder_option_must_name_the_candidates_service(self):
+        class A:
+            responder = os.path.join(PMTU, "task7_responder.py")
+        self.assertIsNone(rstage.prepare(A))
+        for other in (None, os.path.join(PMTU, "task7_echo.py"), "/nonexistent"):
+            A.responder = other
+            self.assertIn("not the candidate's test service", rstage.prepare(A))
+
+
+class ResponderCellTests(unittest.TestCase):
+    """Each cell's own rules, on synthetic witnesses derived from the files."""
+
+    def check(self, cid, want, text=None, **edit):
+        obs, status, why = r_verdict(self, cid, **edit)
+        self.assertEqual(status, want, why)
+        if text:
+            self.assertIn(text, json.dumps([why, obs.get("confirmations"), obs.get("incomplete")]))
+        return obs
+
+    def test_every_story_passes(self):
+        for cid in rlab.MANDATORY:
+            with self.subTest(cid):
+                self.check(cid, "PASS")
+
+    def test_service_acceptance_is_not_client_evidence(self):
+        # The status claims a size whose request the service accepted and
+        # answered, but R dropped the returning datagram.
+        reqs = [dict(r) for r in R_STORIES["t7-r-tunnel-host"]["reqs"]]
+        reqs[2]["back"] = False
+        obs = self.check("t7-r-tunnel-host", "INCOMPLETE", "no returning datagram", reqs=reqs)
+        self.assertEqual(obs["service"]["accepted"], 6, "the service did accept it")
+        # And one confirmed only after the block, on a new session.
+        late = R_STORIES["t7-r-tunnel-host"]["samples"] + [
+            (55, r_status("search", "r", 1200, 1200, "ready", (7, 4, 4, 0), 3, 7,
+                          "responder_tunnel_host"))]
+        self.check("t7-r-tunnel-host", "FAIL", "ack_block", samples=late)
+
+    def test_confirmation_needs_its_own_exact_exchange(self):
+        cid = "t7-r-tunnel-host"
+        base = R_STORIES[cid]["reqs"]
+        self.check(cid, "INCOMPLETE", "no request of L 1440",
+                   reqs=base[:2] + [q(12, 1200)] + base[3:])
+        # The right request, carried by a datagram of another size.
+        def other_carrier(rows):
+            out = []
+            for ts, ip in rows:
+                if len(ip) == 1500:
+                    ip = _udp(4, "10.240.1.1", "10.241.1.2", task6_lab.WG_A, task6_lab.WG_B,
+                              ip[28:-16])
+                out.append((ts, ip))
+            return out
+        self.check(cid, "FAIL", "without_carrier", captures={"ra": other_carrier,
+                                                             "rb": other_carrier})
+
+    def test_forged_and_altered_protocol_bytes(self):
+        cid = "t7-r-tunnel-host"
+
+        def flip(index, at):
+            """The `index`-th packet from/to the service with one payload
+            byte changed and its UDP checksum absent."""
+            def edit(rows):
+                rows, n = sorted(rows, key=lambda r: r[0]), 0
+                for j, (ts, ip) in enumerate(rows):
+                    if 4797 in struct.unpack("!HH", ip[20:24]) and ip[28:36] == codec.R_MAGIC:
+                        if n == index:
+                            ip = bytearray(ip)
+                            ip[28 + at] ^= 1
+                            ip[26:28] = b"\0\0"
+                            rows[j] = (ts, bytes(ip))
+                            return rows
+                        n += 1
+                raise AssertionError("no such packet")
+            return edit
+        # An ACK that is not the logged one; a request the log did not see.
+        self.check(cid, "INCOMPLETE", "ACKs on the wire", captures={"tun-b": flip(1, 140)})
+        self.check(cid, "INCOMPLETE", "different datagrams", captures={"tun-b": flip(0, 100)})
+        # Protocol bytes on A's own tunnel: a leak, whatever else holds.
+        leaked = codec.udp_packet(socket.inet_aton("10.77.0.1"), socket.inet_aton("10.77.0.2"),
+                                  4797, 50007, codec.r_vectors() and codec.r_ack(
+                                      codec.r_request(144, 204, 172, bytes(32)), bytes(32)))
+        self.check(cid, "FAIL", "protocol_on_a_tun",
+                   captures={"tun-a": lambda rows: rows + [(1010.0, leaked)]})
+
+    def test_service_log_must_join_its_capture(self):
+        cid = "t7-r-tunnel-host"
+
+        def drop(events):
+            i = next(i for i, e in enumerate(events) if e.get("verdict") == "accepted")
+            events[-1]["counts"]["accepted"] -= 1
+            return events[:i] + events[i + 1:]
+
+        def relabel(old, new):
+            def edit(events):
+                e = next(e for e in events if e.get("verdict") == old)
+                e["verdict"] = new
+                c = events[-1]["counts"]
+                c[old] -= 1
+                c[new] = c.get(new, 0) + 1
+                events[-1]["counts"] = {k: v for k, v in c.items() if v}
+                return events
+            return edit
+        for log, why in ((drop, "different datagrams"),
+                         (relabel("accepted", "tag"), "tag of an authentic request"),
+                         (relabel("accepted", "rate"), "without an accepted request"),
+                         (relabel("header", "accepted"), "not authentic"),
+                         (lambda e: e[:-1], "no final stop"),
+                         (lambda e: e[1:], "one start"),
+                         (lambda e: [dict(e[0], bind="10.77.0.9")] + e[1:], "is of 10.77.0.9"),
+                         (lambda e: e[:-1] + [dict(e[-1], counts={})], "stop record counts")):
+            self.check(cid, "INCOMPLETE", why, log=log)
+        self.check(cid, "INCOMPLETE", "test service", cell={"service_sha256": "0" * 64})
+        self.check(cid, "INCOMPLETE", "error stream", files={"service.err": b"Traceback\n"})
+
+    def test_offloaded_checksums_pass_only_for_the_services_own_packets(self):
+        cid, seen = "t7-r-tunnel-host", []
+
+        def rewrite(port_at, value):
+            """The first packet whose port at `port_at` is the service's,
+            its UDP checksum field set by `value`."""
+            def edit(rows):
+                rows = sorted(rows, key=lambda r: r[0])
+                for j, (ts, ip) in enumerate(rows):
+                    if ip[port_at:port_at + 2] == struct.pack("!H", 4797) \
+                            and ip[28:36] == codec.R_MAGIC:
+                        seen.append(ip[26:28])
+                        rows[j] = (ts, ip[:26] + value(ip) + ip[28:])
+                        return rows
+                raise AssertionError("no such packet")
+            return edit
+
+        def partial(ip):
+            return struct.pack("!H", _csum(ip[12:20] + struct.pack("!HH", 17, len(ip) - 20))
+                               ^ 0xFFFF)
+
+        def wrong(ip):
+            return bytes([ip[26] ^ 1, ip[27]])
+        # The ACK's field is the offloaded form already; a request never is.
+        self.check(cid, "PASS", captures={"tun-b": rewrite(20, partial)})
+        self.assertEqual(len(seen), 1)
+        self.check(cid, "INCOMPLETE", "undecodable", captures={"tun-b": rewrite(20, wrong)})
+        self.check(cid, "INCOMPLETE", "undecodable", captures={"tun-b": rewrite(22, partial)})
+
+    def test_ack_block_needs_a_live_reverse_direction(self):
+        self.check("t7-r-tunnel-host", "FAIL", "reverse_gap_max_s", captures={
+            "tun-a": lambda rows: [r for r in rows if r[0] < 1040]})
+
+    def test_negative_cells_accept_nothing(self):
+        up = r_up((1200,))
+        for cid in ("t7-r-no-service", "t7-r-wrong-credential"):
+            self.check(cid, "FAIL", "r_confirmed_max", samples=up + R_STORIES[cid]["samples"])
+        # A wrong-credential run whose requests really were under that key.
+        self.check("t7-r-wrong-credential", "INCOMPLETE", "tag of an authentic request",
+                   **self.right_key_story())
+
+    @staticmethod
+    def right_key_story():
+        """Captures in which every request is signed with the key the
+        service holds, against a log that calls them badly tagged."""
+        k_req = codec.r_keys(rlab.credential("t7-r-wrong-credential", 7, True), 7)[0]
+
+        def resign(rows):
+            out = []
+            for ts, ip in rows:
+                if ip[28:36] == codec.R_MAGIC:
+                    body = ip[28:-32]
+                    ip = ip[:26] + b"\0\0" + body + codec.r_mac(k_req, b"request", body)
+                out.append((ts, ip))
+            return out
+
+        def relog(events):
+            import task7_responder
+            for n, e in enumerate(x for x in events if x["event"] == "datagram"):
+                body = codec.r_request(148, 208, 176, k_req, 7, bytes([7]) * 16,
+                                       bytes([n + 1]) * 16, n + 1)
+                assert task7_responder.request_tag(k_req, body[:-32]) == body[-32:]
+                e["sha256"] = hashlib.sha256(body).hexdigest()
+            return events
+        return {"captures": {"tun-b": resign}, "log": relog}
+
+    def test_beyond_peer_needs_s(self):
+        cid = "t7-r-beyond-peer"
+        # A size above the segment that S never saw cannot be confirmed.
+        samples = R_STORIES[cid]["samples"] + [
+            (14.5, r_status("search", "r", 1200, 1200, "ready", (4, 3, 3, 0), 1, 7,
+                            "responder_tunnel_plus_path"))]
+        self.check(cid, "FAIL", "r_confirmed_max", samples=samples)
+
+        def early(rows):
+            return [(ts - 0.5 if i == 0 else ts, ip) for i, (ts, ip) in enumerate(rows)]
+        self.check(cid, "INCOMPLETE", "precedes B's request", captures={"s": early})
+
+    def test_rotation_rules(self):
+        cid = "t7-r-rotation"
+        base, samples = R_STORIES[cid]["reqs"], R_STORIES[cid]["samples"]
+        self.check(cid, "FAIL", "old_key_requests_after", reqs=base + [q(45, 176, 7)])
+        self.check(cid, "FAIL", "new_key_requests_before", reqs=base + [q(15, 176, 8)])
+        # A raise before new evidence, and a claim kept across the change.
+        raised = [(t, dict(s, pmtu_operational_u="1300") if t == 35 else s) for t, s in samples]
+        self.check(cid, "FAIL", "operational_raised", samples=raised)
+        kept = [(t, r_status("search", "r", 1200, 1200, "ready", (2, 2, 2, 0), 1, 8,
+                             "responder_tunnel_host") if t == 35 else s) for t, s in samples]
+        self.check(cid, "FAIL", "first_after", samples=kept)
+
+    def test_envelope_rules(self):
+        cid = "t7-r-awg31-envelope"
+        obs = self.check(cid, "PASS")
+        self.assertEqual(obs["envelope"]["requests_and_acks"],
+                         [[272, 300], [1200, 777], [1328, 640], [1360, 1100]])
+        self.assertEqual(obs["envelope"]["smallest_possible"], 272)
+        # A keepalive beside a return: which datagram held the ACK is open.
+        t = 1000.0 * (rlab.MANDATORY.index(cid) + 1) + 12
+        k = rlab.MANDATORY.index(cid) + 1
+        a4, b4 = echo_lab.lab_endpoints(k)
+        other = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, _outer(64, 12, 1, 500))
+        self.check(cid, "INCOMPLETE", "not attributable", captures={
+            "rb": lambda rows: rows + [(t + 0.010, other)],
+            "ra": lambda rows: rows + [(t + 0.012, other)]})
+        # A return of ordinary size only: no envelope was exercised.
+        self.check(cid, "FAIL", "envelope", reqs=[
+            dict(r, back_u=272) for r in R_STORIES[cid]["reqs"]])
+
+    def test_a_secret_in_any_witness_fails(self):
+        cid = "t7-r-rotation"
+        secret = rlab.credential(cid, 8)
+        for name, data in (("a-candidate.log", secret.hex().upper().encode() + b"\n"),
+                           ("a-candidate.log", codec.r_keys(secret, 8)[1])):
+            obs = self.check(cid, "FAIL", "exposed", files={name: data})
+            self.assertEqual(obs["exposed"], ["a-log"])
+
+
+class ResponderOmissionRestorationTests(EchoOmissionRestorationTests):
+    """Omissions and contradictions of 7.R evidence through the real CLI:
+    each loses PASS with the stated exit, and exact restoration returns 0."""
+
+    def run_case(self, damage, want=3):
+        rec = ResponderRecorded(self)
+        self.assertEqual(rec.code, 0, rec.report)
+        self.assertEqual(rec.cli()[0], 0, "the untouched run passes")
+        restore = damage(rec)
+        code, out = rec.cli()
+        self.assertEqual(code, want, out)
+        self.assertNotIn("offline evaluation exit 0", out)
+        restore()
+        code, out = rec.cli()
+        self.assertEqual(code, 0, out)
+
+    def removed(self, name):
+        def damage(r):
+            data = read_bytes(r.path(name))
+            os.remove(r.path(name))
+
+            def restore():
+                with open(r.path(name), "wb") as f:
+                    f.write(data)
+            return restore
+        return damage
+
+    def meta(self, fn):
+        return lambda r: self.json_edit(r, "results.json", lambda o: fn(o["meta"]))
+
+    def test_omit_mandatory_cell(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "lab-observations.json", lambda o: o.pop("t7-r-awg31-envelope")))
+
+    def test_omit_capture_mapping(self):
+        self.run_case(self.removed("lab/t7-r-beyond-peer/s.pcap"))
+
+    def test_omit_oracle_identity(self):
+        self.run_case(self.meta(lambda m: m["identity"].pop("task7_vectors.py")))
+
+    def test_omit_named_test_row(self):
+        name = rstage.REQUIRED_NAMED[3]
+        self.run_case(lambda r: self.file_edit(r, matrix.NAMED_STDOUT, lambda p: write_text(
+            p, named_log([n for n in responder_section()["named_tests"]["names"] if n != name]))))
+
+    def test_omit_named_stderr(self):
+        self.run_case(self.removed(matrix.NAMED_STDERR))
+
+    def test_omit_cleanup_record(self):
+        self.run_case(self.removed(matrix.CLEANUP_RECORD))
+
+    def test_host_inventory_changed(self):
+        self.run_case(lambda r: self.file_edit(
+            r, "host-state-after.txt", lambda p: append_text(p, "t7r1-a\n")))
+
+    def test_omit_host_inventory(self):
+        self.run_case(self.removed("host-state-before.txt"))
+
+    def test_executable_identity_stage_mismatch(self):
+        self.run_case(self.meta(lambda m: m.update(stage="7.I")))
+
+    def test_candidate_identity_entry(self):
+        self.run_case(self.meta(lambda m: m["identity"]["task7_responder.py"].update(
+            candidate_sha256="0" * 64)))
+
+    def test_peer_executable_identity(self):
+        self.run_case(self.meta(lambda m: m["lab"]["peers"]["awg_go"].update(sha256="0" * 64)))
+
+    def test_recorded_verdict_tampered(self):
+        self.run_case(lambda r: self.json_edit(r, "results.json", lambda o: o.update(exit=1)))
+
+    def test_terminal_exit_disagrees(self):
+        self.run_case(lambda r: self.json_edit(
+            r, matrix.CLEANUP_RECORD, lambda o: o.update(harness_exit=3)))
+
+    def test_omit_service_log(self):
+        self.run_case(self.removed("lab/t7-r-rotation/service.jsonl"))
+
+    def test_altered_service_log(self):
+        self.run_case(lambda r: self.file_edit(
+            r, "lab/t7-r-wrong-credential/service.jsonl",
+            lambda p: write_text(p, read_bytes(p).decode().replace('"tag"', '"rate"'))))
+
+    def test_omit_status_trace(self):
+        self.run_case(self.removed("lab/t7-r-no-service/status-trace.json"))
+
+    def test_omit_application_record(self):
+        self.run_case(self.removed("lab/t7-r-tunnel-host/recv-b.jsonl"))
+
+    def test_other_candidate_and_stage(self):
+        rec = ResponderRecorded(self)
+        self.assertEqual(rec.cli(candidate="a" * 40)[0], 3)
+        self.assertEqual(rec.cli(stage="echo")[0], 3)
+        self.assertEqual(rec.cli(stage="hints")[0], 3)
+        self.assertEqual(rec.cli()[0], 0)
+
+    def resealed(self, want, text, **stories):
+        """A run re-derived, re-bound and re-sealed on contradictory
+        witnesses: consistent with itself, and never a PASS."""
+        rec = ResponderRecorded(self, {k.replace("_", "-"): v for k, v in stories.items()})
+        self.assertEqual(rec.code, want, rec.report)
+        code, out = rec.cli()
+        self.assertEqual(code, want, out)
+        self.assertIn(text, out)
+
+    def test_resealed_acceptance_without_return(self):
+        reqs = [dict(r) for r in R_STORIES["t7-r-rotation"]["reqs"]]
+        reqs[3]["back"] = False
+        self.resealed(3, "no returning datagram", t7_r_rotation={"reqs": reqs})
+
+    def test_resealed_confirmation_without_service(self):
+        self.resealed(1, "r_confirmed_max", t7_r_no_service={"samples": r_up((1200,)) + r_down(
+            20, 3)})
+
+    def test_proven_cell_failure_is_one(self):
+        self.resealed(1, "old_key_requests_after", t7_r_rotation={
+            "reqs": R_STORIES["t7-r-rotation"]["reqs"] + [q(45, 176, 7)]})

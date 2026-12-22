@@ -105,8 +105,9 @@ def u_or_none(v):
     return None if v in (None, "none", "absent") else int(v)
 
 
-def summarize(st):
-    """The product's claim, parsed strictly."""
+def summarize(st, unmatched=UNMATCHED):
+    """The product's claim, parsed strictly; `unmatched` are the reasons the
+    configured tier's counter line lists."""
     return {
         "state": st.get("pmtu_state"),
         "tier": st.get("pmtu_tier"),
@@ -122,7 +123,7 @@ def summarize(st):
         "secondary_stop": st.get("pmtu_secondary_stop"),
         "claims": exact_counters("pmtu_secondary_claims", st.get("pmtu_secondary_claims"), CLAIMS),
         "unmatched": exact_counters("pmtu_claimed_unmatched", st.get("pmtu_claimed_unmatched"),
-                                    UNMATCHED),
+                                    unmatched),
     }
 
 
@@ -130,34 +131,35 @@ class Fold:
     """What A's status showed over a window (Branch R: a search is observed,
     not required to complete). Fed sample by sample while a cell runs, and
     replayed from the recorded samples offline, so both give the same
-    result. `until`: `window` is met once I confirmed anything; `confirm`
-    once I confirmed `goal` or more; `fallback` at the local fallback that
+    result. `until`: `window` is met once the tier (`tier`, I unless stage 7.R
+    says R) confirmed anything; `confirm` once it confirmed `goal` or more; `fallback` at the local fallback that
     follows an unreachable secondary (not the fallback A reports before its
     transport qualifies); `ready` at secondary readiness."""
 
-    def __init__(self, until, goal):
-        self.until, self.goal = until, goal
+    def __init__(self, until, goal, tier="i", unmatched=UNMATCHED):
+        self.until, self.goal, self.tier, self.unmatched = until, goal, tier, unmatched
+        self.top = tier + "_confirmed_max"
         self.met = False
-        self.seen = {"i_confirmed_max": None, "scopes_seen": set(), "states_seen": set(),
+        self.seen = {self.top: None, "scopes_seen": set(), "states_seen": set(),
                      "secondary_ready_seen": False, "session_generations": set(),
                      "operational_max": None}
 
     def add(self, raw):
         """Fold one raw status sample; whether the stop condition holds now.
         Raises SetupError for a sample that does not parse."""
-        s = summarize(raw)
+        s = summarize(raw, self.unmatched)
         seen = self.seen
         seen["states_seen"].add(s["state"])
         seen["session_generations"].add(raw.get("pmtu_session_generation"))
         if s["secondary_state"] == "ready":
             seen["secondary_ready_seen"] = True
-        if s["tier"] == "i" and s["confirmed_u"] is not None:
-            seen["i_confirmed_max"] = max(seen["i_confirmed_max"] or 0, s["confirmed_u"])
+        if s["tier"] == self.tier and s["confirmed_u"] is not None:
+            seen[self.top] = max(seen[self.top] or 0, s["confirmed_u"])
             seen["scopes_seen"].add(s["scope"])
         if s["operational_u"] is not None:
             seen["operational_max"] = max(seen["operational_max"] or 0, s["operational_u"])
-        cond = {"window": seen["i_confirmed_max"] is not None,
-                "confirm": (seen["i_confirmed_max"] or 0) >= self.goal,
+        cond = {"window": seen[self.top] is not None,
+                "confirm": (seen[self.top] or 0) >= self.goal,
                 "fallback": (s["state"] == "local_fallback"
                              and s["secondary_state"] == "unreachable"),
                 "ready": s["secondary_state"] == "ready"}[self.until]
@@ -449,7 +451,8 @@ def carrier_us(length, s4):
     `length` bytes could have from any sender at any MTU: the exact seal
     the echo uses, the standard padding to a multiple of 16, or that padding
     capped at an MTU anywhere in between. Competing traffic is accounted
-    over this whole range (conservative: it can only withhold a witness);
+    over this whole range (conservative: it can only withhold a witness; stage 7.R passes a wider
+    range where AmneziaWG padding leaves the size open);
     a return is attributed only at the one U its sender produces
     (`sender_return_us`)."""
     return set(range(length + 32 + s4, 32 + -(-length // 16) * 16 + s4 + 1))
@@ -526,7 +529,7 @@ def sender_digest_error(label, digest, peers):
     return None
 
 
-def sender_return_us(spec, cell, sender, tun_b_report, peers):
+def sender_return_us(spec, cell, sender, tun_b_report, peers, neutral=PADDING_NEUTRAL_KEYS):
     """The returning datagram's U for an echo reply of `length` bytes, as
     a function of `length`: the one U the cell's actual sender seals it as
     (`wg_padded` at its TUN MTU, plus 32 and S4). Every input is in the
@@ -560,11 +563,11 @@ def sender_return_us(spec, cell, sender, tun_b_report, peers):
         if not line:
             continue
         k, _, v = line.partition("=")
-        if k not in PADDING_NEUTRAL_KEYS:
+        if k not in neutral:
             raise SetupError("device key %r leaves the sender's padding open" % k)
         if not v.isdigit():
             raise SetupError("device key %r has no numeric value" % k)
-        s4 = int(v)
+        s4 = int(v) if k == "s4" else s4
     if s4 != cell["s4"]:
         raise SetupError("sender.json gives S4 %d, the cell %r" % (s4, cell["s4"]))
     ifname = sender.get("ifname")
@@ -598,7 +601,8 @@ def flow_times(packets, sport, dport, src=None, dst=None):
 
 
 def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG_B,
-            a_addr=None, b_addr=None, window=MAP_WINDOW_S, copies=(), proven_out=None):
+            a_addr=None, b_addr=None, window=MAP_WINDOW_S, copies=(), proven_out=None,
+            carriers_of=carrier_us):
     """Which outer datagram carried each echo request B's tunnel showed.
 
     `requests` are (timestamp t, inner length L, packet digest); `inner` is
@@ -670,7 +674,7 @@ def mapping(ra, rb, requests, inner, s4, type_known=True, a_port=WG_A, b_port=WG
         disordered = len([x for x in free if at_a[x][0] > at_b[x][0]])
         rivals = [x for x in inner
                   if abs(x[0] - ts) <= window and (x[0], x[2]) != (ts, digest)
-                  and (x[0], x[2]) not in copy_keys and u in carrier_us(x[1], s4)]
+                  and (x[0], x[2]) not in copy_keys and u in carriers_of(x[1], s4)]
         if not rows:
             missing.append(length)
         elif len(free) != 1 or rivals or disordered:
@@ -742,7 +746,7 @@ def exchanges(path, source, target):
 
 def returning(ra, rb, t_reply, length, s4, type_known, used, *, sent_us, a_port=WG_A,
               b_port=WG_B, a_addr=None, b_addr=None, window=MAP_WINDOW_S, reverse=(),
-              reply_sha256=None):
+              reply_sha256=None, carriers_of=carrier_us):
     """The B -> A datagram that carried a reply B's tunnel showed at
     `t_reply` back across R, under the isolation rule `mapping` applies to a
     forward carrier. An outer payload digest identifies one datagram across
@@ -805,7 +809,7 @@ def returning(ra, rb, t_reply, length, s4, type_known, used, *, sent_us, a_port=
     if not free:
         return "earlier"
     rivals = [x for x in reverse if x[2] != reply_sha256
-              and any(x[0] <= t <= x[0] + window and u in carrier_us(x[1], s4)
+              and any(x[0] <= t <= x[0] + window and u in carriers_of(x[1], s4)
                       for _, u, t in free)]
     if len({f[0] for f in free}) != 1 or rivals:
         return "ambiguous"
@@ -847,8 +851,14 @@ def s_order(e, s, back, t_app):
     return None
 
 
-def confirmations(samples, exch, s4, t_app, beyond=False):
-    """Whether every tier-I confirmation A's status shows rests on a
+def session_of(raw):
+    """The session generation a status sample belongs to."""
+    return raw.get("pmtu_session_generation")
+
+
+def confirmations(samples, exch, s4, t_app, beyond=False, tier="i", unmatched=UNMATCHED,
+                  generation=session_of):
+    """Whether every confirmation of `tier` A's status shows rests on a
     witnessed exchange of its own size, and A's verified-claim count on
     witnessed exact replies.
 
@@ -859,8 +869,8 @@ def confirmations(samples, exch, s4, t_app, beyond=False):
     `t_returned` (when R's A side showed the reply's datagram; beyond the
     peer also `s_request` and `s_reply`, S's own times).
 
-    A confirmation is the first sample of a session generation that shows
-    tier I confirmed at U; later samples of that generation showing the same
+    A confirmation is the first sample of a session generation
+    (`generation`, a function of the sample) that shows `tier` confirmed at U; later samples of that generation showing the same
     U are the same standing confirmation (a rekey restarts E, Branch R, and
     every generation confirms anew). It needs a witnessed exchange of
     L = U - 32 - S4 whose request came after the last sample of the previous
@@ -880,13 +890,13 @@ def confirmations(samples, exch, s4, t_app, beyond=False):
     episodes, seen = [], set()
     gen, lower, last, worst = object(), None, None, None
     for t, raw in samples:
-        s = summarize(raw)
-        g = raw.get("pmtu_session_generation")
+        s = summarize(raw, unmatched)
+        g = generation(raw)
         if g != gen:
             lower = last
             gen = g
         last = t
-        if s["tier"] == "i" and s["confirmed_u"] is not None and (g, s["confirmed_u"]) not in seen:
+        if s["tier"] == tier and s["confirmed_u"] is not None and (g, s["confirmed_u"]) not in seen:
             seen.add((g, s["confirmed_u"]))
             u = s["confirmed_u"]
             episodes.append({"generation": g, "u": u, "l": u - 32 - s4, "scope": s["scope"],
@@ -940,7 +950,8 @@ def confirmations(samples, exch, s4, t_app, beyond=False):
         unsupported.append("verified %d at %+.3f s, but only %d witnessed exact replies had "
                            "returned by then" % (worst[1], rel(worst[0]), worst[2]))
     res = {"confirmations": len(episodes), "exchanges": len(exch), "witnessed": len(witnessed),
-           "verified_max": max([summarize(raw)["claims"]["verified"] for _, raw in samples] or [0]),
+           "verified_max": max([summarize(raw, unmatched)["claims"]["verified"]
+                                for _, raw in samples] or [0]),
            "episodes": out, "unsupported": unsupported[:8],
            "unwitnessed": [{"seq": e["seq"], "len": e["len"], "missing": e["missing"]}
                            for e in exch if e.get("missing")][:8]}
@@ -1040,12 +1051,12 @@ def norm(obj):
     return json.loads(json.dumps(obj, sort_keys=True, default=default))
 
 
-def inventory(ev, cid):
+def inventory(ev, cid, roles_of=roles_for, path_of=role_path):
     """Cell `cid`'s witnesses in `ev`: every required file by role, path,
     size and SHA-256. Raises SetupError when one is missing."""
     out = []
-    for role in roles_for(cid):
-        rel = role_path(cid, role)
+    for role in roles_of(cid):
+        rel = path_of(cid, role)
         try:
             with open(_abs(ev, rel), "rb") as f:
                 data = f.read()
@@ -1056,17 +1067,17 @@ def inventory(ev, cid):
     return out
 
 
-def witness_errors(ev, cid, entries):
+def witness_errors(ev, cid, entries, roles_of=roles_for, path_of=role_path):
     """Why `entries` is not the exact, intact witness inventory of cell
     `cid` in `ev`; None when it is."""
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         return "no witness inventory for the cell"
     roles = [e.get("role") for e in entries]
-    want = roles_for(cid)
+    want = roles_of(cid)
     if sorted(map(str, roles)) != sorted(want):
         return "the inventory binds roles %s, not %s" % (sorted(map(str, roles)), sorted(want))
     for e in entries:
-        rel = role_path(cid, e["role"])
+        rel = path_of(cid, e["role"])
         if e.get("path") != rel:
             return "%s is bound as %r, not %s" % (e["role"], e.get("path"), rel)
         try:
@@ -1167,7 +1178,7 @@ def lab_endpoints(k):
     return "10.240.%d.1" % k, "10.241.%d.2" % k
 
 
-def outer_endpoints(cell, tun_a_report):
+def outer_endpoints(cell, tun_a_report, tag=LAB_TAG):
     """(A's, B's) outer address of the flow cell record `cell` was captured
     on. A request's carrier and a reply's return are attributed on exactly
     this flow, so both fields are required: each an IPv4 address string, and
@@ -1187,9 +1198,9 @@ def outer_endpoints(cell, tun_a_report):
     k = cell.get("k")
     if not isinstance(k, int) or isinstance(k, bool) or not 1 <= k <= 255:
         raise SetupError("cell.json: lab cell index k is not usable (%s)" % shown("k"))
-    if "listening on %s%da," % (LAB_TAG, k) not in tun_a_report:
+    if "listening on %s%da," % (tag, k) not in tun_a_report:
         raise SetupError("cell.json: lab cell index k is %d, but A's tunnel capture is not of "
-                         "interface %s%da" % (k, LAB_TAG, k))
+                         "interface %s%da" % (k, tag, k))
     for key, want in zip(("outer_a", "outer_b"), lab_endpoints(k)):
         if cell[key] != want:
             raise SetupError("cell.json: outer endpoint %s is %s, not lab cell %d's %s"
@@ -1567,12 +1578,16 @@ class Lab7I(task6_lab.Lab):
         r = c.ex("b", "ip", "-j", "-d", "link", "show", "dev", c.ifname["b"], check=False)
         return r.stdout if r.returncode == 0 else None
 
+    def fold(self, spec):
+        """What `observe` folds the samples with."""
+        return Fold(spec["until"], spec["goal"])
+
     def observe(self, c, spec, samples):
         """Sample A's status every second for at most the cell's `limit`
         seconds, appending each parsed sample to `samples`, and stop as the
         cell's `until` says (see `Fold`): `confirm` keeps `linger` more
         seconds after its goal; `window` runs the whole window."""
-        fold = Fold(spec["until"], spec["goal"])
+        fold = self.fold(spec)
         stop = None
         end = time.time() + spec["limit"]
         while time.time() < end and (stop is None or time.time() < stop):
