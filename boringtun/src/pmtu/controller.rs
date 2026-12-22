@@ -121,7 +121,6 @@ fn secondary_tier(tier: Tier) -> bool {
 /// One peer direction. Adapters provide truthful metadata and fresh restart entropy.
 /// No clocks, I/O, payload ownership or unbounded event history live here.
 pub struct Controller {
-    available_secondary: &'static [Tier],
     secondary_generation: u64,
     secondary: SecondaryOutcome,
     evidence_wrong_tier: u64,
@@ -183,22 +182,22 @@ impl Config {
         self.secondary?.sizes(s4).map(|(_, ready)| ready)
     }
 
-    /// Whether this configuration's secondary (if any) is accepted by the
-    /// public doors: an enabled tier, not required, SZ-ACCEPT. The Device
+    /// Whether this configuration's secondary (if any) is accepted: tier I or
+    /// R, not required, SZ-ACCEPT. The Device
     /// uses it to stop a secondary a live profile or path change made
     /// unsupportable (contract section 4.4) instead of refusing E.
     #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub(crate) fn secondary_accepted(self) -> bool {
-        self.validate_secondary(PUBLIC_TIERS).is_ok()
+        self.validate_secondary().is_ok()
     }
 
-    fn validate_secondary(self, available: &[Tier]) -> Result<(), ConfigError> {
+    fn validate_secondary(self) -> Result<(), ConfigError> {
         let Some(secondary) = self.secondary else {
             return Ok(());
         };
         if self.policy == Policy::Required
             || self.tier != Tier::E
-            || !available.contains(&secondary.tier)
+            || !secondary_tier(secondary.tier)
             || !self
                 .secondary_ready()
                 .is_some_and(|size| size <= self.floor && size <= self.bootstrap)
@@ -268,41 +267,9 @@ impl Config {
             .min(self.outer_cap.udp_payload(self.actual_ip_headers)?))
     }
 }
-#[cfg(test)]
-pub(super) struct TestTiers(pub(super) &'static [Tier]);
-
-#[cfg(test)]
-pub(super) const TEST_ONLY_TIERS: TestTiers = TestTiers(&[Tier::R]);
-
-/// Secondary tiers the public constructor and doors accept (contract
-/// section 14.1): I from stage 7.I. R stays test-only until 7.R.
-const PUBLIC_TIERS: &[Tier] = &[Tier::I];
-
 impl Controller {
     pub fn new(config: Config, epoch_nonce: [u8; 16]) -> Result<Self, ConfigError> {
-        Self::construct(config, epoch_nonce, PUBLIC_TIERS)
-    }
-
-    #[cfg(test)]
-    pub(super) fn new_for_tier_tests(
-        config: Config,
-        epoch_nonce: [u8; 16],
-        allowed: TestTiers,
-    ) -> Result<Self, ConfigError> {
-        assert!(config
-            .secondary
-            .map_or(true, |secondary| allowed.0.contains(&secondary.tier)));
-        // The bypass adds its tiers to the public ones: a test controller may
-        // later be updated to a publicly accepted tier as well.
-        Self::construct(config, epoch_nonce, &[Tier::I, Tier::R])
-    }
-
-    fn construct(
-        config: Config,
-        epoch_nonce: [u8; 16],
-        available_secondary: &'static [Tier],
-    ) -> Result<Self, ConfigError> {
-        config.validate_secondary(available_secondary)?;
+        config.validate_secondary()?;
         if epoch_nonce == [0; 16] {
             return Err(ConfigError::InvalidIdentity);
         }
@@ -312,7 +279,6 @@ impl Controller {
         seed[..16].copy_from_slice(&epoch_nonce);
         seed[16..].copy_from_slice(b"PMTU jitter v001");
         let mut c = Self {
-            available_secondary,
             secondary_generation: u64::from(config.secondary.is_some()),
             secondary: SecondaryOutcome::None,
             evidence_wrong_tier: 0,
@@ -907,6 +873,21 @@ impl Controller {
             self.reason = Reason::BootstrapProfileTooLarge;
         }
     }
+    /// A responder credential is bound to one target (contract section 8.7):
+    /// no event moves tier R to another target under the credential in use.
+    fn target_keeps_credential(&self, config: &Config) -> Result<(), EventError> {
+        match (self.config.secondary, config.secondary) {
+            (Some(old), Some(new))
+                if old.tier == Tier::R
+                    && new.tier == Tier::R
+                    && old.target != new.target
+                    && old.credential == new.credential =>
+            {
+                Err(EventError::InvalidConfig(ConfigError::InvalidIdentity))
+            }
+            _ => Ok(()),
+        }
+    }
     fn validate_event(&self, event: Event) -> Result<(), EventError> {
         let restart = match event {
             Event::PathChanged {
@@ -916,11 +897,12 @@ impl Controller {
             } => {
                 config.validate().map_err(EventError::InvalidConfig)?;
                 config
-                    .validate_secondary(self.available_secondary)
+                    .validate_secondary()
                     .map_err(EventError::InvalidConfig)?;
                 if path <= self.binding.path || config.peer != self.config.peer {
                     return Err(EventError::InvalidBinding);
                 }
+                self.target_keeps_credential(&config)?;
                 if config.secondary != self.config.secondary
                     && self.secondary_generation == u64::MAX
                 {
@@ -935,7 +917,7 @@ impl Controller {
             } => {
                 config.validate().map_err(EventError::InvalidConfig)?;
                 config
-                    .validate_secondary(self.available_secondary)
+                    .validate_secondary()
                     .map_err(EventError::InvalidConfig)?;
                 if profile <= self.binding.profile
                     || config.family != self.config.family
@@ -944,6 +926,7 @@ impl Controller {
                 {
                     return Err(EventError::InvalidBinding);
                 }
+                self.target_keeps_credential(&config)?;
                 if config.secondary != self.config.secondary
                     && self.secondary_generation == u64::MAX
                 {
@@ -956,7 +939,7 @@ impl Controller {
                 epoch_nonce,
             } => {
                 config
-                    .validate_secondary(self.available_secondary)
+                    .validate_secondary()
                     .map_err(EventError::InvalidConfig)?;
                 if (Config {
                     secondary: self.config.secondary,
@@ -966,15 +949,7 @@ impl Controller {
                 {
                     return Err(EventError::InvalidConfig(ConfigError::InvalidProfile));
                 }
-                if let (Some(old), Some(new)) = (self.config.secondary, config.secondary) {
-                    if old.tier == Tier::R
-                        && new.tier == Tier::R
-                        && old.target != new.target
-                        && old.credential == new.credential
-                    {
-                        return Err(EventError::InvalidConfig(ConfigError::InvalidIdentity));
-                    }
-                }
+                self.target_keeps_credential(&config)?;
                 if self.secondary_generation == u64::MAX || self.binding.evidence == u64::MAX {
                     return Err(EventError::Exhausted);
                 }

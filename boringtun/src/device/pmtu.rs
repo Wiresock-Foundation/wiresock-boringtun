@@ -95,6 +95,10 @@ use crate::pmtu::inner::{
     classify_inner, make_feedback, FeedbackContext, FeedbackLimiter, FeedbackOutcome, FragmentStep,
     InnerDisposition, Ipv4Fragmenter, LinkLayer,
 };
+use crate::pmtu::responder::{
+    self, AckReservation, ResponderCredential, ResponderEpoch, ResponderFlow, ResponderPending,
+};
+use crate::pmtu::secret::SecretKey;
 use crate::pmtu::shared::{Accounting, Initiator};
 #[cfg(test)]
 pub(super) use crate::pmtu::shared::{InitQueue, INIT_DROP_MS, INIT_STALE_MS, INIT_WINDOW};
@@ -139,7 +143,7 @@ const INITIAL_SESSION_WAIT_MS: u64 = 90_000;
 
 /// A peer's opt-in configuration. Sizes are complete UDP payload bytes (U)
 /// except `max_outer`, which is the outer IP packet cap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PmtuSettings {
     pub(super) policy: Policy,
     pub(super) max_outer: u32,
@@ -149,16 +153,38 @@ pub(super) struct PmtuSettings {
     pub(super) receive_max_u: u32,
     pub(super) local_ipv4: Option<Ipv4Addr>,
     pub(super) local_ipv6: Option<Ipv6Addr>,
-    /// The configured inner echo (stage 7.I, `pmtu_secondary=echo`).
-    pub(super) secondary: Option<EchoSettings>,
+    /// The configured secondary: an inner echo (stage 7.I,
+    /// `pmtu_secondary=echo`) or a responder (stage 7.R,
+    /// `pmtu_secondary=responder`).
+    pub(super) secondary: Option<SecondarySettings>,
 }
 
-/// One configured echo target and the operator's scope assertion (contract
-/// section 7.1). Never chosen automatically.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct EchoSettings {
+/// One configured secondary target and the operator's scope assertion
+/// (contract sections 7.1 and 8.1). Never chosen automatically.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SecondarySettings {
     pub(super) target: IpAddr,
     pub(super) scope: SecondaryScope,
+    /// `None`: tier I, the target's own ICMP echo.
+    pub(super) responder: Option<ResponderSettings>,
+}
+
+/// What a tier-R target adds: the service's UDP port and the one credential
+/// bound to that address and port. Every copy of the settings shares the
+/// credential, which is wiped with the last one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ResponderSettings {
+    pub(super) port: u16,
+    pub(super) credential: Arc<ResponderCredential>,
+}
+
+impl SecondarySettings {
+    fn tier(&self) -> Tier {
+        match self.responder {
+            None => Tier::I,
+            Some(_) => Tier::R,
+        }
+    }
 }
 
 impl Default for PmtuSettings {
@@ -176,9 +202,20 @@ impl Default for PmtuSettings {
     }
 }
 
+/// `pmtu_secondary`: the secondary tier a section names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SecondaryKind {
+    None,
+    Echo,
+    Responder,
+}
+
+/// The write-only UAPI key of the responder secret.
+pub(super) const SECRET_KEY: &str = "pmtu_secondary_secret";
+
 /// The PMTU keys of one staged UAPI peer section. `None` is "omitted":
 /// an existing peer keeps that setting, a new peer gets the default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PmtuUpdate {
     pub(super) policy: Option<Policy>,
     pub(super) max_outer: Option<u32>,
@@ -191,10 +228,14 @@ pub(super) struct PmtuUpdate {
     /// configuration and makes no profile transition (stage 7.L, H-LIFE).
     pub(super) os_hints: Option<bool>,
     pub(super) activate: bool,
-    /// `pmtu_secondary`: `Some(true)` echo, `Some(false)` none.
-    pub(super) secondary: Option<bool>,
+    pub(super) secondary: Option<SecondaryKind>,
     pub(super) secondary_target: Option<IpAddr>,
     pub(super) secondary_scope: Option<SecondaryScope>,
+    /// The responder keys (stage 7.R). The secret is staged in its wiped,
+    /// redacted wrapper and is gone with the section.
+    pub(super) secondary_port: Option<u16>,
+    pub(super) secondary_key_id: Option<u32>,
+    pub(super) secondary_secret: Option<Arc<SecretKey>>,
 }
 
 impl PmtuUpdate {
@@ -202,8 +243,27 @@ impl PmtuUpdate {
         *self == Self::default()
     }
 
-    pub(super) fn apply(&self, base: PmtuSettings) -> PmtuSettings {
-        PmtuSettings {
+    /// Whether the section names the secondary or any of its keys.
+    fn names_secondary(&self) -> bool {
+        self.secondary.is_some() || self.has_secondary_fields()
+    }
+
+    fn has_secondary_fields(&self) -> bool {
+        self.secondary_target.is_some()
+            || self.secondary_scope.is_some()
+            || self.has_responder_fields()
+    }
+
+    fn has_responder_fields(&self) -> bool {
+        self.secondary_port.is_some()
+            || self.secondary_key_id.is_some()
+            || self.secondary_secret.is_some()
+    }
+
+    /// The settings this section leaves over `base`, or `Err` for an
+    /// incomplete or contradictory secondary ([`Self::secondary_of`]).
+    pub(super) fn apply(&self, base: PmtuSettings) -> Result<PmtuSettings, ()> {
+        Ok(PmtuSettings {
             policy: self.policy.unwrap_or(base.policy),
             max_outer: self.max_outer.unwrap_or(base.max_outer),
             fallback_u: self.fallback_u.unwrap_or(base.fallback_u),
@@ -211,35 +271,76 @@ impl PmtuUpdate {
             receive_max_u: self.receive_max_u.unwrap_or(base.receive_max_u),
             local_ipv4: self.local_ipv4.unwrap_or(base.local_ipv4),
             local_ipv6: self.local_ipv6.unwrap_or(base.local_ipv6),
-            secondary: self.secondary_of(base.secondary).unwrap_or(base.secondary),
-        }
+            secondary: self.secondary_of(base.secondary.as_ref())?,
+        })
     }
 
     /// The section's resulting secondary over `base`, or `Err` for an
-    /// incomplete or contradictory one: echo without a target, a target or
-    /// scope with `pmtu_secondary=none`, or one with no secondary at all.
+    /// incomplete or contradictory one: a tier without all it needs, a
+    /// target, scope or responder key with `pmtu_secondary=none` or with no
+    /// secondary at all, a responder key with an echo, or half a credential.
+    ///
+    /// Omitted keys keep the value of a `base` of the same tier. A change of
+    /// tier keeps nothing: the target is named again, and the scope is the
+    /// default unless asserted for the new tier. A responder's address or
+    /// port changes only together with a new credential (contract section
+    /// 8.7); the credential in use, named again, is not a new one.
     pub(super) fn secondary_of(
         &self,
-        base: Option<EchoSettings>,
-    ) -> Result<Option<EchoSettings>, ()> {
-        let partial = self.secondary_target.is_some() || self.secondary_scope.is_some();
-        match (self.secondary, base) {
-            (Some(false), _) if partial => Err(()),
-            (Some(false), _) => Ok(None),
-            (Some(true), _) => Ok(Some(EchoSettings {
-                target: self.secondary_target.or(base.map(|b| b.target)).ok_or(())?,
-                scope: self
-                    .secondary_scope
-                    .or(base.map(|b| b.scope))
-                    .unwrap_or_default(),
-            })),
-            (None, Some(b)) => Ok(Some(EchoSettings {
-                target: self.secondary_target.unwrap_or(b.target),
-                scope: self.secondary_scope.unwrap_or(b.scope),
-            })),
-            (None, None) if partial => Err(()),
-            (None, None) => Ok(None),
-        }
+        base: Option<&SecondarySettings>,
+    ) -> Result<Option<SecondarySettings>, ()> {
+        let kind = self.secondary.unwrap_or(match base {
+            None => SecondaryKind::None,
+            Some(b) if b.responder.is_some() => SecondaryKind::Responder,
+            Some(_) => SecondaryKind::Echo,
+        });
+        let tier = match kind {
+            SecondaryKind::None if self.has_secondary_fields() => return Err(()),
+            SecondaryKind::None => return Ok(None),
+            SecondaryKind::Echo if self.has_responder_fields() => return Err(()),
+            SecondaryKind::Echo => Tier::I,
+            SecondaryKind::Responder => Tier::R,
+        };
+        let same = base.filter(|b| b.tier() == tier);
+        let target = self.secondary_target.or(same.map(|b| b.target)).ok_or(())?;
+        let responder = match tier {
+            Tier::R => Some(self.responder_of(target, same)?),
+            _ => None,
+        };
+        Ok(Some(SecondarySettings {
+            target,
+            scope: self
+                .secondary_scope
+                .or(same.map(|b| b.scope))
+                .unwrap_or_default(),
+            responder,
+        }))
+    }
+
+    /// The responder half of [`Self::secondary_of`]: `target` is the
+    /// resulting address, `same` the responder configured before.
+    fn responder_of(
+        &self,
+        target: IpAddr,
+        same: Option<&SecondarySettings>,
+    ) -> Result<ResponderSettings, ()> {
+        let old = same.and_then(|b| b.responder.as_ref().map(|r| (b.target, r)));
+        let port = self.secondary_port.or(old.map(|(_, r)| r.port)).ok_or(())?;
+        let named = match (self.secondary_key_id, &self.secondary_secret) {
+            (None, None) => None,
+            (Some(id), Some(secret)) => Some(ResponderCredential::new(id, secret).ok_or(())?),
+            _ => return Err(()),
+        };
+        // The same value keeps the object, so it is no credential change.
+        let changed = named.filter(|c| old.map_or(true, |(_, r)| *c != *r.credential));
+        let credential = match (changed, old) {
+            (Some(c), _) => Arc::new(c),
+            (None, Some((address, r))) if (address, r.port) == (target, port) => {
+                Arc::clone(&r.credential)
+            }
+            (None, _) => return Err(()),
+        };
+        Ok(ResponderSettings { port, credential })
     }
 
     /// Stage one `pmtu_*` UAPI key. `None`: not a PMTU key. `Some(Err)`: a
@@ -280,12 +381,13 @@ impl PmtuUpdate {
             }
             .map(|v| self.os_hints = Some(v))),
             "pmtu_activate" => ok((val == "true").then(|| self.activate = true)),
-            // Stage 7.I: the configured echo. The responder (7.R) and its
-            // keys do not exist yet: `responder` and every other value, like
-            // any unknown `pmtu_` key, fail the section.
+            // The configured secondary: stage 7.I's echo or stage 7.R's
+            // responder. Any other value, like any unknown `pmtu_` key,
+            // fails the section.
             "pmtu_secondary" => ok(match val {
-                "echo" => Some(true),
-                "none" => Some(false),
+                "echo" => Some(SecondaryKind::Echo),
+                "responder" => Some(SecondaryKind::Responder),
+                "none" => Some(SecondaryKind::None),
                 _ => None,
             }
             .map(|v| self.secondary = Some(v))),
@@ -299,6 +401,15 @@ impl PmtuUpdate {
                 _ => None,
             }
             .map(|v| self.secondary_scope = Some(v))),
+            "pmtu_secondary_port" => ok(parse_bounded(val, 1, u32::from(u16::MAX))
+                .map(|v| self.secondary_port = Some(v as u16))),
+            "pmtu_secondary_key_id" => {
+                ok(parse_bounded(val, 1, u32::MAX).map(|v| self.secondary_key_id = Some(v)))
+            }
+            // Write-only: decoded into its wiped storage, never echoed.
+            SECRET_KEY => {
+                ok(SecretKey::from_hex(val).map(|v| self.secondary_secret = Some(Arc::new(v))))
+            }
             _ => None,
         }
     }
@@ -382,13 +493,17 @@ pub(super) fn echo_source(
     }
 }
 
-/// Contract section 7.1: a target is one unicast address routed to this peer
-/// by AllowedIPs, never local, never the source. Refused (EINVAL, nothing
-/// applied) under every policy, disabled included.
+/// Contract sections 7.1 and 8.1: a target is one unicast address routed to
+/// this peer by AllowedIPs, never local, never the source, and an IPv4 one
+/// for a responder (inner IPv6 has no approved tier-R runtime). Refused
+/// (EINVAL, nothing applied) under every policy, disabled included.
 fn validate_echo(settings: &PmtuSettings, check: &EchoCheck) -> Result<(), ConfigRefusal> {
-    let Some(e) = settings.secondary else {
+    let Some(e) = settings.secondary.as_ref() else {
         return Ok(());
     };
+    if e.responder.is_some() && e.target.is_ipv6() {
+        return Err(ConfigRefusal::Invalid);
+    }
     let unusable = match e.target {
         IpAddr::V4(a) => {
             a.is_unspecified()
@@ -421,16 +536,18 @@ fn validate_echo(settings: &PmtuSettings, check: &EchoCheck) -> Result<(), Confi
 }
 
 /// The adapter-owned identity token of a target: nonzero, stable per
-/// address. The controller's secondary generation tells updates apart.
-fn target_token(target: IpAddr) -> u64 {
-    let v = match target {
+/// address, and for a responder per address and port. The controller's
+/// secondary generation tells updates apart.
+fn target_token(settings: &SecondarySettings) -> u64 {
+    let v = match settings.target {
         IpAddr::V4(a) => u64::from(u32::from(a)),
         IpAddr::V6(a) => {
             let n = u128::from(a);
             (n as u64) ^ ((n >> 64) as u64).rotate_left(17) ^ 0x6000_0000_0000_0000
         }
     };
-    v.max(1)
+    let port = settings.responder.as_ref().map_or(0, |r| r.port);
+    (v ^ u64::from(port) << 32).max(1)
 }
 
 // ---------------------------------------------------------------- process resources
@@ -936,9 +1053,9 @@ enum OutState {
 pub(super) enum Kind {
     CapReq,
     Probe,
-    /// A tier-I echo request at its readiness size (stage 7.I).
+    /// A secondary request (tier I or R) at its readiness size.
     EchoReadiness,
-    /// A tier-I echo request at a probe size (base, floor, candidate,
+    /// A secondary request at a probe size (base, floor, candidate,
     /// confirmation).
     EchoProbe,
     ControlAck,
@@ -1004,7 +1121,7 @@ pub(super) enum Cause {
     /// No writable wait could be arranged for a blocked output (descriptor
     /// clone or poller registration refused, or the Device's bound reached).
     WaitUnavailable,
-    /// An unsent tier-I request whose sealed inner flow -- the TUN source and
+    /// An unsent secondary request whose sealed inner flow -- the TUN source and
     /// the target it was written for -- is no longer the flow the current
     /// facts give: unknown facts, a target now local or a directed
     /// broadcast, a new source, or another target. A local refusal: never a
@@ -1102,11 +1219,138 @@ struct Pin {
     qualified: bool,
 }
 
-// ---------------------------------------------------------------- echo
+// ---------------------------------------------------------------- secondary
 
-/// The request a tier-I adapter can still verify a reply to.
+/// The inner endpoints of a secondary's requests, by tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    Echo(EchoFlow),
+    Responder(ResponderFlow),
+}
+
+impl Flow {
+    fn new(settings: &SecondarySettings, source: IpAddr) -> Option<Self> {
+        match &settings.responder {
+            None => EchoFlow::new(source, settings.target).map(Flow::Echo),
+            Some(r) => ResponderFlow::new(source, settings.target, r.port).map(Flow::Responder),
+        }
+    }
+
+    fn min_inner(self) -> usize {
+        match self {
+            Flow::Echo(f) => echo::min_inner(f.family()),
+            Flow::Responder(f) => responder::min_inner(f.family()),
+        }
+    }
+}
+
+/// What names an epoch on the wire: the ICMP identifier of an echo, the
+/// client port of a responder request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Label {
+    Echo(u16),
+    Port(u16),
+}
+
+/// One adapter epoch, by tier. A responder's holds no key: requests and
+/// replies use the credential of the current settings, so a replaced one is
+/// not kept for an epoch that is retained for claiming only.
+enum Epoch {
+    Echo(EchoEpoch),
+    Responder(ResponderEpoch),
+}
+
+impl Epoch {
+    /// Draw an epoch of `tier` from local entropy; `None` if a draw fails.
+    fn draw(tier: Tier, entropy: &OwnerEntropy) -> Option<Self> {
+        match tier {
+            Tier::R => ResponderEpoch::draw(|d| entropy.draw(d)).map(Epoch::Responder),
+            _ => EchoEpoch::draw(|d| entropy.draw(d)).map(Epoch::Echo),
+        }
+    }
+
+    fn tier(&self) -> Tier {
+        match self {
+            Epoch::Echo(_) => Tier::I,
+            Epoch::Responder(_) => Tier::R,
+        }
+    }
+
+    fn label(&self) -> Label {
+        match self {
+            Epoch::Echo(e) => Label::Echo(e.identifier()),
+            Epoch::Responder(e) => Label::Port(e.client_port()),
+        }
+    }
+}
+
+/// The verified reply of either tier, as the controller's event.
+type Verified = Result<Event, Unmatched>;
+
+/// A serialized secondary request, by tier.
+enum Request {
+    Echo(EchoPending),
+    Responder(ResponderPending),
+}
+
+impl Request {
+    fn probe(&self) -> &ProbeRequest {
+        match self {
+            Request::Echo(p) => &p.probe,
+            Request::Responder(p) => &p.probe,
+        }
+    }
+
+    fn flow(&self) -> Flow {
+        match self {
+            Request::Echo(p) => Flow::Echo(p.request.flow),
+            Request::Responder(p) => Flow::Responder(p.request.flow),
+        }
+    }
+
+    fn label(&self) -> Label {
+        match self {
+            Request::Echo(p) => Label::Echo(p.request.identifier),
+            Request::Responder(p) => Label::Port(p.request.client_port),
+        }
+    }
+
+    /// Whether the claimed reply `x` names an earlier attempt's sequence.
+    fn other_attempt(&self, x: &[u8]) -> bool {
+        match self {
+            Request::Echo(p) => reply_sequence(x).is_some_and(|q| q != p.request.sequence as u16),
+            Request::Responder(p) => {
+                responder::ack_sequence(x).is_some_and(|q| q != p.request.sequence)
+            }
+        }
+    }
+
+    /// The structural match of `x` (contract sections 7.3 and 8.6) with the
+    /// epoch and settings the adapter runs now.
+    fn verify(
+        &self,
+        epoch: &Epoch,
+        settings: &SecondarySettings,
+        x: &[u8],
+        receive: EchoReceive,
+    ) -> Verified {
+        match (self, epoch, &settings.responder) {
+            (Request::Echo(p), Epoch::Echo(e), None) => {
+                echo::match_echo_reply(p, e, x, receive).map(Event::EchoReply)
+            }
+            (Request::Responder(p), Epoch::Responder(_), Some(r)) => {
+                responder::match_responder_reply(p, &r.credential, x, receive)
+                    .map(Event::ResponderReply)
+            }
+            // A request of the tier configured before.
+            _ => Err(Unmatched::Late),
+        }
+    }
+}
+
+/// The request a secondary adapter can still verify a reply to.
 struct EchoTrack {
-    pending: EchoPending,
+    pending: Request,
     /// When the controller emitted it: its local deadline minus this is T.
     emitted: u64,
     /// The full local Sent's time: the network deadline is this plus T.
@@ -1145,19 +1389,21 @@ impl EchoCounters {
     }
 }
 
-/// The tier-I adapter of one owner (stage 7.I): its adapter epochs, the one
-/// request it can verify, the fragment sink, a latched stop and counters.
+/// The secondary adapter of one owner, tier I (stage 7.I) or R (stage 7.R)
+/// as its settings say: its adapter epochs, the one request it can verify,
+/// the fragment sink, a latched stop and counters.
 /// The claim filter it installs in the codec is derived from these and the
 /// controller's evidence generation after every owner entry.
 struct EchoAdapter {
-    settings: EchoSettings,
+    settings: SecondarySettings,
     /// (evidence generation, flow, epoch): the current one and at most one
-    /// retained previous one, claim-only until the controller's expiry.
-    epochs: Vec<(u64, EchoFlow, EchoEpoch)>,
+    /// retained previous one, claim-only until the controller's expiry. The
+    /// retained one may be of the tier configured before.
+    epochs: Vec<(u64, Flow, Epoch)>,
     /// An epoch drawn for the next evidence generation (by a prepared update
     /// or the owner's construction) that is bound once the generation and
     /// the inner source are known.
-    spare: Option<EchoEpoch>,
+    spare: Option<Epoch>,
     /// The inner source of the target's family, from the TUN facts last
     /// seen (contract section 4.3).
     source: Option<IpAddr>,
@@ -1175,7 +1421,7 @@ struct EchoAdapter {
 }
 
 impl EchoAdapter {
-    fn new(settings: EchoSettings) -> Self {
+    fn new(settings: SecondarySettings) -> Self {
         Self {
             settings,
             epochs: Vec::new(),
@@ -1207,20 +1453,35 @@ impl EchoAdapter {
             sink: self.sink,
             ..ClaimFilter::default()
         };
-        let mut slot = 0;
-        for (g, flow, epoch) in self.epochs.iter().rev().take(2) {
+        for (slot, (g, flow, epoch)) in self.epochs.iter().rev().take(2).enumerate() {
             let expires = match *g == current {
                 true => None,
                 false => retained.map(|r| r.expires.0),
             };
-            f.reserved[slot] = Some(Reservation {
-                flow: *flow,
-                identifier: epoch.identifier(),
-                expires,
-            });
-            slot += 1;
+            match (flow, epoch) {
+                (Flow::Echo(flow), Epoch::Echo(e)) => {
+                    f.reserved[slot] = Some(Reservation {
+                        flow: *flow,
+                        identifier: e.identifier(),
+                        expires,
+                    });
+                }
+                (Flow::Responder(flow), Epoch::Responder(e)) => {
+                    f.acks[slot] = Some(AckReservation {
+                        flow: *flow,
+                        client_port: e.client_port(),
+                        expires,
+                    });
+                }
+                _ => {}
+            }
         }
-        (slot > 0 || f.sink.is_some()).then_some(f)
+        (!self.epochs.is_empty() || f.sink.is_some()).then_some(f)
+    }
+
+    /// The flow the current settings and source give, if any.
+    fn flow(&self) -> Option<Flow> {
+        self.source.and_then(|s| Flow::new(&self.settings, s))
     }
 }
 
@@ -1235,26 +1496,30 @@ fn reply_sequence(x: &[u8]) -> Option<u16> {
         .map(|b| u16::from_be_bytes([b[0], b[1]]))
 }
 
-/// The source address and ICMP identifier of a claimed packet `x`, when it
-/// carries an ICMP header (not a non-initial fragment).
-fn reply_fields(x: &[u8]) -> (Option<IpAddr>, Option<u16>) {
+/// The source address and epoch label of a claimed packet `x` -- the ICMP
+/// identifier of an echo reply, the destination port of a responder ACK --
+/// when it carries a transport header (not a non-initial fragment).
+fn reply_fields(x: &[u8]) -> (Option<IpAddr>, Option<Label>) {
+    let label = |protocol: u8, at: usize| {
+        let word = |at: usize| x.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+        match protocol {
+            17 => word(at + 2).map(Label::Port),
+            _ => word(at + 4).map(Label::Echo),
+        }
+    };
     match x.first().map(|b| b >> 4) {
         Some(4) if x.len() >= 20 => {
             let src = IpAddr::from([x[12], x[13], x[14], x[15]]);
-            let ihl = usize::from(x[0] & 0x0f) * 4;
-            let id = x
-                .get(ihl + 4..ihl + 6)
-                .map(|b| u16::from_be_bytes([b[0], b[1]]));
-            (Some(src), id)
+            (Some(src), label(x[9], usize::from(x[0] & 0x0f) * 4))
         }
         Some(6) if x.len() >= 40 => {
             let mut b = [0u8; 16];
             b.copy_from_slice(&x[8..24]);
-            let icmp = if x[6] == 44 { 48 } else { 40 };
-            let id = x
-                .get(icmp + 4..icmp + 6)
-                .map(|b| u16::from_be_bytes([b[0], b[1]]));
-            (Some(IpAddr::from(b)), id)
+            let label = match x[6] {
+                44 => x.get(40).and_then(|next| label(*next, 48)),
+                next => label(next, 40),
+            };
+            (Some(IpAddr::from(b)), label)
         }
         _ => (None, None),
     }
@@ -1314,7 +1579,8 @@ pub(super) struct PeerPmtu {
     /// The connected socket last checked for the error option: its semantic
     /// identity and whether it carries the option (read back, never set).
     hint_socket: Option<(u64, bool)>,
-    /// The configured inner echo's adapter (stage 7.I), while one is set.
+    /// The configured secondary's adapter (stages 7.I and 7.R), while one is
+    /// set.
     echo: Option<EchoAdapter>,
     /// A one-shot preparation failure the next profile preparation reports.
     #[cfg(test)]
@@ -1616,15 +1882,15 @@ fn controller_config(
     Ok(Config {
         policy: settings.policy,
         tier: Tier::E,
-        secondary: settings.secondary.map(|e| SecondaryConfig {
-            tier: Tier::I,
+        secondary: settings.secondary.as_ref().map(|e| SecondaryConfig {
+            tier: e.tier(),
             inner_family: match e.target {
                 IpAddr::V4(_) => Family::Ipv4,
                 IpAddr::V6(_) => Family::Ipv6,
             },
             scope: e.scope,
-            target: target_token(e.target),
-            credential: None,
+            target: target_token(e),
+            credential: e.responder.as_ref().map(|r| r.credential.token()),
         }),
         family,
         peer,
@@ -1750,13 +2016,13 @@ impl PeerPmtu {
         // a refused configuration spends no owner identity.
         Self::validate(&settings, amnezia, endpoint)?;
         let entropy = OwnerEntropy::new();
-        // A configured echo's first adapter epoch (contract section 6.2),
+        // A configured secondary's first adapter epoch (contract section 6.2),
         // bound to the first evidence generation once the inner source is
         // known.
-        let echo = match settings.secondary {
+        let echo = match &settings.secondary {
             Some(e) => {
-                let mut a = EchoAdapter::new(e);
-                a.spare = Some(EchoEpoch::draw(|d| entropy.draw(d)).ok_or(ConfigRefusal::Entropy)?);
+                let mut a = EchoAdapter::new(e.clone());
+                a.spare = Some(Epoch::draw(e.tier(), &entropy).ok_or(ConfigRefusal::Entropy)?);
                 Some(a)
             }
             None => None,
@@ -1863,7 +2129,7 @@ impl PeerPmtu {
         self.id
     }
     pub(super) fn settings(&self) -> PmtuSettings {
-        self.settings
+        self.settings.clone()
     }
     #[cfg(test)]
     pub(super) fn counters(&self) -> Counters {
@@ -1908,7 +2174,7 @@ impl PeerPmtu {
     #[cfg(test)]
     pub(super) fn echo_track(&self) -> Option<(SendHandle, bool)> {
         let t = self.echo.as_ref()?.pending.as_ref()?;
-        Some((t.pending.probe.handle, t.retired))
+        Some((t.pending.probe().handle, t.retired))
     }
     /// The live outputs' identities and kinds, indexed by class.
     #[cfg(test)]
@@ -2110,7 +2376,7 @@ impl PeerPmtu {
                 .echo
                 .as_mut()
                 .and_then(|e| e.pending.as_mut())
-                .filter(|t| t.pending.probe.handle == c.handle)
+                .filter(|t| t.pending.probe().handle == c.handle)
             {
                 t.retired = true;
             }
@@ -2340,8 +2606,10 @@ impl PeerPmtu {
         let qualified = pin.is_some_and(|p| p.qualified);
         self.reconfigure_codec(now);
         let effective = PmtuSettings {
-            secondary: self.echo_target().and(self.settings.secondary),
-            ..self.settings
+            secondary: self
+                .echo_target()
+                .and_then(|_| self.settings.secondary.clone()),
+            ..self.settings.clone()
         };
         let config = controller_config(
             &effective,
@@ -2427,13 +2695,13 @@ impl PeerPmtu {
         let changed = settings.secondary != self.settings.secondary;
         let secondary_only = changed
             && PmtuSettings {
-                secondary: self.settings.secondary,
-                ..settings
+                secondary: self.settings.secondary.clone(),
+                ..settings.clone()
             } == self.settings;
         let running = changed || self.echo.as_ref().is_some_and(|a| a.stopped.is_none());
         let effective = PmtuSettings {
-            secondary: settings.secondary.filter(|_| running),
-            ..settings
+            secondary: settings.secondary.clone().filter(|_| running),
+            ..settings.clone()
         };
         let mut config = controller_config(
             &effective,
@@ -2515,7 +2783,7 @@ impl PeerPmtu {
         // of the secondary itself is refused without one; any other change
         // proceeds, and the owner draws again at its next entry.
         let echo_epoch = match config.secondary {
-            Some(_) => match EchoEpoch::draw(|d| self.entropy.draw(d)) {
+            Some(s) => match Epoch::draw(s.tier, &self.entropy) {
                 Some(e) => Some(e),
                 None if changed => return Err(ConfigRefusal::Entropy),
                 None => None,
@@ -2535,14 +2803,14 @@ impl PeerPmtu {
         })
     }
 
-    /// Restart a stopped echo adapter with its unchanged settings: one
+    /// Restart a stopped secondary adapter with its unchanged settings: one
     /// `SecondaryChanged` with the secondary back in the configuration.
     pub(super) fn prepare_secondary_restart(
         &self,
         amnezia: &AmneziaConfig,
         endpoint: Option<SocketAddr>,
     ) -> Result<PreparedProfile, ConfigRefusal> {
-        let mut p = self.prepare_profile(self.settings, amnezia, true, endpoint)?;
+        let mut p = self.prepare_profile(self.settings.clone(), amnezia, true, endpoint)?;
         let headers = self.headers();
         let config = controller_config(
             &self.settings,
@@ -2561,10 +2829,9 @@ impl PeerPmtu {
             ..self.controller.config()
         };
         Controller::new(config, p.nonce).map_err(|_| ConfigRefusal::Invalid)?;
-        if config.secondary.is_some() {
+        if let Some(s) = config.secondary {
             // The restarted adapter's epoch (section 9.4b A.4).
-            p.echo_epoch =
-                Some(EchoEpoch::draw(|d| self.entropy.draw(d)).ok_or(ConfigRefusal::Entropy)?);
+            p.echo_epoch = Some(Epoch::draw(s.tier, &self.entropy).ok_or(ConfigRefusal::Entropy)?);
         }
         p.config = config;
         p.gen = self.profile_gen;
@@ -2572,9 +2839,10 @@ impl PeerPmtu {
         Ok(p)
     }
 
-    /// The controller's view of the echo after a committed change: the
-    /// adapter follows the settings; a dropped one is stopped visibly.
-    fn update_echo(&mut self, settings: Option<EchoSettings>, dropped: bool, restart: bool) {
+    /// The controller's view of the secondary after a committed change: the
+    /// adapter follows the settings, and with them drops a replaced
+    /// credential; a dropped secondary is stopped visibly.
+    fn update_echo(&mut self, settings: Option<SecondarySettings>, dropped: bool, restart: bool) {
         match settings {
             None => {
                 // A disable removes the claim filter, the retained epoch and
@@ -2583,7 +2851,7 @@ impl PeerPmtu {
                 self.ctx.set_claim(None);
             }
             Some(e) => {
-                let a = self.echo.get_or_insert_with(|| EchoAdapter::new(e));
+                let a = self.echo.get_or_insert_with(|| EchoAdapter::new(e.clone()));
                 if a.settings != e || restart {
                     a.stopped = None;
                 }
@@ -2615,8 +2883,8 @@ impl PeerPmtu {
             // raised; never a selection or readiness event.
             let now = now.0.max(self.last_now);
             let restart = self.echo.as_ref().is_some_and(|a| a.stopped.is_some());
+            self.update_echo(p.settings.secondary.clone(), p.secondary_dropped, restart);
             self.settings = p.settings;
-            self.update_echo(p.settings.secondary, p.secondary_dropped, restart);
             self.pending_probe = None;
             self.event(
                 now,
@@ -2633,6 +2901,7 @@ impl PeerPmtu {
             return;
         }
         let now = now.0.max(self.last_now);
+        let echo = p.settings.secondary.clone();
         self.settings = p.settings;
         self.mandatory = p.mandatory;
         self.profile_gen = p.gen;
@@ -2647,7 +2916,6 @@ impl PeerPmtu {
             }
         }
         self.pending_probe = None;
-        let echo = p.settings.secondary;
         self.update_echo(echo, p.secondary_dropped, false);
         self.event(
             now,
@@ -2660,7 +2928,7 @@ impl PeerPmtu {
         self.install_echo_epoch(epoch, p.echo_source, now);
     }
 
-    /// An owner just attached with a configured echo: its first epoch is
+    /// An owner just attached with a configured secondary: its first epoch is
     /// bound and its discriminator reserved before any traffic is read.
     pub(super) fn echo_attached(&mut self, now: MonotonicMillis) {
         let now = now.0.max(self.last_now);
@@ -2669,9 +2937,9 @@ impl PeerPmtu {
 
     /// After a committed change: the prepared epoch becomes the new evidence
     /// generation's, and the claim filter shows its discriminator at once --
-    /// while E is still selected and before any tier-I request exists
+    /// while E is still selected and before any secondary request exists
     /// (sections 6.1, 6.2 and 9.4b A.4).
-    fn install_echo_epoch(&mut self, epoch: Option<EchoEpoch>, source: Option<IpAddr>, now: u64) {
+    fn install_echo_epoch(&mut self, epoch: Option<Epoch>, source: Option<IpAddr>, now: u64) {
         if let Some(a) = self.echo.as_mut().filter(|a| a.stopped.is_none()) {
             if source.is_some() {
                 a.source = source;
@@ -2702,7 +2970,7 @@ impl PeerPmtu {
         let Some(a) = echo.as_mut().filter(|a| a.stopped.is_none()) else {
             return;
         };
-        let Some(flow) = a.source.and_then(|s| EchoFlow::new(s, a.settings.target)) else {
+        let Some(flow) = a.flow() else {
             return;
         };
         if a.epochs
@@ -2711,9 +2979,10 @@ impl PeerPmtu {
         {
             return;
         }
-        let epoch = match a.spare.take() {
+        let tier = a.settings.tier();
+        let epoch = match a.spare.take().filter(|e| e.tier() == tier) {
             Some(e) => e,
-            None => match EchoEpoch::draw(|d| entropy.draw(d)) {
+            None => match Epoch::draw(tier, entropy) {
                 Some(e) => e,
                 None => {
                     a.epoch_failures = a.epoch_failures.saturating_add(1);
@@ -2942,7 +3211,7 @@ impl PeerPmtu {
         None
     }
 
-    /// Whether an unsent tier-I request may still leave: the adapter is live,
+    /// Whether an unsent secondary request may still leave: the adapter is live,
     /// the current facts give it a flow (a known source that clears the
     /// target), and that flow is the one the tracked request was sealed for.
     /// Retained bytes are never sent for a flow the facts no longer allow.
@@ -2950,12 +3219,12 @@ impl PeerPmtu {
         let Some(a) = self.echo.as_ref().filter(|a| a.stopped.is_none()) else {
             return false;
         };
-        let current = a.source.and_then(|s| EchoFlow::new(s, a.settings.target));
+        let current = a.flow();
         let sealed = a
             .pending
             .as_ref()
-            .filter(|t| !t.retired && out.internal == Some(t.pending.probe.handle))
-            .map(|t| t.pending.request.flow);
+            .filter(|t| !t.retired && out.internal == Some(t.pending.probe().handle))
+            .map(|t| t.pending.flow());
         current.is_some() && current == sealed
     }
 
@@ -2976,7 +3245,7 @@ impl PeerPmtu {
                     .echo
                     .as_mut()
                     .and_then(|e| e.pending.as_mut())
-                    .filter(|t| t.pending.probe.handle == handle)
+                    .filter(|t| t.pending.probe().handle == handle)
                 {
                     t.retired = true;
                 }
@@ -3164,7 +3433,7 @@ impl PeerPmtu {
                             .echo
                             .as_mut()
                             .and_then(|e| e.pending.as_mut())
-                            .filter(|t| t.pending.probe.handle == h)
+                            .filter(|t| t.pending.probe().handle == h)
                         {
                             t.accepted_at.get_or_insert(accepted_at);
                         }
@@ -3594,7 +3863,7 @@ impl PeerPmtu {
         // back once per socket, before anything is sent on it.
         let _ = self.connected_hint_socket(peer);
         // The echo source from the current facts first: expiry rechecks
-        // every unsent tier-I request against it, so retained bytes never
+        // every unsent secondary request against it, so retained bytes never
         // outlive the flow they were sealed for.
         if let Some(a) = self.echo.as_mut() {
             a.source = echo_source(&self.settings, env.tun, a.settings.target);
@@ -3804,9 +4073,10 @@ impl PeerPmtu {
         }
     }
 
-    /// Serialize a tier-I request (contract sections 4 and 7.2): the epoch of
-    /// the request's evidence generation (drawn when that generation began:
-    /// a nonzero identifier and a fresh `K_fill`), a fresh nonzero nonce per attempt
+    /// Serialize a secondary request (contract sections 4, 7.2 and 8.3): the
+    /// epoch of the request's evidence generation (drawn when that generation
+    /// began: for an echo a nonzero identifier and a fresh `K_fill`, for a
+    /// responder a client port and epoch), a fresh nonzero nonce per attempt
     /// drawn only after every codec refusal, and the exact inner packet
     /// sealed by `pmtu_seal_inner`. The adapter keeps what a reply must
     /// repeat. A stopped adapter, an unknown source or an entropy failure is
@@ -3825,13 +4095,17 @@ impl PeerPmtu {
             .echo
             .as_ref()
             .filter(|a| a.stopped.is_none())
-            .map(|a| a.settings)
+            .map(|a| a.settings.clone())
         else {
             return Err(Refusal::Disabled);
         };
         let source =
             echo_source(&self.settings, env.tun, settings.target).ok_or(Refusal::Disabled)?;
-        let flow = EchoFlow::new(source, settings.target).ok_or(Refusal::Disabled)?;
+        let flow = Flow::new(&settings, source).ok_or(Refusal::Disabled)?;
+        let target = TargetId {
+            id: target_token(&settings),
+            generation,
+        };
         let PeerPmtu {
             echo, entropy, ctx, ..
         } = self;
@@ -3848,13 +4122,37 @@ impl PeerPmtu {
             .2;
         let mut built = None;
         let mut build = |inner: &mut [u8]| {
-            if inner.len() < echo::min_inner(flow.family()) {
+            if inner.len() < flow.min_inner() {
                 return Err(Refusal::SizeMismatch);
             }
             let nonce = draw_nonce(&mut *entropy).map_err(|_| Refusal::EntropyFailure)?;
-            let req = echo::write_request(epoch, flow, request.id.sequence, nonce, inner)
-                .map_err(|_| Refusal::SizeMismatch)?;
-            built = Some(req);
+            let sequence = request.id.sequence;
+            built = Some(match (epoch, flow, &settings.responder) {
+                (Epoch::Echo(e), Flow::Echo(f), None) => Request::Echo(EchoPending {
+                    request: echo::write_request(e, f, sequence, nonce, inner)
+                        .map_err(|_| Refusal::SizeMismatch)?,
+                    probe: request,
+                    target,
+                }),
+                (Epoch::Responder(e), Flow::Responder(f), Some(r)) => {
+                    let u = request.target.get();
+                    Request::Responder(ResponderPending {
+                        request: responder::write_request(
+                            &r.credential,
+                            e,
+                            f,
+                            sequence,
+                            nonce,
+                            u,
+                            inner,
+                        )
+                        .map_err(|_| Refusal::SizeMismatch)?,
+                        probe: request,
+                        target,
+                    })
+                }
+                _ => return Err(Refusal::Disabled),
+            });
             Ok(())
         };
         let encoded = {
@@ -3863,17 +4161,10 @@ impl PeerPmtu {
                 .pmtu_seal_inner(ctx, &mut admission, input, &mut build, dst)
                 .map(|e| (e.bytes.len(), e.serialized(), e.handle, e.binding, e.kind))?
         };
-        let req = built.expect("built before the seal");
+        let pending = built.expect("built before the seal");
         adapter.counters.requests = adapter.counters.requests.saturating_add(1);
         adapter.pending = Some(EchoTrack {
-            pending: EchoPending {
-                request: req,
-                probe: request,
-                target: TargetId {
-                    id: target_token(settings.target),
-                    generation,
-                },
-            },
+            pending,
             emitted,
             accepted_at: None,
             retired: false,
@@ -3901,7 +4192,7 @@ impl PeerPmtu {
         };
         a.counters.claimed = a.counters.claimed.saturating_add(1);
         a.reverse_envelope_u = Some(rx.facts.original_u);
-        let (source, identifier) = reply_fields(x);
+        let (source, label) = reply_fields(x);
         if !source.is_some_and(owns) {
             a.counters.unowned = a.counters.unowned.saturating_add(1);
             self.echo_not_routed(now);
@@ -3926,7 +4217,7 @@ impl PeerPmtu {
                     .filter(|t| !t.retired && !t.consumed)
                     .and_then(|t| {
                         t.accepted_at
-                            .map(|at| at + (t.pending.probe.local_deadline.0 - t.emitted))
+                            .map(|at| at + (t.pending.probe().local_deadline.0 - t.emitted))
                     })
                     .filter(|&d| arrival < d);
                 a.sink = Some(FragmentSink {
@@ -3952,7 +4243,7 @@ impl PeerPmtu {
         let Some(track) = a
             .pending
             .as_mut()
-            .filter(|t| identifier == Some(t.pending.request.identifier))
+            .filter(|t| label == Some(t.pending.label()))
         else {
             // No request carries this identifier. The current epoch's: a
             // reply with nothing pending (section 6.3). A retained previous
@@ -3960,11 +4251,8 @@ impl PeerPmtu {
             let current = a
                 .epochs
                 .iter()
-                .any(|(g, _, e)| *g == generation && Some(e.identifier()) == identifier);
-            let previous = a
-                .epochs
-                .iter()
-                .any(|(_, _, e)| Some(e.identifier()) == identifier);
+                .any(|(g, _, e)| *g == generation && Some(e.label()) == label);
+            let previous = a.epochs.iter().any(|(_, _, e)| Some(e.label()) == label);
             a.counters.count(match (current, previous) {
                 (true, _) => Unmatched::Late,
                 (false, true) => Unmatched::PreviousEpoch,
@@ -3974,9 +4262,9 @@ impl PeerPmtu {
             return;
         };
         let Some((_, _, epoch)) = a.epochs.iter().find(|(g, f, e)| {
-            *g == track.pending.probe.binding.evidence
-                && *f == track.pending.request.flow
-                && e.identifier() == track.pending.request.identifier
+            *g == track.pending.probe().binding.evidence
+                && *f == track.pending.flow()
+                && e.label() == track.pending.label()
         }) else {
             a.counters.count(Unmatched::Late);
             return;
@@ -3988,12 +4276,11 @@ impl PeerPmtu {
         };
         if track.consumed {
             // Evidence was produced: an identical reply is a duplicate.
-            a.counters.count(
-                match echo::match_echo_reply(&track.pending, epoch, x, receive) {
+            a.counters
+                .count(match track.pending.verify(epoch, &a.settings, x, receive) {
                     Ok(_) => Unmatched::Duplicate,
                     Err(why) => why,
-                },
-            );
+                });
             return;
         }
         // A reply to no live request: the tracked one was retired, its
@@ -4001,16 +4288,15 @@ impl PeerPmtu {
         // it answers an earlier attempt (section 6.3).
         let deadline = track
             .accepted_at
-            .map(|at| at + (track.pending.probe.local_deadline.0 - track.emitted));
-        let sequence = reply_sequence(x);
+            .map(|at| at + (track.pending.probe().local_deadline.0 - track.emitted));
         if track.retired
             || deadline.is_some_and(|d| rx.facts.arrived_at.0 >= d)
-            || sequence.is_some_and(|q| q != track.pending.request.sequence as u16)
+            || track.pending.other_attempt(x)
         {
             a.counters.count(Unmatched::Late);
             return;
         }
-        let reply = match echo::match_echo_reply(&track.pending, epoch, x, receive) {
+        let reply = match track.pending.verify(epoch, &a.settings, x, receive) {
             Err(why) => {
                 a.counters.count(why);
                 return;
@@ -4019,8 +4305,8 @@ impl PeerPmtu {
         };
         track.consumed = true;
         a.counters.verified = a.counters.verified.saturating_add(1);
-        let handle = track.pending.probe.handle;
-        self.event(now, Event::EchoReply(reply));
+        let handle = track.pending.probe().handle;
+        self.event(now, reply);
         // The reply ends the request's codec lifecycle as a matched ACK does,
         // so its accepted output no longer holds the initiated slot until the
         // old network deadline: the next request goes out at its own slot.
@@ -4071,7 +4357,7 @@ impl PeerPmtu {
         }
     }
 
-    /// The echo target while the adapter is configured and running.
+    /// The secondary target while the adapter is configured and running.
     pub(super) fn echo_target(&self) -> Option<IpAddr> {
         self.echo
             .as_ref()
@@ -4622,9 +4908,9 @@ pub(super) struct DevicePmtu {
     pub(super) fds: Vec<std::os::unix::io::RawFd>,
     pub(super) owners: BTreeMap<u64, Arc<Mutex<Peer>>>,
     pub(super) tun: Mutex<TunFacts>,
-    /// Validated echo settings of disabled peers, stored inert (D-SEL3), by
-    /// public key. No owner, socket, request or claim exists for them.
-    pub(super) inert: Mutex<HashMap<[u8; 32], EchoSettings>>,
+    /// Validated secondary settings of disabled peers, stored inert (D-SEL3),
+    /// by public key. No owner, socket, request or claim exists for them.
+    pub(super) inert: Mutex<HashMap<[u8; 32], SecondarySettings>>,
     /// Test seam: the TUN facts of a socketpair TUN, which has no interface
     /// to read them from. A refresh installs these instead.
     #[cfg(test)]
@@ -5251,15 +5537,13 @@ impl super::Device {
         allowed_ips: &[super::peer::AllowedIP],
     ) -> Result<Plan, ConfigRefusal> {
         let current = self.peers.get(key).cloned();
-        let inert = self.pmtu.inert.lock().get(key.as_bytes()).copied();
-        // A section that names, keeps or sources an echo is validated against
+        let inert = self.pmtu.inert.lock().get(key.as_bytes()).cloned();
+        // A section that names, keeps or sources a secondary is validated against
         // the interface as it is now: the cached facts are refreshed only
         // while owners are active, so a first configuration (or one with
         // only inert settings) would otherwise see none (section 7.1). Only
         // such a section can produce a secondary, so only it needs routes.
-        let echo_facts = update.secondary.is_some()
-            || update.secondary_target.is_some()
-            || update.secondary_scope.is_some()
+        let echo_facts = update.names_secondary()
             || update.local_ipv4.is_some()
             || update.local_ipv6.is_some()
             || inert.is_some()
@@ -5494,7 +5778,7 @@ pub(super) struct PreparedProfile {
     secondary_dropped: bool,
     /// The running secondary's adapter epoch for the generation the commit
     /// starts (section 9.4b A.4); drawn into its wiped storage.
-    echo_epoch: Option<EchoEpoch>,
+    echo_epoch: Option<Epoch>,
     /// The echo's inner source under the Device's TUN facts at preparation.
     echo_source: Option<IpAddr>,
 }
@@ -5505,6 +5789,7 @@ impl PreparedProfile {
         self.echo_source = self
             .settings
             .secondary
+            .as_ref()
             .and_then(|e| echo_source(&self.settings, tun, e.target));
         self
     }
@@ -5534,10 +5819,10 @@ pub(super) enum Plan {
     /// it, never a profile transition (stage 7.L).
     Hints(Box<Plan>, bool),
     /// A disabled peer without an owner: store (or clear) its validated
-    /// echo, inert -- no owner, socket, request or claim (D-SEL3).
-    Inert(Option<EchoSettings>),
-    /// Explicit disable that keeps the validated echo stored inert.
-    DisableInert(EchoSettings),
+    /// secondary, inert -- no owner, socket, request or claim (D-SEL3).
+    Inert(Option<SecondarySettings>),
+    /// Explicit disable that keeps the validated secondary stored inert.
+    DisableInert(SecondarySettings),
 }
 
 /// Resolve `update` against a peer's current owner settings, building any
@@ -5578,7 +5863,7 @@ pub(super) fn prepare(
 pub(super) fn prepare_with(
     process: &Arc<ProcessPmtu>,
     current: Option<&PeerPmtu>,
-    inert: Option<EchoSettings>,
+    inert: Option<SecondarySettings>,
     check: &EchoCheck,
     update: &PmtuUpdate,
     amnezia: &AmneziaConfig,
@@ -5590,7 +5875,7 @@ pub(super) fn prepare_with(
     // of it alone makes no profile transition.
     let profile = PmtuUpdate {
         os_hints: None,
-        ..*update
+        ..update.clone()
     };
     let plan = prepare_profile_plan(
         process, current, inert, check, &profile, amnezia, endpoint, ordinary, ensure,
@@ -5618,7 +5903,7 @@ pub(super) fn prepare_with(
 fn prepare_profile_plan(
     process: &Arc<ProcessPmtu>,
     current: Option<&PeerPmtu>,
-    inert: Option<EchoSettings>,
+    inert: Option<SecondarySettings>,
     check: &EchoCheck,
     update: &PmtuUpdate,
     amnezia: &AmneziaConfig,
@@ -5631,11 +5916,13 @@ fn prepare_profile_plan(
         // unchanged values make no transition; any PMTU change or activation
         // is refused before the section changes anything.
         let base = o.settings();
-        let next = update.apply(base);
-        return match next.policy {
-            Policy::Disabled => Ok(Plan::Disable),
-            _ if next == base && !update.activate => Ok(Plan::Keep),
-            _ => Err(ConfigRefusal::RestartRequired),
+        return match update.apply(base.clone()) {
+            // A contradictory secondary fails the section here as it does for
+            // a running owner; before 7.R it was read as "unchanged".
+            Err(()) => Err(ConfigRefusal::Invalid),
+            Ok(next) if next.policy == Policy::Disabled => Ok(Plan::Disable),
+            Ok(next) if next == base && !update.activate => Ok(Plan::Keep),
+            Ok(_) => Err(ConfigRefusal::RestartRequired),
         };
     }
     // No PMTU setting changes: only an ordinary change of an enabled peer
@@ -5656,7 +5943,7 @@ fn prepare_profile_plan(
     }
     let base = current.map_or_else(
         || PmtuSettings {
-            secondary: inert,
+            secondary: inert.clone(),
             ..PmtuSettings::default()
         },
         PeerPmtu::settings,
@@ -5664,18 +5951,15 @@ fn prepare_profile_plan(
     // The section's secondary keys are validated in full under every
     // policy, disabled included, before anything changes (D-SEL3): a
     // contradictory set or an unusable target fails the section.
-    let echo_keys = update.secondary.is_some()
-        || update.secondary_target.is_some()
-        || update.secondary_scope.is_some();
-    update
-        .secondary_of(base.secondary)
+    let echo_keys = update.names_secondary();
+    let next = update
+        .apply(base.clone())
         .map_err(|_| ConfigRefusal::Invalid)?;
-    let next = update.apply(base);
     let activating = current.is_none() && next.policy != Policy::Disabled;
     if echo_keys || activating {
         validate_echo(&next, check)?;
     }
-    // D-SEL3 (sections 9.4 and 9.4a): an echo a disabled section stores inert
+    // D-SEL3 (sections 9.4 and 9.4a): a secondary a disabled section stores inert
     // is validated as an active configuration would be -- SZ-ACCEPT against
     // the section's bootstrap and family floor, and every field it needs --
     // before anything is stored, with the same refusal as for preferred.
@@ -5686,7 +5970,7 @@ fn prepare_profile_plan(
         PeerPmtu::validate(
             &PmtuSettings {
                 policy: Policy::Preferred,
-                ..next
+                ..next.clone()
             },
             amnezia,
             endpoint,
@@ -5699,7 +5983,7 @@ fn prepare_profile_plan(
             Some(e) => Ok(Plan::DisableInert(e)),
             None => Ok(Plan::Disable),
         },
-        // A stopped echo adapter restarts when the section names the
+        // A stopped secondary adapter restarts when the section names the
         // secondary again, even with unchanged values.
         (Some(owner), _)
             if next == base
@@ -5718,7 +6002,7 @@ fn prepare_profile_plan(
         (None, _) => {
             PeerPmtu::validate(&next, amnezia, endpoint)?;
             ensure()?;
-            let mut owner = PeerPmtu::new(process, next, amnezia, endpoint)?;
+            let mut owner = PeerPmtu::new(process, next.clone(), amnezia, endpoint)?;
             if let Some(a) = owner.echo.as_mut() {
                 a.source = echo_source(&next, check.tun, a.settings.target);
             }
@@ -6167,7 +6451,7 @@ pub(super) fn write_status(peer: &mut Peer, now: MonotonicMillis, w: &mut impl i
         o.drain_cancellations();
         let s = o.controller.status();
         let inner = o.inner_mps(p).map(|i| i.0);
-        let set = o.settings;
+        let set = o.settings.clone();
         writeln!(w, "pmtu_policy={}", policy_name(set.policy));
         writeln!(w, "pmtu_max_outer={}", set.max_outer);
         writeln!(w, "pmtu_fallback_u={}", opt_u(set.fallback_u));
@@ -6319,21 +6603,33 @@ fn scope_name(scope: SecondaryScope) -> &'static str {
     }
 }
 
-/// The settings lines of a configured echo.
-fn write_echo_settings(e: &EchoSettings, w: &mut impl io::Write) {
-    let _ = writeln!(w, "pmtu_secondary=echo");
+/// The settings lines of a configured secondary. A responder's key
+/// identifier is public (every request carries it); its secret is
+/// write-only, and nothing here or elsewhere reports it, not even that it
+/// is set.
+fn write_echo_settings(e: &SecondarySettings, w: &mut impl io::Write) {
+    let tier = match e.responder {
+        None => "echo",
+        Some(_) => "responder",
+    };
+    let _ = writeln!(w, "pmtu_secondary={}", tier);
     let _ = writeln!(w, "pmtu_secondary_target={}", e.target);
     let _ = writeln!(w, "pmtu_secondary_scope={}", scope_name(e.scope));
+    if let Some(r) = &e.responder {
+        let _ = writeln!(w, "pmtu_secondary_port={}", r.port);
+        let _ = writeln!(w, "pmtu_secondary_key_id={}", r.credential.key_id());
+    }
 }
 
-/// A disabled peer's inert stored echo (D-SEL3): its settings and
+/// A disabled peer's inert stored secondary (D-SEL3): its settings and
 /// `pmtu_secondary_state=inert`, nothing else.
-pub(super) fn write_inert(e: &EchoSettings, w: &mut impl io::Write) {
+pub(super) fn write_inert(e: &SecondarySettings, w: &mut impl io::Write) {
     write_echo_settings(e, w);
     let _ = writeln!(w, "pmtu_secondary_state=inert");
 }
 
-/// The echo lines of an opted-in peer (stage 7.I), after the existing ones.
+/// The secondary lines of an opted-in peer, after the existing ones; the
+/// unmatched counts list the reasons that exist for its tier.
 /// A peer without a secondary reports `pmtu_secondary=none` only.
 #[allow(unused_must_use)]
 fn write_echo_status(o: &PeerPmtu, s: &crate::pmtu::Status, w: &mut impl io::Write) {
@@ -6360,13 +6656,15 @@ fn write_echo_status(o: &PeerPmtu, s: &crate::pmtu::Status, w: &mut impl io::Wri
         c.requests, c.claimed, c.verified, c.unowned
     );
     let mut line = String::from("pmtu_claimed_unmatched=");
-    for (i, why) in Unmatched::ALL.iter().enumerate() {
+    let tier = a.settings.tier();
+    let listed = Unmatched::ALL.iter().zip(&c.unmatched);
+    for (i, (why, count)) in listed.filter(|(w, _)| w.applies(tier)).enumerate() {
         if i > 0 {
             line.push(',');
         }
         line.push_str(why.name());
         line.push(':');
-        line.push_str(&c.unmatched[i].to_string());
+        line.push_str(&count.to_string());
     }
     writeln!(w, "{}", line);
 }
@@ -6570,14 +6868,17 @@ impl PeerPmtu {
         })
     }
 
-    /// The adapter's epochs as (evidence generation, identifier), oldest
-    /// first, whether a prepared epoch waits, and failed draws.
+    /// The adapter's epochs as (evidence generation, echo identifier or
+    /// client port), oldest first, whether a prepared epoch waits, and failed
+    /// draws.
     pub(super) fn echo_epochs(&self) -> Option<(Vec<(u64, u16)>, bool, u64)> {
         self.echo.as_ref().map(|a| {
             (
                 a.epochs
                     .iter()
-                    .map(|(g, _, e)| (*g, e.identifier()))
+                    .map(|(g, _, e)| match e.label() {
+                        Label::Echo(id) | Label::Port(id) => (*g, id),
+                    })
                     .collect(),
                 a.spare.is_some(),
                 a.epoch_failures,

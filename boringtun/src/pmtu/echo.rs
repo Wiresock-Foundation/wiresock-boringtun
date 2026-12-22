@@ -9,7 +9,9 @@
 //! - [`delimit`] finds the inner packet X inside an authenticated transport
 //!   plaintext (section 5.1a); trailing transport padding is never read;
 //! - [`pre_claim`] is the stateless structural predicate that reserves the
-//!   section 6.1 discriminator (and the section 6.4/6.5 fragment rules);
+//!   section 6.1 discriminators of both secondary tiers (the responder's ACK,
+//!   [`super::responder`], is the UDP one) and applies the section 6.4/6.5
+//!   fragment rules;
 //! - [`match_echo_reply`] is the section 7.3 matcher and the only runtime
 //!   caller of [`VerifiedEchoReply::new`]. The Device calls it only after the
 //!   reply was authenticated, replay-checked and its source found inside the
@@ -24,6 +26,7 @@
 // pure functions for their tests.
 #![cfg_attr(not(all(feature = "device", target_os = "linux")), allow(dead_code))]
 
+use super::responder::AckReservation;
 use super::secret::FillKey;
 use super::*;
 use ring::hmac;
@@ -50,6 +53,7 @@ const ICMP_HEADER: usize = 8;
 const FRAGMENT_HEADER: usize = 8;
 const ICMP: u8 = 1;
 const ICMPV6: u8 = 58;
+const UDP: u8 = 17;
 const IPV6_FRAGMENT: u8 = 44;
 const BLOCK: usize = 32;
 
@@ -66,7 +70,7 @@ pub(crate) fn min_inner(family: Family) -> usize {
     overhead(family) + MIN_PAYLOAD
 }
 
-fn family_of(addr: IpAddr) -> Family {
+pub(crate) fn family_of(addr: IpAddr) -> Family {
     match addr {
         IpAddr::V4(_) => Family::Ipv4,
         IpAddr::V6(_) => Family::Ipv6,
@@ -187,7 +191,7 @@ pub(crate) enum EchoError {
 }
 
 /// One's-complement Internet checksum of `chunks`, as one byte stream.
-fn checksum(chunks: &[&[u8]]) -> u16 {
+pub(crate) fn checksum(chunks: &[&[u8]]) -> u16 {
     let mut sum = 0u32;
     let mut odd: Option<u8> = None;
     for chunk in chunks {
@@ -360,11 +364,15 @@ impl Reservation {
     }
 }
 
-/// The reserved discriminators of a configured echo -- the current epoch's
-/// and at most one retained previous epoch's -- and the fragment sink.
+/// The reserved discriminators of a configured secondary -- the current
+/// epoch's and at most one retained previous epoch's, each of the tier that
+/// epoch belongs to -- and the fragment sink.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClaimFilter {
+    /// Echo replies (tier I).
     pub(crate) reserved: [Option<Reservation>; 2],
+    /// Responder ACKs (tier R).
+    pub(crate) acks: [Option<AckReservation>; 2],
     pub(crate) sink: Option<FragmentSink>,
 }
 
@@ -381,7 +389,7 @@ impl ClaimFilter {
                 }),
                 None,
             ],
-            sink: None,
+            ..Self::default()
         }
     }
 
@@ -406,7 +414,8 @@ impl ClaimFilter {
 /// What [`pre_claim`] reserved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Claim {
-    /// An unfragmented echo reply carrying the discriminator.
+    /// An unfragmented echo reply or responder ACK carrying a reserved
+    /// discriminator.
     Reply,
     /// A first fragment carrying it; consumed, it creates the sink record.
     FirstFragment {
@@ -428,9 +437,10 @@ fn icmp_discriminator(icmp: &[u8], reply_type: u8, identifier: u16) -> bool {
 }
 
 /// The addresses, protocol, fragment identification, offset and More flag
-/// of `x`, and where its ICMP header starts when it is an unfragmented or
-/// first fragment carrying ICMP/ICMPv6 directly (after one Fragment header
-/// for IPv6). `None` for anything else, including other extension headers.
+/// of `x`, and where its transport header starts when it is an unfragmented
+/// or first fragment carrying ICMP/ICMPv6 or UDP directly (after one Fragment
+/// header for IPv6). `None` for anything else, including other extension
+/// headers.
 struct Shape {
     source: IpAddr,
     destination: IpAddr,
@@ -438,50 +448,50 @@ struct Shape {
     id: u32,
     offset: u16,
     more: bool,
-    icmp: usize,
+    transport: usize,
 }
 
 fn shape(x: &[u8]) -> Option<Shape> {
     match x.first()? >> 4 {
-        4 if x.len() >= V4_HEADER && x[9] == ICMP => {
+        4 if x.len() >= V4_HEADER && matches!(x[9], ICMP | UDP) => {
             let frag = u16::from_be_bytes([x[6], x[7]]);
             let ihl = usize::from(x[0] & 0x0f) * 4;
             (ihl >= V4_HEADER).then(|| Shape {
                 source: IpAddr::from([x[12], x[13], x[14], x[15]]),
                 destination: IpAddr::from([x[16], x[17], x[18], x[19]]),
-                protocol: ICMP,
+                protocol: x[9],
                 id: u32::from(u16::from_be_bytes([x[4], x[5]])),
                 offset: frag & 0x1fff,
                 more: frag & 0x2000 != 0,
-                icmp: ihl,
+                transport: ihl,
             })
         }
         6 if x.len() >= V6_HEADER => {
             let source = IpAddr::from(<[u8; 16]>::try_from(&x[8..24]).ok()?);
             let destination = IpAddr::from(<[u8; 16]>::try_from(&x[24..40]).ok()?);
             match x[6] {
-                ICMPV6 => Some(Shape {
+                ICMPV6 | UDP => Some(Shape {
                     source,
                     destination,
-                    protocol: ICMPV6,
+                    protocol: x[6],
                     id: 0,
                     offset: 0,
                     more: false,
-                    icmp: V6_HEADER,
+                    transport: V6_HEADER,
                 }),
                 IPV6_FRAGMENT => {
                     let f = x.get(V6_HEADER..V6_HEADER + FRAGMENT_HEADER)?;
-                    (f[0] == ICMPV6)
+                    matches!(f[0], ICMPV6 | UDP)
                         .then(|| Shape {
                             source,
                             destination,
-                            protocol: ICMPV6,
+                            protocol: f[0],
                             id: u32::from_be_bytes([f[4], f[5], f[6], f[7]]),
                             offset: u16::from_be_bytes([f[2], f[3]]) >> 3,
                             // A Fragment header with offset 0 and M clear is
                             // never an unfragmented reply.
                             more: f[3] & 1 != 0,
-                            icmp: V6_HEADER + FRAGMENT_HEADER,
+                            transport: V6_HEADER + FRAGMENT_HEADER,
                         })
                         .filter(|s| s.offset != 0 || s.more)
                 }
@@ -495,7 +505,7 @@ fn shape(x: &[u8]) -> Option<Shape> {
 /// The structural claim predicate over a delimited inner packet `x`
 /// (sections 6.1, 6.4 and 6.5). Pure: it reads only `x`, the filter and the
 /// time. Anything it does not reserve -- user pings, requests from the
-/// target, other extension headers -- stays ordinary data.
+/// target, other UDP traffic, other extension headers -- stays ordinary data.
 pub(crate) fn pre_claim(x: &[u8], filter: &ClaimFilter, now: u64) -> Option<Claim> {
     let s = shape(x)?;
     if s.offset != 0 {
@@ -503,30 +513,37 @@ pub(crate) fn pre_claim(x: &[u8], filter: &ClaimFilter, now: u64) -> Option<Clai
             .sink_matches(s.source, s.destination, s.protocol, s.id, now)
             .then_some(Claim::Fragment);
     }
-    let reply_type = match s.protocol {
-        ICMP => 0,
-        _ => 129,
+    let transport = x.get(s.transport..)?;
+    let reserved = match s.protocol {
+        UDP => filter
+            .acks
+            .iter()
+            .flatten()
+            .any(|r| r.reserves(s.source, s.destination, transport, now)),
+        protocol => {
+            let reply_type = match protocol {
+                ICMP => 0,
+                _ => 129,
+            };
+            filter.reserved.iter().flatten().any(|r| {
+                r.live(now)
+                    && r.flow.target == s.source
+                    && r.flow.source == s.destination
+                    && icmp_discriminator(transport, reply_type, r.identifier)
+            })
+        }
     };
-    let fragmented = s.more || (s.protocol == ICMPV6 && s.icmp != V6_HEADER);
-    filter
-        .reserved
-        .iter()
-        .flatten()
-        .filter(|r| r.live(now))
-        .find(|r| {
-            r.flow.target == s.source
-                && r.flow.source == s.destination
-                && icmp_discriminator(&x[s.icmp..], reply_type, r.identifier)
-        })
-        .map(|_| match fragmented {
-            true => Claim::FirstFragment {
-                source: s.source,
-                destination: s.destination,
-                protocol: s.protocol,
-                id: s.id,
-            },
-            false => Claim::Reply,
-        })
+    // An IPv6 Fragment header is a fragment whatever its M flag says.
+    let fragmented = s.more || (x[0] >> 4 == 6 && s.transport != V6_HEADER);
+    reserved.then(|| match fragmented {
+        true => Claim::FirstFragment {
+            source: s.source,
+            destination: s.destination,
+            protocol: s.protocol,
+            id: s.id,
+        },
+        false => Claim::Reply,
+    })
 }
 
 /// Why a claimed packet produced no evidence. Each is counted as
@@ -562,10 +579,22 @@ pub(crate) enum Unmatched {
     Duplicate,
     /// A retained previous epoch's identifier: claimed, never evidence.
     PreviousEpoch,
+    // Tier R only (contract section 8.6).
+    /// The ACK's UDP length or checksum.
+    Udp,
+    KeyId,
+    /// Another client epoch than the request's.
+    Epoch,
+    /// `request_u`, `inner_len` or `payload_len` is not the request's.
+    Mapping,
+    /// `received_len` is not the Q sent.
+    ReceivedLength,
+    RequestTag,
+    AckTag,
 }
 
 impl Unmatched {
-    pub(crate) const ALL: [Unmatched; 18] = [
+    pub(crate) const ALL: [Unmatched; 25] = [
         Unmatched::Fragment,
         Unmatched::Header,
         Unmatched::IpChecksum,
@@ -584,7 +613,30 @@ impl Unmatched {
         Unmatched::StalePath,
         Unmatched::Duplicate,
         Unmatched::PreviousEpoch,
+        Unmatched::Udp,
+        Unmatched::KeyId,
+        Unmatched::Epoch,
+        Unmatched::Mapping,
+        Unmatched::ReceivedLength,
+        Unmatched::RequestTag,
+        Unmatched::AckTag,
     ];
+
+    /// Whether a claimed packet of `tier` can be counted under this reason:
+    /// what that tier's status line lists.
+    pub(crate) fn applies(self, tier: Tier) -> bool {
+        match self {
+            Unmatched::Type | Unmatched::IcmpChecksum | Unmatched::Filler => tier == Tier::I,
+            Unmatched::Udp
+            | Unmatched::KeyId
+            | Unmatched::Epoch
+            | Unmatched::Mapping
+            | Unmatched::ReceivedLength
+            | Unmatched::RequestTag
+            | Unmatched::AckTag => tier == Tier::R,
+            _ => true,
+        }
+    }
 
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -606,6 +658,13 @@ impl Unmatched {
             Unmatched::StalePath => "stale_path",
             Unmatched::Duplicate => "duplicate",
             Unmatched::PreviousEpoch => "previous_epoch",
+            Unmatched::Udp => "udp",
+            Unmatched::KeyId => "key_id",
+            Unmatched::Epoch => "epoch",
+            Unmatched::Mapping => "mapping",
+            Unmatched::ReceivedLength => "received_length",
+            Unmatched::RequestTag => "request_tag",
+            Unmatched::AckTag => "ack_tag",
         }
     }
 }

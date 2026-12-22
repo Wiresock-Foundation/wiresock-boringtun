@@ -5231,6 +5231,193 @@ mod echo_rx {
         }
     }
 
+    // ------------------------------------------- stage 7.R, responder ACKs
+
+    use crate::pmtu::responder::{
+        self as responder_codec, match_responder_reply, AckReservation, ResponderCredential,
+        ResponderEpoch, ResponderFlow, ResponderPending, ResponderRequest,
+    };
+
+    const R_SECRET: [u8; 32] = [0x44; 32];
+    const R_PORT: u16 = 50_321;
+
+    fn r_credential() -> ResponderCredential {
+        let secret = crate::pmtu::secret::SecretKey::from_bytes(R_SECRET);
+        ResponderCredential::new(9, &secret).unwrap()
+    }
+
+    fn r_flow(v6: bool) -> ResponderFlow {
+        match v6 {
+            false => ResponderFlow::new(A4.into(), B4.into(), 4797).unwrap(),
+            true => ResponderFlow::new(A6.into(), B6.into(), 4797).unwrap(),
+        }
+    }
+
+    fn r_filter(v6: bool) -> ClaimFilter {
+        ClaimFilter {
+            acks: [
+                Some(AckReservation {
+                    flow: r_flow(v6),
+                    client_port: R_PORT,
+                    expires: None,
+                }),
+                None,
+            ],
+            ..ClaimFilter::default()
+        }
+    }
+
+    /// A's sealed tier-R request at `target` and the service's ACK packet,
+    /// built from what B's tunnel decrypts.
+    fn r_exchange(
+        amnezia: AmneziaConfig,
+        v6: bool,
+        target: u32,
+    ) -> (End, End, ResponderPending, Vec<u8>) {
+        let (mut a, mut b) = ends(amnezia);
+        a.ctx.set_claim(Some(r_filter(v6)));
+        let r = echo_request(RequestKind::SecondaryProbe, 1, target, 0);
+        let input = EncodeInput {
+            request: &r,
+            emitted_at: at(0),
+            srtt_ms: None,
+            limits: a.limits,
+            now: at(0),
+        };
+        let mut built: Option<ResponderRequest> = None;
+        let mut build = |inner: &mut [u8]| {
+            let e = ResponderEpoch::new(R_PORT, [5; 16]).unwrap();
+            built = Some(
+                responder_codec::write_request(
+                    &r_credential(),
+                    &e,
+                    r_flow(v6),
+                    1,
+                    ECHO_NONCE,
+                    target,
+                    inner,
+                )
+                .map_err(|_| Refusal::SizeMismatch)?,
+            );
+            Ok(())
+        };
+        let mut dst = vec![0u8; MAX_U as usize];
+        let wire = a
+            .tun
+            .pmtu_seal_inner(&mut a.ctx, &mut a.shared, input, &mut build, &mut dst)
+            .expect("seal")
+            .bytes
+            .to_vec();
+        assert_eq!(wire.len(), target as usize, "one exact datagram");
+        a.sent(r.handle, wire.len(), 0);
+        let Res::Tunnel(x) = b.read(&wire, 10).0 else {
+            panic!("B delivers the request to its TUN");
+        };
+        let ack = crate::pmtu::responder::tests::Service::new(9, &R_SECRET)
+            .reply(&x)
+            .expect("accepted");
+        let p = ResponderPending {
+            request: built.unwrap(),
+            probe: r,
+            target: TargetId {
+                id: 1,
+                generation: 1,
+            },
+        };
+        (a, b, p, ack)
+    }
+
+    /// The matcher on what the receive path claimed, as the Device runs it.
+    fn r_matched(rx: &Rx, p: &ResponderPending) -> Option<Unmatched> {
+        let s = rx.secondary();
+        let facts = EchoReceive {
+            decrypt_session: s.facts.decrypt_session,
+            exact: s.facts.exact,
+            arrived_at: s.facts.arrived_at,
+        };
+        match_responder_reply(p, &r_credential(), rx.x(), facts).err()
+    }
+
+    /// RX-12: the 172-byte IPv4 ACK in an authenticated 176-byte carrier.
+    /// The match and the MAC cover X alone, whatever the padding; the window
+    /// observes the carrier; no data timer or `rx_bytes`.
+    #[test]
+    fn secondary_rx12_padded_ack_v4_176() {
+        for fill in [0u8, 0xa5] {
+            let (mut a, mut b, p, ack) = r_exchange(AmneziaConfig::default(), false, 1200);
+            assert_eq!(ack.len(), 172);
+            let mut carrier = ack.clone();
+            carrier.resize(176, fill);
+            let marks = data_marks(&a.tun);
+            a.tun.set_udp_window(100);
+            let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&carrier), 50);
+            assert!(matches!(rx.res, Res::Done));
+            let s = rx.secondary();
+            assert_eq!((s.claim, s.len, s.ip_len), (Claim::Reply, 176, 172));
+            assert_eq!(rx.x(), &ack[..]);
+            assert_eq!(r_matched(&rx, &p), None, "verified");
+            assert_eq!(a.tun.udp_window(), (16 + 176) as u32);
+            assert_eq!(data_marks(&a.tun), marks);
+        }
+    }
+
+    /// RX-12 for IPv6 (codec and receive only; no tier-R runtime): the
+    /// 192-byte ACK in a 256-byte carrier of nonzero padding.
+    #[test]
+    fn secondary_rx12_padded_ack_v6_content_256() {
+        let (mut a, mut b, p, ack) = r_exchange(AmneziaConfig::default(), true, 1200);
+        assert_eq!(ack.len(), 192);
+        let mut carrier = ack;
+        carrier.extend((192..256usize).map(|i| i as u8 | 1));
+        let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&carrier), 50);
+        let s = rx.secondary();
+        assert_eq!((s.claim, s.len, s.ip_len), (Claim::Reply, 256, 192));
+        assert_eq!(r_matched(&rx, &p), None, "verified");
+    }
+
+    /// PAD-R4-truncated: 172 declared in a 170-byte carrier is no claim; the
+    /// ordinary path refuses it exactly as without a filter.
+    #[test]
+    fn responder_truncated_ack_not_claimed() {
+        let (mut a, mut b, _p, ack) = r_exchange(AmneziaConfig::default(), false, 1200);
+        for claim in [Some(r_filter(false)), None] {
+            a.ctx.set_claim(claim);
+            let marks = data_marks(&a.tun);
+            let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&ack[..170]), 50);
+            assert!(rx.report.secondary.is_none());
+            assert_eq!(rx.res.err(), "InvalidPacket");
+            assert_eq!(data_marks(&a.tun), marks);
+        }
+    }
+
+    /// Tier-R requests map to one exact datagram with S4 and header
+    /// protection too, and a user's UDP packet from the service's address and
+    /// port keeps ordinary delivery and accounting.
+    #[test]
+    fn responder_exact_mapping_and_ordinary_udp() {
+        for (s4, hp) in [(0u16, false), (64, false), (340, false), (64, true)] {
+            let amnezia = match hp {
+                false => AmneziaConfig::new(0, 0, 0, s4),
+                true => AmneziaConfig::new(16, 20, 24, s4).with_header_protection(HP_KEY),
+            };
+            for target in [(204 + u32::from(s4) + 7) & !7, 1200] {
+                let (mut a, mut b, p, ack) = r_exchange(amnezia.clone(), false, target);
+                assert_eq!(p.request.request_u, target);
+                assert_eq!(p.request.inner_len, target - 32 - u32::from(s4));
+                let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&ack), 50);
+                assert_eq!(r_matched(&rx, &p), None, "S4 {} U {}", s4, target);
+                let mut user = ack.clone();
+                user[28] ^= 1;
+                user[26..28].copy_from_slice(&[0, 0]);
+                let before = a.tun.stats().2;
+                let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&user), 60);
+                assert!(rx.report.secondary.is_none());
+                assert!(matches!(rx.res, Res::Tunnel(_)));
+                assert_eq!(a.tun.stats().2, before + user.len());
+            }
+        }
+    }
+
     /// An IPv6 reply in an unaligned padded carrier (PAD-I6-unaligned).
     #[test]
     fn secondary_rx_ipv6_padded_reply() {

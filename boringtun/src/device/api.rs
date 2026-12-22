@@ -1115,8 +1115,21 @@ fn commit_peer(
     Ok(())
 }
 
+/// Overwrite a UAPI line that carried a secret and give its buffer back empty.
+#[cfg(target_os = "linux")]
+fn wipe_line(line: &mut String) {
+    use zeroize::Zeroize;
+    let mut bytes = std::mem::take(line).into_bytes();
+    bytes.as_mut_slice().zeroize();
+    bytes.clear();
+    // Empty, so valid UTF-8; keeps the capacity.
+    *line = String::from_utf8(bytes).unwrap_or_default();
+}
+
 fn api_set_peer(reader: &mut impl BufRead, d: &mut Device, pub_key: x25519::PublicKey) -> i32 {
-    let mut cmd = String::new();
+    // Room for the longest secret line, so reading one never leaves a copy in
+    // a buffer that grew.
+    let mut cmd = String::with_capacity(256);
 
     let mut public_key = pub_key;
     let mut sec = PeerSection::default();
@@ -1127,6 +1140,18 @@ fn api_set_peer(reader: &mut impl BufRead, d: &mut Device, pub_key: x25519::Publ
                 return code;
             }
             return 0; // Done
+        }
+        // The responder secret (stage 7.R): decoded into its own wiped
+        // storage, then the line is overwritten, accepted or not. The socket's
+        // read buffer is not covered (contract section 8.7).
+        #[cfg(target_os = "linux")]
+        if let Some((super::pmtu::SECRET_KEY, val)) = cmd.split_once('=') {
+            let staged = sec.pmtu.parse(super::pmtu::SECRET_KEY, val);
+            wipe_line(&mut cmd);
+            match staged {
+                Some(Ok(())) => continue,
+                _ => return EINVAL,
+            }
         }
         {
             let parsed_cmd: Vec<&str> = cmd.splitn(2, '=').collect();
@@ -1256,6 +1281,24 @@ mod tests {
             sock_path("/var/run/wireguard", "utun7"),
             "/var/run/wireguard/utun7.sock"
         );
+    }
+
+    /// The line that carried a secret is overwritten in place and given back
+    /// empty, with its buffer.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_secret_line_is_wiped() {
+        let mut line = String::with_capacity(256);
+        line.push_str("pmtu_secondary_secret=");
+        line.push_str(&"ab".repeat(32));
+        let (len, at, cap) = (line.len(), line.as_ptr(), line.capacity());
+        assert!(len <= 256, "a valid line fits the reserved buffer");
+        wipe_line(&mut line);
+        assert!(line.is_empty());
+        assert_eq!((line.as_ptr(), line.capacity()), (at, cap));
+        // The same buffer, still allocated and initialized up to `len`.
+        let bytes = unsafe { std::slice::from_raw_parts(line.as_ptr(), len) };
+        assert!(bytes.iter().all(|b| *b == 0));
     }
 
     fn os(errno: i32) -> std::io::Error {
