@@ -37,9 +37,12 @@ All keys are additive, per peer, and staged with the rest of the peer section. O
 | `pmtu_receive_max_u` | U 1..=65507 advertised to the peer | 65507 |
 | `pmtu_local_ipv4`, `pmtu_local_ipv6` | a unicast address assigned to a local interface, or `none` | from the TUN |
 | `pmtu_os_hints` | `on`, `off`: apply Linux OS size reports (below) | `off` |
-| `pmtu_secondary` | `echo` (a configured inner ICMP echo, below) or `none`; `responder` and its keys are refused until stage 7.R | `none` |
-| `pmtu_secondary_target` | the one unicast echo target (IPv4 or IPv6), routed to this peer by AllowedIPs | — |
+| `pmtu_secondary` | `echo` (a configured inner ICMP echo, below), `responder` (a configured BTPR1 service, below) or `none` | `none` |
+| `pmtu_secondary_target` | the one unicast target, routed to this peer by AllowedIPs (echo: IPv4 or IPv6; responder: IPv4) | — |
 | `pmtu_secondary_scope` | `tunnel_host` or `beyond_peer`: the operator's assertion of where the target is | `beyond_peer` |
+| `pmtu_secondary_port` | responder only: the service's UDP port, 1..=65535 | — |
+| `pmtu_secondary_key_id` | responder only: the credential's identifier, 1..=4294967295; public, sent in every request | — |
+| `pmtu_secondary_secret` | responder only: the credential's 32-byte secret as 64 hex digits, not all zero; **write-only**, never reported | — |
 | `pmtu_activate` | `true` (an action, not a setting) | — |
 
 Zero is never "unbounded"; signs, overflow, unknown `pmtu_` keys and unknown policy names are refused. `endpoint_preferred` falls back only to the configured `pmtu_fallback_u` (L) when E is unavailable; without it, fallback is unavailable rather than unbounded. `endpoint_required` never falls back.
@@ -121,6 +124,35 @@ pmtu_secondary_scope=tunnel_host
 
 ```
 
+## Configured responder (stage 7.R, Linux, opt-in)
+
+`pmtu_secondary=responder` gives a peer the other second way to confirm a size: an authenticated UDP request to a BTPR1 service the operator runs at one IPv4 address and port behind the tunnel (contract `docs/superpowers/specs/2026-11-12-dplpmtud-secondary-contract.md` §§4–6, 8, 9). BoringTun implements the client only. It contains and starts no responder: `tests/pmtu/task7_responder.py` is a test service for the disposable lab, not a product.
+
+Everything the echo section says about selection holds unchanged: E first, on every update and rekey; only after its terminal failure, only under `endpoint_preferred`, only on a qualified transport; readiness before size; one same-path change without a raise; Branch R; the target restrictions; the claim retention; drift; and the inert storage under `disabled`. A peer has one secondary: an echo or a responder. What differs:
+
+- **Credential.** A key identifier and a 32-byte secret made for this purpose alone: never a WireGuard key or anything derived from one. Request and ACK keys are derived separately (HKDF-SHA256 with the key identifier; the ACK key signs nothing the request key could). The secret and both derived keys are held in a redacted, zeroizing wrapper; the HMAC library's own key objects are built for one operation and dropped, and no wipe is claimed for them. `get=1`, `Debug`, errors and logs never show the secret or say that one is set, and the input line it arrived on is overwritten after use. The UAPI client's own copy, its shell history and its files are the operator's to protect.
+- **Section rules.** The resulting section is judged as a whole, under every policy, and an invalid one fails with `EINVAL` and applies nothing. Turning a responder on needs target, port, key identifier and secret. The key identifier and the secret come only together. A responder key in a section that ends with an echo or `none` is refused, as are an IPv6 target, `endpoint_required`, and everything the echo target rules refuse. Repeating the whole current configuration, secret included, is no change.
+- **Target binding.** A credential belongs to one target address and port. A section that changes either must carry a new credential (another identifier or another secret); the one in use is refused for the new target. One section may change both: that is one transition.
+- **Requests.** IPv4, DF, ID 0, TTL 64, UDP with a checksum, from the feedback source and a random port in 49152..=65535 per adapter epoch, one exact datagram `U = L + 32 + S4` like every secondary request. The payload carries the key identifier, a random 16-byte client epoch, a fresh random nonce, an increasing sequence, the exact U, L and payload length, zero filler and an HMAC-SHA256 tag.
+- **ACKs and claims.** The service answers with 144 bytes (an inner packet of 172). A UDP packet from the target's address and port to the reserved port that carries the protocol's magic, version and ACK kind is claimed and never reaches the TUN; every other UDP packet, from that same address and port included, is ordinary data. Evidence needs an exact receive under the request's own session and an ACK that names this request in every field (key identifier, epoch, nonce, sequence, U, L, payload length, the length the service received, the request's own tag) and verifies under the ACK key.
+- **What it establishes.** A matched probe ACK confirms that a datagram of that U arrived: a forward lower bound at the asserted scope (`responder_tunnel_host`, `responder_tunnel_plus_path`), with `pmtu_observed_u=none`. Because the ACK is small, a narrower reverse path does not limit it as it limits an echo. Silence still proves nothing about the forward path: an AmneziaWG 3.1 peer with random trailers may pad the 144-byte ACK into a datagram as large as the largest it has received, so a lost ACK can look like a lost request. Failures therefore set only `pmtu_rr_upper_u`, and if every ACK is lost the peer ends unconfirmed. A service log that shows an accepted request is not evidence for the client.
+
+```
+set=1
+public_key=<hex>
+allowed_ip=10.96.0.0/24
+pmtu_policy=endpoint_preferred
+pmtu_secondary=responder
+pmtu_secondary_target=10.96.0.2
+pmtu_secondary_port=4797
+pmtu_secondary_scope=tunnel_host
+pmtu_secondary_key_id=7
+pmtu_secondary_secret=<64 hex digits>
+
+```
+
+**Rotating the credential.** (1) Add the new key identifier and secret at the service, next to the old one. (2) Send the client one section with the new `pmtu_secondary_key_id` and `pmtu_secondary_secret` (and `update_only=true`); target, port and scope may be omitted when they stay. Pending requests and evidence under the old credential end at once, the operational size does not rise, E runs again, and the responder is used again with the new key only after E's next terminal failure. (3) Remove the old key from the service. Removing it first shows at the client as silence, then `unreachable`: that is also what revocation looks like.
+
 ## Bounded state
 
 - Three transmit classes per peer: one initiated request, one receive-generated response (WG or E) and one ordinary output. Ciphertext is owned until a full send, a terminal failure, cancellation or the local deadline T (16 s, or 3 × SRTT if larger). An unsent output is canceled, never sent, once a fact it was framed under no longer holds: its path, profile, the session whose keys sealed it, and for application data the directional permission and the current cap.
@@ -146,7 +178,7 @@ For an opted-in peer, `get=1` appends `pmtu_*` lines after the peer's existing l
 | --- | --- |
 | `pmtu_policy`, `pmtu_max_outer`, `pmtu_fallback_u`, `pmtu_bootstrap_u`, `pmtu_receive_max_u` | effective configuration |
 | `pmtu_state` | `capability`, `base`, `search`, `complete`, `recovery`, `error`, `local_fallback`, `disabled` |
-| `pmtu_tier`, `pmtu_scope` | `e`/`l`/`none`; `endpoint_forward` when E evidence scopes the cap |
+| `pmtu_tier`, `pmtu_scope` | `e`/`l`/`none`; `i` (echo) or `r` (responder) while that secondary is selected; `endpoint_forward` when E evidence scopes the cap, the asserted secondary scope when a secondary's does |
 | `pmtu_capability`, `pmtu_reason` | capability outcome and the R3 reason name |
 | `pmtu_operational_u`, `pmtu_configured_u`, `pmtu_confirmed_u`, `pmtu_observed_u`, `pmtu_hard_max_u` | caps in U; confirmed and observed only while valid |
 | `pmtu_inner_mps`, `pmtu_inner_ipv6_unsupported` | effective inner MPS and whether inner IPv6 is unsupported |
@@ -166,11 +198,11 @@ For an opted-in peer, `get=1` appends `pmtu_*` lines after the peer's existing l
 | `pmtu_hints_ignored` | rejected reports by reason (all 16 classifier reasons) |
 | `pmtu_hint_device` | `drained` entries, `malformed` records, `entry_faults` (reports refused at entry, before classification), `preempted_sends` |
 | `pmtu_kernel_cached_mtu` | the kernel's cached path MTU of the connected socket: diagnostic only |
-| `pmtu_secondary` and, with an echo, `pmtu_secondary_target`, `pmtu_secondary_scope` | the configured secondary (`none` without one) |
-| `pmtu_secondary_state`, `pmtu_secondary_stop` | `configured` (not selected), `pending`, `ready`, `unreachable`, `stopped` (with its cause), or `inert` for a disabled peer's stored echo |
+| `pmtu_secondary` and, with a secondary, `pmtu_secondary_target`, `pmtu_secondary_scope`; with a responder also `pmtu_secondary_port`, `pmtu_secondary_key_id` | the configured secondary (`none` without one); the secret is never shown |
+| `pmtu_secondary_state`, `pmtu_secondary_stop` | `configured` (not selected), `pending`, `ready`, `unreachable`, `stopped` (with its cause), or `inert` for a disabled peer's stored secondary |
 | `pmtu_rr_upper_u`, `pmtu_reverse_envelope_u` | the request/response failure bound and the last claimed reply's datagram size (a diagnostic, never evidence) |
 | `pmtu_secondary_claims` | `requests`, `claimed`, `verified`, `unowned` |
-| `pmtu_claimed_unmatched` | claimed packets without evidence by reason: `fragment`, `header`, `ip_checksum`, `length`, `type`, `source`, `icmp_checksum`, `identifier`, `sequence`, `payload` (magic or sequence copy), `nonce`, `filler`, `stale_session`, `inexact`, `late` (no live request, or at or after its network deadline), `stale_path`, `duplicate`, `previous_epoch` |
+| `pmtu_claimed_unmatched` | claimed packets without evidence by reason: `fragment`, `header`, `ip_checksum`, `length`, `type`, `source`, `icmp_checksum`, `identifier`, `sequence`, `payload` (magic or sequence copy), `nonce`, `filler`, `stale_session`, `inexact`, `late` (no live request, or at or after its network deadline), `stale_path`, `duplicate`, `previous_epoch`. The line lists the reasons of the configured secondary: a responder has no `type`, `icmp_checksum` or `filler`, and adds `udp` (UDP length or checksum), `key_id`, `epoch`, `mapping` (U, L or payload length), `received_length`, `request_tag`, `ack_tag` |
 | `pmtu_errors` | `encode_refused` (E requests refused locally before serialization), `response_dropped` (a queued E response the codec could not serialize, or a produced response with no class to own it), `response_refused` (mandatory WG responses refused before their handshake commit), `controller_errors` (controller and configuration errors, stops included) |
 
 ## Source feedback
@@ -185,4 +217,5 @@ Feedback uses the TUN interface's own addresses: the numerically lowest global u
 - The Task 6 matrix ([DPLPMTUD_QUALIFICATION.md](DPLPMTUD_QUALIFICATION.md)) adds two whole Devices joined by a silent-drop loopback relay (`device::integration_tests::pmtu`, the `task6_` tests) and real `boringtun-cli` processes in isolated namespaces with every outer ICMP error dropped, with captures decoded independently.
 - Stage 7.L OS hints: `device::pmtu_tests` (`device_hints_*`, `pmtu_hints_*`, `task7_l_*`) drive the report path, ring recording, D-H6 and the written traces HE-6.candidate and HE-28a; the error-queue contract was measured with `tests/pmtu/task7_errqueue_probe.py`, and `tests/pmtu/task7_matrix.sh --stage hints` runs the real-kernel cells ([DPLPMTUD_QUALIFICATION.md](DPLPMTUD_QUALIFICATION.md)).
 - Stage 7.I echo: `pmtu::echo` (request bytes against the sealed I-V1..I-V3 vectors, matching negatives, claim rules), `noise::pmtu_control_tests::echo_rx` (the exact single-datagram mapping with an independent decrypt, and the receive boundary RX-1..RX-6, RX-10..RX-15), `device::pmtu_tests::echo_device` (RX-7..RX-9, claims, the asymmetry counterexamples, Branch R, shared budgets, the UAPI plan) and `device::integration_tests::pmtu::task7_i_uapi`; `tests/pmtu/task7_matrix.sh --stage echo` runs the real-kernel cells ([DPLPMTUD_QUALIFICATION.md](DPLPMTUD_QUALIFICATION.md)).
-- Not covered: macOS/BSD Device (the owner is compiled on Linux only; the keys are refused elsewhere), Windows, relays, SOCKS, TCP, GSO, jumbograms, IPv6 OS hints (rejected until a 7.0 amendment), the C host hint route, the C host echo route (stage 7.F) and the R tier (stage 7.R). The C FFI owner and JNI guards are Task 5 ([DPLPMTUD_FFI.md](DPLPMTUD_FFI.md)).
+- Stage 7.R responder: `pmtu::responder` (keys, request and ACK bytes against the sealed R-keys, R-V1 and R-V2-min vectors, the size bounds, one negative per matched field, the credential), `noise::pmtu_control_tests::echo_rx` (padded, truncated and colliding ACK carriers, exact mapping), `device::pmtu_tests::echo_device::responder` (asymmetric paths, no service, rotation, drift, a held request, switching with the echo, the envelope limit, the UAPI rules) and `device::integration_tests::pmtu::task7_i_uapi`; `tests/pmtu/task7_matrix.sh --stage responder` runs the real-kernel cells.
+- Not covered: macOS/BSD Device (the owner is compiled on Linux only; the keys are refused elsewhere), Windows, relays, SOCKS, TCP, GSO, jumbograms, IPv6 OS hints (rejected until a 7.0 amendment), the C host hint route and the C host echo and responder routes (stage 7.F). The C FFI owner and JNI guards are Task 5 ([DPLPMTUD_FFI.md](DPLPMTUD_FFI.md)).
