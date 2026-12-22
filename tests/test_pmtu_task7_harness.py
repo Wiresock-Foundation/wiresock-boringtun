@@ -1329,6 +1329,9 @@ def ip_link_json(index, ifname, mtu):
         "gso_max_size": 65536, "gso_max_segs": 65535}]) + "\n"
 
 
+ABSENT = object()  # a `cell` story value: cell.json does not have the field
+
+
 def synth_cell(ev, cid, k, story):
     """Write cell `cid`'s witness files as a run would leave them. Story
     keys: `reqs` [(L, answered at B, reply passes back)], `samples`,
@@ -1358,11 +1361,12 @@ def synth_cell(ev, cid, k, story):
     at its TUN MTU (`sealed_u`); sender.json records that peer and MTU as a
     run does. `mtu` replaces B's MTU (both kernel records), `mtu_after` the
     one read at the stop; `sender` {key: value} replaces sender.json fields
-    (None drops the file); `tun_iface` the interface B's capture report
-    names; `captures` {capture file name: fn(rows) -> rows} changes a
-    capture's (timestamp, raw IP packet) rows just before it is written --
-    the only input it varies, so every observation is still derived from
-    the files as written.
+    (None drops the file); `cell` {key: value} replaces cell.json fields
+    (`ABSENT` drops one); `tun_iface` the interface B's capture report
+    names, `tun_a_iface` A's; `captures` {capture file name: fn(rows) ->
+    rows} changes a capture's (timestamp, raw IP packet) rows just before it
+    is written -- the only input it varies, so every observation is still
+    derived from the files as written.
     """
     spec = echo_lab.spec_of(cid)
     d = os.path.join(ev, "lab", cid)
@@ -1377,13 +1381,15 @@ def synth_cell(ev, cid, k, story):
                   "none": "10.250.%d.77" % k}[spec["target"]]
     else:
         source, target = "fd70:6:%s::1" % h, "fd70:6:%s::2" % h
+    cell = {"cell": cid, "spec": spec, "k": k, "source": source, "target": target,
+            "family": family, "s4": s4, "app": echo_lab.APP,
+            "app_source": "10.250.%d.1" % k, "app_dest": "10.250.%d.2" % k,
+            "outer_a": a4, "outer_b": b4,
+            "a_routed": ["10.250.%d.1" % k, "fd70:6:%s::1" % h],
+            "b_routed": ["10.250.%d.2" % k, "fd70:6:%s::2" % h]}
+    cell.update(story.get("cell", {}))
     with open(os.path.join(d, "cell.json"), "w") as f:
-        json.dump({"cell": cid, "spec": spec, "k": k, "source": source, "target": target,
-                   "family": family, "s4": s4, "app": echo_lab.APP,
-                   "app_source": "10.250.%d.1" % k, "app_dest": "10.250.%d.2" % k,
-                   "outer_a": a4, "outer_b": b4,
-                   "a_routed": ["10.250.%d.1" % k, "fd70:6:%s::1" % h],
-                   "b_routed": ["10.250.%d.2" % k, "fd70:6:%s::2" % h]}, f, sort_keys=True)
+        json.dump({key: v for key, v in cell.items() if v is not ABSENT}, f, sort_keys=True)
     ifname = "t7i%db" % k
     mtu = story.get("mtu", PEER_MTU[spec["peer"]])
     label, kind = PEER_LABEL[spec["peer"]]
@@ -1509,7 +1515,8 @@ def synth_cell(ev, cid, k, story):
     rows = lambda name, packets: edit.get(name, list)(list(packets))  # noqa: E731
     write_capture(os.path.join(d, "ra.pcap"), rows("ra.pcap", ra))
     write_capture(os.path.join(d, "rb.pcap"), rows("rb.pcap", rb))
-    write_capture(os.path.join(d, "tun-a.pcap"), rows("tun-a.pcap", []))
+    write_capture(os.path.join(d, "tun-a.pcap"), rows("tun-a.pcap", []),
+                  iface=story.get("tun_a_iface", "t7i%da" % k))
     write_capture(os.path.join(d, "tun-b.pcap"), rows("tun-b.pcap", tun_b),
                   iface=story.get("tun_iface", ifname))
     if spec["target"] == "beyond":
@@ -1575,6 +1582,20 @@ class EchoRecorded:
             meta["lab"]["peers"] = peers
         with contextlib.redirect_stdout(io.StringIO()):
             self.code = echo_stage.finish(self.dir, sec, meta)
+        self.seal(self.code, self.code)
+
+    def rebind(self, cid):
+        """Bind cell `cid`'s files as they now are, keep the recorded
+        observations, and produce and seal the verdict anew."""
+        with open(self.path(echo_stage.WITNESSES)) as f:
+            doc = json.load(f)
+        doc["cells"][cid] = echo_lab.inventory(self.dir, cid)
+        with open(self.path(echo_stage.WITNESSES), "w") as f:
+            json.dump(doc, f, indent=1, sort_keys=True)
+        with open(self.path("results.json")) as f:
+            meta = json.load(f)["meta"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.code = echo_stage.finish(self.dir, echo_section(), meta)
         self.seal(self.code, self.code)
 
     def path(self, name):
@@ -2899,6 +2920,194 @@ class EchoOuterFlowCliTests(EchoStockCliCase):
         got = self.stock(self.both_sides(away(1448, -0.003)))
         self.assertPass(got, 3)
         self.assertEqual(got[3]["mapping"]["carriers"][-1]["dt_ms"], 10.0)
+
+
+class EchoOuterEndpointCliTests(EchoStockCliCase):
+    """cell.json's outer endpoints and cell index are evidence, not options:
+    without both addresses of the lab cell the run captured, nothing is
+    attributed and the cell is INCOMPLETE for that reason. (The helpers
+    match by ports alone when a caller gives no addresses; a recorded cell
+    never may.)"""
+
+    AWAY_IP = "192.0.2.77"
+    A8, B8 = "10.240.8.1", "10.241.8.2"
+    BOTH = ("outer_a", "outer_b")
+    # The four contradictory captures: the last carrier or return names
+    # another destination on one side of R only.
+    MOVED = tuple((u, side) for u in (1448, 1452) for side in ("ra.pcap", "rb.pcap"))
+
+    def wrong(self, u, side):
+        return {side: readdressed(u, dst=self.AWAY_IP)}
+
+    def assertUnusable(self, got, reason):
+        """INCOMPLETE for the metadata alone: no observation was derived, so
+        nothing is mapped, measured or credited."""
+        code, status, line, obs = got
+        self.assertEqual((code, status), (3, "INCOMPLETE"), line)
+        self.assertEqual(obs, {"cell": line.split()[0],
+                               "incomplete": "setup: SetupError: cell.json: " + reason})
+        self.assertIn("cell.json: " + reason, line)
+
+    def assertCells(self, cases):
+        """One sealed run per ten `cases` (cell fields as a function of k,
+        reason as one of k), each in a mandatory cell of its own over clean
+        captures: every one is INCOMPLETE for its own reason."""
+        cids = echo_stage.MANDATORY_CELLS
+        for i in range(0, len(cases), len(cids)):
+            batch = list(zip(cids, enumerate(cases[i:i + len(cids)], 1)))
+            rec = EchoRecorded(self, stories={cid: dict(ECHO_STORIES[cid], cell=fields(k))
+                                              for cid, (k, (fields, _)) in batch})
+            code, out = rec.cli()
+            lines = out.splitlines()
+            self.assertEqual((rec.code, code), (3, 3), out)
+            self.assertIn("offline evaluation exit 3", lines)
+            self.assertEqual([ln for ln in lines if ln.startswith("INCOMPLETE:")], [], out)
+            with open(rec.path("lab-observations.json")) as f:
+                obs = json.load(f)
+            touched = {cid for cid, _ in batch}
+            for ln in lines:
+                if ln.startswith("t7-i-") and ln.split()[0] not in touched:
+                    self.assertEqual(ln.split()[1], "PASS", ln)
+            for cid, (k, (fields, reason)) in batch:
+                line = next(ln for ln in lines if ln.startswith(cid + " "))
+                with self.subTest(cell=cid, fields=str(fields(k))):
+                    self.assertUnusable((code, line.split()[1], line, obs[cid]), reason(k))
+
+    def test_unusable_addresses(self):
+        # Neither a string nor an IPv4 address: either field alone, and both.
+        cases = []
+        for bad in (ABSENT, None, "", " ", "x", "10.240.8", "10.240.8.1/24", "fd61:6:8::1",
+                    False, True, 0, 183502849, 1.5, [], [self.A8], {}):
+            for keys in (("outer_a",), ("outer_b",), self.BOTH):
+                shown = "absent" if bad is ABSENT else ascii(bad)
+                why = "outer endpoint %s is not an IPv4 address (%s)" % (keys[0], shown)
+                cases.append((lambda k, keys=keys, bad=bad: dict.fromkeys(keys, bad),
+                              lambda k, why=why: why))
+        self.assertCells(cases)
+
+    def test_addresses_of_another_place(self):
+        a, b = lambda k: "10.240.%d.1" % k, lambda k: "10.241.%d.2" % k
+        off = lambda key, got, want: lambda k: (  # noqa: E731
+            "outer endpoint %s is %s, not lab cell %d's %s" % (key, got(k), k, want(k)))
+        self.assertCells([
+            # Swapped, identical, another cell's, R's own and an unrelated one.
+            (lambda k: {"outer_a": b(k), "outer_b": a(k)}, off("outer_a", b, a)),
+            (lambda k: {"outer_b": a(k)}, off("outer_b", a, b)),
+            (lambda k: {"outer_a": b(k)}, off("outer_a", b, a)),
+            (lambda k: {"outer_a": a(k + 1)}, off("outer_a", lambda k: a(k + 1), a)),
+            (lambda k: {"outer_b": b(k + 1)}, off("outer_b", lambda k: b(k + 1), b)),
+            (lambda k: {"outer_a": a(k + 1), "outer_b": b(k + 1)},
+             off("outer_a", lambda k: a(k + 1), a)),
+            (lambda k: {"outer_a": "10.240.%d.2" % k},
+             off("outer_a", lambda k: "10.240.%d.2" % k, a)),
+            (lambda k: {"outer_b": self.AWAY_IP}, off("outer_b", lambda k: self.AWAY_IP, b)),
+            # The inner addresses are no outer endpoints.
+            (lambda k: {"outer_a": "10.250.%d.1" % k, "outer_b": "10.250.%d.2" % k},
+             off("outer_a", lambda k: "10.250.%d.1" % k, a))])
+
+    def test_unusable_cell_index(self):
+        cases = [(lambda k, bad=bad: {"k": bad},
+                  lambda k, bad=bad: "lab cell index k is not usable (%s)"
+                  % ("absent" if bad is ABSENT else ascii(bad)))
+                 for bad in (ABSENT, None, "", "8", False, True, 0, -1, 256, 8.0, [8], {})]
+        # Another cell's index, alone or with that cell's own endpoints: the
+        # interface A's tunnel was captured on still names this one.
+        other = lambda k: ("lab cell index k is %d, but A's tunnel capture is not of "  # noqa: E731
+                           "interface t7i%da" % (k + 1, k + 1))
+        cases += [(lambda k: {"k": k + 1}, other),
+                  (lambda k: {"k": k + 1, "outer_a": "10.240.%d.1" % (k + 1),
+                              "outer_b": "10.241.%d.2" % (k + 1)}, other)]
+        self.assertCells(cases)
+
+    def test_the_capture_names_the_lab_cell(self):
+        # Every field intact, but A's tunnel was captured on another cell's
+        # interface, on one that only ends like this cell's, or on none named.
+        for iface in ("t7i9a", "t7i8b", "xt7i8a", None):
+            with self.subTest(iface):
+                self.assertUnusable(self.stock(tun_a_iface=iface),
+                                    "lab cell index k is 8, but A's tunnel capture is not of "
+                                    "interface t7i8a")
+
+    def test_unusable_addresses_never_credit_contradictory_captures(self):
+        for bad in (None, ""):
+            why = "outer endpoint outer_a is not an IPv4 address (%s)" % ascii(bad)
+            for u, side in self.MOVED:
+                with self.subTest(bad=bad, u=u, side=side):
+                    self.assertUnusable(self.stock(self.wrong(u, side),
+                                                   cell=dict.fromkeys(self.BOTH, bad)), why)
+
+    def test_one_unusable_address_is_no_measured_failure(self):
+        for key in self.BOTH:
+            why = "outer endpoint %s is not an IPv4 address (None)" % key
+            with self.subTest(key):
+                self.assertUnusable(self.stock(cell={key: None}), why)
+                self.assertUnusable(self.stock(self.wrong(1448, "ra.pcap"), cell={key: None}),
+                                    why)
+
+    def test_usable_addresses_judge_the_captures(self):
+        named = {"k": 8, "outer_a": self.A8, "outer_b": self.B8}
+        self.assertPass(self.stock(cell=named), 3)
+        for u, side in self.MOVED:
+            with self.subTest(u=u, side=side):
+                got = self.stock(self.wrong(u, side), cell=named)
+                if u == 1448:
+                    self.assertNoCarrier(got)
+                else:
+                    self.assertNoPass(got, 2, 3, "no returning datagram at R's A side")
+        self.assertPass(self.stock(cell=named), 3)
+
+    def test_replay_checks_a_run_that_recorded_observations(self):
+        # The run recorded what usable metadata gives; the inventory, the
+        # verdict and the cleanup record are then made anew over cell.json
+        # without its endpoints. The evaluator's own derivation refuses it.
+        cell_of = lambda rec: rec.path(  # noqa: E731
+            echo_lab.role_path(self.STOCK, "cell"))
+        for captures, first in (({}, 0), (self.wrong(1448, "ra.pcap"), 1)):
+            rec = EchoRecorded(self, stories={self.STOCK: dict(
+                reqs=[(64, 1, 1), (1416, 1, 1), (1416, 1, 1)],
+                samples=_ready(confirmed=1448, verified=3), back_u={1: 1452, 2: 1452},
+                captures=captures)})
+            self.assertEqual(rec.code, first)
+            with open(cell_of(rec), "rb") as f:
+                intact = f.read()
+            for edit, want in (({"outer_a": None, "outer_b": None}, 3), ({}, first)):
+                with open(cell_of(rec), "wb") as f:
+                    f.write(json.dumps(dict(json.loads(intact), **edit)).encode()
+                            if edit else intact)
+                rec.rebind(self.STOCK)
+                code, out = rec.cli()
+                lines = out.splitlines()
+                with self.subTest(first=first, edit=edit):
+                    self.assertEqual((rec.code, code), (want, want), out)
+                    self.assertIn("offline evaluation exit %d" % want, lines)
+                    self.assertEqual([ln for ln in lines if ln.startswith("INCOMPLETE:")], [])
+                    line = next(ln for ln in lines if ln.startswith(self.STOCK + " "))
+                    self.assertEqual(line.split()[1],
+                                     {0: "PASS", 1: "FAIL", 3: "INCOMPLETE"}[want], line)
+                    if edit:
+                        self.assertIn("witnesses: SetupError: cell.json: outer endpoint outer_a "
+                                      "is not an IPv4 address (None)", line)
+
+    def test_a_cell_record_that_is_no_record(self):
+        ev, _ = synth_one(self, self.STOCK)
+        for bad in ("[]", "null", "0", '""'):
+            with open(os.path.join(ev, "lab", self.STOCK, "cell.json"), "w") as f:
+                f.write(bad)
+            with self.assertRaisesRegex(echo_lab.SetupError, "is not cell .* record"):
+                echo_lab.derive(ev, self.STOCK, SYNTH_PEERS)
+
+    def test_endpoints_are_the_lab_topology_s_own(self):
+        class Lab:
+            tag, ev = echo_lab.LAB_TAG, tempfile.mkdtemp(prefix="t7i-topology-")
+        self.addCleanup(shutil.rmtree, Lab.ev, True)
+        for k in (1, 8, 10, 11, 255):
+            c = echo_lab.Cell7I(Lab, "cell-%d" % k, k)
+            self.assertEqual(echo_lab.lab_endpoints(k), (c.addr4["a"], c.addr4["b"]))
+            self.assertEqual(
+                echo_lab.outer_endpoints({"k": c.k, "outer_a": c.addr4["a"],
+                                          "outer_b": c.addr4["b"]},
+                                         "tcpdump: listening on %s, link" % c.ifname["a"]),
+                (c.addr4["a"], c.addr4["b"]))
 
 
 class EchoReturnTests(unittest.TestCase):

@@ -41,7 +41,7 @@ sys.path.insert(0, HERE)
 import task7_matrix as m  # noqa: E402
 import task7_echo_lab as lab  # noqa: E402
 
-HARNESS_VERSION = "task7-echo/12"
+HARNESS_VERSION = "task7-echo/13"
 SCHEMA_VERSION = 1
 STAGE = "7.I"
 MANDATORY_CELLS = (
@@ -419,7 +419,7 @@ def run(args):
     class A:
         pass
     a = A()
-    a.tag, a.work_dir, a.repo = "t7i", work, args.repo
+    a.tag, a.work_dir, a.repo = task7_echo_lab.LAB_TAG, work, args.repo
     a.old_boringtun, a.awg_go, a.awg31_go = args.old_boringtun, args.awg_go, args.awg31_go
     a.old_revision = args.old_revision
     runner = task7_echo_lab.Lab7I(ev, src, a)

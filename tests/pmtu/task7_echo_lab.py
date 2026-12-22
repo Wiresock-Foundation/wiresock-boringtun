@@ -51,6 +51,8 @@ import task6_pcap  # noqa: E402
 from task6_lab import APP_PORT, WG_A, WG_B, SetupError  # noqa: E402
 
 MAGIC = b"BTPMTUI1"
+# The stage's lab tag: cell k's namespaces and interfaces start with it.
+LAB_TAG = "t7i"
 SEGMENT_MTU = 1000
 # An outer datagram reaches B's side of R at most this long before B's
 # tunnel shows the inner packet it carries.
@@ -1158,6 +1160,43 @@ def _form(addr):
     return a.packed.hex() if a.version == 6 else str(a)
 
 
+def lab_endpoints(k):
+    """A's and B's outer IPv4 address in lab cell `k`, whatever the inner
+    family: `task6_lab.Cell`'s own `addr4` (which exists only for a live
+    cell, with its keys and directory)."""
+    return "10.240.%d.1" % k, "10.241.%d.2" % k
+
+
+def outer_endpoints(cell, tun_a_report):
+    """(A's, B's) outer address of the flow cell record `cell` was captured
+    on. A request's carrier and a reply's return are attributed on exactly
+    this flow, so both fields are required: each an IPv4 address string, and
+    the one the lab gives cell `k`, where `k` is the index in the name of
+    the interface A's tunnel capture report (`tun_a_report`) says it
+    listened on. Anything else raises SetupError -- the cell is INCOMPLETE;
+    an address is never defaulted or read off the captures."""
+    shown = lambda key: ascii(cell[key])[:60] if key in cell else "absent"  # noqa: E731
+    for key in ("outer_a", "outer_b"):
+        try:
+            if not isinstance(cell.get(key), str):
+                raise ValueError
+            ipaddress.IPv4Address(cell[key])
+        except ValueError:
+            raise SetupError("cell.json: outer endpoint %s is not an IPv4 address (%s)"
+                             % (key, shown(key)))
+    k = cell.get("k")
+    if not isinstance(k, int) or isinstance(k, bool) or not 1 <= k <= 255:
+        raise SetupError("cell.json: lab cell index k is not usable (%s)" % shown("k"))
+    if "listening on %s%da," % (LAB_TAG, k) not in tun_a_report:
+        raise SetupError("cell.json: lab cell index k is %d, but A's tunnel capture is not of "
+                         "interface %s%da" % (k, LAB_TAG, k))
+    for key, want in zip(("outer_a", "outer_b"), lab_endpoints(k)):
+        if cell[key] != want:
+            raise SetupError("cell.json: outer endpoint %s is %s, not lab cell %d's %s"
+                             % (key, cell[key], k, want))
+    return cell["outer_a"], cell["outer_b"]
+
+
 def derive(ev, cid, peers):
     """Every decisive observation of cell `cid`, recomputed from its own
     witness files in `ev` -- status samples, captures with tcpdump's final
@@ -1166,14 +1205,17 @@ def derive(ev, cid, peers):
     from a summary; `peers` is the run's record of the peer binaries
     (`meta.lab.peers`) the sender's digest must match. Raises (SetupError, task6_pcap.CaptureError, OSError,
     ValueError, KeyError, TypeError) when a witness is missing, unreadable
-    or not this cell's."""
+    or not this cell's, the cell's outer endpoints (`outer_endpoints`)
+    included: nothing is attributed without them."""
     spec = spec_of(cid)
     path = lambda role: _abs(ev, role_path(cid, role))  # noqa: E731
     cell = _load(path("cell"))
-    if cell.get("cell") != cid or cell.get("spec") != norm(spec):
+    if not isinstance(cell, dict) or cell.get("cell") != cid or cell.get("spec") != norm(spec):
         raise SetupError("cell.json is not cell %s's record" % cid)
     if cell.get("app") != norm(APP):
         raise SetupError("cell.json does not record the configured application stream")
+    with open(path("tun-a-report")) as f:
+        outer_a, outer_b = outer_endpoints(cell, f.read())
     phases = _load(path("phases"))
     samples = _load(path("status"))["samples"]
     if not samples:
@@ -1219,8 +1261,8 @@ def derive(ev, cid, peers):
     proven = set()
     obs["mapping"] = mapping(ra_d, rb_d, reqs,
                              inner_packets(path("tun-b"), {_form(a) for a in cell["a_routed"]}),
-                             cell["s4"], type_known, a_addr=cell["outer_a"],
-                             b_addr=cell["outer_b"], copies=copies, proven_out=proven)
+                             cell["s4"], type_known, a_addr=outer_a, b_addr=outer_b,
+                             copies=copies, proven_out=proven)
     obs["mapping"]["forwarding_evidence"] = pairs
     beyond = spec["target"] == "beyond"
     at_s = {}
@@ -1244,9 +1286,8 @@ def derive(ev, cid, peers):
             # exchange S's capture does not order is none.
             trial = set(used)
             back = returning(ra_d, rb_d, e["t_reply"], e["len"], cell["s4"], type_known, trial,
-                             sent_us=reply_us(e["len"]), a_addr=cell["outer_a"],
-                             b_addr=cell["outer_b"], reverse=reverse,
-                             reply_sha256=e["reply_sha256"])
+                             sent_us=reply_us(e["len"]), a_addr=outer_a, b_addr=outer_b,
+                             reverse=reverse, reply_sha256=e["reply_sha256"])
             if back in UNATTRIBUTED:
                 e["missing"] = ("its returning datagram at R is not attributable: "
                                 + UNATTRIBUTED[back])
