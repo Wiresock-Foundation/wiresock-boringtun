@@ -69,6 +69,10 @@ GARBAGE = {"len": 200, "tag": 9}
 # ACKs are all B has to send -- each also replaces the keepalive B owes --
 # and A renews its silent session, restarting E, before R fails three times.
 REVERSE = {"len": 64, "tag": 3, "interval": 2.0, "count": 300, "port": APP_PORT}
+# The four capture points of a cell on the way from B's tunnel to A's, and how
+# long before their common end a packet must be sent to be judged there.
+CAPTURES = ("tun-b", "rb", "ra", "tun-a")
+EDGE_S = 1.0
 UNMATCHED = ("fragment", "header", "ip_checksum", "length", "source", "identifier", "sequence",
              "payload", "nonce", "stale_session", "inexact", "late", "stale_path", "duplicate",
              "previous_epoch", "udp", "key_id", "epoch", "mapping", "received_length",
@@ -458,49 +462,207 @@ def attribute(cell, spec, exch, at_s, proven, ra_d, rb_d, tun_b, reply_us, t_app
                     e["u_returned"] = min(sizes[back[0]])
 
 
-def after_ack_block(samples, phases, ra_d, rb_d, exch, accepted, final, reverse):
-    """The tunnel-host cell's second half: R drops every datagram large
-    enough to carry an ACK, and nothing else: `reverse`, what B's own stream
-    delivered to A's tunnel, goes on. The service goes on accepting; the
-    client gains no evidence and ends unconfirmed.
+def sent_by_b(path, target, source, dests, exch):
+    """Everything B's tunnel sends toward A, in order, each with its time,
+    IP length, digest of the whole packet and what it is: an exchange's
+    `ack`, a datagram of B's own `stream` (`REVERSE`: its tag, the exact
+    bytes of its sequence number, one source port, rising sequence numbers),
+    or None. `key` is the packet's bytes without the UDP checksum, which B's
+    host leaves to the device: what A's tunnel must deliver."""
+    out = [{"t": t, "len": n, "sha": sha, "ack": None, "stream": None}
+           for t, n, sha in base.inner_packets_to(path, dests)]
+    acks = {(e["t_reply"], e["reply_sha256"]): e for e in exch if e["t_reply"] is not None}
+    stream = {(r["ts"], hashlib.sha256(r["ip"]).hexdigest()): r
+              for r in rows(path, target, source, dport=REVERSE["port"], local=True)}
+    sport, last = None, -1
+    for p in out:
+        p["ack"] = acks.pop((p["t"], p["sha"]), None)
+        r = stream.pop((p["t"], p["sha"]), None)
+        seq = r and stream_seq(r["payload"])
+        if seq is not None and r["sport"] == (sport or r["sport"]) and seq > last:
+            p["stream"], p["key"] = seq, uncompleted(r["ip"])
+            sport, last = r["sport"], seq
+    return out
 
-    The two never mix on R: every B -> A data datagram after the block is
-    followed by its digest from R's B side to its A side. Those that crossed
-    have the stream's size (`crossed_us`), those that did not an ACK's
-    (`dropped_us`), and no exchange of this half has a return
-    (`acks_credited`)."""
+
+def stream_seq(data):
+    """The sequence number of a datagram of B's stream, None for any other."""
+    seq = int.from_bytes(data[4:8], "big")
+    return seq if data == payload(REVERSE["tag"], seq, REVERSE["len"]) else None
+
+
+def uncompleted(ip):
+    """An option-less UDP packet's bytes without its UDP checksum."""
+    return ip[:26] + ip[28:]
+
+
+def reverse_fates(sent, ra_d, rb_d, s4, sealed, outer, window):
+    """What became of each packet `sent` by B's tunnel at R, under the
+    isolation rule of 7.I's `returning`, for datagrams that may not cross.
+
+    Its carrier is a B -> A transport datagram on R's B side on the tunnel's
+    own flow (both addresses, both ports), of the one U the sender seals the
+    packet as, within `window` after it. An identity is the digest of a whole
+    outer payload, and the whole captures say when it first appeared, on
+    whichever flow: one either side of R showed before the packet, or one
+    that already carries another packet, cannot be its carrier. Exactly one
+    such identity, and no other packet B sent that it could carry: `t_rb`,
+    `u`, `outer`, and `fate`:
+
+    - `crossed`: R's A side first shows it on the same flow, no earlier than
+      R's B side and at most `window` later (`t_ra`);
+    - `dropped`: R's A side shows those bytes on no flow at all.
+
+    Anything else is `unproven`, with its reason: never a drop, never a
+    crossing. Returns the identities taken."""
+    first_a, first_b = {}, {}
+    for d in ra_d:
+        first_a[d["digest"]] = min(d["ts"], first_a.get(d["digest"], d["ts"]))
+    for d in rb_d:
+        first_b[d["digest"]] = min(d["ts"], first_b.get(d["digest"], d["ts"]))
+    at_a = base.flow_times(ra_d, WG_B, WG_A, outer[1], outer[0])
+    data = [d for d in rb_d if on_flow(d, s4, outer)]
+    taken = {}
+    for p in sent:
+        t, us = p["t"], sealed(p["len"])
+        near = [d for d in data if d["u"] in us and t <= d["ts"] <= t + window]
+        free = {d["digest"]: d for d in reversed(near) if d["digest"] not in taken
+                and min(first_b[d["digest"]], first_a.get(d["digest"], t)) >= t}
+        if not near:
+            p["unproven"] = "no datagram of its size on the tunnel's flow at R's B side"
+        elif not free:
+            p["unproven"] = "every candidate repeats an outer payload seen earlier"
+        elif len(free) > 1 or any(
+                x is not p and x["t"] <= d["ts"] <= x["t"] + window
+                and d["u"] in base.carrier_us(x["len"], s4) for d in free.values() for x in sent):
+            p["unproven"] = "several candidates or competing inner traffic"
+        else:
+            (digest, d), = free.items()
+            taken[digest] = p
+            p.update(t_rb=d["ts"], u=d["u"], outer=digest)
+            back = first_a.get(digest)
+            if back is None:
+                p["fate"] = "dropped"
+            elif at_a.get(digest, [None])[0] == back and d["ts"] <= back <= d["ts"] + window:
+                p["fate"], p["t_ra"] = "crossed", back
+            else:
+                p["unproven"] = "R's A side shows its bytes on another flow or out of order"
+    return taken
+
+
+def on_flow(d, s4, outer):
+    """Whether outer datagram `d` is B -> A transport data of the tunnel,
+    other than a keepalive."""
+    head = bytes.fromhex(d["head"])
+    return ((d["src"], d["dst"], d["sport"], d["dport"]) == (outer[1], outer[0], WG_B, WG_A)
+            and d["u"] > 32 + s4 and head[s4:s4 + 1] == bytes([base.WG_DATA]))
+
+
+def after_ack_block(samples, phases, ra_d, rb_d, exch, accepted, final, tun_a, sent, proven, s4,
+                    sealed, outer, window, ends):
+    """The tunnel-host cell's second half: R drops every datagram large
+    enough to carry an ACK, and nothing else: B's own stream goes on
+    (`tun_a`: what A's tunnel shows of it). The service goes on accepting;
+    the client gains no evidence and ends unconfirmed.
+
+    Nothing is counted by size or by row; each claim is one packet followed
+    by its own identity (`reverse_fates`):
+
+    - a dropped ACK (`dropped`) is the ACK of a distinct authentic request
+      whose forward carrier is proven and which the service's joined log
+      accepted, carried by its own datagram to R's B side and no further;
+    - a delivered stream datagram (`reverse_delivered`) is one B's tunnel
+      sent, that crossed R in its own datagram, and whose exact bytes A's
+      tunnel then showed, in that order, each hop within `window`.
+      `reverse_gap_max_s` is the longest pause between those deliveries.
+
+    What does not join -- a packet with no attributable carrier, a delivery
+    without its own crossing, a data datagram on the flow that no packet
+    explains -- is `unproven` and withholds the counts of its half: a check on
+    them is INCOMPLETE. The captures end a moment before they are stopped
+    (`ends`: each one's last packet), so what B sent in the last `EDGE_S` they
+    all cover is reported apart (`at_edge`) and never counted; captures that
+    end much earlier than the phase are unusable."""
     t0 = phases["t_then"]
-    came = [r["ts"] for r in reverse
-            if t0 < r["ts"] < phases["t_then_end"] and len(r["payload"]) == REVERSE["len"]
-            and r["payload"] == payload(REVERSE["tag"], int.from_bytes(r["payload"][4:8], "big"),
-                                        REVERSE["len"])]
-    edges = [t0] + came + [phases["t_then_end"]]
+    horizon = min([phases["t_then_end"]] + list(ends))
+    if phases["t_then_end"] - horizon > 3 * REVERSE["interval"]:
+        raise SetupError("a capture ends %.1f s before the blocked phase does"
+                         % (phases["t_then_end"] - horizon))
+    horizon -= EDGE_S
     late = [(t, summarize(raw, UNMATCHED), standing(raw)) for t, raw in samples if t >= t0]
     if not late:
         raise SetupError("no status sample after the ACKs were blocked")
     first = late[0]
-    crossed = {d["digest"] for d in ra_d if d["ts"] > t0 and d["sport"] == WG_B}
-    # B -> A transport data (type 4) other than keepalives (U 32) at R's B
-    # side; the last second may still be on its way when the captures stop.
-    sent = [d for d in rb_d if t0 < d["ts"] < phases["t_then_end"] - 1 and d["sport"] == WG_B
-            and d["first"] == 4 and d["u"] > 32]
+    taken = reverse_fates(sent, ra_d, rb_d, s4, sealed, outer, window)
+    known = {sha for t, _, sha in accepted if t > t0}
+    acks, stream, waiting, bad = [], [], list(tun_a), {"ack": [], "stream": []}
+    for p in sent:
+        if p["stream"] is not None and p.get("fate") == "crossed":
+            # Its delivery, one row for one packet.
+            row = next((r for r in waiting if uncompleted(r["ip"]) == p["key"]
+                        and p["t_ra"] <= r["ts"] <= p["t_ra"] + window), None)
+            if row:
+                waiting.remove(row)
+                p["t_a"] = row["ts"]
+        if not t0 < p["t"] <= horizon:
+            continue
+        e = p["ack"]
+        if e and e["t_request"] <= t0:
+            continue  # asked before the block: the first half's exchange
+        if e:
+            if e["key"] not in known:
+                p["unproven"] = "the service did not accept its request in this phase"
+            elif (e["t_request"], e["digest"]) not in proven:
+                p["unproven"] = "its request's forward carrier is not proven"
+            acks.append(p)
+        elif p["stream"] is not None:
+            stream.append(p)
+        if "unproven" in p and (e or p["stream"] is not None):
+            bad["ack" if e else "stream"].append("%s seq %d: %s" % (
+                "ACK" if e else "stream", e["seq"] if e else p["stream"], p["unproven"]))
+    bad["stream"] += ["A's tunnel shows a delivery at +%.3f s that no crossing explains"
+                      % (r["ts"] - t0) for r in waiting if t0 < r["ts"] <= horizon]
+    ack_us, seen = sealed(ACK_L), {}
+    for d in sorted((d for d in ra_d + rb_d if on_flow(d, s4, outer)), key=lambda d: d["ts"]):
+        seen.setdefault(d["digest"], d)
+    for digest, d in seen.items():
+        if digest not in taken and t0 < d["ts"] <= horizon:
+            bad["ack" if d["u"] in ack_us else "stream"].append(
+                "a datagram of U %d at +%.3f s that no packet of B's tunnel explains"
+                % (d["u"], d["ts"] - t0))
     asked = [e for e in exch if e["t_request"] > t0]
-    return {"accepted_by_service": sum(1 for t, _, _ in accepted if t > t0),
-            "acks_on_b_tunnel": sum(1 for e in asked if e["t_reply"] is not None),
-            "acks_credited": sum(1 for e in asked if e.get("t_returned") is not None),
-            "dropped": sum(1 for d in sent if d["digest"] not in crossed),
-            "dropped_us": sorted({d["u"] for d in sent if d["digest"] not in crossed}),
-            "crossed_us": sorted({d["u"] for d in sent if d["digest"] in crossed}),
-            "reverse_delivered": len(came),
-            "reverse_gap_max_s": round(max(b - a for a, b in zip(edges, edges[1:])), 3),
-            "ack_sized_at_ra": sum(1 for d in ra_d if d["ts"] > t0 and d["sport"] == WG_B
-                                   and d["u"] >= ACK_L + 32),
-            "verified_gain": late[-1][1]["claims"]["verified"] - first[1]["claims"]["verified"],
-            "new_confirmations": len({(g, s["confirmed_u"]) for _, s, g in late
-                                      if s["tier"] == "r" and s["confirmed_u"] is not None
-                                      and g != first[2]}),
-            "final_state": final["state"], "final_secondary": final["secondary_state"],
-            "final_confirmed_u": final["confirmed_u"]}
+    came = sorted(p["t_a"] for p in stream if "t_a" in p)
+    edges = [t0] + came + [phases["t_then_end"]]
+    fate = lambda ps, f: sorted({p["u"] for p in ps if p.get("fate") == f})  # noqa: E731
+    out = {"accepted_by_service": len(known),
+           "acks_on_b_tunnel": sum(1 for e in asked if e["t_reply"] is not None),
+           "acks_credited": sum(1 for e in asked if e.get("t_returned") is not None),
+           "ack_sized_at_ra": sum(1 for d in ra_d if d["ts"] > t0 and d["sport"] == WG_B
+                                  and d["u"] >= ACK_L + 32),
+           "at_edge": sum(1 for p in sent if horizon < p["t"] <= phases["t_then_end"]),
+           "stream_sent": len(stream),
+           "fates": [{"seq": p["ack"]["seq"], "fate": p.get("fate"), "u": p.get("u"),
+                      "to_rb_ms": round((p["t_rb"] - p["t"]) * 1000, 3) if "t_rb" in p else None,
+                      "outer_sha256_prefix": p.get("outer", "")[:12]} for p in acks],
+           "unproven": {k: len(v) for k, v in bad.items()},
+           "unproven_why": {k: v[:8] for k, v in bad.items()},
+           "verified_gain": late[-1][1]["claims"]["verified"] - first[1]["claims"]["verified"],
+           "new_confirmations": len({(g, s["confirmed_u"]) for _, s, g in late
+                                     if s["tier"] == "r" and s["confirmed_u"] is not None
+                                     and g != first[2]}),
+           "final_state": final["state"], "final_secondary": final["secondary_state"],
+           "final_confirmed_u": final["confirmed_u"]}
+    if not bad["ack"]:
+        out.update(dropped=sum(1 for p in acks if p["fate"] == "dropped"),
+                   dropped_us=fate(acks + stream, "dropped"))
+    if not bad["stream"]:
+        out.update(reverse_delivered=len(came), crossed_us=fate(acks + stream, "crossed"),
+                   reverse_gap_max_s=round(max(b - a for a, b in zip(edges, edges[1:])), 3),
+                   reverse_hops_max_ms=[round(max([1000 * (p[b] - p[a]) for p in stream
+                                                   if "t_a" in p] or [0]), 3)
+                                        for a, b in (("t", "t_rb"), ("t_rb", "t_ra"),
+                                                     ("t_ra", "t_a"))])
+    return out
 
 
 def after_rotation(spec, samples, phases, exch, events):
@@ -646,7 +808,11 @@ def derive(ev, cid, peers):
     if spec["then"] == "ack_block":
         obs["ack_block"] = after_ack_block(
             samples, phases, ra_d, rb_d, exch, accepted, final,
-            rows(path("tun-a"), target, source, dport=REVERSE["port"]))
+            rows(path("tun-a"), target, source, dport=REVERSE["port"]),
+            sent_by_b(path("tun-b"), target, source, {base._form(a) for a in cell["a_routed"]},
+                      exch),
+            proven, s4, sealed, outer, spec["window"],
+            [max([t for t, _ in base.raw_ips(path(n))] or [0]) for n in CAPTURES])
         obs["ack_block"]["fallback_met"] = folded(
             spec, [s for s in samples if s[0] >= phases["t_then"]], "fallback")["condition_met"]
     if spec["then"] == "rotate":

@@ -3662,6 +3662,7 @@ def synth_r_cell(ev, cid, k, story):
              for n, t in enumerate(range(21, 60, 2) if spec["then"] == "ack_block" else ())]
     samples = story.get("status", list)([list(x) for x in story["samples"]])
     dump("status-trace.json", {"samples": [[t0 + t, st] for t, st in samples]})
+    blocked = spec["then"] == "ack_block"
     ra, rb, tun_b, at_s, log = [], [], [], [], []
 
     def offloaded(ip):
@@ -3689,9 +3690,12 @@ def synth_r_cell(ev, cid, k, story):
 
     app = rlab.app_of(spec)
     with open(os.path.join(d, "recv-b.jsonl"), "w") as f:
-        for seq in range(3):
-            ts, data = t0 + 3 + seq, task6_lab.payload(app["tag"], seq, app["len"])
+        # The last one outlives the blocked phase, as every capture does.
+        for seq, at in enumerate((3, 4, 5) + ((61,) if blocked else ())):
+            ts, data = t0 + at, task6_lab.payload(app["tag"], seq, app["len"])
             ip = _udp(4, source, "10.77.0.1", 40000, app["port"], data)
+            if blocked:
+                tun_a.append((ts - 0.005, ip))
             outer(ts - 0.004, a4, b4, task6_lab.WG_A, task6_lab.WG_B,
                   _outer(s4, 8, seq + 1, 160 + s4))
             tun_b.append((ts, ip))
@@ -3751,7 +3755,8 @@ def synth_r_cell(ev, cid, k, story):
         open(os.path.join(d, "service.err"), "w").close()
     with open(os.path.join(d, "a-candidate.log"), "w") as f:
         f.write("candidate log\n")
-    for n, (ts, ip) in enumerate(tun_a):
+    for n, (ts, ip) in enumerate(tun_a[:-4] if blocked else ()):
+        tun_b.append((ts - 0.006, offloaded(ip)))
         outer(ts - 0.005, b4, a4, task6_lab.WG_B, task6_lab.WG_A,
               _outer(s4, 14, n + 1, sealed_u(len(ip), 1420, s4)))
     edit = story.get("captures", {})
@@ -3823,6 +3828,345 @@ def r_verdict(test, cid, **edit):
     except echo_stage.WITNESS_FAILURES as e:
         obs = {"incomplete": str(e)}
     return (obs,) + matrix.evaluate_cell(cell, obs)
+
+
+class ReverseEvidence:
+    """Edits of the tunnel-host cell's captures in its blocked phase. The
+    story there: ACKs at 40, 41 and 42 s, each sealed as U 208 that R's B
+    side shows 1.5 ms later and R drops, and B's stream every 2 s from 21 s
+    to 59 s, each packet on B's tunnel, then 1 ms later as U 128 on R's B
+    side, 2 ms later on its A side and 3 ms later on A's tunnel."""
+
+    CID, T0 = "t7-r-tunnel-host", 1020
+    A, B = "10.240.1.1", "10.241.1.2"
+    ACK, STREAM = 208, 128
+    # The one field of the tunnel's flow each wrong flow changes.
+    WRONG = {"source address": {"src": "10.241.1.9"}, "destination address": {"dst": "10.240.1.9"},
+             "source port": {"sport": task6_lab.WG_B + 1},
+             "destination port": {"dport": task6_lab.WG_A + 1}}
+
+    @classmethod
+    def outer(cls, payload, **flow):
+        f = dict({"src": cls.B, "dst": cls.A, "sport": task6_lab.WG_B, "dport": task6_lab.WG_A},
+                 **flow)
+        return _udp(4, f["src"], f["dst"], f["sport"], f["dport"], payload)
+
+    @classmethod
+    def edit(cls, u, fn, only=None):
+        """rows -> rows with `fn(ts, payload, first payload)` (a list of
+        rows) for the blocked phase's B -> A datagrams of `u`, or just for
+        those whose place in the capture is in `only`."""
+        def run(rows):
+            rows = sorted(rows, key=lambda r: r[0])
+            mine = [r for r in rows if r[0] > cls.T0 and len(r[1]) == 28 + u
+                    and r[1][12:16] == socket.inet_aton(cls.B)]
+            at = {id(r): n for n, r in enumerate(mine)}
+            return [x for r in rows for x in
+                    (fn(r[0], r[1][28:], mine[0][1][28:])
+                     if id(r) in at and (only is None or at[id(r)] in only) else [r])]
+        return run
+
+    @classmethod
+    def moved(cls, u, only=None, dt=0.0, **flow):
+        return cls.edit(u, lambda t, data, _: [(t + dt, cls.outer(data, **flow))], only)
+
+    @classmethod
+    def one_identity(cls, u):
+        """Every datagram of `u` with the bytes of the phase's first."""
+        return cls.edit(u, lambda t, _, first: [(t, cls.outer(first))])
+
+    @staticmethod
+    def plus(*extra):
+        return lambda rows: rows + list(extra)
+
+    @staticmethod
+    def between(low, high):
+        return lambda rows: [r for r in rows if not low <= r[0] <= high]
+
+    def unproven(self, why, metric=None, both=False, **captures):
+        """The cell loses PASS as INCOMPLETE, for the stated reason, with
+        this half's counts withheld and the other half's intact."""
+        obs, status, details = r_verdict(self, self.CID, captures={
+            k.replace("_", "-"): v for k, v in captures.items()})
+        self.assertEqual(status, "INCOMPLETE", details)
+        block = obs["ack_block"]
+        self.assertIn("missing metric ack_block." + (metric or self.METRIC), details)
+        self.assertIn(why, json.dumps(block["unproven_why"]))
+        self.assertNotIn(metric or self.METRIC, block)
+        if not both:
+            self.assertIn(self.OTHER, block)
+        return block
+
+    def verdict(self, want, captures=None, **edit):
+        obs, status, details = r_verdict(self, self.CID, captures=captures or {}, **edit)
+        self.assertEqual(status, want, details)
+        return obs["ack_block"], details
+
+    def copies(self, u, dt, **flow):
+        """The phase's carriers of `u` at R's B side, `dt` later."""
+        found = []
+
+        def note(rows):
+            self.moved(u)(rows)
+            found.extend((r[0] + dt, self.outer(r[1][28:], **flow)) for r in rows
+                         if r[0] > self.T0 and len(r[1]) == 28 + u
+                         and r[1][12:16] == socket.inet_aton(self.B))
+            return rows
+        r_verdict(self, self.CID, captures={"rb": note})
+        self.assertTrue(found)
+        return found
+
+
+# The coordinator's four contradictions of the 43220d6 package: the captures
+# each edits, and the count it must withhold.
+R_CONTRADICTIONS = {
+    "wrong-ack-port": ({"rb": ReverseEvidence.moved(208, sport=task6_lab.WG_B + 1)}, "dropped"),
+    "duplicate-ack-carrier": ({"rb": ReverseEvidence.one_identity(208)}, "dropped"),
+    "wrong-stream-port": ({n: ReverseEvidence.moved(128, sport=task6_lab.WG_B + 1)
+                           for n in ("ra", "rb")}, "reverse_delivered"),
+    "duplicate-stream-carrier": ({n: ReverseEvidence.one_identity(128)
+                                  for n in ("ra", "rb")}, "reverse_delivered"),
+}
+
+
+class ResponderBlockedAckTests(ReverseEvidence, unittest.TestCase):
+    """R-ACK: a dropped ACK is one accepted exchange's own datagram, seen at
+    R's B side on the tunnel's flow and nowhere after it."""
+
+    METRIC, OTHER = "dropped", "reverse_delivered"
+
+    def test_genuine_drops(self):
+        block, _ = self.verdict("PASS")
+        self.assertEqual((block["dropped"], block["dropped_us"]), (3, [208]))
+        self.assertEqual([(f["fate"], f["u"], f["to_rb_ms"]) for f in block["fates"]],
+                         [("dropped", 208, 1.5)] * 3)
+        self.assertEqual(len({f["outer_sha256_prefix"] for f in block["fates"]}), 3)
+
+    def test_contradictions(self):
+        for name in ("wrong-ack-port", "duplicate-ack-carrier"):
+            captures, metric = R_CONTRADICTIONS[name]
+            with self.subTest(name):
+                self.unproven("", metric, **captures)
+
+    def test_wrong_flow_at_rb(self):
+        for name, flow in self.WRONG.items():
+            for only in (None, (1,)):
+                with self.subTest(name, only=only):
+                    block = self.unproven("no datagram of its size on the tunnel's flow",
+                                          rb=self.moved(self.ACK, only, **flow))
+                    self.assertEqual(block["unproven"]["ack"], 1 if only else 3)
+
+    def test_bytes_at_ra_on_another_flow_are_no_drop(self):
+        self.unproven("on another flow", ra=self.plus(
+            *self.copies(self.ACK, dt=0.002, **self.WRONG["source port"])))
+        # From B's own port they are a leak of an ACK's size as well: measured.
+        for name in ("destination port", "source address", "destination address"):
+            with self.subTest(name):
+                _, why = self.verdict("FAIL", {"ra": self.plus(
+                    *self.copies(self.ACK, dt=0.002, **self.WRONG[name]))})
+                self.assertIn("ack_block.ack_sized_at_ra", why[0])
+
+    def test_repeats_of_one_datagram_are_one_drop(self):
+        # Two more rows of the first ACK's datagram instead of the others' own.
+        block = self.unproven("repeats an outer payload", rb=self.one_identity(self.ACK))
+        self.assertEqual([f["fate"] for f in block["fates"]], ["dropped", None, None])
+        # A duplicate row of each drop beside it changes nothing.
+        twice = self.edit(self.ACK, lambda t, data, _: [(t, self.outer(data)),
+                                                       (t + 0.0001, self.outer(data))])
+        self.assertEqual(self.verdict("PASS", {"rb": twice})[0]["dropped"], 3)
+
+    def test_earlier_observations_are_no_carrier(self):
+        # The same bytes before the ACK: in this phase, before it, on the
+        # other side of R, and on another flow.
+        for name, side, t, flow in (
+                ("this phase", "rb", 1035, {}), ("before the phase", "rb", 1005, {}),
+                ("at RA before the phase", "ra", 1005, {}),
+                ("another flow", "rb", 1005, {"sport": 7777, "dport": 8888})):
+            with self.subTest(name):
+                early = (t, self.copies(self.ACK, 0, **flow)[0][1])
+                self.unproven("repeats an outer payload", **{side: self.plus(early)})
+
+    def test_carrier_time(self):
+        for dt in (-0.002, 0.6):
+            with self.subTest(dt):
+                self.unproven("no datagram of its size", rb=self.moved(self.ACK, (0,), dt))
+
+    def test_size(self):
+        for more in (-16, 16):
+            with self.subTest(more):
+                self.unproven("no datagram of its size", rb=self.edit(
+                    self.ACK, lambda t, data, _: [(t, self.outer((data + bytes(16))[
+                        :len(data) + more]))], (0,)), both=True)
+
+    def test_packet_type(self):
+        self.unproven("no datagram of its size", rb=self.edit(
+            self.ACK, lambda t, data, _: [(t, self.outer(b"\x01" + data[1:]))], (0,)))
+
+    def test_missing_carrier(self):
+        self.unproven("no datagram of its size", rb=self.edit(
+            self.ACK, lambda t, data, _: [], (2,)))
+
+    def test_competitors(self):
+        # Another datagram of an ACK's size: near one, or explained by nothing.
+        rival = self.outer(_outer(0, 77, 1, self.ACK))
+        self.unproven("several candidates", rb=self.plus((1040.3, rival)))
+        self.unproven("no packet of B's tunnel explains", rb=self.plus((1035, rival)))
+        # Another packet that datagram could carry.
+        other = _udp(4, "10.77.0.1", "10.77.0.2", 1, 2, bytes(144))
+        self.unproven("competing inner traffic", tun_b=self.plus((1040.0010, other)))
+        # The same ACK twice on B's tunnel: no service sends that.
+        self.assertEqual(r_verdict(self, self.CID, captures={"tun-b": lambda rows: rows + [
+            (t + 0.0001, ip) for t, ip in rows if 1040 < t < 1041 and len(ip) == 172]})[1],
+            "INCOMPLETE")
+
+    def test_unrelated_traffic_between_exchanges(self):
+        noise = [(t, _udp(4, src, dst, 7777, 8888, _outer(0, 78, n, self.ACK)))
+                 for n, t in enumerate((1040.001, 1040.0031, 1041.0031, 1041.5))
+                 for src, dst in ((self.B, self.A), (self.A, self.B))]
+        inner = (1040.001, _udp(4, "10.77.0.1", "10.77.0.2", 1, 2, bytes(600)))
+        carrier = self.outer(_outer(0, 79, 1, sealed_u(628, 1420, 0)))
+        block, _ = self.verdict("PASS", {"rb": self.plus(*noise)})
+        self.assertEqual(block["dropped"], 3)
+        # A larger packet of B's is dropped too, and is no ACK.
+        block, _ = self.verdict("PASS", {"tun-b": self.plus(inner),
+                                         "rb": self.plus((1040.002, carrier))})
+        self.assertEqual((block["dropped"], block["dropped_us"]), (3, [208]))
+
+    def test_an_ack_of_no_accepted_exchange(self):
+        # Its request's forward carrier has a rival.
+        obs, status, _ = r_verdict(self, self.CID, captures={
+            n: lambda rows, d=d: rows + [(1040 - d, _udp(
+                4, self.A, self.B, task6_lab.WG_A, task6_lab.WG_B, _outer(0, 80, 1, 208)))]
+            for n, d in (("ra", 0.004), ("rb", 0.002))})
+        self.assertEqual(status, "INCOMPLETE")
+        self.assertIn("forward carrier is not proven",
+                      json.dumps(obs["ack_block"]["unproven_why"]))
+        self.assertNotIn("dropped", obs["ack_block"])
+
+    def test_a_crossing_ack_is_a_measured_leak(self):
+        reqs = [dict(r) for r in R_STORIES[self.CID]["reqs"]]
+        reqs[-1]["back"] = True
+        block, why = self.verdict("FAIL", reqs=reqs)
+        self.assertEqual(([f["fate"] for f in block["fates"]], block["dropped"]),
+                         (["dropped", "dropped", "crossed"], 2))
+        self.assertIn("ack_block.acks_credited", why[0])
+
+
+class ResponderReverseStreamTests(ReverseEvidence, unittest.TestCase):
+    """R-STREAM: a delivered datagram of B's stream is one B's tunnel sent,
+    that crossed R in its own datagram on the tunnel's flow, and that A's
+    tunnel then showed."""
+
+    METRIC, OTHER = "reverse_delivered", "dropped"
+
+    def both(self, fn):
+        return {"ra": fn, "rb": fn}
+
+    def test_genuine_stream(self):
+        block, _ = self.verdict("PASS")
+        self.assertEqual((block["reverse_delivered"], block["stream_sent"], block["at_edge"]),
+                         (20, 20, 0))
+        self.assertEqual((block["crossed_us"], block["reverse_gap_max_s"]), ([128], 2.0))
+        self.assertEqual(block["reverse_hops_max_ms"], [1.0, 2.0, 3.0])
+
+    def test_stream_contradictions(self):
+        for name in ("wrong-stream-port", "duplicate-stream-carrier"):
+            captures, metric = R_CONTRADICTIONS[name]
+            with self.subTest(name):
+                self.unproven("", metric, **captures)
+
+    def test_stream_on_a_wrong_flow(self):
+        for name, flow in self.WRONG.items():
+            for sides in (("rb",), ("ra",), ("ra", "rb")):
+                for only in (None, (4,)):
+                    with self.subTest(name, sides=sides, only=only):
+                        self.unproven("another flow" if sides == ("ra",) else "no datagram of its",
+                                      **{n: self.moved(self.STREAM, only, **flow) for n in sides})
+
+    def test_stream_carrier_used_once(self):
+        block = self.unproven("repeats an outer payload", **self.both(
+            self.one_identity(self.STREAM)))
+        self.assertEqual(block["unproven"]["ack"], 0)
+        # Repeated rows beside every crossing change nothing.
+        twice = self.edit(self.STREAM, lambda t, data, _: [(t, self.outer(data)),
+                                                          (t + 0.0001, self.outer(data))])
+        self.assertEqual(self.verdict("PASS", self.both(twice))[0]["reverse_delivered"], 20)
+
+    def test_stream_carrier_seen_before_the_phase(self):
+        for side in ("rb", "ra"):
+            with self.subTest(side):
+                early = (1005, self.copies(self.STREAM, 0)[3][1])
+                self.unproven("repeats an outer payload", **{side: self.plus(early)})
+
+    def test_stream_order(self):
+        for name, side, dt, why in (
+                ("RB before B's tunnel", "rb", -0.002, "no datagram of its size"),
+                ("RB too late", "rb", 0.6, "no datagram of its size"),
+                ("RA before RB", "ra", -0.0025, "out of order"),
+                ("RA before B's tunnel", "ra", -0.1, "repeats an outer payload"),
+                ("RA too late", "ra", 0.6, "out of order")):
+            with self.subTest(name):
+                self.unproven(why, **{side: self.moved(self.STREAM, (3,), dt)})
+        for name, dt in (("A's tunnel before RA", -0.004), ("A's tunnel too late", 0.6)):
+            with self.subTest(name):
+                self.unproven("no crossing explains", tun_a=lambda rows, dt=dt: [
+                    (t + dt if 1026 < t < 1028 else t, ip) for t, ip in rows])
+
+    def test_stream_competitors(self):
+        rival = self.outer(_outer(0, 81, 1, self.STREAM))
+        self.unproven("several candidates", rb=self.plus((1031.1, rival)))
+        self.unproven("no packet of B's tunnel explains", rb=self.plus((1032, rival)))
+        self.unproven("no packet of B's tunnel explains", ra=self.plus((1032, rival)))
+        other = _udp(4, "10.77.0.1", "10.77.0.2", 1, 2, bytes(64))
+        self.unproven("competing inner traffic", tun_b=self.plus((1030.9942, other)))
+
+    def test_stream_identity(self):
+        """Each packet is the stream's by its tag, sequence, bytes and port,
+        and A's tunnel delivers exactly it."""
+        def rebuild(fn, at=1031):
+            return lambda rows: [(t, fn(ip) if at - 0.01 <= t <= at else ip) for t, ip in rows]
+        udp = lambda data, sport=40003: lambda ip: _udp(  # noqa: E731
+            4, "10.77.0.1", "10.77.0.2", sport, 9000, data)
+        good = task6_lab.payload(3, 5, 64)
+        for name, fn in (
+                ("tag", udp(task6_lab.payload(4, 5, 64))),
+                ("sequence", udp(task6_lab.payload(3, 4, 64))),
+                ("a byte", udp(good[:-1] + b"\0")),
+                ("length", udp(good + b"\0")),
+                ("source port", udp(good, 40004))):
+            with self.subTest(name):
+                self.unproven("no crossing explains", tun_a=rebuild(fn))
+                self.unproven("no crossing explains", tun_b=rebuild(fn))
+        self.assertEqual(self.verdict("PASS", {"tun-a": rebuild(udp(good))})[0][
+            "reverse_delivered"], 20)
+
+    def test_stream_missing_on_b_tunnel(self):
+        self.unproven("no crossing explains", tun_b=self.between(1030.99, 1031))
+
+    def test_one_crossing_is_one_delivery(self):
+        self.unproven("no crossing explains", tun_a=lambda rows: rows + [
+            (t + 0.0001, ip) for t, ip in rows if 1030 < t < 1032])
+
+    def test_a_lost_stream_is_a_measured_failure(self):
+        # Every capture agrees that B sent and R dropped, or that A lost it.
+        some = tuple(range(8, 20))
+        block, why = self.verdict("FAIL", {"tun-a": self.between(1036, 1060), "ra": self.edit(
+            self.STREAM, lambda t, data, _: [], some)})
+        self.assertEqual((block["dropped_us"], block["reverse_delivered"]), ([128, 208], 8))
+        self.assertIn("reverse_gap_max_s", json.dumps(why))
+        block, why = self.verdict("FAIL", {"tun-a": self.between(1036, 1060)})
+        self.assertEqual((block["dropped_us"], block["reverse_delivered"]), ([208], 8))
+        self.assertIn("reverse_gap_max_s", json.dumps(why))
+
+    def test_capture_edge(self):
+        # Captures that stop just before the phase does: the last packets,
+        # whatever is missing of them, are reported apart.
+        cut = {"tun-b": 1059, "rb": 1059, "ra": 1058.9965, "tun-a": 1058.5}
+        captures = {n: lambda rows, t=t: [r for r in rows if r[0] < t] + (
+            [(1058.4, _udp(4, "10.77.0.2", "10.77.0.1", 40000, 9999, b"x"))]
+            if n == "tun-a" else []) for n, t in cut.items()}
+        block, _ = self.verdict("PASS", captures)
+        self.assertEqual((block["reverse_delivered"], block["at_edge"]), (19, 1))
 
 
 class ResponderManifestTests(unittest.TestCase):
@@ -4093,8 +4437,13 @@ class ResponderCellTests(unittest.TestCase):
         self.check(cid, "INCOMPLETE", "undecodable", captures={"tun-b": rewrite(22, partial)})
 
     def test_ack_block_needs_a_live_reverse_direction(self):
+        # The stream's deliveries stop while the capture goes on: measured.
         self.check("t7-r-tunnel-host", "FAIL", "reverse_gap_max_s", captures={
-            "tun-a": lambda rows: [r for r in rows if r[0] < 1040]})
+            "tun-a": lambda rows: [r for r in rows if not 1040 < r[0] < 1060]})
+        # The capture itself stops: nothing is known of the rest.
+        for name in rlab.CAPTURES:
+            self.check("t7-r-tunnel-host", "INCOMPLETE", "a capture ends", captures={
+                name: lambda rows: [r for r in rows if r[0] < 1050]})
 
     def test_blocked_acks_stay_distinct_from_the_reverse_stream(self):
         cid = "t7-r-tunnel-host"
@@ -4303,6 +4652,15 @@ class ResponderOmissionRestorationTests(EchoOmissionRestorationTests):
         code, out = rec.cli()
         self.assertEqual(code, want, out)
         self.assertIn(text, out)
+
+    def test_resealed_reverse_contradictions(self):
+        """The four contradictions of the blocked phase, each re-derived,
+        re-bound and re-sealed; the untouched run beside them passes."""
+        for name, (captures, metric) in R_CONTRADICTIONS.items():
+            with self.subTest(name):
+                self.resealed(3, "missing metric ack_block." + metric,
+                              t7_r_tunnel_host={"captures": captures})
+        self.resealed(0, "offline evaluation exit 0")
 
     def test_resealed_acceptance_without_return(self):
         reqs = [dict(r) for r in R_STORIES["t7-r-rotation"]["reqs"]]
