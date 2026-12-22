@@ -226,6 +226,29 @@ fn install_process(handle: &DeviceHandle, process: &Arc<ProcessPmtu>) {
         .unwrap();
 }
 
+/// Give a Device the TUN facts of tunnel addresses `v4`/`v6` (/24, /64).
+pub(super) fn install_tun(dev: &Dev, v4: Ipv4Addr, v6: Ipv6Addr) {
+    let facts = tun_facts(v4, v6);
+    let d = dev.handle.device.read();
+    *d.pmtu.tun_override.lock() = Some(facts.clone());
+    *d.pmtu.tun.lock() = facts;
+}
+
+/// The facts a named TUN with tunnel addresses `v4`/`v6` (/24, /64)
+/// reports.
+fn tun_facts(v4: Ipv4Addr, v6: Ipv6Addr) -> crate::device::pmtu::TunFacts {
+    let o = v4.octets();
+    crate::device::pmtu::TunFacts {
+        ipv4: Some(v4),
+        ipv6: Some(v6),
+        ipv4_broadcasts: vec![Ipv4Addr::new(o[0], o[1], o[2], 255)],
+        ipv6_prefixes: vec![(v6, 64)],
+        ipv6_anycast: Vec::new(),
+        known: true,
+        all: vec![v4.into(), v6.into()],
+    }
+}
+
 impl Drop for Dev {
     /// Stop the workers and wait for them, so a Device never outlives its
     /// fixture (its sockets and threads are released here, in order, also
@@ -843,8 +866,28 @@ impl Pair {
         b: Side,
         device_setting: &str,
     ) -> Pair {
+        Pair::on_process_tun(process, ipv6, connected, a, b, device_setting, false)
+    }
+
+    /// As `on_process`; with `tun`, each Device's TUN facts (its tunnel
+    /// addresses, which a socketpair TUN cannot report) are installed
+    /// before any peer section, as a named TUN's would be read.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_process_tun(
+        process: Arc<ProcessPmtu>,
+        ipv6: bool,
+        connected: bool,
+        a: Side,
+        b: Side,
+        device_setting: &str,
+        tun: bool,
+    ) -> Pair {
         let mut dev_a = Dev::with_setting(connected, &process, device_setting);
         let mut dev_b = Dev::with_setting(connected, &process, device_setting);
+        if tun {
+            install_tun(&dev_a, IP_A, IP6_A);
+            install_tun(&dev_b, IP_B, IP6_B);
+        }
         let relay = Relay::new(ipv6, dev_a.port(), dev_b.port(), &process);
         let peer_b = format!(
             "public_key={}\nendpoint={}\nallowed_ip={}/32\nallowed_ip={}/128\n{}",
@@ -4692,4 +4735,890 @@ fn task7_l_blocked_icmp_no_responder_unknown_delivery() {
         SCENARIO_LIMIT,
         task7_l_blocked_icmp_no_responder_unknown_delivery_body,
     );
+}
+
+// ---------------------------------------------------------------- stage 7.I
+
+/// Stage 7.I through the production UAPI: `pmtu_secondary*` keys validated
+/// under every policy, stored inert while disabled, refused under required
+/// and before 7.R for the responder; and the Device's wire order (E first).
+mod task7_i_uapi {
+    use super::*;
+
+    const EINVAL: &str = "errno=22\n\n";
+
+    fn dev() -> (Arc<ProcessPmtu>, Dev) {
+        let process = Arc::new(ProcessPmtu::new());
+        let d = Dev::new(false, &process);
+        install_tun(&d, IP_A, IP6_A);
+        (process, d)
+    }
+
+    fn key() -> PublicKey {
+        PublicKey::from(&StaticSecret::random_from_rng(OsRng))
+    }
+
+    fn section(peer: &PublicKey, extra: &str) -> String {
+        format!(
+            "public_key={}\nallowed_ip=10.96.0.0/24\nallowed_ip={}/128\n{}",
+            encode(peer.as_bytes()),
+            IP6_B,
+            extra
+        )
+    }
+
+    fn has_peer(d: &mut Dev, peer: &PublicKey) -> bool {
+        d.get()
+            .lines()
+            .any(|l| l == format!("public_key={}", encode(peer.as_bytes())))
+    }
+
+    #[test]
+    fn uapi_echo_disabled_inert_validated() {
+        isolated(
+            module_path!(),
+            "uapi_echo_disabled_inert_validated",
+            SCENARIO_LIMIT,
+            || {
+                let (_p, mut d) = dev();
+                // Every invalid target class fails the section under disabled
+                // too, with nothing applied (D-SEL3).
+                for target in [
+                    "0.0.0.0",
+                    "127.0.0.1",
+                    "224.0.0.1",
+                    "255.255.255.255",
+                    "240.0.0.1",
+                    "169.254.1.1",
+                    "10.96.0.255",
+                    "10.96.0.1",
+                    "10.200.0.1",
+                    "::",
+                    "::1",
+                    "ff02::1",
+                    "fe80::1",
+                    "::ffff:10.96.0.2",
+                    "fd96::1",
+                    "not-an-address",
+                ] {
+                    let peer = key();
+                    let s = section(
+                        &peer,
+                        &format!(
+                            "pmtu_policy=disabled\npmtu_secondary=echo\npmtu_secondary_target={}",
+                            target
+                        ),
+                    );
+                    assert_eq!(d.set(&s), EINVAL, "{}", target);
+                    assert!(!has_peer(&mut d, &peer), "{}: nothing applied", target);
+                }
+                for extra in [
+                "pmtu_policy=disabled\npmtu_secondary=echo",
+                "pmtu_policy=disabled\npmtu_secondary=none\npmtu_secondary_target=10.96.0.2",
+                "pmtu_policy=disabled\npmtu_secondary_scope=tunnel_host",
+                "pmtu_policy=disabled\npmtu_secondary=echo\npmtu_secondary_target=10.96.0.2\npmtu_secondary_scope=nearby",
+            ] {
+                let peer = key();
+                assert_eq!(d.set(&section(&peer, extra)), EINVAL, "{}", extra);
+            }
+                // Valid: stored inert -- no owner, no socket, no request.
+                let peer = key();
+                let s = section(
+                    &peer,
+                    "pmtu_policy=disabled\npmtu_secondary=echo\npmtu_secondary_target=10.96.0.2",
+                );
+                assert_eq!(d.set(&s), UAPI_OK);
+                let st = d.status(&peer);
+                assert_eq!(st.get("pmtu_secondary"), Some("echo"));
+                assert_eq!(st.get("pmtu_secondary_target"), Some("10.96.0.2"));
+                assert_eq!(st.get("pmtu_secondary_scope"), Some("beyond_peer"));
+                assert_eq!(st.get("pmtu_secondary_state"), Some("inert"));
+                assert_eq!(st.get("pmtu_policy"), None, "no owner");
+                let dv = d.handle.device.read();
+                assert!(!dv.pmtu.has_sockets());
+                assert!(dv.pmtu.owners.is_empty());
+                drop(dv);
+                // Removing it clears the stored settings.
+                let s = section(&peer, "pmtu_secondary=none");
+                assert_eq!(d.set(&s), UAPI_OK);
+                assert_eq!(d.status(&peer).get("pmtu_secondary"), None);
+            },
+        );
+    }
+
+    #[test]
+    fn uapi_echo_required_refused() {
+        isolated(
+            module_path!(),
+            "uapi_echo_required_refused",
+            SCENARIO_LIMIT,
+            || {
+                let (_p, mut d) = dev();
+                let peer = key();
+                let echo = "pmtu_secondary=echo\npmtu_secondary_target=10.96.0.2";
+                let s = section(&peer, &format!("pmtu_policy=endpoint_required\n{}", echo));
+                assert_eq!(d.set(&s), EINVAL);
+                assert!(!has_peer(&mut d, &peer));
+                // An existing required owner: adding the echo is refused too.
+                assert_eq!(
+                    d.set(&section(&peer, "pmtu_policy=endpoint_required")),
+                    UAPI_OK
+                );
+                let before = d.status(&peer);
+                assert_eq!(d.set(&section(&peer, echo)), EINVAL);
+                let after = d.status(&peer);
+                assert_eq!(after.get("pmtu_secondary"), Some("none"));
+                assert_eq!(before.get("pmtu_policy"), after.get("pmtu_policy"));
+            },
+        );
+    }
+
+    #[test]
+    fn uapi_required_with_existing_secondary_refused() {
+        isolated(
+            module_path!(),
+            "uapi_required_with_existing_secondary_refused",
+            SCENARIO_LIMIT,
+            || {
+                let (_p, mut d) = dev();
+                let peer = key();
+                let s = section(
+                &peer,
+                "pmtu_policy=endpoint_preferred\npmtu_secondary=echo\npmtu_secondary_target=10.96.0.2",
+            );
+                assert_eq!(d.set(&s), UAPI_OK);
+                assert_eq!(d.status(&peer).get("pmtu_secondary"), Some("echo"));
+                // Leaving the echo configured under required fails the section.
+                assert_eq!(
+                    d.set(&section(&peer, "pmtu_policy=endpoint_required")),
+                    EINVAL
+                );
+                let st = d.status(&peer);
+                assert_eq!(st.get("pmtu_policy"), Some("endpoint_preferred"));
+                assert_eq!(st.get("pmtu_secondary"), Some("echo"));
+                // Removing it in the same section is accepted.
+                let s = section(&peer, "pmtu_policy=endpoint_required\npmtu_secondary=none");
+                assert_eq!(d.set(&s), UAPI_OK);
+                let st = d.status(&peer);
+                assert_eq!(st.get("pmtu_policy"), Some("endpoint_required"));
+                assert_eq!(st.get("pmtu_secondary"), Some("none"));
+            },
+        );
+    }
+
+    #[test]
+    fn uapi_responder_refused_before_7r() {
+        isolated(
+            module_path!(),
+            "uapi_responder_refused_before_7r",
+            SCENARIO_LIMIT,
+            || {
+                let (_p, mut d) = dev();
+                for extra in [
+                    "pmtu_secondary=responder",
+                    "pmtu_secondary=r",
+                    "pmtu_secondary=responder\npmtu_secondary_target=10.96.0.2",
+                    "pmtu_secondary_port=4797",
+                    "pmtu_secondary_key_id=7",
+                    "pmtu_secondary_secret=00",
+                    "pmtu_responder=on",
+                ] {
+                    for policy in ["disabled", "endpoint_preferred"] {
+                        let peer = key();
+                        let s = section(&peer, &format!("pmtu_policy={}\n{}", policy, extra));
+                        assert_eq!(d.set(&s), EINVAL, "{} {}", policy, extra);
+                        assert!(!has_peer(&mut d, &peer));
+                    }
+                }
+            },
+        );
+    }
+
+    /// A section that moves the target's prefix away from the peer stops the
+    /// echo (`target_not_routed`) at once.
+    #[test]
+    fn uapi_echo_allowed_ips_drift_stops() {
+        isolated(
+            module_path!(),
+            "uapi_echo_allowed_ips_drift_stops",
+            SCENARIO_LIMIT,
+            || {
+                let (_p, mut d) = dev();
+                let peer = key();
+                // A qualified path (an endpoint on the qualified shared socket),
+                // so no transport policy outcome takes precedence.
+                let s = section(
+                    &peer,
+                    "endpoint=127.0.0.1:9\npmtu_policy=endpoint_preferred\npmtu_secondary=echo\n\
+                 pmtu_secondary_target=10.96.0.2",
+                );
+                assert_eq!(d.set(&s), UAPI_OK);
+                assert_eq!(
+                    d.status(&peer).get("pmtu_secondary_state"),
+                    Some("configured")
+                );
+                // Another peer takes a more specific prefix covering the target.
+                let other = key();
+                let s = format!(
+                    "public_key={}\nallowed_ip=10.96.0.2/32",
+                    encode(other.as_bytes())
+                );
+                assert_eq!(d.set(&s), UAPI_OK);
+                let st = d.status(&peer);
+                assert_eq!(st.get("pmtu_secondary_state"), Some("stopped"));
+                assert_eq!(st.get("pmtu_secondary_stop"), Some("target_not_routed"));
+                // The reason line follows the status precedence: a policy outcome
+                // of the owner's current path (here no qualified pin yet:
+                // `transport_not_qualified`) wins over the update's reason
+                // (section 9.4b, bookkeeping item 7); the qualified-path form is
+                // `device::pmtu_tests::echo_device::secondary_rx9_unowned_dropped`.
+                assert!(matches!(
+                    st.get("pmtu_reason"),
+                    Some("target_not_routed") | Some("transport_not_qualified")
+                ));
+                // Naming it again while unrouted is refused; routed again, it
+                // restarts.
+                let s = section(&peer, "pmtu_secondary=echo");
+                assert_eq!(d.set(&s), EINVAL);
+                let s = format!(
+                    "public_key={}\nreplace_allowed_ips=true\nallowed_ip=10.97.0.0/24",
+                    encode(other.as_bytes())
+                );
+                assert_eq!(d.set(&s), UAPI_OK);
+                let s = section(&peer, "pmtu_secondary=echo");
+                assert_eq!(d.set(&s), UAPI_OK);
+                assert_eq!(
+                    d.status(&peer).get("pmtu_secondary_state"),
+                    Some("configured")
+                );
+            },
+        );
+    }
+
+    /// A disabled peer's inert echo is activated by a later
+    /// `pmtu_policy=endpoint_preferred` through the ordinary opt-in: a fresh
+    /// owner, E first -- CAP_REQs on the wire before any echo request.
+    #[cfg(feature = "mock-instant")]
+    fn uapi_disabled_to_preferred_activates_body() {
+        let process = Arc::new(ProcessPmtu::with_manual_clock(1));
+        let a = Side::policy("disabled")
+            .with("pmtu_secondary=echo")
+            .with(&format!("pmtu_secondary_target={}", IP_B));
+        let mut pair =
+            Pair::on_process_tun(process, false, false, a, Side::policy("legacy"), "", true);
+        let peer_b = pair.b.public;
+        let st = pair.a.status(&peer_b);
+        assert_eq!(st.get("pmtu_secondary_state"), Some("inert"));
+        assert!(!pair.a.handle.device.read().pmtu.has_sockets());
+        let s = format!(
+            "public_key={}\npmtu_policy=endpoint_preferred\npmtu_activate=true",
+            encode(peer_b.as_bytes())
+        );
+        assert_eq!(pair.a.set(&s), UAPI_OK);
+        assert_eq!(pair.a.status(&peer_b).get("pmtu_secondary"), Some("echo"));
+        pair.traffic = Some(5_000);
+        let start = pair.now();
+        pair.last_traffic = start;
+        let mut readiness_at = None;
+        pair.run_until(300_000, 250, |p, _| {
+            if readiness_at.is_none()
+                && p.b_inbox
+                    .iter()
+                    .any(|q| q.len() == 64 && q[9] == 1 && q[20] == 8)
+            {
+                readiness_at = Some(p.now());
+            }
+            readiness_at.is_some()
+        })
+        .expect("an echo readiness request after E");
+        let caps: Vec<u64> = pair
+            .relay
+            .log()
+            .iter()
+            .filter(|r| r.dir == Dir::AtoB && r.len == CAP_REQ_U)
+            .map(|r| r.at)
+            .collect();
+        assert!(caps.len() >= 3, "{:?}", caps);
+        assert!(
+            readiness_at.unwrap() >= caps[2] + T_MS,
+            "E first: {:?}",
+            caps
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn uapi_disabled_to_preferred_activates() {
+        isolated(
+            module_path!(),
+            "uapi_disabled_to_preferred_activates",
+            SCENARIO_LIMIT,
+            uapi_disabled_to_preferred_activates_body,
+        );
+    }
+
+    // -------------------------------------------- PR #129 review repairs
+
+    /// Internet checksum, odd lengths included.
+    fn sum16(b: &[u8]) -> u16 {
+        let mut s: u32 = b
+            .chunks(2)
+            .map(|w| u32::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)])))
+            .sum();
+        while s >> 16 != 0 {
+            s = (s & 0xffff) + (s >> 16);
+        }
+        !(s as u16)
+    }
+
+    /// A host's echo of an IPv4 request: addresses swapped, type 0, both
+    /// checksums recomputed, payload unchanged.
+    fn host_reply_v4(request: &[u8]) -> Vec<u8> {
+        let mut r = request.to_vec();
+        let (src, dst) = (r[12..16].to_vec(), r[16..20].to_vec());
+        r[12..16].copy_from_slice(&dst);
+        r[16..20].copy_from_slice(&src);
+        r[10..12].copy_from_slice(&[0, 0]);
+        let c = sum16(&r[..20]);
+        r[10..12].copy_from_slice(&c.to_be_bytes());
+        r[20] = 0;
+        r[22..24].copy_from_slice(&[0, 0]);
+        let c = sum16(&r[20..]);
+        r[22..24].copy_from_slice(&c.to_be_bytes());
+        r
+    }
+
+    /// B's host: answer every echo request to `IP_B` that B's TUN delivered
+    /// since `*seen`, through B's own TUN.
+    fn answer_echo(p: &mut Pair, seen: &mut usize) {
+        p.drain();
+        let new: Vec<Vec<u8>> = p.b_inbox[*seen..].to_vec();
+        *seen = p.b_inbox.len();
+        for q in new {
+            if q.len() >= 28
+                && q[0] == 0x45
+                && q[9] == 1
+                && q[20] == 8
+                && q[16..20] == IP_B.octets()
+            {
+                p.b.tun_send(&host_reply_v4(&q));
+            }
+        }
+    }
+
+    const ECHO_B: &str = "pmtu_secondary=echo\npmtu_secondary_target=10.96.0.2\n\
+                          pmtu_secondary_scope=tunnel_host";
+
+    /// From A's owner configured with `initial` toward legacy B (E never
+    /// answered), one section `update`; then E's terminal failure, echo
+    /// readiness and a confirmed Base under tier I, with B's host answering.
+    #[cfg(feature = "mock-instant")]
+    fn echo_after_update(initial: &str, update: &str) {
+        let process = Arc::new(ProcessPmtu::with_manual_clock(1));
+        let mut a = Side::policy("endpoint_preferred").activated();
+        for line in initial.lines() {
+            a = a.with(line);
+        }
+        let mut pair =
+            Pair::on_process_tun(process, false, false, a, Side::policy("legacy"), "", true);
+        let peer_b = pair.b.public;
+        let s = format!("public_key={}\n{}", encode(peer_b.as_bytes()), update);
+        assert_eq!(pair.a.set(&s), UAPI_OK, "{}", update);
+        let st = pair.a_status();
+        assert_eq!(st.get("pmtu_secondary"), Some("echo"), "{}", st.summary());
+        pair.traffic = Some(5_000);
+        let start = pair.now();
+        pair.last_traffic = start;
+        let mut seen = 0;
+        let mut readiness_at = None;
+        let done = pair.run_until(400_000, 250, |p, s| {
+            answer_echo(p, &mut seen);
+            if readiness_at.is_none() && s.is("pmtu_secondary_state", "ready") {
+                readiness_at = Some(p.now());
+            }
+            s.is("pmtu_tier", "i") && s.u("pmtu_confirmed_u").is_some()
+        });
+        let Some(s) = done else {
+            panic!(
+                "{:?}: no tier-I confirmation: {}",
+                update,
+                pair.a_status().summary()
+            );
+        };
+        assert_eq!(
+            s.get("pmtu_scope"),
+            Some("echo_tunnel_host"),
+            "{}",
+            s.summary()
+        );
+        assert!(s.u("pmtu_confirmed_u").unwrap() >= 1200, "{}", s.summary());
+        assert!(readiness_at.is_some(), "readiness first: {}", s.summary());
+        let caps = pair
+            .relay
+            .log()
+            .iter()
+            .filter(|r| r.dir == Dir::AtoB && r.len == CAP_REQ_U)
+            .count();
+        assert!(caps >= 3, "E failed terminally first: {} CAP_REQs", caps);
+    }
+
+    /// PR #129 P1: enabling the echo together with a profile field
+    /// (`pmtu_max_outer`) on an existing E-only owner is one profile change
+    /// that also replaces the secondary: the new secondary generation and
+    /// its epoch exist, so after E's terminal failure readiness and Base run.
+    #[cfg(feature = "mock-instant")]
+    fn uapi_echo_enabled_with_profile_change_body() {
+        echo_after_update("", &format!("{}\npmtu_max_outer=1400", ECHO_B));
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn uapi_echo_enabled_with_profile_change() {
+        isolated(
+            module_path!(),
+            "uapi_echo_enabled_with_profile_change",
+            SCENARIO_LIMIT,
+            uapi_echo_enabled_with_profile_change_body,
+        );
+    }
+
+    /// Control: the secondary alone (a `SecondaryChanged`).
+    #[cfg(feature = "mock-instant")]
+    fn uapi_echo_enabled_alone_body() {
+        echo_after_update("", ECHO_B);
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn uapi_echo_enabled_alone() {
+        isolated(
+            module_path!(),
+            "uapi_echo_enabled_alone",
+            SCENARIO_LIMIT,
+            uapi_echo_enabled_alone_body,
+        );
+    }
+
+    /// Control: a profile field alone on an owner that already has the echo.
+    #[cfg(feature = "mock-instant")]
+    fn uapi_echo_profile_change_alone_body() {
+        echo_after_update(ECHO_B, "pmtu_max_outer=1400");
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn uapi_echo_profile_change_alone() {
+        isolated(
+            module_path!(),
+            "uapi_echo_profile_change_alone",
+            SCENARIO_LIMIT,
+            uapi_echo_profile_change_alone_body,
+        );
+    }
+
+    /// PR #129 P2: a new Device's first configuration validates the target
+    /// against the interface's addresses, with no owner yet (no monitor
+    /// refresh) and the cached facts as a new Device has them. A's own
+    /// address and its directed broadcast, both inside the peer's
+    /// AllowedIPs, are refused atomically under disabled and preferred; a
+    /// remote target is accepted, inert or configured.
+    #[test]
+    fn uapi_echo_first_configuration_reads_interface() {
+        isolated(
+            module_path!(),
+            "uapi_echo_first_configuration_reads_interface",
+            SCENARIO_LIMIT,
+            || {
+                let process = Arc::new(ProcessPmtu::new());
+                let mut d = Dev::new(false, &process);
+                {
+                    let dv = d.handle.device.read();
+                    // What the interface reports when read (a socketpair
+                    // TUN cannot); nothing is cached yet.
+                    *dv.pmtu.tun_override.lock() = Some(tun_facts(IP_A, IP6_A));
+                    assert!(dv.pmtu.owners.is_empty());
+                    assert!(dv.pmtu.tun.lock().all.is_empty(), "no cached facts");
+                }
+                for policy in ["disabled", "endpoint_preferred"] {
+                    for target in ["10.96.0.1", "10.96.0.255"] {
+                        let peer = key();
+                        let s = section(
+                            &peer,
+                            &format!(
+                                "pmtu_policy={}\npmtu_secondary=echo\npmtu_secondary_target={}",
+                                policy, target
+                            ),
+                        );
+                        assert_eq!(d.set(&s), EINVAL, "{} {}", policy, target);
+                        assert!(
+                            !has_peer(&mut d, &peer),
+                            "{} {}: nothing applied",
+                            policy,
+                            target
+                        );
+                        assert!(d.handle.device.read().pmtu.owners.is_empty());
+                    }
+                }
+                for (policy, state) in [("disabled", "inert"), ("endpoint_preferred", "configured")]
+                {
+                    let peer = key();
+                    let s = section(
+                        &peer,
+                        &format!(
+                            "pmtu_policy={}\npmtu_secondary=echo\npmtu_secondary_target=10.96.0.2",
+                            policy
+                        ),
+                    );
+                    assert_eq!(d.set(&s), UAPI_OK, "{}", policy);
+                    assert_eq!(d.status(&peer).get("pmtu_secondary_state"), Some(state));
+                }
+            },
+        );
+    }
+
+    /// Whether a fresh peer's section with `keys` is accepted; an accepted
+    /// peer is removed again, a refused one was never applied.
+    fn accepted(d: &mut Dev, keys: &str) -> bool {
+        let peer = key();
+        match d.set(&section(&peer, keys)).as_str() {
+            UAPI_OK => {
+                let s = format!("public_key={}\nremove=true", encode(peer.as_bytes()));
+                assert_eq!(d.set(&s), UAPI_OK);
+                true
+            }
+            EINVAL => {
+                assert!(!has_peer(d, &peer), "{}: nothing applied", keys);
+                false
+            }
+            other => panic!("{}: {:?}", keys, other),
+        }
+    }
+
+    /// PR #129 P2 (D-SEL3, SZ-ACCEPT): a disabled section stores an echo
+    /// inert only if an active configuration would accept it. The bootstrap
+    /// cap that admits it (the exact fit) is the same as for preferred, and
+    /// below it (U96 readiness under a cap of 80, for one) the section is
+    /// refused atomically. With a device S4 that puts readiness exactly at
+    /// the IPv4 floor (U 548) it is accepted, one byte above it refused,
+    /// under both policies. Valid inert settings create no owner, socket
+    /// or probe.
+    #[test]
+    fn uapi_echo_disabled_validates_readiness_size() {
+        isolated(
+            module_path!(),
+            "uapi_echo_disabled_validates_readiness_size",
+            SCENARIO_LIMIT,
+            || {
+                let echo = "pmtu_secondary=echo\npmtu_secondary_target=10.96.0.2";
+                let (_p, mut d) = dev();
+                let keys = |policy: &str, b: u32| {
+                    format!("pmtu_policy={}\n{}\npmtu_bootstrap_u={}", policy, echo, b)
+                };
+                assert!(
+                    !accepted(&mut d, &keys("disabled", 80)),
+                    "U96 under a cap of 80"
+                );
+                let fit = (64..=548)
+                    .find(|&b| accepted(&mut d, &keys("disabled", b)))
+                    .expect("a bootstrap that admits the echo");
+                for b in [80, fit - 1, fit, fit + 1, 548] {
+                    assert_eq!(
+                        accepted(&mut d, &keys("disabled", b)),
+                        accepted(&mut d, &keys("endpoint_preferred", b)),
+                        "bootstrap {}",
+                        b
+                    );
+                }
+                assert!(accepted(&mut d, &keys("disabled", fit)));
+                assert!(!accepted(&mut d, &keys("disabled", fit - 1)));
+                // Valid inert at the exact fit, on a Device no preferred
+                // section has touched: stored, nothing created.
+                drop(d);
+                let (_p, mut d) = dev();
+                let peer = key();
+                assert_eq!(d.set(&section(&peer, &keys("disabled", fit))), UAPI_OK);
+                assert_eq!(d.status(&peer).get("pmtu_secondary_state"), Some("inert"));
+                {
+                    let dv = d.handle.device.read();
+                    assert!(dv.pmtu.owners.is_empty(), "no owner");
+                    assert!(!dv.pmtu.has_sockets(), "no socket");
+                }
+                drop(d);
+                // Readiness U = 96 + S4 against the IPv4 floor 548 (with a
+                // bootstrap that carries the profile's mandatory framing).
+                for (s4, fits) in [(452u32, true), (453, false)] {
+                    let process = Arc::new(ProcessPmtu::new());
+                    let mut d = Dev::with_setting(false, &process, &format!("s4={}\n", s4));
+                    install_tun(&d, IP_A, IP6_A);
+                    for policy in ["disabled", "endpoint_preferred"] {
+                        let keys =
+                            format!("pmtu_policy={}\n{}\npmtu_bootstrap_u=1000", policy, echo);
+                        assert_eq!(accepted(&mut d, &keys), fits, "S4 {} {}", s4, policy);
+                        // Without the echo the same section is accepted.
+                        let plain = format!("pmtu_policy={}\npmtu_bootstrap_u=1000", policy);
+                        assert!(
+                            accepted(&mut d, &plain),
+                            "S4 {} {} without echo",
+                            s4,
+                            policy
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    /// PR #129 P2: `replace_peers=true` forgets every removed peer's inert
+    /// echo, as removing that peer alone does: a key added again in the
+    /// same transaction without echo keys inherits nothing, and a key the
+    /// replacement omits leaves nothing behind.
+    #[test]
+    fn uapi_replace_peers_forgets_inert_echo() {
+        isolated(
+            module_path!(),
+            "uapi_replace_peers_forgets_inert_echo",
+            SCENARIO_LIMIT,
+            || {
+                let (_p, mut d) = dev();
+                let inert =
+                    "pmtu_policy=disabled\npmtu_secondary=echo\npmtu_secondary_target=10.96.0.2";
+                let peer = key();
+                assert_eq!(d.set(&section(&peer, inert)), UAPI_OK);
+                assert_eq!(d.status(&peer).get("pmtu_secondary_state"), Some("inert"));
+                // Replaced, with the same key and no echo keys.
+                let s = format!("replace_peers=true\n{}", section(&peer, ""));
+                assert_eq!(d.set(s.trim_end()), UAPI_OK);
+                assert!(has_peer(&mut d, &peer));
+                assert_eq!(
+                    d.status(&peer).get("pmtu_secondary"),
+                    None,
+                    "nothing inherited"
+                );
+                assert!(d.handle.device.read().pmtu.inert.lock().is_empty());
+                // Stored again, then a replacement that omits the peer.
+                assert_eq!(d.set(&section(&peer, inert)), UAPI_OK);
+                let other = key();
+                let s = format!("replace_peers=true\n{}", section(&other, ""));
+                assert_eq!(d.set(s.trim_end()), UAPI_OK);
+                assert!(!has_peer(&mut d, &peer));
+                assert!(
+                    d.handle.device.read().pmtu.inert.lock().is_empty(),
+                    "nothing left behind"
+                );
+                // The removed key added again later starts clean.
+                assert_eq!(d.set(section(&peer, "").trim_end()), UAPI_OK);
+                assert_eq!(d.status(&peer).get("pmtu_secondary"), None);
+            },
+        );
+    }
+
+    /// `ip` in the calling thread's network namespace; its stdout.
+    fn ip(args: &[&str]) -> String {
+        let out = Command::new("ip").args(args).output().expect("run ip");
+        assert!(
+            out.status.success(),
+            "ip {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// The kernel's index for interface `name` now (0: no such interface).
+    fn ifindex(name: &str) -> u32 {
+        let c = std::ffi::CString::new(name).unwrap();
+        // Safety: a NUL-terminated name; if_nametoindex only reads it.
+        unsafe { libc::if_nametoindex(c.as_ptr()) }
+    }
+
+    /// A production Device on the TUN descriptor `fd`, handed over by its
+    /// decimal label through `DeviceHandle::new` (the embedder entry point),
+    /// with no facts override: per-interface facts come from the kernel.
+    fn dev_on_fd(fd: i32, process: &Arc<ProcessPmtu>) -> Dev {
+        let (uapi_end, uapi) = UnixStream::pair().unwrap();
+        uapi.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        uapi.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let handle = DeviceHandle::new(
+            &fd.to_string(),
+            DeviceConfig {
+                n_threads: 2,
+                use_connected_socket: false,
+                use_multi_queue: false,
+                uapi_fd: uapi_end.into_raw_fd(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        install_process(&handle, process);
+        assert_eq!(
+            handle.device.read().iface.name().unwrap(),
+            fd.to_string(),
+            "the UAPI label stays the descriptor"
+        );
+        let secret = StaticSecret::random_from_rng(OsRng);
+        let public = PublicKey::from(&secret);
+        // The fixture's own TUN end is unused: the Device owns a real TUN.
+        let (_unused, tun) = UnixDatagram::pair().unwrap();
+        let mut dev = Dev {
+            handle,
+            tun,
+            uapi,
+            public,
+        };
+        let setting = format!("private_key={}\nlisten_port=0", encode(secret.to_bytes()));
+        assert_eq!(dev.set(&setting), UAPI_OK);
+        dev
+    }
+
+    /// The facts the Device holds now.
+    fn held_facts(d: &Dev) -> crate::device::pmtu::TunFacts {
+        d.handle.device.read().pmtu.tun.lock().clone()
+    }
+
+    /// The bound inner source of `peer`'s echo adapter.
+    fn bound_source(d: &Dev, peer: &PublicKey) -> Option<IpAddr> {
+        let dv = d.handle.device.read();
+        let p = dv.peers.get(peer).expect("the peer").lock();
+        p.pmtu.as_ref().and_then(|o| o.echo_source_now())
+    }
+
+    /// PR #129 F3 follow-up, on a real kernel TUN: the Device is handed the
+    /// TUN's numeric descriptor, so its UAPI label is the decimal fd and no
+    /// interface has that name. The echo target is validated against the
+    /// attached interface the kernel reports (TUNGETIFF), on the first
+    /// configuration, and again after the interface is renamed, through
+    /// the same Device. A directed broadcast of its /24 is refused
+    /// atomically under preferred and when storing a disabled (inert)
+    /// echo; an ordinary routed target is accepted and its source is the
+    /// attached interface's address.
+    ///
+    /// Needs root (a fresh network namespace and a TUN), hence `#[ignore]`;
+    /// run it with `-- --ignored --exact`.
+    #[test]
+    #[ignore]
+    fn uapi_echo_real_tun_fd_reads_the_attached_interface() {
+        // Only this thread, and what it starts, enters the new namespace;
+        // the TUN and everything it carries go with it.
+        let ret = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        assert_eq!(ret, 0, "unshare: {}", std::io::Error::last_os_error());
+        ip(&["link", "set", "lo", "up"]);
+        let tun = crate::device::tun::TunSocket::new("wsbtf3a").unwrap();
+        ip(&["addr", "add", "10.97.0.1/24", "dev", "wsbtf3a"]);
+        ip(&["link", "set", "wsbtf3a", "up"]);
+        let index = ifindex("wsbtf3a");
+        assert_ne!(index, 0);
+        let fd = unsafe { libc::dup(std::os::unix::io::AsRawFd::as_raw_fd(&tun)) };
+        assert!(fd >= 0, "dup: {}", std::io::Error::last_os_error());
+        let label = fd.to_string();
+        println!(
+            "kernel before rename: ifindex {} name wsbtf3a, descriptor label {}: {}",
+            index,
+            label,
+            ip(&["-o", "addr", "show", "dev", "wsbtf3a"]).trim()
+        );
+        // Control: the label-based lookup finds no interface, so its facts
+        // hold no directed broadcast -- what the first configuration was
+        // validated against before.
+        let by_label = crate::device::pmtu::tun_facts_for(Some(&label));
+        assert!(!by_label.known && by_label.ipv4_broadcasts.is_empty());
+
+        let process = Arc::new(ProcessPmtu::new());
+        let mut d = dev_on_fd(fd, &process);
+        assert!(held_facts(&d).all.is_empty(), "nothing read before");
+        assert!(d.handle.device.read().pmtu.owners.is_empty());
+        let routed = "allowed_ip=10.97.0.0/24";
+        let with = |peer: &PublicKey, extra: &str| {
+            format!(
+                "public_key={}\n{}\n{}",
+                encode(peer.as_bytes()),
+                routed,
+                extra
+            )
+        };
+        let echo = |policy: &str, target: &str| {
+            format!(
+                "pmtu_policy={}\npmtu_secondary=echo\npmtu_secondary_target={}",
+                policy, target
+            )
+        };
+        // The state a refused section must leave as it was: a disabled
+        // peer storing a valid echo inert.
+        let kept = key();
+        assert_eq!(d.set(&with(&kept, &echo("disabled", "10.97.0.2"))), UAPI_OK);
+        let refuse_broadcast = |d: &mut Dev, when: &str| {
+            for policy in ["disabled", "endpoint_preferred"] {
+                let fresh = key();
+                assert_eq!(
+                    d.set(&with(&fresh, &echo(policy, "10.97.0.255"))),
+                    EINVAL,
+                    "{}: {} directed broadcast",
+                    when,
+                    policy
+                );
+                assert!(!has_peer(d, &fresh), "{}: {} nothing applied", when, policy);
+                assert_eq!(
+                    d.set(&with(&kept, &echo(policy, "10.97.0.255"))),
+                    EINVAL,
+                    "{}: {} update to the directed broadcast",
+                    when,
+                    policy
+                );
+                let st = d.status(&kept);
+                assert_eq!(
+                    st.get("pmtu_secondary_target"),
+                    Some("10.97.0.2"),
+                    "{}",
+                    when
+                );
+                assert_eq!(st.get("pmtu_secondary_state"), Some("inert"), "{}", when);
+                assert!(d.handle.device.read().pmtu.owners.is_empty(), "{}", when);
+            }
+            let facts = held_facts(d);
+            assert!(facts.known, "{}: the attached interface was read", when);
+            assert_eq!(facts.ipv4, Some(Ipv4Addr::new(10, 97, 0, 1)), "{}", when);
+            assert_eq!(facts.ipv4_broadcasts, vec![Ipv4Addr::new(10, 97, 0, 255)]);
+        };
+        refuse_broadcast(&mut d, "first configuration");
+
+        // Rename the attached interface; the Device keeps its descriptor.
+        ip(&["link", "set", "wsbtf3a", "down"]);
+        ip(&["link", "set", "wsbtf3a", "name", "wsbtf3b"]);
+        ip(&["link", "set", "wsbtf3b", "up"]);
+        assert_eq!(ifindex("wsbtf3b"), index, "the same kernel interface");
+        assert_eq!(ifindex("wsbtf3a"), 0, "the old name is gone");
+        println!(
+            "kernel after rename: ifindex {} name wsbtf3b: {}",
+            ifindex("wsbtf3b"),
+            ip(&["-o", "addr", "show", "dev", "wsbtf3b"]).trim()
+        );
+        // Control: a name saved before the rename now finds nothing.
+        assert!(!crate::device::pmtu::tun_facts_for(Some("wsbtf3a")).known);
+        refuse_broadcast(&mut d, "after rename");
+
+        // An ordinary routed target, through the same Device: accepted, and
+        // its source is the address of the attached interface.
+        let peer = key();
+        assert_eq!(
+            d.set(&with(&peer, &echo("endpoint_preferred", "10.97.0.2"))),
+            UAPI_OK
+        );
+        assert_eq!(
+            d.status(&peer).get("pmtu_secondary_state"),
+            Some("configured")
+        );
+        assert_eq!(
+            bound_source(&d, &peer),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 97, 0, 1)))
+        );
+        assert!(ip(&["-o", "addr", "show", "dev", "wsbtf3b"]).contains("inet 10.97.0.1/24"));
+        assert_eq!(ifindex("wsbtf3b"), index);
+        println!(
+            "source of the routed target 10.97.0.2: 10.97.0.1 on ifindex {}",
+            index
+        );
+        drop(d);
+        drop(tun);
+    }
 }

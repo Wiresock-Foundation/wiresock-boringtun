@@ -1067,7 +1067,14 @@ def main(argv=None):
     ap.add_argument("--repo")
     ap.add_argument("--evidence-dir")
     ap.add_argument("--work-dir")
+    # Stage 7.I (`--stage echo`): the unchanged peers of the echo lab.
+    ap.add_argument("--awg-go")
+    ap.add_argument("--awg31-go")
+    ap.add_argument("--old-boringtun")
+    ap.add_argument("--old-revision")
     a = ap.parse_args(argv)
+    if a.stage == "echo":
+        return echo_main(a)
     if a.validate:
         try:
             errors = validate(load(a.scenarios))
@@ -1077,6 +1084,20 @@ def main(argv=None):
             print("INVALID: " + e)
         if not errors:
             print("manifest valid: %d cells" % len(load(a.scenarios)["cells"]))
+        if a.stage is None:
+            # The manifest also carries the 7.I section: one validation
+            # covers both stages.
+            import task7_echo
+            try:
+                echo_errors = task7_echo.validate(load(a.scenarios))
+            except (OSError, ValueError) as e:
+                echo_errors = [str(e)]
+            for e in echo_errors:
+                print("INVALID: " + e)
+            if not echo_errors:
+                print("echo section valid: %d cells"
+                      % len(task7_echo.section(load(a.scenarios))["cells"]))
+            errors = errors + echo_errors
         return 3 if errors else 0
     if a.run:
         need = ("stage", "candidate", "base", "repo", "evidence_dir", "work_dir")
@@ -1093,6 +1114,41 @@ def main(argv=None):
         return 3
     try:
         return evaluate_only(a)
+    except Exception as e:  # malformed evidence is INCOMPLETE, never a crash or a PASS
+        print("INCOMPLETE: the evidence cannot be evaluated: %s: %s" % (type(e).__name__, e))
+        return 3
+
+
+def echo_main(a):
+    """Stage 7.I: the same three modes, through task7_echo."""
+    import task7_echo
+    if a.validate:
+        try:
+            errors = task7_echo.validate(load(a.scenarios))
+        except (OSError, ValueError) as e:
+            errors = [str(e)]
+        for e in errors:
+            print("INVALID: " + e)
+        if not errors:
+            print("echo section valid: %d cells"
+                  % len(task7_echo.section(load(a.scenarios))["cells"]))
+        return 3 if errors else 0
+    if a.run:
+        need = ("candidate", "base", "repo", "evidence_dir", "work_dir", "awg_go", "awg31_go",
+                "old_boringtun")
+        if any(not getattr(a, k) for k in need):
+            print("INVALID: --run --stage echo needs every input, the unchanged peers included")
+            return 3
+        try:
+            return task7_echo.run(a)
+        except Exception as e:  # never a verdict: an aborted run qualifies nothing
+            print("INCOMPLETE: the run aborted: %s: %s" % (type(e).__name__, e))
+            return 3
+    if not (a.candidate and a.repo and a.evidence_dir):
+        print("INVALID: --evaluate needs --candidate, --repo and --evidence-dir")
+        return 3
+    try:
+        return task7_echo.evaluate_only(a)
     except Exception as e:  # malformed evidence is INCOMPLETE, never a crash or a PASS
         print("INCOMPLETE: the evidence cannot be evaluated: %s: %s" % (type(e).__name__, e))
         return 3

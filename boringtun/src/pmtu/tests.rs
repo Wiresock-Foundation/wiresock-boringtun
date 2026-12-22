@@ -4697,9 +4697,21 @@ fn secondary_profile(tier: Tier) -> Config {
     }
 }
 
+/// The construction route of a tier test (contract section 14.1): I and
+/// non-secondary configurations through the public constructor from stage
+/// 7.I, R still through the test-only bypass.
+fn tier_new(config: Config, nonce: [u8; 16]) -> Result<Controller, ConfigError> {
+    match config.secondary.map(|s| s.tier) {
+        Some(Tier::R) => {
+            Controller::new_for_tier_tests(config, nonce, super::controller::TEST_ONLY_TIERS)
+        }
+        _ => Controller::new(config, nonce),
+    }
+}
+
 fn tier_controller(config: Config, jitter: u64) -> Controller {
     let nonce = first_jitter_nonce(jitter);
-    Controller::new_for_tier_tests(config, nonce, super::controller::TEST_ONLY_TIERS).unwrap()
+    tier_new(config, nonce).unwrap()
 }
 
 fn first_jitter_nonce(jitter: u64) -> [u8; 16] {
@@ -4943,8 +4955,7 @@ fn secondary_size_domain_table() {
                 secondary: Some(cfg),
                 ..secondary_profile(tier)
             };
-            let result =
-                Controller::new_for_tier_tests(config, [1; 16], super::controller::TEST_ONLY_TIERS);
+            let result = tier_new(config, [1; 16]);
             assert_eq!(
                 result.err(),
                 if accepted {
@@ -4976,8 +4987,35 @@ fn public_refuses(tier: Tier, policy: Policy) {
 }
 
 #[test]
-fn public_constructor_refuses_i() {
-    public_refuses(Tier::I, Policy::Preferred);
+fn public_constructor_accepts_i() {
+    // Preferred: accepted, E first (section 9.4).
+    let c = Controller::new(secondary_profile(Tier::I), [1; 16]).unwrap();
+    assert_eq!(c.status().tier, Tier::E);
+    assert_eq!(c.status().state, State::Capability);
+    assert_eq!(c.status().secondary, SecondaryOutcome::None);
+    // Disabled: validated, then stored inert (D-SEL3): no action and no deadline.
+    let mut inert = Controller::new(
+        Config {
+            policy: Policy::Disabled,
+            ..secondary_profile(Tier::I)
+        },
+        [1; 16],
+    )
+    .unwrap();
+    assert_eq!(inert.status().state, State::Disabled);
+    assert_eq!(inert.next_deadline(), None);
+    assert!(inert
+        .on_event(MonotonicMillis(1), Event::RealTraffic { accepted: true })
+        .is_empty());
+    // Invalid I settings are refused under disabled too.
+    let bad = Config {
+        policy: Policy::Disabled,
+        bootstrap: u(90),
+        ..secondary_profile(Tier::I)
+    };
+    assert!(Controller::new(bad, [1; 16]).is_err());
+    // Required stays E-only.
+    public_refuses(Tier::I, Policy::Required);
 }
 
 #[test]
@@ -4987,9 +5025,8 @@ fn public_constructor_refuses_r() {
 
 #[test]
 fn public_constructor_refuses_disabled_secondary_before_stage() {
-    for tier in [Tier::I, Tier::R] {
-        public_refuses(tier, Policy::Disabled);
-    }
+    // Stage gating (section 9.4a): R is refused under every policy until 7.R.
+    public_refuses(Tier::R, Policy::Disabled);
 }
 
 #[test]
@@ -5000,8 +5037,8 @@ fn required_mode_rejects_secondary() {
 }
 
 #[test]
-fn test_only_tiers_is_i_and_r() {
-    assert_eq!(super::controller::TEST_ONLY_TIERS.0, &[Tier::I, Tier::R]);
+fn test_only_tiers_is_r() {
+    assert_eq!(super::controller::TEST_ONLY_TIERS.0, &[Tier::R]);
 }
 
 fn hint_endpoint() -> std::net::SocketAddr {
@@ -5982,9 +6019,7 @@ fn secondary_tr7_rekey_during_confirmation_branch_r() {
             ..secondary_profile(tier)
         };
         let nonce = jitter_nonce_at(0, 2);
-        let mut c =
-            Controller::new_for_tier_tests(config, nonce, super::controller::TEST_ONLY_TIERS)
-                .unwrap();
+        let mut c = tier_new(config, nonce).unwrap();
         let e = start_with_nonce(&mut c, 52000, nonce);
         let readiness = silent_attempts(&mut c, e, 52000).probe.unwrap();
         full_sent(&mut c, readiness, 100010);
@@ -6042,7 +6077,7 @@ fn secondary_config_refused_when_ready_above_floor() {
         ..secondary_profile(Tier::I)
     };
     assert!(matches!(
-        Controller::new_for_tier_tests(cfg, [1; 16], super::controller::TEST_ONLY_TIERS),
+        tier_new(cfg, [1; 16]),
         Err(ConfigError::UnsupportedAdapter)
     ));
     let small_bootstrap = Config {
@@ -6050,11 +6085,7 @@ fn secondary_config_refused_when_ready_above_floor() {
         ..secondary_profile(Tier::R)
     };
     assert!(matches!(
-        Controller::new_for_tier_tests(
-            small_bootstrap,
-            [1; 16],
-            super::controller::TEST_ONLY_TIERS
-        ),
+        tier_new(small_bootstrap, [1; 16]),
         Err(ConfigError::UnsupportedAdapter)
     ));
 }
@@ -6648,13 +6679,12 @@ fn policy_disabled_secondary_inert_after_stage() {
 fn policy_required_secondary_refused() {
     for tier in [Tier::I, Tier::R] {
         assert!(matches!(
-            Controller::new_for_tier_tests(
+            tier_new(
                 Config {
                     policy: Policy::Required,
                     ..secondary_profile(tier)
                 },
-                [1; 16],
-                super::controller::TEST_ONLY_TIERS
+                [1; 16]
             ),
             Err(ConfigError::UnsupportedAdapter)
         ));

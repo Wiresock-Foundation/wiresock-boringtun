@@ -1089,3 +1089,2431 @@ class StatusParserTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ================================================================ stage 7.I
+
+import task6_lab  # noqa: E402
+import task7_echo as echo_stage  # noqa: E402
+import task7_echo_lab as echo_lab  # noqa: E402
+
+_ECHO_CANDIDATE = []
+
+
+def echo_candidate_repo():
+    """A disposable candidate holding every 7.I identity file and the
+    manifest byte for byte."""
+    if not _ECHO_CANDIDATE:
+        d = tempfile.mkdtemp(prefix="t7i-repo-")
+        atexit.register(shutil.rmtree, d, True)
+        pm = os.path.join(d, "tests", "pmtu")
+        os.makedirs(pm)
+        for n in echo_stage.IDENTITY_FILES:
+            shutil.copyfile(os.path.join(PMTU, n), os.path.join(pm, n))
+        shutil.copyfile(MANIFEST, os.path.join(d, *matrix.CANDIDATE_MANIFEST.split("/")))
+        subprocess.run(GIT + ["init", "-q", d], check=True)
+        subprocess.run(GIT + ["-C", d, "add", "-A"], check=True)
+        subprocess.run(GIT + ["-C", d, "commit", "-q", "-m", "candidate"], check=True)
+        _ECHO_CANDIDATE.append((d, git_out(d, "rev-parse", "HEAD"),
+                                git_out(d, "rev-parse", "HEAD^{tree}")))
+    return _ECHO_CANDIDATE[0]
+
+
+def echo_section():
+    return echo_stage.section(manifest())
+
+
+def echo_satisfying(cell):
+    """A synthetic observation meeting every check of an echo cell: plain
+    metrics first, then metrics bounded by another metric (`ref`)."""
+    obs = {}
+    plain = [c for c in cell["checks"] if "value" in c]
+    by_metric = {}
+    for ch in plain:
+        by_metric.setdefault(ch["metric"], []).append(ch)
+    for metric, chs in by_metric.items():
+        eq = [c for c in chs if c["op"] == "=="]
+        contains = [c["value"] for c in chs if c["op"] == "contains"]
+        if eq:
+            value = eq[0]["value"]
+        elif contains:
+            value = contains
+        else:
+            lo = [c["value"] + (1 if c["op"] == ">" else 0) for c in chs if c["op"] in (">=", ">")]
+            hi = [c["value"] - (1 if c["op"] == "<" else 0) for c in chs if c["op"] in ("<=", "<")]
+            value = max(lo) if lo else min(hi)
+        set_path(obs, metric, value)
+    for ch in cell["checks"]:
+        if "ref" in ch:
+            set_path(obs, ch["metric"], matrix.lookup(obs, ch["ref"]))
+    return obs
+
+
+# ---------------------------------------------------------------- synthetic witnesses
+
+def _csum(data):
+    if len(data) % 2:
+        data += b"\0"
+    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def _ip(family, src, dst, proto, body, ttl=64, df=True):
+    if family == 4:
+        hdr = bytearray(struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(body), 0,
+                                    0x4000 if df else 0, ttl, proto, 0,
+                                    socket.inet_aton(src), socket.inet_aton(dst)))
+        hdr[10:12] = struct.pack("!H", _csum(bytes(hdr)))
+        return bytes(hdr) + body
+    s6, d6 = socket.inet_pton(socket.AF_INET6, src), socket.inet_pton(socket.AF_INET6, dst)
+    return struct.pack("!IHBB", 6 << 28, len(body), proto, ttl) + s6 + d6 + body
+
+
+def _echo(family, src, dst, length, request, ident, seq, nonce, ttl=64):
+    """An inner echo request or reply of total length `length` carrying the
+    I magic, the sequence copy and `nonce`."""
+    head = 20 if family == 4 else 40
+    payload = echo_lab.MAGIC + struct.pack("<Q", seq) + nonce
+    payload += bytes((i * 7) & 0xFF for i in range(length - head - 8 - len(payload)))
+    typ = (8 if request else 0) if family == 4 else (128 if request else 129)
+    icmp = bytearray(struct.pack("!BBHHH", typ, 0, 0, ident, seq & 0xFFFF) + payload)
+    if family == 4:
+        icmp[2:4] = struct.pack("!H", _csum(bytes(icmp)))
+        return _ip(4, src, dst, 1, bytes(icmp), ttl)
+    pseudo = (socket.inet_pton(socket.AF_INET6, src) + socket.inet_pton(socket.AF_INET6, dst)
+              + struct.pack("!I", len(icmp)) + b"\0\0\0" + bytes([58]))
+    icmp[2:4] = struct.pack("!H", _csum(pseudo + bytes(icmp)))
+    return _ip(6, src, dst, 58, bytes(icmp), ttl)
+
+
+def _udp(family, src, dst, sport, dport, payload):
+    return _ip(family, src, dst, 17, struct.pack("!HHHH", sport, dport, 8 + len(payload), 0)
+               + payload)
+
+
+def write_capture(path, packets, report=True, iface=None):
+    """A classic RAW-IP pcap of (ts, ip) and tcpdump's final report (naming
+    the captured interface `iface` as tcpdump does, when given)."""
+    with open(path, "wb") as f:
+        f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 101))
+        for ts, data in sorted(packets, key=lambda p: p[0]):
+            sec = int(ts)
+            f.write(struct.pack("<IIII", sec, int(round((ts - sec) * 1e6)), len(data), len(data)))
+            f.write(data)
+    if report:
+        head = ("tcpdump: listening on %s, link-type RAW (Raw IP), snapshot length 262144 "
+                "bytes" % iface if iface else "tcpdump: listening, link-type RAW")
+        with open(path + ".txt", "w") as f:
+            f.write("%s\n%d packets captured\n"
+                    "%d packets received by filter\n0 packets dropped by kernel\n"
+                    % (head, len(packets), len(packets)))
+
+
+def raw_status(state, tier, scope=None, confirmed=None, operational=1200,
+               secondary_state="configured", claims=(0, 0, 0, 0), generation=1):
+    def u(v):
+        return "none" if v is None else str(v)
+    return {"pmtu_state": state, "pmtu_tier": tier, "pmtu_scope": scope or "none",
+            "pmtu_reason": "none", "pmtu_capability": "unconfirmed",
+            "pmtu_confirmed_u": u(confirmed), "pmtu_operational_u": u(operational),
+            "pmtu_rr_upper_u": "none", "pmtu_reverse_envelope_u": "none",
+            "pmtu_secondary": "echo", "pmtu_secondary_state": secondary_state,
+            "pmtu_secondary_stop": "none", "pmtu_session_generation": str(generation),
+            "pmtu_secondary_claims": "requests:%d,claimed:%d,verified:%d,unowned:%d" % claims,
+            "pmtu_claimed_unmatched": ",".join("%s:0" % n for n in echo_lab.UNMATCHED)}
+
+
+def _ready(scope="echo_tunnel_host", confirmed=1200, verified=3, generation=1):
+    return [raw_status("capability", "e"),
+            raw_status("base", "i", secondary_state="ready", claims=(1, 1, 1, 0)),
+            raw_status("search", "i", scope, confirmed, confirmed, "ready",
+                       (verified + 1, verified, verified, 0), generation)]
+
+
+def _fallback():
+    return [raw_status("local_fallback", "l", secondary_state="configured"),
+            raw_status("capability", "e"),
+            raw_status("readiness", "i", claims=(2, 0, 0, 0)),
+            raw_status("local_fallback", "l", None, None, 1200, "unreachable", (3, 0, 0, 0))]
+
+
+# Each cell's synthetic story: requests at B's tunnel as (L, answered at
+# B, reply passes the reverse direction), the status samples, extras.
+ECHO_STORIES = {
+    "t7-i-tunnel-host-v4-asym-a": dict(reqs=[(64, 1, 1), (1168, 1, 1), (1216, 1, 1), (1440, 1, 0)],
+                                       samples=_ready()),
+    "t7-i-tunnel-host-v4-asym-b": dict(reqs=[(64, 1, 1), (1168, 1, 1), (1220, 1, 1)],
+                                       samples=_ready()),
+    "t7-i-echo-blocked": dict(reqs=[(64, 0, 0)] * 3, samples=_fallback()),
+    "t7-i-ptb-blocked-echo-allowed": dict(reqs=[(64, 1, 1), (1168, 1, 1), (1360, 1, 1)],
+                                          samples=_ready()),
+    "t7-i-beyond-peer-segment": dict(reqs=[(64, 1, 1), (516, 1, 1), (968, 1, 1), (1168, 0, 0)],
+                                     samples=_ready("echo_tunnel_plus_path", 1000)),
+    "t7-i-no-responder": dict(reqs=[(64, 0, 0)] * 3, samples=_fallback()),
+    "t7-i-user-ping-delivered": dict(reqs=[(64, 1, 1)], samples=_ready()[:2]),
+    "t7-i-stock-wg-plain": dict(reqs=[(64, 1, 1), (1168, 1, 1)], samples=_ready(verified=2)),
+    "t7-i-awg-s4-64": dict(reqs=[(64, 1, 1), (1104, 1, 1)], samples=_ready(verified=2)),
+    "t7-i-ipv6-inner": dict(reqs=[(80, 1, 1), (1168, 1, 1)], samples=_ready(verified=2)),
+    "t7-i-remote-handshake-observation": dict(reqs=[(64, 1, 1)], samples=_ready()[:2]),
+}
+
+
+def _outer(s4, kind, n, u):
+    """A WireGuard data datagram payload of U `u`: S4 junk, then type 4, a
+    receiver index (`kind` tells streams apart) and counter `n`."""
+    head = bytes(s4) + struct.pack("<IIQ", 4, kind, n)
+    return head + bytes(u - len(head))
+
+
+def app_records(k, count=3, t0=None):
+    """The application stream A sends B (task6_lab app-send): per packet
+    (time at B's tunnel, inner IPv4 UDP packet, receiver record)."""
+    app = echo_lab.APP
+    src, dst = "10.250.%d.1" % k, "10.250.%d.2" % k
+    out = []
+    for seq in range(count):
+        ts = (t0 if t0 is not None else 1000.0 * k) + 0.5 + 2.0 * seq
+        data = task6_lab.payload(app["tag"], seq, app["len"])
+        ip = _udp(4, src, dst, 40000, app["port"], data)
+        rec = {"t": ts + 0.002, "len": len(data), "tag": app["tag"], "seq": seq,
+               "sha": hashlib.sha256(data).hexdigest()}
+        out.append((ts, ip, rec))
+    return out
+
+
+# B's TUN MTU as each unchanged peer leaves it in the lab (it is never set
+# there): the kernel's default 1500 for the legacy BoringTun, amneziawg-go's
+# DefaultMTU 1420 for both amneziawg-go builds.
+PEER_MTU = {"old": 1500, "awg": 1420, "awg31": 1420}
+PEER_LABEL = {"old": ("old_boringtun", "legacy-boringtun"), "awg": ("awg_go", "amneziawg-go"),
+              "awg31": ("awg31_go", "amneziawg-go")}
+# The run's record of the unchanged peers (`meta.lab.peers`) as the lab
+# writes it: each executable hashed before use (the approved binaries'
+# digests); both amneziawg-go labels name the one build.
+OLD_SHA = "ac5637c6653808a3fd884aeacb1787df65f1e91ef14bb25f9743c232ef34068a"
+AWG_SHA = "b36fcc9a5fba12595f1a7e3142e0fbd075409ff978b7b6062a1c222e1bd6906d"
+_AWG_GO = {"path": "/root/ref/amneziawg-go-v3.1.20260828", "sha256": AWG_SHA,
+           "go_version_m": "/root/ref/amneziawg-go-v3.1.20260828: go1.27.1\n"
+                           "\tpath\tgithub.com/amnezia-vpn/amneziawg-go/v3\n"
+                           "\tmod\tgithub.com/amnezia-vpn/amneziawg-go/v3\tv3.1.20260828\t\n"}
+SYNTH_PEERS = {
+    "old_boringtun": {"path": "/root/t7i-oldbt-ea0f5f85946ed69fcb0ad2f4dadfb46a672e1c0d"
+                              "/target/release/boringtun-cli",
+                      "revision": "ea0f5f85946ed69fcb0ad2f4dadfb46a672e1c0d", "sha256": OLD_SHA},
+    "awg_go": dict(_AWG_GO),
+    "awg31_go": dict(_AWG_GO),
+}
+
+
+def sealed_u(length, mtu, s4):
+    """U of the datagram a WireGuard sender at TUN MTU `mtu` seals an inner
+    packet of `length` (<= mtu) bytes in: the plaintext padded to a multiple
+    of 16 but not past the MTU, plus 32 and S4."""
+    return min(-(-length // 16) * 16, mtu) + 32 + s4
+
+
+def ip_link_json(index, ifname, mtu):
+    """`ip -j -d link show dev` output for a TUN, as the kernel reports it."""
+    return json.dumps([{
+        "ifindex": index, "ifname": ifname,
+        "flags": ["POINTOPOINT", "MULTICAST", "NOARP", "UP", "LOWER_UP"], "mtu": mtu,
+        "qdisc": "fq_codel", "operstate": "UNKNOWN", "linkmode": "DEFAULT",
+        "group": "default", "txqlen": 500, "link_type": "none", "promiscuity": 0,
+        "allmulti": 0, "min_mtu": 68, "max_mtu": 65535,
+        "linkinfo": {"info_kind": "tun", "info_data": {
+            "type": "tun", "pi": False, "vnet_hdr": False, "multi_queue": True,
+            "persist": False}},
+        "inet6_addr_gen_mode": "eui64", "num_tx_queues": 1, "num_rx_queues": 1,
+        "gso_max_size": 65536, "gso_max_segs": 65535}]) + "\n"
+
+
+ABSENT = object()  # a `cell` story value: cell.json does not have the field
+
+
+def synth_cell(ev, cid, k, story):
+    """Write cell `cid`'s witness files as a run would leave them. Story
+    keys: `reqs` [(L, answered at B, reply passes back)], `samples`,
+    `inits`; `withhold` {request index} drops that request's outer carrier;
+    `ordinary` [(request index, inner length, seconds before it)] adds
+    same-flow ordinary data and its inner delivery; `extra_outer`
+    [(request index, U, seconds before it, first byte, direction)] adds
+    bare datagrams; `recv` replaces the receiver record bytes; `app` the
+    number of application packets; `app_wire` False drops their inner
+    datagrams from B's tunnel; `ordinary_family` 4 makes `ordinary` inner
+    packets IPv4 from the application address whatever the echo family;
+    `repeat` [(request index, seconds after)] shows that request again on
+    B's tunnel, byte for byte; `hairpin` "forwarded" adds, per request, B's
+    forwarded copy (TTL - 1) and its ICMP redirect, "no_redirect" the copy
+    alone, "same_ttl" an unchanged copy with the redirect; `reverse`
+    [(request index, inner length, seconds before[, carried])] adds a
+    B-origin packet toward A on B's tunnel and, when `carried`, the B -> A
+    datagram that carries it across R (standard padding); `times` places the status samples (seconds after
+    the cell's start; by default one a second after the last request);
+    `bad_reply` {request index: "payload" | "length" | "seq"} makes that
+    request's reply inexact; `dup_reply` {request index} shows its reply
+    twice; `back_u` {request index: U} gives that reply's B -> A datagram
+    that U instead of the exact seal; `s_drop` {request index} keeps that exchange off S's capture;
+    `s_shift` {request index: (request, reply)} moves S's request and reply
+    by those seconds (B, R and A unchanged). Every reply's B -> A datagram
+    has, unless `back_u` says otherwise, the U the cell's peer seals it in
+    at its TUN MTU (`sealed_u`); sender.json records that peer and MTU as a
+    run does. `mtu` replaces B's MTU (both kernel records), `mtu_after` the
+    one read at the stop; `sender` {key: value} replaces sender.json fields
+    (None drops the file); `cell` {key: value} replaces cell.json fields
+    (`ABSENT` drops one); `tun_iface` the interface B's capture report
+    names, `tun_a_iface` A's; `captures` {capture file name: fn(rows) ->
+    rows} changes a capture's (timestamp, raw IP packet) rows just before it
+    is written -- the only input it varies, so every observation is still
+    derived from the files as written.
+    """
+    spec = echo_lab.spec_of(cid)
+    d = os.path.join(ev, "lab", cid)
+    os.makedirs(d, exist_ok=True)
+    family = spec["family"]
+    s4 = 64 if "s4=64" in spec["awg"] else 0
+    h = "%x" % k
+    a4, b4 = "10.240.%d.1" % k, "10.241.%d.2" % k
+    if family == 4:
+        source = "10.250.%d.1" % k
+        target = {"tunnel": "10.250.%d.2" % k, "beyond": "10.253.%d.10" % k,
+                  "none": "10.250.%d.77" % k}[spec["target"]]
+    else:
+        source, target = "fd70:6:%s::1" % h, "fd70:6:%s::2" % h
+    cell = {"cell": cid, "spec": spec, "k": k, "source": source, "target": target,
+            "family": family, "s4": s4, "app": echo_lab.APP,
+            "app_source": "10.250.%d.1" % k, "app_dest": "10.250.%d.2" % k,
+            "outer_a": a4, "outer_b": b4,
+            "a_routed": ["10.250.%d.1" % k, "fd70:6:%s::1" % h],
+            "b_routed": ["10.250.%d.2" % k, "fd70:6:%s::2" % h]}
+    cell.update(story.get("cell", {}))
+    with open(os.path.join(d, "cell.json"), "w") as f:
+        json.dump({key: v for key, v in cell.items() if v is not ABSENT}, f, sort_keys=True)
+    ifname = "t7i%db" % k
+    mtu = story.get("mtu", PEER_MTU[spec["peer"]])
+    label, kind = PEER_LABEL[spec["peer"]]
+    sender = {"peer": spec["peer"], "label": label, "kind": kind,
+              "binary_sha256": SYNTH_PEERS[label]["sha256"],
+              "device_keys": spec["awg"], "ifname": ifname,
+              "link_before": ip_link_json(100 + k, ifname, mtu),
+              "link_after": ip_link_json(100 + k, ifname, story.get("mtu_after", mtu))}
+    if "sender" in story and story["sender"] is not None:
+        sender.update(story["sender"])
+    if story.get("sender", {}) is not None:
+        with open(os.path.join(d, "sender.json"), "w") as f:
+            json.dump(sender, f, indent=1, sort_keys=True)
+    t0 = 1000.0 * k
+    phases = {"t_send": t0 + 0.4, "t_app": t0 + 0.45, "t_observe_end": t0 + 100,
+              "t_idle_start": None, "t_idle_end": None, "t_stop": t0 + 100.5}
+    if spec["observe_handshakes"]:
+        phases.update(t_idle_start=t0 + 101, t_idle_end=t0 + 301, t_stop=t0 + 301.5)
+    with open(os.path.join(d, "phases.json"), "w") as f:
+        json.dump(phases, f)
+    times = story.get("times") or [10 + len(story["reqs"]) + i
+                                   for i in range(len(story["samples"]))]
+    samples = [[t0 + times[i], st] for i, st in enumerate(story["samples"])]
+    with open(os.path.join(d, "status-trace.json"), "w") as f:
+        json.dump({"samples": samples}, f)
+    ra, rb, tun_b, at_s = [], [], [], []
+    app = app_records(k, story.get("app", 3))
+    with open(os.path.join(d, "recv-b.jsonl"), "wb") as f:
+        if "recv" in story:
+            f.write(story["recv"])
+        else:
+            for _, _, rec in app:
+                f.write((json.dumps(rec) + "\n").encode())
+    for j, (ts, ip, _) in enumerate(app):
+        outer = _outer(s4, 8, j + 1, 32 + -(-len(ip) // 16) * 16 + s4)
+        ra.append((ts - 0.02, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+        rb.append((ts - 0.01, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+        if story.get("app_wire", True):
+            tun_b.append((ts, ip))
+    for i, (length, answered, back) in enumerate(story["reqs"]):
+        t = t0 + 10 + i
+        nonce = bytes([i + 1]) * 16
+        req = _echo(family, source, target, length, True, 0x4321, i + 1, nonce)
+        rep = _echo(family, target, source, length, False, 0x4321, i + 1, nonce)
+        bad = story.get("bad_reply", {}).get(i)
+        if bad == "payload":
+            rep = _echo(family, target, source, length, False, 0x4321, i + 1, bytes([0xEE]) * 16)
+        elif bad == "length":
+            rep = _echo(family, target, source, length - 16, False, 0x4321, i + 1, nonce)
+        elif bad == "seq":
+            rep = _echo(family, target, source, length, False, 0x4321, i + 2, nonce)
+        if i not in story.get("withhold", ()):
+            outer = _outer(s4, 7, i + 1, length + 32 + s4)
+            ra.append((t - 0.02, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+            rb.append((t - 0.01, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+        tun_b.append((t, req))
+        if (spec["target"] == "beyond" and length <= echo_lab.SEGMENT_MTU
+                and i not in story.get("s_drop", ())):
+            dq, dp = story.get("s_shift", {}).get(i, (0, 0))
+            at_s.append((t + 0.001 + dq, _echo(family, source, target, length, True, 0x4321,
+                                               i + 1, nonce, 62)))
+            at_s.append((t + 0.002 + dp, rep))
+        if answered:
+            tun_b.append((t + 0.003, rep))
+            if i in story.get("dup_reply", ()):
+                tun_b.append((t + 0.004, rep))
+        for idx, after in story.get("repeat", ()):
+            if idx == i:
+                tun_b.append((t + after, req))
+        hp = story.get("hairpin")
+        if hp:
+            copy = bytearray(req)
+            if hp != "same_ttl":
+                copy[8] -= 1
+                copy[10:12] = bytes(2)
+                copy[10:12] = struct.pack("!H", _csum(bytes(copy[:20])))
+            tun_b.append((t + 0.0002, bytes(copy)))
+            if hp != "no_redirect":
+                body = bytearray(struct.pack("!BBHI", 5, 1, 0, 0) + req[:28])
+                body[2:4] = struct.pack("!H", _csum(bytes(body)))
+                tun_b.append((t + 0.0001, _ip(4, "10.250.%d.2" % k, source, 1, bytes(body))))
+        if back:
+            back_outer = _outer(s4, 9, i + 1,
+                                story.get("back_u", {}).get(i, sealed_u(length, mtu, s4)))
+            back_pkt = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, back_outer)
+            rb.append((t + 0.005, back_pkt))
+            ra.append((t + 0.01, back_pkt))
+    for n, (i, inner_len, before) in enumerate(story.get("ordinary", ())):
+        t = t0 + 10 + i - before
+        body = bytes(inner_len - 28)
+        ip = _udp(4, "10.250.%d.1" % k, "10.250.%d.2" % k, 40001, 7000, body)
+        if family == 6 and story.get("ordinary_family", 6) == 6:
+            ip = _ip(6, source, target, 17, struct.pack("!HHHH", 40001, 7000, inner_len - 40, 0)
+                     + bytes(inner_len - 48))
+        outer = _outer(s4, 10, n + 1, inner_len + 32 + s4)
+        ra.append((t - 0.02, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+        rb.append((t - 0.01, _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, outer)))
+        tun_b.append((t, ip))
+    for n, (i, inner_len, before, *carried) in enumerate(story.get("reverse", ())):
+        t = t0 + 10 + i - before
+        tun_b.append((t, _udp(4, "10.250.%d.2" % k, "10.250.%d.1" % k, 7000, 40001,
+                              bytes(inner_len - 28))))
+        if carried and carried[0]:
+            outer = _outer(s4, 11, n + 1, 32 + -(-inner_len // 16) * 16 + s4)
+            pkt = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, outer)
+            rb.append((t + 0.001, pkt))
+            ra.append((t + 0.006, pkt))
+    for n, (i, u, before, first, direction) in enumerate(story.get("extra_outer", ())):
+        t = t0 + 10 + i - before
+        payload = bytes([first]) + bytes(3) + struct.pack("<IQ", 11, n + 1) + bytes(u - 16)
+        if direction == "ab":
+            pkt = _udp(4, a4, b4, task6_lab.WG_A, task6_lab.WG_B, payload)
+        else:
+            pkt = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, payload)
+        ra.append((t - 0.01, pkt))
+        rb.append((t, pkt))
+    for j, when in enumerate(story.get("inits", ())):
+        init = bytes([1, 0, 0, 0]) + struct.pack("<I", j + 1) + bytes(140)
+        pkt = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, init)
+        ra.append((t0 + when, pkt))
+        rb.append((t0 + when - 0.001, pkt))
+    edit = story.get("captures", {})
+    rows = lambda name, packets: edit.get(name, list)(list(packets))  # noqa: E731
+    write_capture(os.path.join(d, "ra.pcap"), rows("ra.pcap", ra))
+    write_capture(os.path.join(d, "rb.pcap"), rows("rb.pcap", rb))
+    write_capture(os.path.join(d, "tun-a.pcap"), rows("tun-a.pcap", []),
+                  iface=story.get("tun_a_iface", "t7i%da" % k))
+    write_capture(os.path.join(d, "tun-b.pcap"), rows("tun-b.pcap", tun_b),
+                  iface=story.get("tun_iface", ifname))
+    if spec["target"] == "beyond":
+        write_capture(os.path.join(d, "s.pcap"), rows("s.pcap", at_s))
+    if spec["ping"]:
+        with open(os.path.join(d, "ping-a.json"), "w") as f:
+            json.dump({"rc": 0, "stdout": "64 bytes from x\n" * 3,
+                       "status": raw_status("capability", "e")}, f)
+    if spec["observe_handshakes"]:
+        with open(os.path.join(d, "status-after-idle.json"), "w") as f:
+            json.dump(raw_status("base", "i", secondary_state="ready", claims=(4, 4, 4, 0)), f)
+
+
+class EchoRecorded:
+    """A complete synthetic 7.I run: every cell's witness files, the
+    observations the stage derives from them and its witness inventory,
+    recorded by the stage's own `finish` and sealed as the wrapper seals it.
+    `stories` replaces cells' stories (a measured failure is a consistent
+    story whose witnesses miss a check)."""
+
+    def __init__(self, test, stories=None, failed_named=(), peers=SYNTH_PEERS):
+        """`peers` is the run's record of the peer binaries (`meta.lab.peers`;
+        None: the run recorded none)."""
+        self.repo, self.candidate, self.tree = echo_candidate_repo()
+        peers = copy.deepcopy(peers)
+        self.dir = tempfile.mkdtemp(prefix="t7i-")
+        test.addCleanup(shutil.rmtree, self.dir, True)
+        sec = echo_section()
+        all_stories = dict(ECHO_STORIES)
+        all_stories["t7-i-remote-handshake-observation"] = dict(
+            all_stories["t7-i-remote-handshake-observation"], inits=(166.663, 229.913, 293.413))
+        all_stories.update(stories or {})
+        cells, wit = {}, {}
+        for k, c in enumerate(sec["cells"], 1):
+            synth_cell(self.dir, c["id"], k, all_stories[c["id"]])
+            try:
+                cells[c["id"]] = echo_lab.derive(self.dir, c["id"], peers)
+                wit[c["id"]] = echo_lab.inventory(self.dir, c["id"])
+            except echo_stage.WITNESS_FAILURES as e:
+                # As the runner records a cell whose witnesses do not derive.
+                cells[c["id"]] = {"cell": c["id"], "incomplete": "setup: %s: %s"
+                                  % (type(e).__name__, e)}
+        with open(os.path.join(self.dir, "lab-observations.json"), "w") as f:
+            json.dump(cells, f, indent=1, sort_keys=True)
+        with open(os.path.join(self.dir, echo_stage.WITNESSES), "w") as f:
+            json.dump({"schema": 1, "harness": echo_stage.HARNESS_VERSION,
+                       "stage": echo_stage.STAGE, "candidate": self.candidate, "cells": wit},
+                      f, indent=1, sort_keys=True)
+        names = sec["named_tests"]["names"]
+        write_named(self.dir, named_log(names, failed_named), "")
+        for n in ("host-state-before.txt", "host-state-after.txt"):
+            with open(os.path.join(self.dir, n), "w") as f:
+                f.write("same host\n")
+        ident, bad = echo_stage.verify_identity(MANIFEST, self.repo, self.candidate)
+        test.assertEqual(bad, [])
+        meta = {"harness": echo_stage.HARNESS_VERSION, "stage": echo_stage.STAGE,
+                "candidate": self.candidate, "base": "b" * 40, "candidate_tree": self.tree,
+                "identity": ident, "identity_candidate": self.candidate,
+                "identity_verified": True, "manifest_sha256": sha(MANIFEST),
+                "named_tests": named_info(len(names), 101 if failed_named else 0),
+                "lab": {"tag": "t7i"}}
+        if peers is not None:
+            meta["lab"]["peers"] = peers
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.code = echo_stage.finish(self.dir, sec, meta)
+        self.seal(self.code, self.code)
+
+    def rebind(self, cid):
+        """Bind cell `cid`'s files as they now are, keep the recorded
+        observations, and produce and seal the verdict anew."""
+        with open(self.path(echo_stage.WITNESSES)) as f:
+            doc = json.load(f)
+        doc["cells"][cid] = echo_lab.inventory(self.dir, cid)
+        with open(self.path(echo_stage.WITNESSES), "w") as f:
+            json.dump(doc, f, indent=1, sort_keys=True)
+        with open(self.path("results.json")) as f:
+            meta = json.load(f)["meta"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.code = echo_stage.finish(self.dir, echo_section(), meta)
+        self.seal(self.code, self.code)
+
+    def path(self, name):
+        return os.path.join(self.dir, *name.split("/"))
+
+    def seal(self, matrix_exit, harness_exit):
+        rec = {"schema": 1, "completed": True, "host_state": "unchanged",
+               "matrix_exit": matrix_exit, "harness_exit": harness_exit,
+               "results_sha256": sha(self.path("results.json")),
+               "before_sha256": sha(self.path("host-state-before.txt")),
+               "after_sha256": sha(self.path("host-state-after.txt"))}
+        with open(self.path(matrix.CLEANUP_RECORD), "w") as f:
+            json.dump(rec, f, indent=1, sort_keys=True)
+
+    def cli(self, candidate=None, stage="echo", ev=None):
+        cmd = [sys.executable, "-B", MATRIX_CLI, "--evaluate", "--scenarios", MANIFEST,
+               "--candidate", candidate or self.candidate, "--repo", self.repo,
+               "--evidence-dir", ev or self.dir]
+        if stage:
+            cmd += ["--stage", stage]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return r.returncode, r.stdout
+
+
+class EchoManifestTests(unittest.TestCase):
+    def test_echo_section_valid_and_complete(self):
+        self.assertEqual(echo_stage.validate(manifest()), [])
+        ids = [c["id"] for c in echo_section()["cells"]]
+        self.assertEqual(sorted(ids), sorted(echo_stage.MANDATORY_CELLS + echo_stage.DIAGNOSTIC_CELLS))
+        self.assertEqual(tuple(echo_lab.MANDATORY), echo_stage.MANDATORY_CELLS)
+        for n in echo_stage.REQUIRED_NAMED:
+            self.assertIn(n, echo_section()["named_tests"]["names"])
+
+    def test_hints_stage_unchanged_by_the_echo_section(self):
+        self.assertEqual(matrix.validate(manifest()), [])
+        self.assertEqual(matrix.STAGE, "7.L")
+
+    def test_invalid_echo_sections(self):
+        for edit, why in (
+            (lambda s: s.pop("cells"), "cells"),
+            (lambda s: s["cells"].pop(0), "missing"),
+            (lambda s: s["named_tests"]["names"].pop(0), "required named"),
+            (lambda s: s["cells"][0].update(mandatory=False), "mandatory"),
+            (lambda s: s["cells"][-1].update(mandatory=True), "mandatory"),
+            (lambda s: s["cells"][0].update(observations=["status"]), "observations"),
+            (lambda s: s["cells"][0]["checks"].append({"metric": "x", "op": "~", "value": 1}), "op"),
+            (lambda s: s["cells"][0].update(expected_status="PASS"), "outcome key"),
+            (lambda s: s.update(stage="7.L"), "7.I"),
+        ):
+            m = manifest()
+            edit(m["echo"])
+            errors = echo_stage.validate(m)
+            self.assertTrue(any(why in e for e in errors), (why, errors))
+
+
+class EchoEvaluationTests(unittest.TestCase):
+    def test_all_pass(self):
+        sec = echo_section()
+        cells = {c["id"]: echo_satisfying(c) for c in sec["cells"]}
+        named = {n: "passed" for n in sec["named_tests"]["names"]}
+        self.assertEqual(echo_stage.evaluate(sec, cells, named)["exit"], 0)
+
+    def test_failure_incomplete_and_diagnostic(self):
+        sec = echo_section()
+        named = {n: "passed" for n in sec["named_tests"]["names"]}
+        base = {c["id"]: echo_satisfying(c) for c in sec["cells"]}
+        cells = copy.deepcopy(base)
+        cells["t7-i-tunnel-host-v4-asym-a"]["observed"]["i_confirmed_max"] = 1300
+        self.assertEqual(echo_stage.evaluate(sec, cells, named)["exit"], 1)
+        cells = copy.deepcopy(base)
+        cells["t7-i-ipv6-inner"] = {"incomplete": "setup: no peer"}
+        self.assertEqual(echo_stage.evaluate(sec, cells, named)["exit"], 3)
+        cells = copy.deepcopy(base)
+        del cells["t7-i-remote-handshake-observation"]
+        res = echo_stage.evaluate(sec, cells, named)
+        self.assertEqual(res["exit"], 0, "the diagnostic cell never gates")
+        self.assertEqual(res["cells"]["t7-i-remote-handshake-observation"]["status"], "INCOMPLETE")
+        failed = dict(named)
+        failed[echo_stage.REQUIRED_NAMED[0]] = "failed"
+        self.assertEqual(echo_stage.evaluate(sec, base, failed)["exit"], 1)
+        self.assertEqual(echo_stage.evaluate(sec, base, None)["exit"], 3)
+
+    def test_status_parser_is_exact(self):
+        st = {"pmtu_secondary_claims": "requests:3,claimed:2,verified:1,unowned:0",
+              "pmtu_claimed_unmatched": ",".join("%s:0" % n for n in echo_lab.UNMATCHED)}
+        self.assertEqual(echo_lab.summarize(st)["claims"]["verified"], 1)
+        for bad in ("requests:3,claimed:2,verified:1", "requests:3,claimed:2,unowned:0,verified:1",
+                    "requests:x,claimed:2,verified:1,unowned:0"):
+            with self.assertRaises(echo_lab.SetupError):
+                echo_lab.summarize(dict(st, pmtu_secondary_claims=bad))
+        with self.assertRaises(echo_lab.SetupError):
+            echo_lab.summarize({})
+
+    def test_oracle_judges_layout_and_replies(self):
+        import task7_vectors as vec
+        req = vec.request(516, 4)
+        rep = vec.reply(req)
+        self.assertTrue(echo_lab.echo_fields(req)["df"])
+        f = echo_lab.echo_fields(rep)
+        self.assertEqual((f["type"], f["src"]), ("reply", "10.77.0.1"))
+
+
+def dgram(ts, u, digest, sport=task6_lab.WG_A, dport=task6_lab.WG_B, first=4, s4=0):
+    head = bytes(s4) + bytes([first]) + bytes(15)
+    return {"ts": ts, "sport": sport, "dport": dport, "u": u, "first": head[0],
+            "head": head.hex(), "digest": digest}
+
+
+def req(ts, length, digest="r"):
+    return (ts, length, digest)
+
+
+class EchoMappingTests(unittest.TestCase):
+    """A carrier is accepted only under verified isolation: exactly one
+    same-size A -> B data datagram in the window, the bytes R received from
+    A, and no other inner packet from A that it could carry."""
+
+    def setUp(self):
+        self.request = req(10.0, 516)
+        self.inner = [(10.0, 516, "r")]
+
+    def test_unique_genuine_carrier_is_named(self):
+        m = echo_lab.mapping([dgram(9.98, 548, "x")], [dgram(9.99, 548, "x")],
+                             [self.request], self.inner, 0)
+        self.assertTrue(m["mapped"])
+        self.assertEqual(m["carriers"][0]["outer_sha256_prefix"], "x")
+        self.assertEqual(m["carriers"][0]["dt_ms"], 10.0)
+        # S4: the data type sits after the S4 junk; the size includes it.
+        m = echo_lab.mapping([dgram(9.98, 612, "x", s4=64)], [dgram(9.99, 612, "x", s4=64)],
+                             [self.request], self.inner, 64)
+        self.assertTrue(m["mapped"])
+
+    def test_coordinator_fixture_no_data_message(self):
+        # One unrelated U548 inside the window whose first byte names no
+        # data message on the plain profile: no carrier at all.
+        m = echo_lab.mapping([dgram(9.980, 548, "x", first=9)], [dgram(9.990, 548, "x", first=9)],
+                             [self.request], self.inner, 0)
+        self.assertIs(m["mapped"], False)
+        self.assertEqual(m["unmapped_lens"], [516])
+
+    def test_same_flow_ordinary_data_inside_window_is_unproven(self):
+        # A valid same-flow data message of the same size and its unrelated
+        # inner delivery inside the window; the echo's own carrier withheld.
+        m = echo_lab.mapping([dgram(9.980, 548, "o")], [dgram(9.990, 548, "o")],
+                             [self.request], self.inner + [(9.995, 516, "u")], 0)
+        self.assertNotIn("mapped", m)
+        self.assertEqual(m["unproven"], [{"len": 516, "candidates": 1, "competing_inner": 1}])
+        # Even with the real carrier present the two cannot be told apart.
+        m = echo_lab.mapping([dgram(9.980, 548, "o"), dgram(9.985, 548, "x")],
+                             [dgram(9.990, 548, "o"), dgram(9.991, 548, "x")],
+                             [self.request], self.inner + [(9.995, 516, "u")], 0)
+        self.assertNotIn("mapped", m)
+
+    def test_same_flow_same_size_outside_window(self):
+        m = echo_lab.mapping([dgram(2.0, 548, "u")], [dgram(2.01, 548, "u")],
+                             [self.request], self.inner + [(2.02, 516, "u")], 0)
+        self.assertIs(m["mapped"], False)
+
+    def test_competing_witnesses_without_unique_assignment(self):
+        m = echo_lab.mapping([dgram(9.97, 548, "x"), dgram(9.98, 548, "y")],
+                             [dgram(9.98, 548, "x"), dgram(9.99, 548, "y")],
+                             [self.request], self.inner, 0)
+        self.assertNotIn("mapped", m)
+        self.assertEqual(m["unproven"][0]["candidates"], 2)
+
+    def test_wrong_direction_and_other_flow(self):
+        for d in (dgram(9.99, 548, "v", sport=task6_lab.WG_B, dport=task6_lab.WG_A),
+                  dgram(9.99, 548, "v", sport=1234)):
+            m = echo_lab.mapping([dict(d, ts=9.98)], [d], [self.request], self.inner, 0)
+            self.assertIs(m["mapped"], False)
+
+    def test_bytes_must_match_what_r_received_from_a(self):
+        m = echo_lab.mapping([dgram(9.98, 548, "x")], [dgram(9.99, 548, "y")],
+                             [self.request], self.inner, 0)
+        self.assertIs(m["mapped"], False)
+        m = echo_lab.mapping([dgram(9.995, 548, "x")], [dgram(9.99, 548, "x")],
+                             [self.request], self.inner, 0)
+        self.assertIs(m["mapped"], False)
+
+    def test_one_datagram_serves_one_request(self):
+        reqs = [req(10.0, 516, "r1"), req(10.2, 516, "r2")]
+        inner = [(10.0, 516, "r1"), (10.2, 516, "r2")]
+        m = echo_lab.mapping([dgram(9.98, 548, "x")], [dgram(9.99, 548, "x")], reqs, inner, 0)
+        self.assertNotEqual(m.get("mapped"), True)
+
+    def test_header_protected_profile_still_needs_isolation(self):
+        # The type byte is masked: isolation alone decides.
+        m = echo_lab.mapping([dgram(9.98, 548, "x", first=0x9C)], [dgram(9.99, 548, "x", first=0x9C)],
+                             [self.request], self.inner, 0, type_known=False)
+        self.assertTrue(m["mapped"])
+        m = echo_lab.mapping([dgram(9.98, 548, "x", first=0x9C)], [dgram(9.99, 548, "x", first=0x9C)],
+                             [self.request], self.inner + [(9.995, 516, "u")], 0, type_known=False)
+        self.assertNotIn("mapped", m)
+
+    def test_only_established_copies_are_discounted(self):
+        reqs = [req(10.0, 64, "h"), req(10.0005, 64, "h")]
+        inner = [(10.0, 64, "h"), (10.0005, 64, "h")]
+        # An identical repeat with no forwarding evidence: two arrivals, one
+        # carrier -- unproven, never a pass.
+        m = echo_lab.mapping([dgram(9.98, 96, "x")], [dgram(9.99, 96, "x")], reqs, inner, 0)
+        self.assertNotIn("mapped", m)
+        self.assertEqual((m["observed"], m["requests"], m["hairpin_copies"]), (2, 2, 0))
+        # The same pair with the second established as a forwarded copy.
+        m = echo_lab.mapping([dgram(9.98, 96, "x")], [dgram(9.99, 96, "x")], reqs, inner, 0,
+                             copies={(10.0005, "h")})
+        self.assertEqual((m["mapped"], m["observed"], m["requests"], m["hairpin_copies"]),
+                         (True, 2, 1, 1))
+
+    def test_one_outer_payload_carries_one_request(self):
+        # PR #129 F7-A: two requests a second apart; the second's only
+        # candidate repeats the first's outer payload (a delayed copy seen
+        # on both sides of R). One datagram cannot carry both: unproven,
+        # not a measured failure and not a second carrier.
+        reqs = [req(10.0, 516, "r1"), req(11.0, 516, "r2")]
+        inner = [(10.0, 516, "r1"), (11.0, 516, "r2")]
+        m = echo_lab.mapping([dgram(9.98, 548, "x"), dgram(10.98, 548, "x")],
+                             [dgram(9.99, 548, "x"), dgram(10.99, 548, "x")], reqs, inner, 0)
+        self.assertNotIn("mapped", m)
+        self.assertEqual((m["proven"], m["unproven"]),
+                         (1, [{"len": 516, "candidates": 0, "competing_inner": 0,
+                               "reused_outer": 1}]))
+        # Distinct payloads of the same size: both proven.
+        m = echo_lab.mapping([dgram(9.98, 548, "x"), dgram(10.98, 548, "y")],
+                             [dgram(9.99, 548, "x"), dgram(10.99, 548, "y")], reqs, inner, 0)
+        self.assertEqual((m["mapped"], m["proven"]), (True, 2))
+        # One datagram seen twice before its own request is one candidate.
+        m = echo_lab.mapping([dgram(9.98, 548, "x")], [dgram(9.99, 548, "x"), dgram(9.995, 548, "x")],
+                             [self.request], self.inner, 0)
+        self.assertEqual((m["mapped"], m["proven"], m["carriers"][0]["dt_ms"]), (True, 1, 10.0))
+        # No candidate row at all stays a measured failure.
+        m = echo_lab.mapping([dgram(9.98, 548, "x")], [dgram(9.99, 548, "x")], reqs, inner, 0)
+        self.assertEqual((m["mapped"], m["unmapped_lens"]), (False, [516]))
+
+    def test_first_crossing_decides(self):
+        # A payload R's B side showed, or R received, long before the window
+        # is a repeat; one R's B side showed before R received it is a
+        # candidate that proves nothing.
+        case = lambda ra, rb: echo_lab.mapping(  # noqa: E731
+            [dgram(t, 548, "x") for t in ra], [dgram(t, 548, "x") for t in rb],
+            [self.request], self.inner, 0)
+        for ra, rb, why in (
+                ([7.0, 9.98], [7.01, 9.99], {"candidates": 0, "earlier_outer": 1}),
+                ([7.0, 9.98], [9.99], {"candidates": 0, "earlier_outer": 1}),
+                ([9.98], [7.01, 9.99], {"candidates": 0, "earlier_outer": 1}),
+                ([9.985], [9.98, 9.99], {"candidates": 1, "out_of_order": 1})):
+            m = case(ra, rb)
+            self.assertNotIn("mapped", m)
+            self.assertEqual(m["unproven"], [dict(why, len=516, competing_inner=0)])
+        self.assertEqual(case([9.98, 11.0], [9.99, 11.01])["carriers"][0]["dt_ms"], 10.0)
+        self.assertIs(case([7.0], [7.01])["mapped"], False)
+
+    def test_addresses_bind_both_sides_when_given(self):
+        own = {"src": "192.0.2.1", "dst": "192.0.2.2"}
+        for ra, rb, mapped in ((own, own, True), (dict(own, dst="192.0.2.9"), own, False),
+                               (dict(own, src="192.0.2.9"), own, False),
+                               (own, dict(own, dst="192.0.2.9"), False),
+                               (own, dict(own, src="192.0.2.9"), False)):
+            rows = [dict(dgram(9.98, 548, "x"), **ra)], [dict(dgram(9.99, 548, "x"), **rb)]
+            m = echo_lab.mapping(*rows, [self.request], self.inner, 0, a_addr="192.0.2.1",
+                                 b_addr="192.0.2.2")
+            self.assertIs(m["mapped"], mapped)
+            self.assertTrue(echo_lab.mapping(*rows, [self.request], self.inner, 0)["mapped"])
+
+    def test_other_family_traffic_competes(self):
+        # The IPv6 echo's carrier withheld; a same-flow IPv4 packet of that
+        # size and its delivery inside the window: unproven.
+        m = echo_lab.mapping([dgram(9.98, 1200, "o")], [dgram(9.99, 1200, "o")],
+                             [req(10.0, 1168, "e6")],
+                             [(10.0, 1168, "e6"), (9.995, 1168, "v4")], 0)
+        self.assertNotIn("mapped", m)
+
+
+class EchoForwardingEvidenceTests(unittest.TestCase):
+    """A repeated request is discounted only when B's tunnel shows B
+    forwarding it: TTL exactly one lower, a valid checksum, and B's ICMP
+    redirect quoting the request."""
+
+    def run_capture(self, packets):
+        d = tempfile.mkdtemp(prefix="t7i-fwd-")
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "tun-b.pcap")
+        write_capture(p, packets)
+        return echo_lab.forwarded_copies(p, "10.250.1.1", "10.250.1.77", {"10.250.1.2"})
+
+    def parts(self):
+        r = _echo(4, "10.250.1.1", "10.250.1.77", 64, True, 7, 1, bytes([3]) * 16)
+        c = bytearray(r)
+        c[8] -= 1
+        c[10:12] = bytes(2)
+        c[10:12] = struct.pack("!H", _csum(bytes(c[:20])))
+        body = bytearray(struct.pack("!BBHI", 5, 1, 0, 0) + r[:28])
+        body[2:4] = struct.pack("!H", _csum(bytes(body)))
+        red = _ip(4, "10.250.1.2", "10.250.1.1", 1, bytes(body))
+        return r, bytes(c), red
+
+    def test_forwarded_copy_with_redirect(self):
+        r, c, red = self.parts()
+        self.assertNotEqual(c, r)
+        self.assertEqual(echo_lab.forwarding_digest(c), echo_lab.forwarding_digest(r))
+        copies, pairs = self.run_capture([(10.0, r), (10.0001, red), (10.0002, c)])
+        self.assertEqual(copies, {(10.0002, echo_lab.forwarding_digest(c))})
+        self.assertEqual((pairs[0]["ttl_in"], pairs[0]["ttl_copy"]), (64, 63))
+
+    def test_unsubstantiated_repeats_are_not_copies(self):
+        r, c, red = self.parts()
+        other = _echo(4, "10.250.1.1", "10.250.1.77", 64, True, 7, 2, bytes([4]) * 16)
+        for name, pkts in (
+                ("identical repeat with a redirect", [(10.0, r), (10.0001, red), (10.01, r)]),
+                ("identical repeat, no redirect", [(10.0, r), (10.01, r)]),
+                ("hop change, no redirect", [(10.0, r), (10.0002, c)]),
+                ("redirect quoting another request", [(10.0, r), (10.0001, self.parts()[2].replace(
+                    r[:28], other[:28])), (10.0002, c)]),
+                ("copy after the window", [(10.0, r), (10.0001, red), (11.5, c)])):
+            copies, _ = self.run_capture(pkts)
+            self.assertEqual(copies, set(), name)
+
+
+def synth_one(test, cid, **story_edit):
+    """One synthetic cell's witnesses in a fresh directory, as a producer
+    leaves them before sealing; its index in the manifest is its k."""
+    ev = tempfile.mkdtemp(prefix="t7i-one-")
+    test.addCleanup(shutil.rmtree, ev, True)
+    k = [c["id"] for c in echo_section()["cells"]].index(cid) + 1
+    story = dict(ECHO_STORIES[cid], **story_edit)
+    synth_cell(ev, cid, k, story)
+    return ev, k
+
+
+def cell_verdict(ev, cid):
+    """The production derivation and the manifest cell evaluator."""
+    cell = {c["id"]: c for c in echo_section()["cells"]}[cid]
+    try:
+        obs = echo_lab.derive(ev, cid, SYNTH_PEERS)
+    except echo_stage.WITNESS_FAILURES as e:
+        return None, matrix.evaluate_cell(cell, {"incomplete": str(e)})
+    return obs, matrix.evaluate_cell(cell, obs)
+
+
+class EchoDeliveryTests(unittest.TestCase):
+    """Q1: application delivery is counted from valid records of the
+    configured stream, each corroborated by B's tunnel capture."""
+
+    cid = "t7-i-tunnel-host-v4-asym-a"
+
+    def verdict(self, **edit):
+        ev, k = synth_one(self, self.cid, **edit)
+        return cell_verdict(ev, self.cid), k
+
+    def test_valid_delivery_passes(self):
+        (obs, (st, why)), _ = self.verdict()
+        self.assertEqual((st, obs["delivered_b"], obs["app_b"]["records"]), ("PASS", 3, 3))
+
+    def test_unusable_records_cannot_establish_delivery(self):
+        k = [c["id"] for c in echo_section()["cells"]].index(self.cid) + 1
+        good = app_records(k, 1)[0][2]
+        cases = {
+            "null": b"null\n",
+            "empty object": b"{}\n",
+            "truncated line": (json.dumps(good) + "\n").encode()[:-9],
+            "wrong traffic": (json.dumps(dict(good, tag=9)) + "\n").encode(),
+            "wrong length": (json.dumps(dict(good, len=50)) + "\n").encode(),
+            "incorrect payload digest": (json.dumps(dict(good, sha="0" * 64)) + "\n").encode(),
+            "extra field": (json.dumps(dict(good, x=1)) + "\n").encode(),
+            "boolean sequence": (json.dumps(dict(good, seq=True)) + "\n").encode(),
+            "before the sender started": (json.dumps(dict(good, t=good["t"] - 10)) + "\n").encode(),
+        }
+        for name, body in cases.items():
+            (obs, (st, why)), _ = self.verdict(recv=body)
+            self.assertEqual(st, "INCOMPLETE", (name, why))
+            self.assertIsNone(obs, name)
+
+    def test_record_without_the_datagram_on_the_tunnel(self):
+        (obs, (st, why)), _ = self.verdict(app_wire=False)
+        self.assertEqual(st, "INCOMPLETE", why)
+        self.assertIn("no matching inner datagram", why[0])
+
+    def test_record_past_the_capture_horizon_is_not_counted(self):
+        # The receiver got a packet after the tunnel capture's last written
+        # packet (tcpdump still held it when stopped): reported apart,
+        # never a delivery and never corrupt.
+        k = [c["id"] for c in echo_section()["cells"]].index(self.cid) + 1
+        recs = [r for _, _, r in app_records(k, 3)]
+        late = dict(recs[-1], seq=3, t=1000.0 * k + 100.4,
+                    sha=hashlib.sha256(task6_lab.payload(1, 3, 100)).hexdigest())
+        body = "".join(json.dumps(r) + chr(10) for r in recs + [late]).encode()
+        (obs, (st, why)), _ = self.verdict(recv=body)
+        self.assertEqual((st, obs["delivered_b"], obs["app_b"]["after_horizon"]), ("PASS", 3, 1))
+        # A forged record past the horizon alone establishes nothing.
+        (obs, (st, why)), _ = self.verdict(recv=(json.dumps(late) + chr(10)).encode(), app_wire=False)
+        self.assertEqual((st, obs["delivered_b"]), ("FAIL", 0))
+
+    def test_valid_empty_record_is_a_measured_zero(self):
+        # A valid empty receive log with a good capture: zero deliveries, a
+        # measured failure of the delivery check, not corrupt evidence.
+        (obs, (st, why)), _ = self.verdict(recv=b"", app_wire=False)
+        self.assertEqual((st, obs["delivered_b"]), ("FAIL", 0))
+        self.assertEqual(why, ["delivered_b = 0, not >= 1"])
+
+
+# An unproven carrier leaves the confirmation it supports unwitnessed too.
+CONF = "missing metric confirmations.supported"
+
+
+class EchoCarrierDerivationTests(unittest.TestCase):
+    """Q2 through the production derivation of complete synthetic witness
+    files, before any sealing."""
+
+    cid = "t7-i-tunnel-host-v4-asym-a"
+
+    def test_genuine_carriers_pass(self):
+        ev, _ = synth_one(self, self.cid)
+        obs, (st, why) = cell_verdict(ev, self.cid)
+        self.assertEqual(st, "PASS", why)
+        self.assertEqual(obs["mapping"]["proven"], len(ECHO_STORIES[self.cid]["reqs"]))
+
+    def test_withheld_carrier_with_same_flow_traffic_is_incomplete(self):
+        ev, _ = synth_one(self, self.cid, withhold={1}, ordinary=[(1, 1168, 0.2)])
+        obs, (st, why) = cell_verdict(ev, self.cid)
+        self.assertEqual(st, "INCOMPLETE", why)
+        self.assertEqual(why, ["missing metric mapping.mapped", CONF])
+
+    def test_withheld_carrier_alone_is_a_measured_failure(self):
+        ev, _ = synth_one(self, self.cid, withhold={1})
+        obs, (st, why) = cell_verdict(ev, self.cid)
+        self.assertEqual((st, why), ("FAIL", ["mapping.mapped = False, not == True", CONF]))
+
+    def test_competing_carriers_are_incomplete(self):
+        ev, _ = synth_one(self, self.cid, extra_outer=[(1, 1200, 0.1, 4, "ab")])
+        obs, (st, why) = cell_verdict(ev, self.cid)
+        self.assertEqual(st, "INCOMPLETE", why)
+
+    def test_wrong_direction_traffic_cannot_substitute(self):
+        ev, _ = synth_one(self, self.cid, withhold={1}, extra_outer=[(1, 1200, 0.1, 4, "ba")])
+        obs, (st, why) = cell_verdict(ev, self.cid)
+        self.assertEqual(st, "FAIL", why)
+
+    def test_no_responder_hairpin_is_a_separate_diagnostic(self):
+        cid = "t7-i-no-responder"
+        checks = {c["id"]: c for c in echo_section()["cells"]}[cid]["checks"]
+        self.assertNotIn("mapping.mapped", [c["metric"] for c in checks])
+        ev, _ = synth_one(self, cid, hairpin="forwarded")
+        obs, (st, why) = cell_verdict(ev, cid)
+        self.assertEqual(st, "PASS", why)
+        mp = obs["mapping"]
+        self.assertEqual((obs["oracle"]["requests"], mp["observed"], mp["requests"], mp["proven"],
+                          mp["hairpin_copies"], len(mp["forwarding_evidence"])), (6, 6, 3, 3, 3, 3))
+        # Unsubstantiated repeats there: no copy is discounted and the
+        # mapping is not proven (the cell has no mapping check).
+        for hp in ("same_ttl", "no_redirect"):
+            ev, _ = synth_one(self, cid, hairpin=hp)
+            obs, (st, why) = cell_verdict(ev, cid)
+            self.assertEqual((st, obs["mapping"]["hairpin_copies"]), ("PASS", 0), hp)
+            self.assertNotIn("mapped", obs["mapping"], hp)
+
+    def test_identical_repeat_in_tunnel_host_cell_is_incomplete(self):
+        ev, _ = synth_one(self, self.cid, repeat=[(0, 0.010)])
+        obs, (st, why) = cell_verdict(ev, self.cid)
+        self.assertEqual((st, why), ("INCOMPLETE", ["missing metric mapping.mapped", CONF]))
+        self.assertEqual((obs["oracle"]["requests"], obs["mapping"]["hairpin_copies"]), (5, 0))
+
+    def test_ipv6_echo_positive_and_mixed_family_competitor(self):
+        cid = "t7-i-ipv6-inner"
+        ev, _ = synth_one(self, cid)
+        obs, (st, why) = cell_verdict(ev, cid)
+        self.assertEqual((st, obs["mapping"]["proven"]), ("PASS", 2), why)
+        ev, _ = synth_one(self, cid, withhold={1}, ordinary=[(1, 1168, 0.2)], ordinary_family=4)
+        obs, (st, why) = cell_verdict(ev, cid)
+        self.assertEqual((st, why), ("INCOMPLETE", ["missing metric mapping.mapped", CONF]))
+        self.assertEqual(obs["mapping"]["unproven"],
+                         [{"len": 1168, "candidates": 1, "competing_inner": 1}])
+
+    def test_reverse_traffic_competes_only_where_a_return_could_carry_it(self):
+        # B -> A traffic no return datagram could carry -- read more than the
+        # mapping window before the reply's datagram, or after it -- is no
+        # competitor (in-window traffic: EchoConfirmationTests
+        # .test_return_needs_unambiguous_attribution).
+        for cid in ("t7-i-ipv6-inner", self.cid):
+            for when in (0.6, -0.1):
+                ev, _ = synth_one(self, cid, reverse=[(1, 1168, when)])
+                obs, (st, why) = cell_verdict(ev, cid)
+                self.assertEqual(st, "PASS", (cid, when, why))
+            # Read 0.2 s before the reply's datagram: it could be inside it.
+            ev, _ = synth_one(self, cid, reverse=[(1, 1168, 0.2)])
+            obs, (st, why) = cell_verdict(ev, cid)
+            self.assertEqual(st, "INCOMPLETE", (cid, why))
+
+
+def _confirmed(u, verified, generation=1, scope="echo_tunnel_host", tier="i"):
+    """A status sample showing tier-I confirmation `u` (None: ready only)."""
+    if u is None:
+        return raw_status("base", tier, secondary_state="ready", claims=(verified,) * 3 + (0,),
+                          generation=generation)
+    return raw_status("search", tier, scope, u, u, "ready", (verified + 1, verified, verified, 0),
+                      generation)
+
+
+class EchoConfirmationTests(unittest.TestCase):
+    """B-1: every tier-I confirmation A's status shows needs a witnessed
+    exchange of its own size in its own session -- the request, its proven
+    forward carrier, the target's exact reply, the reply's datagram back at
+    R's A side and, beyond the peer, the exchange at S -- before the sample
+    that first shows it; and the verified-claim count may not exceed the
+    witnessed exact replies. Through the production derivation, before any
+    sealing."""
+
+    def judge(self, cid, **edit):
+        ev, _ = synth_one(self, cid, **edit)
+        obs, (st, why) = cell_verdict(ev, cid)
+        return obs, st, why
+
+    def assertUnsupported(self, cid, needle, **edit):
+        obs, st, why = self.judge(cid, **edit)
+        self.assertEqual((st, why), ("INCOMPLETE", [CONF]), obs and obs["confirmations"])
+        text = " | ".join(obs["confirmations"]["unsupported"])
+        self.assertIn(needle, text)
+        return obs
+
+    def test_intact_exchanges_support_every_confirmation(self):
+        for cid in ("t7-i-tunnel-host-v4-asym-a", "t7-i-tunnel-host-v4-asym-b",
+                    "t7-i-ptb-blocked-echo-allowed", "t7-i-beyond-peer-segment",
+                    "t7-i-stock-wg-plain", "t7-i-awg-s4-64", "t7-i-ipv6-inner"):
+            obs, st, why = self.judge(cid)
+            self.assertEqual(st, "PASS", (cid, why))
+            c = obs["confirmations"]
+            self.assertTrue(c["supported"], cid)
+            self.assertEqual(c["unsupported"], [], cid)
+            ep = c["episodes"]
+            self.assertEqual(len(ep), 1, cid)
+            self.assertIn("returned_s", ep[0], cid)
+            self.assertEqual(ep[0]["l"], ep[0]["u"] - 32 - (64 if cid == "t7-i-awg-s4-64" else 0))
+        # the reply's datagram came back across R; beyond the peer, via S
+        obs, _, _ = self.judge("t7-i-beyond-peer-segment")
+        self.assertIn("s_reply_s", obs["confirmations"]["episodes"][0])
+        line = obs["confirmations"]["episodes"][0]["timeline"]
+        order = ["b_request", "s_request", "s_reply", "b_reply", "r_b_side", "r_a_side", "shown"]
+        self.assertEqual(sorted(line, key=line.get), order)
+
+    def test_missing_intermediate_size_with_the_maximum_still_supported(self):
+        # 1200 then 1392 confirmed; only the 1392 exchange is witnessed.
+        obs = self.assertUnsupported(
+            "t7-i-ptb-blocked-echo-allowed", "U1200",
+            reqs=[(64, 1, 1), (1100, 1, 1), (1360, 1, 1)],
+            samples=[_confirmed(None, 1), _confirmed(1200, 2), _confirmed(1392, 3)],
+            times=[10.5, 11.5, 12.5])
+        ep = {e["u"]: e for e in obs["confirmations"]["episodes"]}
+        self.assertIn("missing", ep[1200])
+        self.assertIn("no request of L 1168", ep[1200]["missing"])
+        self.assertIn("returned_s", ep[1392])
+        self.assertEqual(obs["observed"]["i_confirmed_max"], 1392)
+
+    def test_unmatched_or_wrong_size_reply_supports_nothing(self):
+        for bad in ("payload", "length", "seq"):
+            obs = self.assertUnsupported("t7-i-tunnel-host-v4-asym-a", "no exact reply",
+                                         bad_reply={1: bad})
+            self.assertIn("U1200", obs["confirmations"]["unsupported"][0], bad)
+        # the stock peer's fragmented reply is no exact reply either
+        k = [c["id"] for c in echo_section()["cells"]].index("t7-i-stock-wg-plain") + 1
+        ev, _ = synth_one(self, "t7-i-stock-wg-plain")
+        exch = echo_lab.exchanges(os.path.join(ev, "lab", "t7-i-stock-wg-plain", "tun-b.pcap"),
+                                  "10.250.%d.1" % k, "10.250.%d.2" % k)
+        self.assertTrue(all(e["t_reply"] is not None for e in exch))
+        frag = bytearray(_echo(4, "10.250.1.2", "10.250.1.1", 1440, False, 1, 1, bytes(16)))[:1420]
+        frag[2:4] = struct.pack("!H", 1420)
+        frag[6:8] = struct.pack("!H", 0x2000)
+        req_f = echo_lab.echo_fields(_echo(4, "10.250.1.1", "10.250.1.2", 1440, True, 1, 1,
+                                           bytes(16)))
+        self.assertFalse(echo_lab.exact_reply(req_f, echo_lab.echo_fields(bytes(frag))))
+
+    def test_wrong_session_witness_supports_nothing(self):
+        # Generation 2 shows 1200 again; the only 1168 exchange belongs to
+        # generation 1 (before generation 1's last sample).
+        obs = self.assertUnsupported(
+            "t7-i-tunnel-host-v4-asym-a", "U1200 (generation 2",
+            samples=[_confirmed(None, 1), _confirmed(1200, 3), raw_status(
+                "capability", "e", claims=(4, 3, 3, 0), generation=2), _confirmed(1200, 3, 2)],
+            times=[10.5, 14.5, 20.0, 21.0])
+        ep = obs["confirmations"]["episodes"]
+        self.assertEqual([("returned_s" in e, e["generation"]) for e in ep],
+                         [(True, "1"), (False, "2")])
+
+    def test_later_only_witness_supports_nothing(self):
+        # Shown at +0.6 s after readiness; its 1168 exchange comes later.
+        self.assertUnsupported(
+            "t7-i-tunnel-host-v4-asym-a", "cannot support it",
+            samples=[_confirmed(None, 1), _confirmed(1200, 1), _confirmed(1200, 3)],
+            times=[10.5, 10.6, 14.5])
+
+    def test_reply_must_return_across_r(self):
+        self.assertUnsupported("t7-i-tunnel-host-v4-asym-a", "no returning datagram at R's A side",
+                               reqs=[(64, 1, 1), (1168, 1, 0), (1216, 1, 1), (1440, 1, 0)],
+                               samples=_ready(verified=2))
+        # a B -> A datagram of a size the reply cannot have is no return
+        obs, st, why = self.judge("t7-i-tunnel-host-v4-asym-a",
+                                  reqs=[(64, 1, 1), (1168, 1, 0), (1216, 1, 1), (1440, 1, 0)],
+                                  samples=_ready(verified=2),
+                                  extra_outer=[(1, 1180, -0.004, 4, "ba")])
+        self.assertEqual(st, "INCOMPLETE", why)
+
+    def test_return_needs_unambiguous_attribution(self):
+        # PR #129 P2: R's two observations show that a datagram crossed, not
+        # which inner packet it carried. The 1168 reply's own datagram is
+        # withheld; an unrelated B -> A inner packet of a size a U1200
+        # datagram carries crosses R just after the reply.
+        cid = "t7-i-tunnel-host-v4-asym-a"
+        lost = [(64, 1, 1), (1168, 1, 0), (1216, 1, 1), (1440, 1, 0)]
+        rival = [(1, 1168, -0.004, True)]
+        needle = "its returning datagram at R is not attributable"
+        self.assertUnsupported(cid, needle, reqs=lost, samples=_ready(verified=2), reverse=rival)
+        # The reply's own datagram crosses as well: two candidates, none taken.
+        self.assertUnsupported(cid, needle, samples=_ready(verified=2), reverse=rival)
+        # The same inner packet without a datagram that could carry it after
+        # the reply still competes (it was read just after the reply).
+        self.assertUnsupported(cid, needle, reverse=[(1, 1168, -0.004)])
+        # Restored: PASS.
+        obs, st, why = self.judge(cid)
+        self.assertEqual(st, "PASS", why)
+        # The measured failure is unchanged: no datagram at all.
+        self.assertUnsupported(cid, "no returning datagram at R's A side", reqs=lost,
+                               samples=_ready(verified=2))
+
+    def test_return_padding_capped_at_the_sender_mtu(self):
+        # wireguard-go pads to a multiple of 16 but never past its interface
+        # MTU: L1416 under MTU 1420 is sealed as U1452, between the exact
+        # seal (1448) and the full padding (1456). Seen in a fresh 7.I run
+        # (stock-wg-plain, seq 16). The recorded MTU decides: only 1452.
+        cid = "t7-i-stock-wg-plain"
+        reqs = [(64, 1, 1), (1416, 1, 1)]
+        samples = _ready(confirmed=1448, verified=2)
+        obs, st, why = self.judge(cid, reqs=reqs, samples=samples, back_u={1: 1452})
+        self.assertEqual(st, "PASS", why)
+        for u in (1447, 1448, 1451, 1453, 1456, 1457):
+            self.assertUnsupported(cid, "no returning datagram at R's A side (U 1452", reqs=reqs,
+                                   samples=samples, back_u={1: u})
+
+    def test_beyond_peer_needs_the_exchange_at_s(self):
+        self.assertUnsupported("t7-i-beyond-peer-segment", "S's capture does not show",
+                               s_drop={2})
+
+    # Beyond the peer: B's request at +11.55 s (request index 2), S's
+    # request +1 ms and reply +2 ms after it, B's reply +3 ms, R's B side
+    # +5 ms, R's A side +10 ms; U1000 first shown at +15.55 s.
+    BEYOND = "t7-i-beyond-peer-segment"
+
+    def test_s_exchange_in_order_supports_the_confirmation(self):
+        obs, st, why = self.judge(self.BEYOND)
+        self.assertEqual(st, "PASS", why)
+        ep = obs["confirmations"]["episodes"][0]
+        self.assertEqual((ep["u"], ep["l"], ep["generation"]), (1000, 968, "1"))
+        self.assertLessEqual(ep["timeline"]["b_request"], ep["timeline"]["s_request"])
+        # equal timestamps, where the clock cannot resolve the order, are allowed
+        obs, st, why = self.judge(self.BEYOND, s_shift={2: (-0.001, 0.001)})
+        self.assertEqual(st, "PASS", why)
+        line = obs["confirmations"]["episodes"][0]["timeline"]
+        self.assertEqual((line["s_request"], line["s_reply"]), (line["b_request"], line["b_reply"]))
+
+    def assertOutOfOrder(self, shift, needle):
+        obs = self.assertUnsupported(self.BEYOND, needle, s_shift={2: shift})
+        text = " | ".join(obs["confirmations"]["unsupported"])
+        self.assertIn("U1000 (generation 1, shown at +15.550 s", text)
+        # the out-of-order exchange counts as no witnessed reply either
+        self.assertIn("verified 3 at", text)
+        self.assertEqual(obs["confirmations"]["witnessed"], 2)
+        return text
+
+    def test_s_exchange_before_b_request_is_no_witness(self):
+        self.assertOutOfOrder((-0.5, -0.5),
+                              "S's request at +11.051000 s precedes B's request at +11.550000 s")
+
+    def test_exact_s_exchange_after_the_confirmation_is_no_witness(self):
+        # S's exact exchange at +16.551/+16.552 s, after U1000 was shown
+        self.assertOutOfOrder((5, 5), "S's reply at +16.552000 s follows B's reply at "
+                              "+11.553000 s and the router return at +11.560000 s")
+
+    def test_s_reply_after_the_router_return_but_before_the_sample(self):
+        # S replies 0.5 s late: after B's reply and R's return (+11.560 s),
+        # still before the sample that first shows U1000 (+15.550 s).
+        self.assertOutOfOrder((0, 0.5), "S's reply at +12.052000 s follows B's reply at "
+                              "+11.553000 s and the router return at +11.560000 s")
+
+    def test_verified_count_needs_distinct_witnessed_replies(self):
+        cid = "t7-i-ipv6-inner"
+        self.assertUnsupported(cid, "verified 3", samples=_ready(verified=3))
+        # a duplicate reply or a repeated status sample adds nothing
+        self.assertUnsupported(cid, "verified 3", samples=_ready(verified=3), dup_reply={1})
+        obs, st, why = self.judge(cid, samples=_ready(verified=2) + [_ready(verified=2)[-1]] * 3,
+                                  dup_reply={1})
+        self.assertEqual(st, "PASS", why)
+        self.assertEqual((obs["confirmations"]["witnessed"], obs["confirmations"]["confirmations"]),
+                         (2, 1))
+
+    def test_large_exchanges_removed(self):
+        # The review's B-1 reproduction: only the readiness exchange remains
+        # while the status still shows 1200 and 1472 confirmed.
+        obs = self.assertUnsupported(
+            "t7-i-ipv6-inner", "U1200", reqs=[(80, 1, 1)],
+            samples=[_confirmed(None, 1), _confirmed(1200, 2), _confirmed(1472, 3)])
+        text = " | ".join(obs["confirmations"]["unsupported"])
+        self.assertIn("U1472", text)
+        self.assertIn("verified 2", text)
+
+    def test_measured_failure_path_is_kept(self):
+        # A confirmation above the cell's bound stays a measured failure.
+        obs, st, why = self.judge("t7-i-tunnel-host-v4-asym-a", samples=_ready(confirmed=1300))
+        self.assertEqual(st, "FAIL", why)
+        self.assertIn("observed.i_confirmed_max = 1300, not <= 1252", why)
+
+
+class EchoSenderPaddingCliTests(unittest.TestCase):
+    """PR #129 F7 follow-up through the sealed CLI: a reply's returning
+    datagram is attributed only at the U its actual sender seals it in --
+    the peer, device keys and TUN MTU recorded in the cell's own sender.json
+    and kernel records -- and a missing, inconsistent or open fact leaves the
+    cell INCOMPLETE."""
+
+    STOCK = "t7-i-stock-wg-plain"
+
+    def stock(self, back, **edit):
+        """The coordinator's fixed-MTU story: two L1416 replies from the
+        stock peer at TUN MTU 1420, returning at U `back`."""
+        story = dict(reqs=[(64, 1, 1), (1416, 1, 1), (1416, 1, 1)],
+                     samples=_ready(confirmed=1448, verified=3),
+                     back_u={1: back[0], 2: back[1]})
+        story.update(edit)
+        return self.verdict(self.STOCK, story)
+
+    def verdict(self, cid, story):
+        rec = EchoRecorded(self, stories={cid: story})
+        code, out = rec.cli()
+        line = next((ln for ln in out.splitlines() if ln.startswith(cid + " ")), "")
+        return rec.code, code, line.split()[1] if line else None, line
+
+    def assertPass(self, got):
+        self.assertEqual(got[:3], (0, 0, "PASS"), got[3])
+
+    def assertNoPass(self, got):
+        self.assertEqual(got[:3], (3, 3, "INCOMPLETE"), got[3])
+
+    def test_fixed_mtu_returns(self):
+        self.assertPass(self.stock((1452, 1452)))
+        self.assertNoPass(self.stock((1451, 1452)))
+        self.assertNoPass(self.stock((1457, 1452)))
+
+    def test_consistently_wrong_return_length(self):
+        for u in (1448, 1456):
+            self.assertNoPass(self.stock((u, u)))
+
+    def test_a_different_evidenced_mtu(self):
+        # MTU 1418: L1416 pads to 1418, U1450; MTU 1500: the full 16, U1456.
+        self.assertPass(self.stock((1450, 1450), mtu=1418))
+        self.assertNoPass(self.stock((1452, 1452), mtu=1418))
+        self.assertPass(self.stock((1456, 1456), mtu=1500))
+        self.assertNoPass(self.stock((1452, 1452), mtu=1500))
+
+    def test_competing_reverse_traffic(self):
+        # An unrelated B -> A inner packet that a U1452 datagram could carry
+        # (1412 bytes; any sender, any MTU) crosses just after the reply.
+        self.assertNoPass(self.stock((1452, 1452), reverse=[(1, 1412, -0.004, True)]))
+        self.assertNoPass(self.stock((1452, 1452), reverse=[(2, 1416, -0.004)]))
+        self.assertPass(self.stock((1452, 1452), reverse=[(1, 1412, 0.6, True)]))
+
+    def test_missing_or_inconsistent_sender_facts(self):
+        self.assertNoPass(self.stock((1452, 1452), sender=None))
+        self.assertNoPass(self.stock((1452, 1452), mtu_after=1500))
+        self.assertNoPass(self.stock((1452, 1452), sender={"label": "old_boringtun"}))
+        self.assertNoPass(self.stock((1452, 1452), sender={"peer": "old"}))
+        self.assertNoPass(self.stock((1452, 1452), sender={"device_keys": "s4=64\n"}))
+        self.assertNoPass(self.stock((1452, 1452), sender={"link_before": None}))
+        self.assertNoPass(self.stock((1452, 1452), sender={"link_after": "[]\n"}))
+        self.assertNoPass(self.stock((1452, 1452), sender={"binary_sha256": "x"}))
+        self.assertNoPass(self.stock((1452, 1452), tun_iface="t7i99b"))
+        moved = ip_link_json(999, "t7i8b", 1420)
+        self.assertNoPass(self.stock((1452, 1452), sender={"link_after": moved}))
+
+    def test_awg_and_old_peer_returns(self):
+        # AWG S4 64 at MTU 1420: L1104 seals as U1200 (S4 included).
+        awg = "t7-i-awg-s4-64"
+        self.assertPass(self.verdict(awg, dict(ECHO_STORIES[awg])))
+        self.assertNoPass(self.verdict(awg, dict(ECHO_STORIES[awg], back_u={1: 1136})))
+        # The legacy BoringTun at MTU 1500 pads L1220 to 1232: U1264, not
+        # the exact seal 1252.
+        old = "t7-i-tunnel-host-v4-asym-b"
+        self.assertPass(self.verdict(old, dict(ECHO_STORIES[old])))
+        self.assertNoPass(self.verdict(old, dict(ECHO_STORIES[old], back_u={2: 1252})))
+
+    def test_padding_rule_needs_known_device_keys(self):
+        spec = dict(echo_lab.spec_of(self.STOCK), awg="jc=3\n")
+        sender = {"peer": "awg", "label": "awg_go", "kind": "amneziawg-go",
+                  "binary_sha256": AWG_SHA, "device_keys": "jc=3\n", "ifname": "t7i8b",
+                  "link_before": ip_link_json(5, "t7i8b", 1420),
+                  "link_after": ip_link_json(5, "t7i8b", 1420)}
+        report = "tcpdump: listening on t7i8b, link-type RAW (Raw IP)\n"
+        with self.assertRaisesRegex(echo_lab.SetupError, "leaves the sender's padding open"):
+            echo_lab.sender_return_us(spec, {"s4": 0}, sender, report, SYNTH_PEERS)
+        sender["device_keys"] = spec["awg"] = ""
+        self.assertEqual(echo_lab.sender_return_us(spec, {"s4": 0}, sender, report,
+                                                   SYNTH_PEERS)(1416),
+                         {1452})
+
+
+class EchoSenderDigestCliTests(unittest.TestCase):
+    """PR #129 F7 follow-up through the sealed CLI: a cell's sender.json
+    digest must be the binary the run recorded for the peer its scenario
+    names (`meta.lab.peers[label].sha256`), in the production verdict and
+    in the offline replay. A different valid digest, a missing, malformed
+    or contradictory record, leaves that cell INCOMPLETE for the identity
+    itself -- the run is produced and sealed consistently, so the replay
+    reaches the cell and names the mismatch."""
+
+    STOCK = "t7-i-stock-wg-plain"
+    OLD = "t7-i-tunnel-host-v4-asym-b"
+    AWG31 = "t7-i-awg-s4-64"
+    DIAG = "t7-i-remote-handshake-observation"
+
+    def run_of(self, stories=None, peers=SYNTH_PEERS):
+        rec = EchoRecorded(self, stories=stories, peers=peers)
+        code, out = rec.cli()
+        lines = {ln.split()[0]: ln for ln in out.splitlines() if ln.startswith("t7-i-")}
+        self.assertNotIn("not what the bound inputs give", out)
+        self.assertNotIn("not a qualification evaluation", out)
+        return rec.code, code, lines, out
+
+    def story(self, cid, **sender):
+        return {cid: dict(ECHO_STORIES[cid], sender=sender)}
+
+    def assertCell(self, lines, cid, status, why=None):
+        self.assertIn(cid, lines)
+        self.assertEqual(lines[cid].split()[1], status, lines[cid])
+        if why:
+            self.assertIn(why, lines[cid])
+
+    def test_matching_records_for_each_sender(self):
+        produced, code, lines, _ = self.run_of()
+        self.assertEqual((produced, code), (0, 0))
+        for cid in (self.STOCK, self.OLD, self.AWG31):
+            self.assertCell(lines, cid, "PASS")
+
+    def test_a_different_valid_digest(self):
+        # The coordinator's case: the stock cell's sender bound to the run's
+        # valid old_boringtun digest, its AWG identity and traffic kept.
+        produced, code, lines, _ = self.run_of(self.story(self.STOCK, binary_sha256=OLD_SHA))
+        self.assertEqual((produced, code), (3, 3))
+        self.assertCell(lines, self.STOCK, "INCOMPLETE",
+                        "sender.json binds binary %s, the run recorded %s for peer awg_go"
+                        % (OLD_SHA, AWG_SHA))
+        self.assertCell(lines, self.OLD, "PASS")
+        produced, code, lines, _ = self.run_of(self.story(self.OLD, binary_sha256=AWG_SHA))
+        self.assertEqual((produced, code), (3, 3))
+        self.assertCell(lines, self.OLD, "INCOMPLETE", "for peer old_boringtun")
+        self.assertCell(lines, self.STOCK, "PASS")
+
+    def test_malformed_digest(self):
+        for bad in ("x", "B36FCC9A" + AWG_SHA[8:], AWG_SHA[:-1], None):
+            produced, code, lines, _ = self.run_of(self.story(self.STOCK, binary_sha256=bad))
+            self.assertEqual((produced, code), (3, 3), bad)
+            self.assertCell(lines, self.STOCK, "INCOMPLETE", "binds no peer binary digest")
+
+    def test_wrong_or_missing_peer_entry(self):
+        def peers(**edit):
+            out = copy.deepcopy(SYNTH_PEERS)
+            for label, entry in edit.items():
+                if entry is None:
+                    out.pop(label)
+                else:
+                    out[label] = entry
+            return out
+        other = hashlib.sha256(b"another build").hexdigest()
+        for edited, why in (
+                (peers(awg_go=None), "the run recorded no peer awg_go"),
+                (peers(awg_go="b36f"), "the run recorded no peer awg_go"),
+                (peers(awg_go=dict(SYNTH_PEERS["awg_go"], sha256="x")),
+                 "the run recorded no sha256 for peer awg_go"),
+                (peers(awg_go=dict(SYNTH_PEERS["awg_go"], sha256=other)),
+                 "sender.json binds binary %s, the run recorded %s" % (AWG_SHA, other)),
+                # One binary recorded for two implementations: contradictory,
+                # whichever entry the sender matches.
+                (peers(old_boringtun=dict(SYNTH_PEERS["old_boringtun"], sha256=AWG_SHA)),
+                 "the run recorded one binary for peers awg_go and old_boringtun")):
+            produced, code, lines, _ = self.run_of(peers=edited)
+            self.assertEqual((produced, code), (3, 3), why)
+            self.assertCell(lines, self.STOCK, "INCOMPLETE", why)
+        produced, code, lines, _ = self.run_of(peers=peers(awg_go=None))
+        self.assertCell(lines, self.AWG31, "PASS")
+        self.assertCell(lines, self.OLD, "PASS")
+        produced, code, lines, _ = self.run_of(peers=None)
+        self.assertEqual((produced, code), (3, 3))
+        for cid in (self.STOCK, self.OLD, self.AWG31):
+            self.assertCell(lines, cid, "INCOMPLETE", "recorded no peer binaries")
+
+    def test_diagnostic_cell_keeps_its_effect(self):
+        # A mismatch in the diagnostic-only cell leaves it INCOMPLETE and,
+        # as before, does not decide the run.
+        produced, code, lines, _ = self.run_of(self.story(self.DIAG, binary_sha256=AWG_SHA))
+        self.assertEqual((produced, code), (0, 0))
+        self.assertCell(lines, self.DIAG, "INCOMPLETE", "for peer old_boringtun")
+        self.assertIn("(diagnostic)", lines[self.DIAG])
+
+    def test_digest_rule_offline_from_the_record(self):
+        # The check reads the run's record only: no peer executable exists.
+        for label, digest in (("old_boringtun", OLD_SHA), ("awg_go", AWG_SHA),
+                              ("awg31_go", AWG_SHA)):
+            self.assertIsNone(echo_lab.sender_digest_error(label, digest, SYNTH_PEERS))
+        self.assertIn("awg31_go", echo_lab.sender_digest_error("awg31_go", OLD_SHA, SYNTH_PEERS))
+
+
+def _outer_rows(rows, u):
+    """Indices, in time order, of a router capture's datagrams of U `u`
+    (IPv4 UDP: 28 header bytes before the payload)."""
+    return [k for k, (_, ip) in sorted(enumerate(rows), key=lambda r: r[1][0])
+            if len(ip) == 28 + u]
+
+
+def second_as_first(u):
+    """Router capture edit: the second datagram of U `u` is gone and a
+    delayed copy of the first -- its very bytes -- crosses at its time."""
+    def edit(rows):
+        i, j = _outer_rows(rows, u)
+        rows[j] = (rows[j][0], rows[i][1])
+        return rows
+    return edit
+
+
+def drop_second(u):
+    """Router capture edit: the second datagram of U `u` never crossed."""
+    def edit(rows):
+        rows.pop(_outer_rows(rows, u)[1])
+        return rows
+    return edit
+
+
+def copy_of(u, which, *dts):
+    """Router capture edit: datagram `which` (0: the first) of U `u` crosses
+    again, byte for byte, `dts` seconds later (negative: earlier); the
+    originals stay."""
+    def edit(rows):
+        t, ip = rows[_outer_rows(rows, u)[which]]
+        return rows + [(t + dt, ip) for dt in dts]
+    return edit
+
+
+def moved(u, which, dt):
+    """Router capture edit: datagram `which` of U `u` crosses `dt` seconds
+    later (negative: earlier) instead of at its own time."""
+    def edit(rows):
+        i = _outer_rows(rows, u)[which]
+        rows[i] = (rows[i][0] + dt, rows[i][1])
+        return rows
+    return edit
+
+
+def _reflow(ip, src=None, dst=None, payload=None):
+    """An outer datagram with its addresses or its payload replaced; the
+    ports, and whatever is not named, stay."""
+    return _udp(4, src or socket.inet_ntoa(ip[12:16]), dst or socket.inet_ntoa(ip[16:20]),
+                *struct.unpack("!HH", ip[20:24]), ip[28:] if payload is None else payload)
+
+
+def stray(u, *dts):
+    """Router capture edit: another datagram of U `u` on the last one's flow,
+    a payload of its own, crosses at each of `dts` seconds from it."""
+    def edit(rows):
+        t, ip = rows[_outer_rows(rows, u)[-1]]
+        return rows + [(t + dt, _reflow(ip, payload=_outer(0, 12, 1, u))) for dt in dts]
+    return edit
+
+
+def readdressed(u, **addr):
+    """Router capture edit: every row of the last datagram of U `u` names
+    another source (`src`) or destination (`dst`); same ports and bytes."""
+    def edit(rows):
+        last = rows[_outer_rows(rows, u)[-1]][1]
+        return [(t, _reflow(ip, **addr) if ip == last else ip) for t, ip in rows]
+    return edit
+
+
+def other_flow(u, dt, **addr):
+    """Router capture edit: the last datagram's bytes of U `u` also appear on
+    another flow, `dt` seconds from it; the genuine row stays."""
+    def edit(rows):
+        t, ip = rows[_outer_rows(rows, u)[-1]]
+        return rows + [(t + dt, _reflow(ip, **addr))]
+    return edit
+
+
+def chain(*edits):
+    def edit(rows):
+        for e in edits:
+            rows = e(rows)
+        return rows
+    return edit
+
+
+def reply_copy(length, seq, change=None, dt=0.001):
+    """Tunnel capture edit: the echo reply of `length` and sequence `seq` is
+    shown again `dt` seconds later, changed in place by `change` (None: an
+    exact copy)."""
+    def edit(rows):
+        (t, ip), = [(t, ip) for t, ip in rows if (echo_lab.echo_fields(ip) or {}).get("type")
+                    == "reply" and len(ip) == length and echo_lab.echo_fields(ip)["seq"] == seq]
+        other = bytearray(ip)
+        if change:
+            change(other)
+        return rows + [(t + dt, bytes(other))]
+    return edit
+
+
+def flip(offset):
+    def change(b):
+        b[offset] ^= 1
+    return change
+
+
+def ttl_down(b):
+    """IPv4 TTL one lower with the header checksum recomputed: a valid
+    packet, and a valid exact reply, that is not byte-identical."""
+    b[8] -= 1
+    b[10:12] = bytes(2)
+    b[10:12] = struct.pack("!H", _csum(bytes(b[:20])))
+
+
+def hop_limit_down(b):
+    b[7] -= 1
+
+
+class EchoStockCliCase(unittest.TestCase):
+    """The stock fixture through the sealed CLI. Only capture rows (or named
+    story inputs) change, before the producer derives anything; witness
+    inventory, verdict and cleanup record are produced and sealed anew, and
+    every negative is the cell's own verdict -- never a stale summary, broken
+    identity or failed cleanup check."""
+
+    STOCK = "t7-i-stock-wg-plain"
+    V6 = "t7-i-ipv6-inner"
+    AWAY = "repeats the outer payload of another reply's return"
+    EARLIER = "crossed R before the reply or in another reply's return"
+    RIVAL = "several candidates or competing reverse inner traffic"
+
+    def stock(self, captures=None, **edit):
+        """The independent review's stock fixture: readiness and two
+        distinct L1416 exchanges a second apart at TUN MTU 1420, each reply
+        returning at U1452; three verified claims, U1448 confirmed."""
+        story = dict(reqs=[(64, 1, 1), (1416, 1, 1), (1416, 1, 1)],
+                     samples=_ready(confirmed=1448, verified=3), back_u={1: 1452, 2: 1452},
+                     captures=captures or {})
+        story.update(edit)
+        return self.run_cell(self.STOCK, story)
+
+    def run_cell(self, cid, story):
+        rec = EchoRecorded(self, stories={cid: story})
+        code, out = rec.cli()
+        lines = out.splitlines()
+        self.assertEqual([ln for ln in lines if ln.startswith("INCOMPLETE:")], [], out)
+        self.assertIn("offline evaluation exit %d" % code, lines, out)
+        self.assertEqual(rec.code, code, out)
+        line = next(ln for ln in lines if ln.startswith(cid + " "))
+        with open(rec.path("lab-observations.json")) as f:
+            obs = json.load(f)[cid]
+        return code, line.split()[1], line, obs
+
+    def assertPass(self, got, witnessed):
+        code, status, line, obs = got
+        self.assertEqual((code, status), (0, "PASS"), line)
+        self.assertEqual(obs["confirmations"]["witnessed"], witnessed, obs["confirmations"])
+
+    def assertNoPass(self, got, witnessed, seq, needle):
+        code, status, line, obs = got
+        self.assertEqual((code, status), (3, "INCOMPLETE"), line)
+        c = obs["confirmations"]
+        self.assertEqual(c["witnessed"], witnessed, c)
+        self.assertIn("missing metric confirmations.supported", line)
+        self.assertIn(needle, {u["seq"]: u["missing"] for u in c["unwitnessed"]}[seq])
+
+    def assertUnmapped(self, got, unproven):
+        """INCOMPLETE because the last request's carrier is unproven for
+        exactly the reason `unproven`; two witnesses remain."""
+        self.assertNoPass(got, 2, 3, "its forward carrier is not proven")
+        self.assertIn("missing metric mapping.mapped", got[2])
+        mp = got[3]["mapping"]
+        self.assertNotIn("mapped", mp)
+        self.assertEqual((mp["proven"], mp["unproven"]), (2, [dict(unproven, len=1416)]))
+
+    def assertNoCarrier(self, got):
+        """The measured failure: no carrier of the last request at all."""
+        code, status, line, obs = got
+        self.assertEqual((code, status), (1, "FAIL"), line)
+        self.assertIn("mapping.mapped = False", line)
+        self.assertEqual(obs["mapping"]["unmapped_lens"], [1416])
+        self.assertEqual(obs["confirmations"]["witnessed"], 2)
+
+    def assertCountedTooEarly(self, got):
+        """INCOMPLETE because the count was shown before the third reply had
+        returned; every exchange is witnessed."""
+        code, status, line, obs = got
+        self.assertEqual((code, status), (3, "INCOMPLETE"), line)
+        self.assertEqual(obs["confirmations"]["witnessed"], 3)
+        self.assertIn("but only 2 witnessed exact replies had returned by then", line)
+
+    def both_sides(self, edit):
+        return {"ra.pcap": edit, "rb.pcap": edit}
+
+class EchoOuterIdentityCliTests(EchoStockCliCase):
+    """PR #129 F7-A and F7-B.
+
+    F7-A: one outer payload -- its whole SHA-256, wherever and however often
+    it is captured -- carries at most one exchange per direction; a
+    repeated payload cannot stand in for a missing carrier or return.
+    F7-B: only a byte-identical copy of the reply is exempt from competing
+    for its return; any other packet toward A may be inside it."""
+
+    def test_distinct_pair_passes(self):
+        got = self.stock()
+        self.assertPass(got, 3)
+        carriers = got[3]["mapping"]["carriers"]
+        self.assertEqual(len({c["outer_sha256_prefix"] for c in carriers}), 3)
+
+    def test_repeated_return_cannot_replace_a_missing_one(self):
+        self.assertNoPass(self.stock(self.both_sides(drop_second(1452))), 2, 3,
+                          "no returning datagram at R's A side (U 1452")
+        self.assertNoPass(self.stock(self.both_sides(second_as_first(1452))), 2, 3, self.AWAY)
+        self.assertPass(self.stock(), 3)
+
+    def test_repeated_forward_payload_is_ambiguous_not_a_carrier(self):
+        got = self.stock(self.both_sides(second_as_first(1448)))
+        self.assertNoPass(got, 2, 3, "its forward carrier is not proven")
+        self.assertIn("missing metric mapping.mapped", got[2])
+        mp = got[3]["mapping"]
+        self.assertNotIn("mapped", mp)
+        self.assertEqual((mp["proven"], mp["unproven"]),
+                         (2, [{"len": 1416, "candidates": 0, "competing_inner": 0,
+                               "reused_outer": 1}]))
+        # A carrier genuinely absent stays a measured failure.
+        code, status, line, obs = self.stock(withhold={2})
+        self.assertEqual((code, status), (1, "FAIL"), line)
+        self.assertIn("mapping.mapped = False", line)
+        self.assertEqual(obs["mapping"]["unmapped_lens"], [1416])
+        self.assertPass(self.stock(), 3)
+
+    def test_duplicate_rows_neither_add_a_claim_nor_hide_a_competitor(self):
+        # A reply's own datagram seen twice is one return: still three.
+        self.assertPass(self.stock(self.both_sides(copy_of(1452, 1, 0.002))), 3)
+        # A delayed copy of the first return beside the second's own: the
+        # copy adds nothing and takes nothing.
+        self.assertPass(self.stock(self.both_sides(copy_of(1452, 0, 1.001))), 3)
+        # A request's own carrier seen twice is one carrier.
+        got = self.stock(self.both_sides(copy_of(1448, 1, 0.002)))
+        self.assertPass(got, 3)
+        self.assertEqual(got[3]["mapping"]["proven"], 3)
+        # The duplicate does not hide a competing B -> A inner packet read
+        # just after the second reply ...
+        self.assertNoPass(self.stock(self.both_sides(copy_of(1452, 1, 0.002)),
+                                     reverse=[(2, 1416, -0.004)]), 2, 3, self.RIVAL)
+        # ... nor same-flow ordinary data before the second request.
+        got = self.stock(self.both_sides(copy_of(1448, 2, 0.002)), ordinary=[(2, 1416, 0.2)])
+        self.assertNoPass(got, 2, 3, "its forward carrier is not proven")
+        self.assertEqual(got[3]["mapping"]["unproven"],
+                         [{"len": 1416, "candidates": 2, "competing_inner": 1}])
+
+    def test_only_an_exact_reply_copy_is_exempt(self):
+        tun = lambda change: {"tun-b.pcap": reply_copy(1416, 2, change)}  # noqa: E731
+        self.assertPass(self.stock(tun(None)), 3)
+        for name, change in (("ICMP checksum", flip(22)), ("IPv4 header checksum", flip(10)),
+                             ("TTL, checksum recomputed", ttl_down)):
+            with self.subTest(name):
+                self.assertNoPass(self.stock(tun(change)), 2, 2, self.RIVAL)
+        self.assertPass(self.stock(), 3)
+
+    def test_ipv6_hop_limit_copy_competes(self):
+        story = dict(ECHO_STORIES[self.V6])
+        tun = lambda change: dict(story, captures={  # noqa: E731
+            "tun-b.pcap": reply_copy(1168, 2, change)})
+        self.assertPass(self.run_cell(self.V6, tun(None)), 2)
+        self.assertNoPass(self.run_cell(self.V6, tun(hop_limit_down)), 1, 2, self.RIVAL)
+        self.assertPass(self.run_cell(self.V6, story), 2)
+
+    def test_forwarded_copies_still_normalized(self):
+        # The hairpin rule keeps its TTL/checksum normalization: B's
+        # forwarded copies (TTL - 1, redirect) are still discounted.
+        cid = "t7-i-no-responder"
+        code, status, line, obs = self.run_cell(cid, dict(ECHO_STORIES[cid], hairpin="forwarded"))
+        self.assertEqual((code, status), (0, "PASS"), line)
+        mp = obs["mapping"]
+        self.assertEqual((mp["requests"], mp["proven"], mp["hairpin_copies"]), (3, 3, 3))
+
+
+class EchoPayloadChronologyCliTests(EchoStockCliCase):
+    """A payload first crossed R when the whole captures first show it,
+    whatever exchange window it is asked about and whether or not an
+    exchange was ever credited with it. The stock fixture's last request and
+    reply are at 8012.000 and 8012.003; its carrier crosses R at 8011.980
+    and .990, its return at 8012.005 and .010."""
+
+    def test_return_that_crossed_before_its_reply_existed(self):
+        # The same U1452 bytes at 8009.005/.010, alone or with a further pair.
+        for dts in ((-3.0,), (-3.0, 0.002)):
+            edit = copy_of(1452, 1, *dts)
+            with self.subTest(dts):
+                self.assertNoPass(self.stock(self.both_sides(edit)), 2, 3, self.EARLIER)
+        # An ordinary packet B sent then could be inside: still no witness.
+        self.assertNoPass(self.stock(self.both_sides(edit), reverse=[(2, 1416, 2.996)]),
+                          2, 3, self.EARLIER)
+        # One side of R having shown it is enough.
+        for side in ("ra.pcap", "rb.pcap"):
+            with self.subTest(side):
+                self.assertNoPass(self.stock({side: copy_of(1452, 1, -3.0)}), 2, 3, self.EARLIER)
+        # Another payload of that size at that time says nothing about it.
+        self.assertPass(self.stock(self.both_sides(stray(1452, -3.0))), 3)
+        self.assertPass(self.stock(), 3)
+
+    def test_forward_payload_that_crossed_before_its_window(self):
+        why = {"candidates": 0, "competing_inner": 0, "earlier_outer": 1}
+        for dts in ((-3.0,), (-3.0, 0.002)):
+            edit = copy_of(1448, 1, *dts)
+            with self.subTest(dts):
+                self.assertUnmapped(self.stock(self.both_sides(edit)), why)
+        ordinary = lambda rows: rows + [(8009.0, _udp(  # noqa: E731
+            4, "10.250.8.1", "10.250.8.2", 40005, 40006, bytes(1416 - 28)))]
+        self.assertUnmapped(self.stock(dict(self.both_sides(edit), **{"tun-b.pcap": ordinary})),
+                            why)
+        for side in ("ra.pcap", "rb.pcap"):
+            with self.subTest(side):
+                self.assertUnmapped(self.stock({side: copy_of(1448, 1, -3.0)}), why)
+        # Only the early crossing, none in the window: no carrier at all.
+        self.assertNoCarrier(self.stock(self.both_sides(moved(1448, 1, -3.0))))
+        self.assertPass(self.stock(self.both_sides(stray(1448, -3.0))), 3)
+        self.assertPass(self.stock(), 3)
+
+    def test_uncredited_exchange_still_dates_its_return(self):
+        # Beyond the peer, S's reply to sequence 2 is late: that exchange is
+        # no witness and takes no datagram. Sequence 3's own return stands;
+        # sequence 2's bytes in its place do not.
+        cid = "t7-i-beyond-peer-segment"
+        story = dict(reqs=[(64, 1, 1), (968, 1, 1), (968, 1, 1), (1168, 0, 0)],
+                     samples=_ready("echo_tunnel_plus_path", 1000, verified=2),
+                     s_shift={1: (0, 0.1)})
+        got = self.run_cell(cid, story)
+        self.assertPass(got, 2)
+        self.assertIn("S's reply at", {u["seq"]: u["missing"] for u in
+                                       got[3]["confirmations"]["unwitnessed"]}[2])
+        got = self.run_cell(cid, dict(story, captures=self.both_sides(second_as_first(1008))))
+        self.assertNoPass(got, 1, 3, self.EARLIER)
+        self.assertPass(self.run_cell(cid, story), 2)
+
+    def test_delayed_repeat_beside_the_genuine_datagram(self):
+        # A datagram no exchange was credited with, seen earlier and again
+        # inside the window: it neither carries nor competes. Seen only
+        # inside the window it is a second candidate.
+        self.assertPass(self.stock(self.both_sides(stray(1452, -3.0, 0.002))), 3)
+        self.assertNoPass(self.stock(self.both_sides(stray(1452, 0.002))), 2, 3, self.RIVAL)
+        got = self.stock(self.both_sides(stray(1448, -3.0, 0.002)))
+        self.assertPass(got, 3)
+        self.assertEqual(got[3]["mapping"]["proven"], 3)
+        self.assertUnmapped(self.stock(self.both_sides(stray(1448, 0.002))),
+                            {"candidates": 2, "competing_inner": 0})
+
+    def test_duplicate_return_counts_from_its_first_arrival(self):
+        twice = self.both_sides(copy_of(1452, 1, 0.002))
+        self.assertPass(self.stock(twice, times=[10.2, 11.25, 12.010]), 3)
+        self.assertCountedTooEarly(self.stock(twice, times=[10.2, 11.25, 12.009999]))
+
+    def test_rival_competes_up_to_the_last_eligible_row(self):
+        # The return is seen at 8012.005 and .007 on R's B side; a valid
+        # reply copy with another TTL is read at the given time.
+        for dt, competes in ((0.003, True), (0.004, True), (0.004001, False)):
+            got = self.stock(dict(self.both_sides(copy_of(1452, 1, 0.002)), **{
+                "tun-b.pcap": reply_copy(1416, 3, ttl_down, dt)}))
+            with self.subTest(dt):
+                if competes:
+                    self.assertNoPass(got, 2, 3, self.RIVAL)
+                else:
+                    self.assertPass(got, 3)
+
+
+class EchoOuterFlowCliTests(EchoStockCliCase):
+    """Both of R's captures are read on the cell's own outer flow: ports and
+    addresses, each direction. The same bytes on another flow are neither a
+    witness nor a time."""
+
+    AWAY_IP = "192.0.2.77"
+
+    def wrong_address(self, u, side):
+        """Source alone and destination alone wrong on `side`, the datagram
+        seen once and twice: with no other candidate, no carrier (a measured
+        failure) or no return (a missing witness)."""
+        for field in ("src", "dst"):
+            for rows in (1, 2):
+                captures = self.both_sides(copy_of(u, 1, 0.002) if rows == 2 else list)
+                captures[side] = chain(captures[side], readdressed(u, **{field: self.AWAY_IP}))
+                with self.subTest(field=field, rows=rows):
+                    got = self.stock(captures)
+                    if u == 1448:
+                        self.assertNoCarrier(got)
+                    else:
+                        self.assertNoPass(got, 2, 3, "no returning datagram at R's A side")
+
+    def test_forward_wrong_address_on_the_a_side(self):
+        self.wrong_address(1448, "ra.pcap")
+
+    def test_forward_wrong_address_on_the_b_side(self):
+        self.wrong_address(1448, "rb.pcap")
+
+    def test_return_wrong_address_on_the_a_side(self):
+        self.wrong_address(1452, "ra.pcap")
+
+    def test_return_wrong_address_on_the_b_side(self):
+        self.wrong_address(1452, "rb.pcap")
+
+    def test_unrelated_row_gives_the_genuine_match_no_time(self):
+        away = lambda u, dt: other_flow(u, dt, dst=self.AWAY_IP)  # noqa: E731
+        self.assertPass(self.stock(), 3)
+        # On R's A side between the return's own two times: the reply still
+        # returned at .010, not at .007.
+        early = {"ra.pcap": away(1452, -0.003)}
+        got = self.stock(early, times=[10.2, 11.25, 12.010])
+        self.assertPass(got, 3)
+        line = got[3]["confirmations"]["episodes"][-1]["timeline"]
+        self.assertEqual((line["r_b_side"], line["r_a_side"]), (11.555, 11.56))
+        self.assertCountedTooEarly(self.stock(early, times=[10.2, 11.25, 12.009999]))
+        # Seconds before, on both sides: not an earlier crossing either.
+        for u in (1448, 1452):
+            with self.subTest(u):
+                self.assertPass(self.stock(self.both_sides(away(u, -3.0))), 3)
+        # The carrier keeps its own crossing time.
+        got = self.stock(self.both_sides(away(1448, -0.003)))
+        self.assertPass(got, 3)
+        self.assertEqual(got[3]["mapping"]["carriers"][-1]["dt_ms"], 10.0)
+
+
+class EchoOuterEndpointCliTests(EchoStockCliCase):
+    """cell.json's outer endpoints and cell index are evidence, not options:
+    without both addresses of the lab cell the run captured, nothing is
+    attributed and the cell is INCOMPLETE for that reason. (The helpers
+    match by ports alone when a caller gives no addresses; a recorded cell
+    never may.)"""
+
+    AWAY_IP = "192.0.2.77"
+    A8, B8 = "10.240.8.1", "10.241.8.2"
+    BOTH = ("outer_a", "outer_b")
+    # The four contradictory captures: the last carrier or return names
+    # another destination on one side of R only.
+    MOVED = tuple((u, side) for u in (1448, 1452) for side in ("ra.pcap", "rb.pcap"))
+
+    def wrong(self, u, side):
+        return {side: readdressed(u, dst=self.AWAY_IP)}
+
+    def assertUnusable(self, got, reason):
+        """INCOMPLETE for the metadata alone: no observation was derived, so
+        nothing is mapped, measured or credited."""
+        code, status, line, obs = got
+        self.assertEqual((code, status), (3, "INCOMPLETE"), line)
+        self.assertEqual(obs, {"cell": line.split()[0],
+                               "incomplete": "setup: SetupError: cell.json: " + reason})
+        self.assertIn("cell.json: " + reason, line)
+
+    def assertCells(self, cases):
+        """One sealed run per ten `cases` (cell fields as a function of k,
+        reason as one of k), each in a mandatory cell of its own over clean
+        captures: every one is INCOMPLETE for its own reason."""
+        cids = echo_stage.MANDATORY_CELLS
+        for i in range(0, len(cases), len(cids)):
+            batch = list(zip(cids, enumerate(cases[i:i + len(cids)], 1)))
+            rec = EchoRecorded(self, stories={cid: dict(ECHO_STORIES[cid], cell=fields(k))
+                                              for cid, (k, (fields, _)) in batch})
+            code, out = rec.cli()
+            lines = out.splitlines()
+            self.assertEqual((rec.code, code), (3, 3), out)
+            self.assertIn("offline evaluation exit 3", lines)
+            self.assertEqual([ln for ln in lines if ln.startswith("INCOMPLETE:")], [], out)
+            with open(rec.path("lab-observations.json")) as f:
+                obs = json.load(f)
+            touched = {cid for cid, _ in batch}
+            for ln in lines:
+                if ln.startswith("t7-i-") and ln.split()[0] not in touched:
+                    self.assertEqual(ln.split()[1], "PASS", ln)
+            for cid, (k, (fields, reason)) in batch:
+                line = next(ln for ln in lines if ln.startswith(cid + " "))
+                with self.subTest(cell=cid, fields=str(fields(k))):
+                    self.assertUnusable((code, line.split()[1], line, obs[cid]), reason(k))
+
+    def test_unusable_addresses(self):
+        # Neither a string nor an IPv4 address: either field alone, and both.
+        cases = []
+        for bad in (ABSENT, None, "", " ", "x", "10.240.8", "10.240.8.1/24", "fd61:6:8::1",
+                    False, True, 0, 183502849, 1.5, [], [self.A8], {}):
+            for keys in (("outer_a",), ("outer_b",), self.BOTH):
+                shown = "absent" if bad is ABSENT else ascii(bad)
+                why = "outer endpoint %s is not an IPv4 address (%s)" % (keys[0], shown)
+                cases.append((lambda k, keys=keys, bad=bad: dict.fromkeys(keys, bad),
+                              lambda k, why=why: why))
+        self.assertCells(cases)
+
+    def test_addresses_of_another_place(self):
+        a, b = lambda k: "10.240.%d.1" % k, lambda k: "10.241.%d.2" % k
+        off = lambda key, got, want: lambda k: (  # noqa: E731
+            "outer endpoint %s is %s, not lab cell %d's %s" % (key, got(k), k, want(k)))
+        self.assertCells([
+            # Swapped, identical, another cell's, R's own and an unrelated one.
+            (lambda k: {"outer_a": b(k), "outer_b": a(k)}, off("outer_a", b, a)),
+            (lambda k: {"outer_b": a(k)}, off("outer_b", a, b)),
+            (lambda k: {"outer_a": b(k)}, off("outer_a", b, a)),
+            (lambda k: {"outer_a": a(k + 1)}, off("outer_a", lambda k: a(k + 1), a)),
+            (lambda k: {"outer_b": b(k + 1)}, off("outer_b", lambda k: b(k + 1), b)),
+            (lambda k: {"outer_a": a(k + 1), "outer_b": b(k + 1)},
+             off("outer_a", lambda k: a(k + 1), a)),
+            (lambda k: {"outer_a": "10.240.%d.2" % k},
+             off("outer_a", lambda k: "10.240.%d.2" % k, a)),
+            (lambda k: {"outer_b": self.AWAY_IP}, off("outer_b", lambda k: self.AWAY_IP, b)),
+            # The inner addresses are no outer endpoints.
+            (lambda k: {"outer_a": "10.250.%d.1" % k, "outer_b": "10.250.%d.2" % k},
+             off("outer_a", lambda k: "10.250.%d.1" % k, a))])
+
+    def test_unusable_cell_index(self):
+        cases = [(lambda k, bad=bad: {"k": bad},
+                  lambda k, bad=bad: "lab cell index k is not usable (%s)"
+                  % ("absent" if bad is ABSENT else ascii(bad)))
+                 for bad in (ABSENT, None, "", "8", False, True, 0, -1, 256, 8.0, [8], {})]
+        # Another cell's index, alone or with that cell's own endpoints: the
+        # interface A's tunnel was captured on still names this one.
+        other = lambda k: ("lab cell index k is %d, but A's tunnel capture is not of "  # noqa: E731
+                           "interface t7i%da" % (k + 1, k + 1))
+        cases += [(lambda k: {"k": k + 1}, other),
+                  (lambda k: {"k": k + 1, "outer_a": "10.240.%d.1" % (k + 1),
+                              "outer_b": "10.241.%d.2" % (k + 1)}, other)]
+        self.assertCells(cases)
+
+    def test_the_capture_names_the_lab_cell(self):
+        # Every field intact, but A's tunnel was captured on another cell's
+        # interface, on one that only ends like this cell's, or on none named.
+        for iface in ("t7i9a", "t7i8b", "xt7i8a", None):
+            with self.subTest(iface):
+                self.assertUnusable(self.stock(tun_a_iface=iface),
+                                    "lab cell index k is 8, but A's tunnel capture is not of "
+                                    "interface t7i8a")
+
+    def test_unusable_addresses_never_credit_contradictory_captures(self):
+        for bad in (None, ""):
+            why = "outer endpoint outer_a is not an IPv4 address (%s)" % ascii(bad)
+            for u, side in self.MOVED:
+                with self.subTest(bad=bad, u=u, side=side):
+                    self.assertUnusable(self.stock(self.wrong(u, side),
+                                                   cell=dict.fromkeys(self.BOTH, bad)), why)
+
+    def test_one_unusable_address_is_no_measured_failure(self):
+        for key in self.BOTH:
+            why = "outer endpoint %s is not an IPv4 address (None)" % key
+            with self.subTest(key):
+                self.assertUnusable(self.stock(cell={key: None}), why)
+                self.assertUnusable(self.stock(self.wrong(1448, "ra.pcap"), cell={key: None}),
+                                    why)
+
+    def test_usable_addresses_judge_the_captures(self):
+        named = {"k": 8, "outer_a": self.A8, "outer_b": self.B8}
+        self.assertPass(self.stock(cell=named), 3)
+        for u, side in self.MOVED:
+            with self.subTest(u=u, side=side):
+                got = self.stock(self.wrong(u, side), cell=named)
+                if u == 1448:
+                    self.assertNoCarrier(got)
+                else:
+                    self.assertNoPass(got, 2, 3, "no returning datagram at R's A side")
+        self.assertPass(self.stock(cell=named), 3)
+
+    def test_replay_checks_a_run_that_recorded_observations(self):
+        # The run recorded what usable metadata gives; the inventory, the
+        # verdict and the cleanup record are then made anew over cell.json
+        # without its endpoints. The evaluator's own derivation refuses it.
+        cell_of = lambda rec: rec.path(  # noqa: E731
+            echo_lab.role_path(self.STOCK, "cell"))
+        for captures, first in (({}, 0), (self.wrong(1448, "ra.pcap"), 1)):
+            rec = EchoRecorded(self, stories={self.STOCK: dict(
+                reqs=[(64, 1, 1), (1416, 1, 1), (1416, 1, 1)],
+                samples=_ready(confirmed=1448, verified=3), back_u={1: 1452, 2: 1452},
+                captures=captures)})
+            self.assertEqual(rec.code, first)
+            with open(cell_of(rec), "rb") as f:
+                intact = f.read()
+            for edit, want in (({"outer_a": None, "outer_b": None}, 3), ({}, first)):
+                with open(cell_of(rec), "wb") as f:
+                    f.write(json.dumps(dict(json.loads(intact), **edit)).encode()
+                            if edit else intact)
+                rec.rebind(self.STOCK)
+                code, out = rec.cli()
+                lines = out.splitlines()
+                with self.subTest(first=first, edit=edit):
+                    self.assertEqual((rec.code, code), (want, want), out)
+                    self.assertIn("offline evaluation exit %d" % want, lines)
+                    self.assertEqual([ln for ln in lines if ln.startswith("INCOMPLETE:")], [])
+                    line = next(ln for ln in lines if ln.startswith(self.STOCK + " "))
+                    self.assertEqual(line.split()[1],
+                                     {0: "PASS", 1: "FAIL", 3: "INCOMPLETE"}[want], line)
+                    if edit:
+                        self.assertIn("witnesses: SetupError: cell.json: outer endpoint outer_a "
+                                      "is not an IPv4 address (None)", line)
+
+    def test_a_cell_record_that_is_no_record(self):
+        ev, _ = synth_one(self, self.STOCK)
+        for bad in ("[]", "null", "0", '""'):
+            with open(os.path.join(ev, "lab", self.STOCK, "cell.json"), "w") as f:
+                f.write(bad)
+            with self.assertRaisesRegex(echo_lab.SetupError, "is not cell .* record"):
+                echo_lab.derive(ev, self.STOCK, SYNTH_PEERS)
+
+    def test_endpoints_are_the_lab_topology_s_own(self):
+        class Lab:
+            tag, ev = echo_lab.LAB_TAG, tempfile.mkdtemp(prefix="t7i-topology-")
+        self.addCleanup(shutil.rmtree, Lab.ev, True)
+        for k in (1, 8, 10, 11, 255):
+            c = echo_lab.Cell7I(Lab, "cell-%d" % k, k)
+            self.assertEqual(echo_lab.lab_endpoints(k), (c.addr4["a"], c.addr4["b"]))
+            self.assertEqual(
+                echo_lab.outer_endpoints({"k": c.k, "outer_a": c.addr4["a"],
+                                          "outer_b": c.addr4["b"]},
+                                         "tcpdump: listening on %s, link" % c.ifname["a"]),
+                (c.addr4["a"], c.addr4["b"]))
+
+
+class EchoReturnTests(unittest.TestCase):
+    """`returning` alone: what each capture's first sight of a payload says."""
+
+    def back(self, ra, rb, used=(), **kw):
+        ports = dict(sport=task6_lab.WG_B, dport=task6_lab.WG_A)
+        rows = lambda ts: [dgram(t, 96, "x", **ports) for t in ts]  # noqa: E731
+        ra, rb = rows(ra), rows(rb)
+        for d in ra + rb:
+            d.update(kw.get("seen", {}))
+        return echo_lab.returning(ra, rb, 10.0, 64, 0, True, set(used), sent_us={96},
+                                  a_addr=kw.get("a"), b_addr=kw.get("b"))
+
+    def test_first_crossing(self):
+        self.assertEqual(self.back([10.005], [10.002]), (10.002, 10.005))
+        self.assertEqual(self.back([10.005, 10.3], [10.002, 10.2]), (10.002, 10.005))
+        self.assertIsNone(self.back([10.005], []))
+        self.assertIsNone(self.back([10.6], [10.002]))
+        self.assertEqual(self.back([10.005], [10.002], used={"x"}), "reused")
+        for ra, rb in (([9.0, 10.005], [10.002]), ([10.005], [9.0, 10.002]),
+                       ([9.005, 10.005], [9.0, 10.002])):
+            self.assertEqual(self.back(ra, rb), "earlier")
+        # R's A side first, or half a second behind the first crossing.
+        self.assertEqual(self.back([10.001, 10.005], [10.002]), "disordered")
+        self.assertEqual(self.back([10.6], [10.002, 10.4]), "disordered")
+
+    def test_addresses_bind_only_when_given(self):
+        seen = {"src": "192.0.2.2", "dst": "192.0.2.1"}
+        at = ([10.005], [10.002])
+        self.assertEqual(self.back(*at, seen=seen), (10.002, 10.005))
+        self.assertEqual(self.back(*at, seen=seen, a="192.0.2.1", b="192.0.2.2"),
+                         (10.002, 10.005))
+        self.assertIsNone(self.back(*at, seen=seen, a="192.0.2.1", b="192.0.2.3"))
+        self.assertIsNone(self.back(*at, seen=seen, a="192.0.2.3", b="192.0.2.2"))
+
+
+class EchoQ12CliTests(unittest.TestCase):
+    """Q1/Q2 through the real CLI on consistently produced and sealed
+    synthetic runs: each defect withholds a full PASS, and the same run
+    produced without it passes."""
+
+    def test_unusable_receiver_record_is_incomplete(self):
+        rec = EchoRecorded(self, stories={"t7-i-tunnel-host-v4-asym-a": dict(
+            ECHO_STORIES["t7-i-tunnel-host-v4-asym-a"], recv=b"null\n")})
+        self.assertEqual(rec.code, 3)
+        code, out = rec.cli()
+        self.assertEqual(code, 3, out)
+        self.assertIn("t7-i-tunnel-host-v4-asym-a               INCOMPLETE", out)
+
+    def test_unproven_carrier_is_incomplete(self):
+        rec = EchoRecorded(self, stories={"t7-i-tunnel-host-v4-asym-b": dict(
+            ECHO_STORIES["t7-i-tunnel-host-v4-asym-b"], withhold={1}, ordinary=[(1, 1168, 0.2)])})
+        self.assertEqual(rec.code, 3)
+        self.assertEqual(rec.cli()[0], 3)
+
+    def test_mixed_family_competitor_is_incomplete(self):
+        rec = EchoRecorded(self, stories={"t7-i-ipv6-inner": dict(
+            ECHO_STORIES["t7-i-ipv6-inner"], withhold={1}, ordinary=[(1, 1168, 0.2)],
+            ordinary_family=4)})
+        self.assertEqual(rec.code, 3)
+        code, out = rec.cli()
+        self.assertEqual(code, 3, out)
+        self.assertIn("t7-i-ipv6-inner                          INCOMPLETE", out)
+
+    def test_identical_repeat_is_incomplete(self):
+        rec = EchoRecorded(self, stories={"t7-i-tunnel-host-v4-asym-a": dict(
+            ECHO_STORIES["t7-i-tunnel-host-v4-asym-a"], repeat=[(0, 0.010)])})
+        self.assertEqual(rec.code, 3)
+        code, out = rec.cli()
+        self.assertEqual(code, 3, out)
+        self.assertIn("t7-i-tunnel-host-v4-asym-a               INCOMPLETE", out)
+
+    def test_unsupported_confirmations_are_incomplete_with_their_witness(self):
+        # The B-1 shape, produced consistently and sealed: producer 3, CLI 3
+        # naming the confirmation; the same run produced intact passes.
+        cases = {
+            "t7-i-ipv6-inner": dict(ECHO_STORIES["t7-i-ipv6-inner"], reqs=[(80, 1, 1)],
+                                    samples=[_confirmed(None, 1), _confirmed(1200, 2),
+                                             _confirmed(1472, 3)]),
+            "t7-i-tunnel-host-v4-asym-a": dict(ECHO_STORIES["t7-i-tunnel-host-v4-asym-a"],
+                                               bad_reply={1: "length"}),
+            "t7-i-beyond-peer-segment": dict(ECHO_STORIES["t7-i-beyond-peer-segment"],
+                                             s_drop={2}),
+        }
+        for cid, story in cases.items():
+            rec = EchoRecorded(self, stories={cid: story})
+            self.assertEqual(rec.code, 3, cid)
+            code, out = rec.cli()
+            self.assertEqual(code, 3, out)
+            line = [x for x in out.splitlines() if x.startswith(cid)]
+            self.assertEqual(len(line), 1, out)
+            self.assertIn("INCOMPLETE", line[0])
+            self.assertIn("unsupported: U", line[0])
+        rec = EchoRecorded(self)
+        self.assertEqual((rec.code, rec.cli()[0]), (0, 0))
+
+    def test_later_or_wrong_session_witness_is_incomplete_after_sealing(self):
+        later = dict(ECHO_STORIES["t7-i-tunnel-host-v4-asym-a"],
+                     samples=[_confirmed(None, 1), _confirmed(1200, 1), _confirmed(1200, 3)],
+                     times=[10.5, 10.6, 14.5])
+        session = dict(ECHO_STORIES["t7-i-awg-s4-64"], samples=[
+            _confirmed(None, 1), _confirmed(1200, 2),
+            raw_status("capability", "e", claims=(3, 2, 2, 0), generation=2),
+            _confirmed(1200, 2, 2)], times=[10.5, 12.5, 20.0, 21.0])
+        for cid, story in (("t7-i-tunnel-host-v4-asym-a", later), ("t7-i-awg-s4-64", session)):
+            rec = EchoRecorded(self, stories={cid: story})
+            self.assertEqual((rec.code, rec.cli()[0]), (3, 3), cid)
+
+    def test_s_exchange_out_of_order_is_incomplete_after_sealing(self):
+        # Beyond the peer, S's exact exchange moved past the router return or
+        # before B's request: producer 3, CLI 3 naming U, generation and the
+        # conflicting times; the same run produced intact passes.
+        cid = "t7-i-beyond-peer-segment"
+        for shift, needle in (((0, 0.5), "S's reply at"), ((5, 5), "S's reply at"),
+                              ((-0.5, -0.5), "S's request at")):
+            rec = EchoRecorded(self, stories={cid: dict(ECHO_STORIES[cid], s_shift={2: shift})})
+            self.assertEqual(rec.code, 3, shift)
+            code, out = rec.cli()
+            self.assertEqual(code, 3, out)
+            line = [x for x in out.splitlines() if x.startswith(cid)]
+            self.assertEqual(len(line), 1, out)
+            self.assertIn("INCOMPLETE", line[0])
+            self.assertIn("unsupported: U1000 (generation 1, shown at", line[0])
+            self.assertIn(needle, line[0])
+        rec = EchoRecorded(self)
+        self.assertEqual((rec.code, rec.cli()[0]), (0, 0))
+
+    def test_restored_production_passes(self):
+        rec = EchoRecorded(self)
+        self.assertEqual((rec.code, rec.cli()[0]), (0, 0))
+
+
+class EchoHandshakeTests(unittest.TestCase):
+    def test_one_observation_point_each_datagram_once(self):
+        init = dict(sport=task6_lab.WG_B, dport=task6_lab.WG_A, first=1)
+        ra = [dgram(66.6, 148, "a", **init), dgram(66.6, 148, "a", **init),
+              dgram(129.9, 148, "b", **init), dgram(193.4, 148, "c", **init),
+              dgram(10.0, 96, "d", **init), dgram(11.0, 148, "e")]
+        inits = echo_lab.handshake_inits(ra)
+        self.assertEqual([d["digest"] for d in inits], ["a", "b", "c"])
+        phases = {"t_app": 0.0, "t_observe_end": 50.0, "t_idle_start": 51.0, "t_idle_end": 251.0}
+        self.assertEqual(echo_lab.handshake_phases(inits, phases),
+                         {"observe": 0, "idle": 3, "other": 0})
+
+    def test_synthetic_run_counts_three(self):
+        rec = EchoRecorded(self)
+        with open(rec.path("lab-observations.json")) as f:
+            u9 = json.load(f)["t7-i-remote-handshake-observation"]
+        self.assertEqual(u9["b_handshake_inits"], 3)
+        self.assertEqual(u9["b_handshake_phases"], {"observe": 0, "idle": 3, "other": 0})
+
+
+class EchoFoldTests(unittest.TestCase):
+    def test_fallback_waits_for_the_unreachable_secondary(self):
+        f = echo_lab.Fold("fallback", 1200)
+        self.assertFalse(f.add(raw_status("local_fallback", "l")))
+        self.assertTrue(f.add(raw_status("local_fallback", "l", None, None, 1200, "unreachable")))
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def write_text(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def append_text(path, text):
+    with open(path, "a") as f:
+        f.write(text)
+
+
+class EchoOmissionRestorationTests(unittest.TestCase):
+    """At least ten omissions of 7.I qualification evidence, each through the
+    real CLI: each loses PASS (3, or 1 for a proven failure), and the exact
+    restoration returns 0."""
+
+    def run_case(self, damage, want):
+        rec = EchoRecorded(self)
+        self.assertEqual(rec.code, 0)
+        self.assertEqual(rec.cli()[0], 0, "the untouched run passes")
+        restore = damage(rec)
+        code, out = rec.cli()
+        self.assertEqual(code, want, out)
+        restore()
+        code, out = rec.cli()
+        self.assertEqual(code, 0, out)
+
+    def file_edit(self, rec, name, edit):
+        path = rec.path(name)
+        original = read_bytes(path)
+        edit(path)
+
+        def restore():
+            with open(path, "wb") as f:
+                f.write(original)
+        return restore
+
+    def json_edit(self, rec, name, fn):
+        def edit(path):
+            with open(path) as f:
+                obj = json.load(f)
+            fn(obj)
+            with open(path, "w") as f:
+                json.dump(obj, f, indent=1, sort_keys=True)
+        return self.file_edit(rec, name, edit)
+
+    def test_omit_mandatory_cell(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "lab-observations.json", lambda o: o.pop("t7-i-awg-s4-64")), 3)
+
+    def test_omit_capture_mapping(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "lab-observations.json",
+            lambda o: o["t7-i-tunnel-host-v4-asym-a"].pop("mapping")), 3)
+
+    def test_omit_oracle_identity(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "lab-observations.json", lambda o: o["t7-i-ipv6-inner"].pop("oracle")), 3)
+
+    def test_omit_named_test_row(self):
+        name = echo_stage.REQUIRED_NAMED[3]
+
+        def damage(r):
+            return self.file_edit(r, matrix.NAMED_STDOUT, lambda p: write_text(p, named_log(
+                [n for n in echo_section()["named_tests"]["names"] if n != name])))
+        self.run_case(damage, 3)
+
+    def test_omit_named_stderr(self):
+        def damage(r):
+            original = read_bytes(r.path(matrix.NAMED_STDERR))
+            os.remove(r.path(matrix.NAMED_STDERR))
+
+            def restore():
+                with open(r.path(matrix.NAMED_STDERR), "wb") as f:
+                    f.write(original)
+            return restore
+        self.run_case(damage, 3)
+
+    def test_omit_cleanup_record(self):
+        def damage(r):
+            original = read_bytes(r.path(matrix.CLEANUP_RECORD))
+            os.remove(r.path(matrix.CLEANUP_RECORD))
+
+            def restore():
+                with open(r.path(matrix.CLEANUP_RECORD), "wb") as f:
+                    f.write(original)
+            return restore
+        self.run_case(damage, 3)
+
+    def test_host_inventory_changed(self):
+        self.run_case(lambda r: self.file_edit(
+            r, "host-state-after.txt", lambda p: open(p, "a").write("t7i0-a\n")), 3)
+
+    def test_executable_identity_stage_mismatch(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "results.json", lambda o: o["meta"].update(stage="7.L")), 3)
+
+    def test_candidate_identity_entry(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "results.json",
+            lambda o: o["meta"]["identity"]["task7_echo_lab.py"].update(candidate_sha256="0" * 64)), 3)
+
+    def test_recorded_verdict_tampered(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "results.json", lambda o: o.update(exit=1)), 3)
+
+    def test_terminal_exit_disagrees(self):
+        def damage(r):
+            restore = self.json_edit(r, matrix.CLEANUP_RECORD, lambda o: o.update(harness_exit=3))
+            return restore
+        self.run_case(damage, 3)
+
+    def test_proven_cell_failure_is_one(self):
+        # A measured failure: the asym-b witnesses consistently show I
+        # confirming 1300, above the forward clamp's 1252.
+        def damage(r):
+            names = ("lab-observations.json", echo_stage.WITNESSES, "results.json",
+                     matrix.CLEANUP_RECORD)
+            original = {n: read_bytes(r.path(n)) for n in names}
+            cid = "t7-i-tunnel-host-v4-asym-b"
+            cell = os.path.join(r.dir, "lab", cid)
+            saved = {n: read_bytes(os.path.join(cell, n)) for n in os.listdir(cell)}
+            failing = EchoRecorded(self, stories={cid: dict(
+                ECHO_STORIES[cid], samples=_ready(confirmed=1300))})
+            self.assertEqual(failing.code, 1)
+            shutil.rmtree(cell)
+            shutil.copytree(os.path.join(failing.dir, "lab", cid), cell)
+            for n in names:
+                shutil.copyfile(failing.path(n), r.path(n))
+
+            def restore():
+                shutil.rmtree(cell)
+                os.makedirs(cell)
+                for n, b in saved.items():
+                    with open(os.path.join(cell, n), "wb") as f:
+                        f.write(b)
+                for n, b in original.items():
+                    with open(r.path(n), "wb") as f:
+                        f.write(b)
+            return restore
+        self.run_case(damage, 1)
+
+
+class EchoWitnessTests(unittest.TestCase):
+    """The verdict depends on each cell's own witness files: through the real
+    CLI on disposable copies, every missing, altered or misplaced witness
+    -- with the summaries untouched -- leaves the run incomplete (3), and
+    exact restoration returns 0."""
+
+    def run_case(self, damage, want=3):
+        rec = EchoRecorded(self)
+        self.assertEqual(rec.code, 0)
+        self.assertEqual(rec.cli()[0], 0, "the untouched run passes")
+        summaries = {n: read_bytes(rec.path(n)) for n in
+                     ("lab-observations.json", echo_stage.WITNESSES, "results.json")}
+        restore = damage(rec)
+        for n, b in summaries.items():
+            self.assertEqual(read_bytes(rec.path(n)), b, "summary JSON unchanged")
+        code, out = rec.cli()
+        self.assertEqual(code, want, out)
+        self.assertNotIn("offline evaluation exit 0", out)
+        restore()
+        code, out = rec.cli()
+        self.assertEqual(code, 0, out)
+        return out
+
+    def remove(self, rec, rel):
+        path = rec.path(rel)
+        original = read_bytes(path)
+        os.remove(path)
+
+        def restore():
+            with open(path, "wb") as f:
+                f.write(original)
+        return restore
+
+    def rewrite(self, rec, rel, fn):
+        path = rec.path(rel)
+        original = read_bytes(path)
+        with open(path, "wb") as f:
+            f.write(fn(original))
+
+        def restore():
+            with open(path, "wb") as f:
+                f.write(original)
+        return restore
+
+    def test_top_level_files_only(self):
+        rec = EchoRecorded(self)
+        self.assertEqual(rec.cli()[0], 0)
+        top = tempfile.mkdtemp(prefix="t7i-top-")
+        self.addCleanup(shutil.rmtree, top, True)
+        for n in os.listdir(rec.dir):
+            if os.path.isfile(rec.path(n)):
+                shutil.copyfile(rec.path(n), os.path.join(top, n))
+        code, out = rec.cli(ev=top)
+        self.assertEqual(code, 3, out)
+        self.assertNotIn(" PASS", out.replace("(diagnostic)", ""))
+
+    def test_missing_mandatory_pcap(self):
+        self.run_case(lambda r: self.remove(r, "lab/t7-i-tunnel-host-v4-asym-a/rb.pcap"))
+
+    def test_changed_capture(self):
+        def flip(b):
+            b = bytearray(b)
+            b[-1] ^= 0xFF
+            return bytes(b)
+        self.run_case(lambda r: self.rewrite(r, "lab/t7-i-awg-s4-64/tun-b.pcap", flip))
+
+    def test_truncated_capture(self):
+        self.run_case(lambda r: self.rewrite(r, "lab/t7-i-ipv6-inner/ra.pcap", lambda b: b[:-7]))
+
+    def test_missing_tcpdump_report(self):
+        self.run_case(lambda r: self.remove(r, "lab/t7-i-echo-blocked/rb.pcap.txt"))
+
+    def test_missing_status_trace(self):
+        self.run_case(lambda r: self.remove(r, "lab/t7-i-stock-wg-plain/status-trace.json"))
+
+    def test_witness_from_another_cell(self):
+        def damage(r):
+            src = read_bytes(r.path("lab/t7-i-tunnel-host-v4-asym-b/tun-b.pcap"))
+            return self.rewrite(r, "lab/t7-i-tunnel-host-v4-asym-a/tun-b.pcap", lambda b: src)
+        self.run_case(damage)
+
+    def test_missing_application_input(self):
+        self.run_case(lambda r: self.remove(r, "lab/t7-i-ptb-blocked-echo-allowed/recv-b.jsonl"))
+
+    def test_missing_oracle_input(self):
+        self.run_case(lambda r: self.remove(r, "lab/t7-i-beyond-peer-segment/s.pcap"))
+
+    def test_summary_contradicting_its_witnesses(self):
+        # Summary and inventory rewritten consistently with each other, but
+        # not with the witnesses: still incomplete.
+        rec = EchoRecorded(self)
+        self.assertEqual(rec.cli()[0], 0)
+        with open(rec.path("lab-observations.json")) as f:
+            obs = json.load(f)
+        obs["t7-i-beyond-peer-segment"]["observed"]["i_confirmed_max"] = 900
+        with open(rec.path(echo_stage.WITNESSES)) as f:
+            cells, wit = obs, json.load(f)
+        res = echo_stage.evaluate(echo_section(), echo_stage.witnessed(
+            rec.dir, echo_section(), cells, wit, rec.candidate, SYNTH_PEERS),
+            {n: "passed" for n in echo_section()["named_tests"]["names"]})
+        self.assertEqual(res["cells"]["t7-i-beyond-peer-segment"]["status"], "INCOMPLETE")
+        self.assertEqual(res["exit"], 3)

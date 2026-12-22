@@ -1,7 +1,7 @@
 [package]
 name = "boringtun"
 description = "a userspace WireGuard® implementation with AmneziaWG and WireSock protocol extensions, forked from Cloudflare BoringTun"
-version = "0.10.0"
+version = "0.11.0"
 # Upstream authorship retained; this fork's additions credited alongside it.
 authors = [
     "Noah Kennedy <nkennedy@cloudflare.com>",
@@ -45,6 +45,7 @@ ring = "0.17"
 # need. Already in the tree via curve25519-dalek, digest and poly1305, so this
 # is a new edge rather than a new crate.
 subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.8", default-features = false }
 x25519-dalek = { version = "2.0.1", features = [
     "reusable_secrets",
     "static_secrets",
