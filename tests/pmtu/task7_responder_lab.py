@@ -246,7 +246,9 @@ def oracle(path, source, target, client_keys, s4):
 
 
 def service_record(path):
-    """The service's log: a `start`, its events in time order, a `stop`."""
+    """The service's log: a `start`, its events in time order, a `stop`.
+    Returns the events and the datagram records, each with `held`: the key
+    identifiers the service had loaded when it judged that datagram."""
     with open(path, "rb") as f:
         raw = f.read()
     if not raw.endswith(b"\n"):
@@ -257,19 +259,48 @@ def service_record(path):
     if events[-1]["event"] != "stop" or [e["event"] for e in events].count("stop") != 1:
         raise SetupError("the service log has no final stop: it did not end in order")
     data = [e for e in events if e["event"] == "datagram"]
-    counts = {}
-    for e in data:
-        counts[e["verdict"]] = counts.get(e["verdict"], 0) + 1
+    if any(b["t"] < a["t"] for a, b in zip(events, events[1:])) \
+            or any(e["t_in"] > e["t"] for e in data):
+        raise SetupError("the service log is not in time order")
+    counts, held = {}, ()
+    for e in events:
+        if e["event"] in ("start", "reload"):
+            held = tuple(e["keys"])
+        elif e["event"] == "datagram":
+            e["held"] = held
+            counts[e["verdict"]] = counts.get(e["verdict"], 0) + 1
     if counts != events[-1]["counts"]:
         raise SetupError("the service log's records are not what its stop record counts")
     return events, data
 
 
+def request_verdict(payload, keys, header=28):
+    """What section 8.5 gives for a datagram's bytes alone, in its order, when
+    the service holds `keys` ({key_id: (K_req, K_ack)}): the first failing
+    step's name, or None for an authentic request, which only the replay and
+    rate steps can still refuse."""
+    q, f = len(payload), codec.r_fields(payload)
+    if q < 144:
+        return "length"
+    if f is None or (f["version"], f["kind"], f["header_len"]) != (1, 1, 80):
+        return "header"
+    if f["key_id"] not in keys:
+        return "key_id"
+    if f["payload_len"] != q:
+        return "payload_len"
+    if f["inner_len"] != q + header:
+        return "inner_len"
+    why = codec.r_request_error(payload, keys[f["key_id"]][0], f["request_u"], q + header)
+    return why if why in (None, "tag") else "fields"
+
+
 def service_join(log_path, wire_path, source, target, service_keys, t_stop):
     """The service's record against its own segment's capture. Every
     datagram it logged arrived there and every one that arrived is logged, in
-    order; each verdict on a request is the one its bytes give under the
-    service's own key; each acceptance has exactly one ACK on the wire, the
+    order; each verdict is the one its bytes give (`request_verdict`) under
+    the keys the service held then, where `replay` needs an earlier
+    acceptance it could repeat and `rate` one that could have used the
+    allowance; each acceptance has exactly one ACK on the wire, the
     logged one, authentic for that request; no other datagram leaves the
     service. Anything that does not join makes the evidence unusable
     (SetupError): a log is not a witness by itself."""
@@ -286,30 +317,37 @@ def service_join(log_path, wire_path, source, target, service_keys, t_stop):
     if [r["sha"] for r in came] != [e["sha256"] for e in data]:
         raise SetupError("the service log and its capture show different datagrams (%d, %d)"
                          % (len(data), len(came)))
-    left, counts, accepted = list(went), {}, []
+    left, counts, accepted, high = list(went), {}, [], {}
     for r, e in zip(came, data):
         if abs(e["t_in"] - r["ts"]) > 1:
             raise SetupError("a service record is not of its datagram's time")
         verdict = e["verdict"]
         counts[verdict] = counts.get(verdict, 0) + 1
-        keys = service_keys.get(r["f"]["key_id"]) if r["f"] else None
-        q = len(r["payload"])
-        why = codec.r_request_error(r["payload"], keys[0], r["f"]["request_u"], q + 28) \
-            if keys else None
+        why = request_verdict(r["payload"], {k: service_keys[k] for k in e["held"]})
+        if verdict != (why or verdict) or why is None and verdict not in (
+                "accepted", "replay", "rate"):
+            raise SetupError("the service's verdict %r is not what the datagram's bytes give (%s)"
+                             % (verdict, why or "authentic"))
+        epoch = r["f"] and (r["f"]["key_id"], r["f"]["epoch"])
+        if verdict == "replay" and r["f"]["seq"] > high.get(epoch, 0):
+            raise SetupError("the service called a new sequence number a replay")
+        # Ten a second, burst ten: a refusal needs ten acceptances of its key
+        # in the last second.
+        if verdict == "rate" and sum(1 for t, k, _ in accepted if k == r["f"]["key_id"]
+                                     and r["ts"] - t < 1.1) < 10:
+            raise SetupError("the service refused a request for a rate that was not used")
         if verdict == "accepted":
-            if keys is None or why is not None:
-                raise SetupError("the service accepted a request that is not authentic (%s)" % why)
             acks = [a for a in left if a["sha"] == e["ack_sha256"]]
             if len(acks) != 1 or not r["ts"] <= acks[0]["ts"] <= r["ts"] + 1 \
                     or acks[0]["dport"] != r["sport"]:
                 raise SetupError("an accepted request (seq %d) has %d ACKs on the wire"
                                  % (e["seq"], len(acks)))
             left.remove(acks[0])
-            if codec.r_ack_error(acks[0]["payload"], r["payload"], keys[1]) is not None:
+            if codec.r_ack_error(acks[0]["payload"], r["payload"],
+                                 service_keys[r["f"]["key_id"]][1]) is not None:
                 raise SetupError("the ACK of seq %d is not authentic" % e["seq"])
             accepted.append((r["ts"], r["f"]["key_id"], r["sha"]))
-        elif verdict == "tag" and why != "tag":
-            raise SetupError("the service rejected the tag of an authentic request")
+            high[epoch] = max(high.get(epoch, 0), r["f"]["seq"])
     if left:
         raise SetupError("%d datagrams left the service without an accepted request" % len(left))
     return events, accepted, {
@@ -405,11 +443,17 @@ def attribute(cell, spec, exch, at_s, proven, ra_d, rb_d, tun_b, reply_us, t_app
                     e["u_returned"] = min(sizes[back[0]])
 
 
-def after_ack_block(samples, phases, ra_d, accepted, final, reverse):
+def after_ack_block(samples, phases, ra_d, rb_d, exch, accepted, final, reverse):
     """The tunnel-host cell's second half: R drops every datagram large
     enough to carry an ACK, and nothing else: `reverse`, what B's own stream
     delivered to A's tunnel, goes on. The service goes on accepting; the
-    client gains no evidence and ends unconfirmed."""
+    client gains no evidence and ends unconfirmed.
+
+    The two never mix on R: every B -> A data datagram after the block is
+    followed by its digest from R's B side to its A side. Those that crossed
+    have the stream's size (`crossed_us`), those that did not an ACK's
+    (`dropped_us`), and no exchange of this half has a return
+    (`acks_credited`)."""
     t0 = phases["t_then"]
     came = [r["ts"] for r in reverse
             if t0 < r["ts"] < phases["t_then_end"] and len(r["payload"]) == REVERSE["len"]
@@ -420,7 +464,18 @@ def after_ack_block(samples, phases, ra_d, accepted, final, reverse):
     if not late:
         raise SetupError("no status sample after the ACKs were blocked")
     first = late[0]
+    crossed = {d["digest"] for d in ra_d if d["ts"] > t0 and d["sport"] == WG_B}
+    # B -> A transport data (type 4) other than keepalives (U 32) at R's B
+    # side; the last second may still be on its way when the captures stop.
+    sent = [d for d in rb_d if t0 < d["ts"] < phases["t_then_end"] - 1 and d["sport"] == WG_B
+            and d["first"] == 4 and d["u"] > 32]
+    asked = [e for e in exch if e["t_request"] > t0]
     return {"accepted_by_service": sum(1 for t, _, _ in accepted if t > t0),
+            "acks_on_b_tunnel": sum(1 for e in asked if e["t_reply"] is not None),
+            "acks_credited": sum(1 for e in asked if e.get("t_returned") is not None),
+            "dropped": sum(1 for d in sent if d["digest"] not in crossed),
+            "dropped_us": sorted({d["u"] for d in sent if d["digest"] not in crossed}),
+            "crossed_us": sorted({d["u"] for d in sent if d["digest"] in crossed}),
             "reverse_delivered": len(came),
             "reverse_gap_max_s": round(max(b - a for a, b in zip(edges, edges[1:])), 3),
             "ack_sized_at_ra": sum(1 for d in ra_d if d["ts"] > t0 and d["sport"] == WG_B
@@ -544,6 +599,17 @@ def derive(ev, cid, peers):
                 for k in (KEY, NEW_KEY)}
         events, accepted, obs["service"] = service_join(
             path("service"), service_side, source, target, held, phases["t_stop"])
+        # The service's own events against the run's: up before the client is
+        # configured, down after the observation, reloaded around the switch.
+        at = {n: [e["t"] for e in events if e["event"] == n] for n in ("start", "reload", "stop")}
+        edges = at["start"] + [phases["t_send"], phases["t_stop"]] + at["stop"]
+        if spec["then"] == "rotate" and len(at["reload"]) == 2:
+            edges[2:2] = [at["reload"][0], phases["t_then"], phases["t_switched"],
+                          at["reload"][1]]
+        elif at["reload"]:
+            raise SetupError("the service reloaded %d times" % len(at["reload"]))
+        if edges != sorted(edges):
+            raise SetupError("the service's log is not of this run's times")
         if os.path.getsize(path("service-err")):
             raise SetupError("the service wrote to its error stream")
     with open(path("tun-b-report")) as f:
@@ -564,7 +630,7 @@ def derive(ev, cid, peers):
     obs["rr_upper_seen"] = sorted({u for u in rr if u is not None})
     if spec["then"] == "ack_block":
         obs["ack_block"] = after_ack_block(
-            samples, phases, ra_d, accepted, final,
+            samples, phases, ra_d, rb_d, exch, accepted, final,
             rows(path("tun-a"), target, source, dport=REVERSE["port"]))
         obs["ack_block"]["fallback_met"] = folded(
             spec, [s for s in samples if s[0] >= phases["t_then"]], "fallback")["condition_met"]

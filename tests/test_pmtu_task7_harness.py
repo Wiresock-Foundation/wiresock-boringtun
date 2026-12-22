@@ -3721,6 +3721,10 @@ def synth_r_cell(ev, cid, k, story):
         if spec["service"] == "wrong":
             event(t + 0.0012, req, sport, "tag", None)
             continue
+        if spec["then"] == "rotate" and (r["t"] > then[1] if key == 7 else r["t"] < then[0]):
+            # The service no longer, or not yet, holds this key.
+            event(t + 0.0012, req, sport, "key_id", None)
+            continue
         ack = codec.r_ack(req, k_ack)
         event(t + 0.0012, req, sport, "accepted", ack)
         reply = codec.udp_packet(pack(target), pack(source), 4797, sport, ack, ident=i)
@@ -3733,7 +3737,9 @@ def synth_r_cell(ev, cid, k, story):
     if spec["service"]:
         keys = [[7]] + ([[7, 8], [8]] if spec["then"] == "rotate" else [])
         head = {"event": "start", "t": t0, "bind": target, "port": 4797, "keys": [7], "pid": 1}
-        extra = [{"event": "reload", "t": t0 + then[0], "keys": x} for x in keys[1:]]
+        # The new key before the client's switch, the old one's removal after.
+        extra = [{"event": "reload", "t": t0 + t, "keys": x}
+                 for t, x in zip((then or (0, 0))[:2], keys[1:])]
         counts = {}
         for e in log:
             counts[e["verdict"]] = counts.get(e["verdict"], 0) + 1
@@ -3745,6 +3751,9 @@ def synth_r_cell(ev, cid, k, story):
         open(os.path.join(d, "service.err"), "w").close()
     with open(os.path.join(d, "a-candidate.log"), "w") as f:
         f.write("candidate log\n")
+    for n, (ts, ip) in enumerate(tun_a):
+        outer(ts - 0.005, b4, a4, task6_lab.WG_B, task6_lab.WG_A,
+              _outer(s4, 14, n + 1, sealed_u(len(ip), 1420, s4)))
     edit = story.get("captures", {})
     for name, packets, iface in (("ra", ra, "ra"), ("rb", rb, "rb"), ("tun-a", tun_a, "t7r%da" % k),
                                  ("tun-b", tun_b, ifname)) + ((("s", at_s, "eth0"),) if beyond
@@ -3946,9 +3955,14 @@ class ResponderCellTests(unittest.TestCase):
                 return events
             return edit
         for log, why in ((drop, "different datagrams"),
-                         (relabel("accepted", "tag"), "tag of an authentic request"),
-                         (relabel("accepted", "rate"), "without an accepted request"),
-                         (relabel("header", "accepted"), "not authentic"),
+                         (relabel("accepted", "tag"), "bytes give (authentic)"),
+                         (relabel("accepted", "rate"), "rate that was not used"),
+                         (relabel("accepted", "replay"), "new sequence number a replay"),
+                         (relabel("accepted", "header"), "bytes give (authentic)"),
+                         (relabel("accepted", "key_id"), "bytes give (authentic)"),
+                         (relabel("header", "accepted"), "bytes give (header)"),
+                         (relabel("header", "rate"), "bytes give (header)"),
+                         (relabel("header", "length"), "bytes give (header)"),
                          (lambda e: e[:-1], "no final stop"),
                          (lambda e: e[1:], "one start"),
                          (lambda e: [dict(e[0], bind="10.77.0.9")] + e[1:], "is of 10.77.0.9"),
@@ -3956,6 +3970,85 @@ class ResponderCellTests(unittest.TestCase):
             self.check(cid, "INCOMPLETE", why, log=log)
         self.check(cid, "INCOMPLETE", "test service", cell={"service_sha256": "0" * 64})
         self.check(cid, "INCOMPLETE", "error stream", files={"service.err": b"Traceback\n"})
+
+    def test_unanswered_request_is_no_header_reject(self):
+        """The blocked-ACK cell needs one datagram refused for its header. An
+        authentic request the service left unanswered is not one, whatever
+        its log calls it."""
+        cid = "t7-r-tunnel-host"
+        reqs = [dict(r) for r in R_STORIES[cid]["reqs"]]
+        self.check(cid, "PASS", reqs=reqs)
+
+        def silent(rows):
+            return [r for r in rows if not (r[1][20:22] == b"\x12\xbd" and 1041.5 < r[0])]
+        for verdict in ("header", "length", "fields", "tag", "rate", "replay"):
+            def relog(events, verdict=verdict):
+                e = [e for e in events if e.get("verdict") == "accepted"][-1]
+                e.update(verdict=verdict, ack_sha256=None, ack_len=None)
+                c = events[-1]["counts"]
+                c["accepted"] -= 1
+                c[verdict] = c.get(verdict, 0) + 1
+                return events
+            self.check(cid, "INCOMPLETE", "the service", reqs=reqs, log=relog,
+                       captures={"tun-b": silent})
+
+    def test_service_verdicts_follow_the_contracts_order(self):
+        """Section 8.5's steps from the bytes alone: each defect by its own
+        name, two at once by the earlier step's."""
+        k_req = bytes([5]) * 32
+        keys = {7: (k_req, bytes(32))}
+        good = codec.r_request(148, 208, 176, k_req, 7, b"e" * 16, b"n" * 16, 3)
+
+        def put(at, value, data=good):
+            return data[:at] + value + data[at + len(value):]
+        cases = [(good, None), (good[:143], "length"), (put(0, b"X"), "header"),
+                 (put(8, b"\2"), "header"), (put(9, b"\2"), "header"), (put(10, b"\x51"), "header"),
+                 (put(12, b"\x08"), "key_id"), (put(64, b"\0"), "payload_len"),
+                 (put(60, b"\0"), "inner_len"), (put(68, b"\1"), "fields"),
+                 (put(72, b"\1"), "fields"), (put(80, b"\1"), "fields"),
+                 (put(16, bytes(16)), "fields"), (put(32, bytes(16)), "fields"),
+                 (put(48, bytes(8)), "fields"), (put(56, b"\1"), "tag"), (put(147, b"\0"), "tag")]
+        import task7_responder
+        service = task7_responder.Responder({7: bytes([9]) * 32}, 0.0)
+        service.keys[7].k_req = k_req
+        for data, want in cases:
+            self.assertEqual(rlab.request_verdict(data, keys), want)
+            self.assertEqual(service.answer(data, 0.0)[1], want or "accepted")
+        self.assertEqual(rlab.request_verdict(put(64, b"\0", put(12, b"\x08")), keys), "key_id")
+        self.assertEqual(rlab.request_verdict(good, {}), "key_id")
+
+    def test_service_log_times_and_held_keys(self):
+        cid = "t7-r-rotation"
+        self.check(cid, "PASS")
+
+        def at(event, n, t):
+            def edit(events):
+                [e for e in events if e["event"] == event][n]["t"] = t
+                return sorted(events, key=lambda e: (e["event"] == "stop", e["t"]))
+            return edit
+        k = 1000.0 * (rlab.MANDATORY.index(cid) + 1)
+
+        def swap(events):
+            i = [i for i, e in enumerate(events) if e["event"] == "datagram"][:2]
+            events[i[0]], events[i[1]] = events[i[1]], events[i[0]]
+            return events
+        for log, why in (
+                # The new key loaded only after its first acceptance.
+                (lambda e: at("reload", 0, k + 40.5)(at("reload", 1, k + 40.6)(e)),
+                 "bytes give (key_id)"),
+                # The old key removed while its requests are still accepted.
+                (lambda e: at("reload", 1, k + 10.6)(at("reload", 0, k + 10.5)(e)),
+                 "bytes give (key_id)"),
+                (at("reload", 0, k + 20.05), "this run's times"),
+                (at("reload", 1, k + 20.05), "this run's times"),
+                (at("start", 0, k + 5), "this run's times"),
+                (at("stop", 0, k + 99), "this run's times"),
+                (at("stop", 0, k + 1), "time order"),
+                (swap, "time order")):
+            self.check(cid, "INCOMPLETE", why, log=log)
+        self.check("t7-r-no-service", "PASS")
+        self.check("t7-r-tunnel-host", "INCOMPLETE", "reloaded 1 times", log=lambda e: e[:-1] + [
+            {"event": "reload", "t": e[-1]["t"], "keys": [7]}] + e[-1:])
 
     def test_offloaded_checksums_pass_only_for_the_services_own_packets(self):
         cid, seen = "t7-r-tunnel-host", []
@@ -3990,12 +4083,31 @@ class ResponderCellTests(unittest.TestCase):
         self.check("t7-r-tunnel-host", "FAIL", "reverse_gap_max_s", captures={
             "tun-a": lambda rows: [r for r in rows if r[0] < 1040]})
 
+    def test_blocked_acks_stay_distinct_from_the_reverse_stream(self):
+        cid = "t7-r-tunnel-host"
+        block = self.check(cid, "PASS")["ack_block"]
+        self.assertEqual((block["acks_on_b_tunnel"], block["acks_credited"], block["dropped"]),
+                         (3, 0, 3))
+        self.assertEqual((block["dropped_us"], block["crossed_us"]), ([208], [128]))
+        # One ACK that crossed R is a leak in the block, whatever the client says.
+        reqs = [dict(r) for r in R_STORIES[cid]["reqs"]]
+        reqs[-1]["back"] = True
+        obs = self.check(cid, "FAIL", "ack_block.acks_credited", reqs=reqs)
+        self.assertEqual(obs["ack_block"]["crossed_us"], [128, 208])
+
+        # A stream of an ACK's size could not be told from one.
+        def widen(rows):
+            return [(ts, _udp(4, "10.241.1.2", "10.240.1.1", task6_lab.WG_B, task6_lab.WG_A,
+                              ip[28:] + bytes(80)) if len(ip) == 28 + 128 else ip)
+                    for ts, ip in rows]
+        self.check(cid, "FAIL", "ack_block.crossed_us", captures={"ra": widen, "rb": widen})
+
     def test_negative_cells_accept_nothing(self):
         up = r_up((1200,))
         for cid in ("t7-r-no-service", "t7-r-wrong-credential"):
             self.check(cid, "FAIL", "r_confirmed_max", samples=up + R_STORIES[cid]["samples"])
         # A wrong-credential run whose requests really were under that key.
-        self.check("t7-r-wrong-credential", "INCOMPLETE", "tag of an authentic request",
+        self.check("t7-r-wrong-credential", "INCOMPLETE", "bytes give (authentic)",
                    **self.right_key_story())
 
     @staticmethod
