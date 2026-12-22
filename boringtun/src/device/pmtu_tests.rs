@@ -10425,6 +10425,90 @@ mod echo_device {
             assert!(!text.contains("212121") && !text.contains("33, 33, 33"));
         }
 
+        /// Section 9.4a for an owner whose E has stopped: a disable validates
+        /// the secondary it names as for a running owner, and stores the
+        /// resulting one inert. A plain disable, the way out of the stop,
+        /// never fails, even where the profile no longer carries the kept
+        /// secondary.
+        #[test]
+        fn uapi_responder_stopped_owner_disables_inert() {
+            let off = |c, more: &[(&str, &str)]| {
+                let mut lines = vec![("pmtu_policy", "disabled")];
+                lines.extend_from_slice(more);
+                update(c, &lines)
+            };
+            let full = |target: &'static str| {
+                [
+                    ("pmtu_secondary", "responder"),
+                    ("pmtu_secondary_target", target),
+                    ("pmtu_secondary_port", "4797"),
+                ]
+            };
+            for stopped in [false, true] {
+                let net = responder_net(Some(1200));
+                let t = net.establish(&ipv4(200, true));
+                if stopped {
+                    net.owner(true, |o| o.fail_closed(MonotonicMillis(t), "test_stop"));
+                }
+                let tun = net.tun.clone();
+                let routed = |a: IpAddr| a == IpAddr::V4(TARGET) || a == IpAddr::V4(TARGET2);
+                let check = EchoCheck {
+                    tun: &tun,
+                    routed: &routed,
+                };
+                let plan = |u: &PmtuUpdate, amnezia: &AmneziaConfig| {
+                    let p = net.a.peer.lock();
+                    prepare_with(
+                        &net.process,
+                        p.pmtu.as_deref(),
+                        None,
+                        &check,
+                        u,
+                        amnezia,
+                        None,
+                        false,
+                        &mut || Ok(()),
+                    )
+                };
+                let inert = |u: &PmtuUpdate| match plan(u, &net.amnezia) {
+                    Ok(Plan::DisableInert(e)) => e,
+                    Ok(p) => panic!("stopped {}: {}", stopped, plan_name(&p)),
+                    Err(e) => panic!("stopped {}: {:?}", stopped, e),
+                };
+                let held = net.owner(true, |o| o.settings().secondary).unwrap();
+                // Kept, and moved to another valid target under a new key.
+                assert_eq!(inert(&off(None, &[])), held);
+                assert_eq!(
+                    inert(&off(Some(NEW), &full("10.9.0.3"))).target,
+                    IpAddr::V4(TARGET2)
+                );
+                assert!(matches!(
+                    plan(&off(None, &[("pmtu_secondary", "none")]), &net.amnezia),
+                    Ok(Plan::Disable)
+                ));
+                // Loopback, and a target routed to no peer.
+                for bad in ["127.0.0.1", "10.9.0.77"] {
+                    assert!(
+                        matches!(
+                            plan(&off(Some(NEW), &full(bad)), &net.amnezia),
+                            Err(ConfigRefusal::Invalid)
+                        ),
+                        "stopped {}: {}",
+                        stopped,
+                        bad
+                    );
+                }
+                // S4 1064 no longer carries the readiness request.
+                let wide = AmneziaConfig::new(0, 0, 0, 1064);
+                let named = off(Some(NEW), &full("10.9.0.3"));
+                assert!(plan(&named, &wide).is_err(), "stopped {}", stopped);
+                if stopped {
+                    let kept = plan(&off(None, &[]), &wide);
+                    assert!(matches!(kept, Ok(Plan::DisableInert(e)) if e == held));
+                }
+            }
+        }
+
         /// The section rules of the responder keys, over every base.
         #[test]
         fn uapi_responder_section_rules() {

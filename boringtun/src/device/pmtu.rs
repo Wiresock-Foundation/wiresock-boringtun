@@ -5899,6 +5899,31 @@ pub(super) fn prepare_with(
     Ok(Plan::Hints(Box::new(plan), on))
 }
 
+/// Validate the secondary of a disabled section as an active configuration
+/// would be, before it is stored inert.
+fn validate_inert(
+    next: &PmtuSettings,
+    amnezia: &AmneziaConfig,
+    endpoint: Option<SocketAddr>,
+) -> Result<(), ConfigRefusal> {
+    if next.secondary.is_none() {
+        return Ok(());
+    }
+    let active = PmtuSettings {
+        policy: Policy::Preferred,
+        ..next.clone()
+    };
+    PeerPmtu::validate(&active, amnezia, endpoint).map(|_| ())
+}
+
+/// Detach the owner; a secondary the section leaves stays stored inert.
+fn disable_plan(secondary: Option<SecondarySettings>) -> Plan {
+    match secondary {
+        Some(e) => Plan::DisableInert(e),
+        None => Plan::Disable,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_profile_plan(
     process: &Arc<ProcessPmtu>,
@@ -5916,13 +5941,26 @@ fn prepare_profile_plan(
         // unchanged values make no transition; any PMTU change or activation
         // is refused before the section changes anything.
         let base = o.settings();
-        return match update.apply(base.clone()) {
-            // A contradictory secondary fails the section here as it does for
-            // a running owner; before 7.R it was read as "unchanged".
-            Err(()) => Err(ConfigRefusal::Invalid),
-            Ok(next) if next.policy == Policy::Disabled => Ok(Plan::Disable),
-            Ok(next) if next == base && !update.activate => Ok(Plan::Keep),
-            Ok(_) => Err(ConfigRefusal::RestartRequired),
+        // A contradictory secondary fails the section here as it does for a
+        // running owner; before 7.R it was read as "unchanged".
+        let next = update
+            .apply(base.clone())
+            .map_err(|_| ConfigRefusal::Invalid)?;
+        if next.policy == Policy::Disabled {
+            // A secondary the section names is validated, then stored inert,
+            // as for a running owner (section 9.4a). One it only keeps was
+            // validated when it was accepted and is again on activation: a
+            // plain disable is the way out of a stop and never fails.
+            if update.names_secondary() {
+                validate_echo(&next, check)?;
+                validate_inert(&next, amnezia, endpoint)?;
+            }
+            return Ok(disable_plan(next.secondary));
+        }
+        return if next == base && !update.activate {
+            Ok(Plan::Keep)
+        } else {
+            Err(ConfigRefusal::RestartRequired)
         };
     }
     // No PMTU setting changes: only an ordinary change of an enabled peer
@@ -5963,26 +6001,13 @@ fn prepare_profile_plan(
     // is validated as an active configuration would be -- SZ-ACCEPT against
     // the section's bootstrap and family floor, and every field it needs --
     // before anything is stored, with the same refusal as for preferred.
-    if next.policy == Policy::Disabled
-        && next.secondary.is_some()
-        && (echo_keys || current.is_some())
-    {
-        PeerPmtu::validate(
-            &PmtuSettings {
-                policy: Policy::Preferred,
-                ..next.clone()
-            },
-            amnezia,
-            endpoint,
-        )?;
+    if next.policy == Policy::Disabled && (echo_keys || current.is_some()) {
+        validate_inert(&next, amnezia, endpoint)?;
     }
     match (current, next.policy) {
         (None, Policy::Disabled) if next.secondary != inert => Ok(Plan::Inert(next.secondary)),
         (None, Policy::Disabled) => Ok(Plan::Keep),
-        (Some(_), Policy::Disabled) => match next.secondary {
-            Some(e) => Ok(Plan::DisableInert(e)),
-            None => Ok(Plan::Disable),
-        },
+        (Some(_), Policy::Disabled) => Ok(disable_plan(next.secondary)),
         // A stopped secondary adapter restarts when the section names the
         // secondary again, even with unchanged values.
         (Some(owner), _)
