@@ -408,7 +408,10 @@ pub(crate) struct AckReservation {
 
 impl AckReservation {
     /// Whether the UDP datagram `udp` (or its first fragment) from `source`
-    /// to `destination` is reserved at `now`.
+    /// to `destination` is reserved at `now`. The discriminator must lie in
+    /// the bytes present and in the length the UDP header declares: bytes of
+    /// the IP packet past the datagram's end are none of its payload. A first
+    /// fragment may declare more than it carries.
     pub(crate) fn reserves(
         &self,
         source: IpAddr,
@@ -416,10 +419,12 @@ impl AckReservation {
         udp: &[u8],
         now: u64,
     ) -> bool {
+        const PREFIX: usize = UDP_HEADER + 10;
         self.expires.map_or(true, |e| now < e)
             && self.flow.target == source
             && self.flow.source == destination
-            && udp.len() >= UDP_HEADER + 10
+            && udp.len() >= PREFIX
+            && usize::from(u16::from_be_bytes([udp[4], udp[5]])) >= PREFIX
             && udp[..2] == self.flow.port.to_be_bytes()
             && udp[2..4] == self.client_port.to_be_bytes()
             && udp[UDP_HEADER..UDP_HEADER + 8] == MAGIC

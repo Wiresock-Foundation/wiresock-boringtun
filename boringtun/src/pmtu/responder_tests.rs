@@ -1096,6 +1096,107 @@ fn responder_wrong_port_not_claimed() {
     assert_eq!(pre_claim(&x, &g, 20_000), None);
 }
 
+/// `x` with its UDP length field, at `at`, saying `len`; the IP packet and
+/// every payload byte stay as they are.
+fn declaring(x: &[u8], at: usize, len: u16) -> Vec<u8> {
+    let mut y = x.to_vec();
+    y[at..at + 2].copy_from_slice(&len.to_be_bytes());
+    y
+}
+
+/// The discriminator must lie inside the UDP datagram: IP bytes past its
+/// declared length never complete it, whatever they hold, for the current
+/// and a retained previous port. With all ten bytes declared and present the
+/// packet is reserved however wrong the rest is, and only the exact ACK is
+/// evidence.
+#[test]
+fn responder_short_udp_length_not_claimed() {
+    let v4 = {
+        let (p, mut x) = base();
+        x[26..28].copy_from_slice(&[0, 0]); // IPv4 may omit the UDP checksum
+        (flow4(), 20, p, x)
+    };
+    let v6 = {
+        let (pkt, r) = request(flow6(), 1200, 0);
+        let ack = service().reply(&pkt).unwrap();
+        (flow6(), 40, pending(r, RequestKind::SecondaryProbe), ack)
+    };
+    for (flow, ip, p, x) in [v4, v6] {
+        let current = filter(flow);
+        let mut retained = filter(flow);
+        retained.acks[1] = retained.acks[0].map(|r| AckReservation {
+            expires: Some(20_000),
+            ..r
+        });
+        retained.acks[0] = retained.acks[0].map(|r| AckReservation {
+            client_port: CLIENT_PORT + 5,
+            ..r
+        });
+        assert!(verdict(&p, &x).is_ok());
+        for len in [0u16, 7, 8, 16, 17, 18, 19, 151, 152, 153, u16::MAX] {
+            let y = declaring(&x, ip + 4, len);
+            let want = (len >= 18).then_some(Claim::Reply);
+            assert_eq!(pre_claim(&y, &current, 0), want, "declared {}", len);
+            assert_eq!(pre_claim(&y, &retained, 19_999), want, "retained {}", len);
+            // Expired, or disabled: nothing is reserved.
+            assert_eq!(pre_claim(&y, &retained, 20_000), None);
+            assert_eq!(pre_claim(&y, &ClaimFilter::default(), 0), None);
+            // The match judges alone, too.
+            assert_eq!(verdict(&p, &y).is_ok(), len == 152, "declared {}", len);
+        }
+        // The bytes must be there as well: a declared length supplies none.
+        for (present, want) in [(17, None), (18, Some(Claim::Reply))] {
+            let y = &x[..ip + present];
+            assert_eq!(pre_claim(y, &current, 0), want, "present {}", present);
+            assert_eq!(verdict(&p, y).err(), Some(Unmatched::Length));
+        }
+        // A short datagram, complete and valid by itself, whose IP packet
+        // goes on with the bytes the discriminator would need.
+        let mut y = udp_packet(&x[..ip], false, PORT, CLIENT_PORT, &x[ip + 8..ip + 17]);
+        y.extend_from_slice(&x[ip + 17..]);
+        assert_eq!(y.len(), x.len());
+        assert_eq!(pre_claim(&y, &current, 0), None, "trailing IP bytes");
+    }
+}
+
+/// A first fragment is judged by the same two bounds: a short declared
+/// length or a cut discriminator reserves nothing, so no sink follows; a
+/// complete one is reserved although its datagram is longer than this part.
+#[test]
+fn responder_short_udp_first_fragment_not_claimed() {
+    let (_, x4) = base();
+    let (pkt, _) = request(flow6(), 1200, 0);
+    let x6 = service().reply(&pkt).unwrap();
+    let mut h4 = x4[..20].to_vec();
+    h4[4..8].copy_from_slice(&[1, 1, 0x20, 0]);
+    let mut h6 = x6[..40].to_vec();
+    h6[6] = 44;
+    h6.extend_from_slice(&[17, 0, 0, 1, 0, 0, 1, 1]);
+    for (flow, head, udp) in [(flow4(), h4, &x4[20..]), (flow6(), h6, &x6[40..])] {
+        let first = |present: usize, declared: u16| {
+            let mut y = head.clone();
+            y.extend_from_slice(&declaring(&udp[..present], 4, declared));
+            match flow.family() {
+                Family::Ipv4 => y[2..4].copy_from_slice(&(20 + present as u16).to_be_bytes()),
+                Family::Ipv6 => y[4..6].copy_from_slice(&(8 + present as u16).to_be_bytes()),
+            }
+            pre_claim(&y, &filter(flow), 0)
+        };
+        let claim = Some(Claim::FirstFragment {
+            source: flow.target,
+            destination: flow.source,
+            protocol: 17,
+            id: 0x0101,
+        });
+        for (present, declared) in [(24, 0), (24, 8), (24, 16), (24, 17), (16, 152), (17, 152)] {
+            assert_eq!(first(present, declared), None, "{}/{}", present, declared);
+        }
+        for (present, declared) in [(18, 18), (18, 152), (24, 18), (24, 152), (24, u16::MAX)] {
+            assert_eq!(first(present, declared), claim, "{}/{}", present, declared);
+        }
+    }
+}
+
 /// A first fragment carrying the discriminator is reserved and never
 /// evidence, IPv4 or IPv6; a later one is reserved only by a live sink.
 #[test]

@@ -10221,6 +10221,71 @@ mod echo_device {
             assert_eq!(counters(&net).verified, 1);
         }
 
+        /// A UDP packet too short for the ACK discriminator reaches the TUN,
+        /// whatever its IP packet holds behind it, and so does every part of
+        /// a fragmented one: nothing is claimed and no sink appears. With the
+        /// discriminator declared both are consumed, a sink follows the first
+        /// fragment, and the request keeps waiting for its real ACK.
+        #[test]
+        fn responder_short_udp_reaches_the_tun() {
+            let net = responder_net(Some(1200));
+            let t = net.establish(&ipv4(200, true));
+            let (sent, req) = first_probe(&net, t);
+            let ack = service(OLD).reply(&req).unwrap();
+            let sink = || state(&net).1;
+            let delivered = || net.a.sink.v4.borrow().len();
+            let declaring = |len: u16| {
+                let mut x = ack.clone();
+                x[24..26].copy_from_slice(&len.to_be_bytes());
+                x[26..28].copy_from_slice(&[0, 0]);
+                x
+            };
+            let part = |len: u16, from: usize, to: usize, id: u16| {
+                let x = declaring(len);
+                let mut f = x[..20].to_vec();
+                f.extend_from_slice(&x[20 + from..20 + to]);
+                let more = if to < 152 { 0x2000 } else { 0 };
+                let at = (from / 8) as u16 | more;
+                f[2..4].copy_from_slice(&((20 + to - from) as u16).to_be_bytes());
+                f[4..6].copy_from_slice(&id.to_be_bytes());
+                f[6..8].copy_from_slice(&at.to_be_bytes());
+                f[10..12].copy_from_slice(&[0, 0]);
+                let c = checksum(&f[..20]);
+                f[10..12].copy_from_slice(&c.to_be_bytes());
+                f
+            };
+            let n = delivered();
+            for (i, len) in [8u16, 16, 17].iter().copied().enumerate() {
+                let x = declaring(len);
+                host_send(&net, &x, sent + 1);
+                assert_eq!(net.a.sink.v4.borrow().last(), Some(&x), "declared {}", len);
+                let id = 0x100 + i as u16;
+                for f in [part(len, 0, 24, id), part(len, 24, 152, id)] {
+                    host_send(&net, &f, sent + 2);
+                    assert_eq!(net.a.sink.v4.borrow().last(), Some(&f), "part of {}", len);
+                    assert!(!sink(), "no sink for {}", len);
+                }
+            }
+            assert_eq!(delivered(), n + 9);
+            assert_eq!((counters(&net).claimed, counters(&net).verified), (0, 0));
+
+            host_send(&net, &declaring(18), sent + 3);
+            assert_eq!(counters(&net).unmatched(Unmatched::Udp), 1);
+            assert!(!sink());
+            host_send(&net, &part(152, 0, 24, 0x200), sent + 4);
+            assert!(sink(), "a complete discriminator of a longer datagram");
+            host_send(&net, &part(152, 24, 152, 0x200), sent + 5);
+            let c = counters(&net);
+            assert_eq!((c.claimed, c.verified), (3, 0));
+            assert_eq!(c.unmatched(Unmatched::Fragment), 2);
+            assert_eq!(delivered(), n + 9);
+
+            host_send(&net, &ack, sent + 6);
+            let c = counters(&net);
+            assert_eq!((c.claimed, c.verified), (4, 1));
+            assert_eq!(delivered(), n + 9);
+        }
+
         /// A claimed ACK from an address the peer no longer owns stops the
         /// adapter (`target_not_routed`); naming the responder again once
         /// it is routed restarts it, with the credential it already has.

@@ -5418,6 +5418,62 @@ mod echo_rx {
         }
     }
 
+    /// An authenticated UDP packet whose declared length ends before the ACK
+    /// discriminator does is ordinary data, delivered whole and counted, on
+    /// the current and a retained port, IPv4 and IPv6, padded or not. With
+    /// the discriminator declared it is consumed and never evidence, and
+    /// neither kind costs the pending request its real ACK.
+    #[test]
+    fn responder_short_udp_is_ordinary_data() {
+        for v6 in [false, true] {
+            let (mut a, mut b, p, ack) = r_exchange(AmneziaConfig::default(), v6, 1200);
+            let udp = if v6 { 40 } else { 20 };
+            let current = r_filter(v6);
+            let mut retained = r_filter(v6);
+            retained.acks = [None, retained.acks[0]];
+            if let Some(r) = &mut retained.acks[1] {
+                r.expires = Some(100);
+            }
+            let mut now = 20;
+            for (filter, pad) in [(current, 0usize), (current, 24), (retained, 8)] {
+                a.ctx.set_claim(Some(filter));
+                for len in [8u16, 16, 17, 18, 151] {
+                    let mut x = ack.clone();
+                    x[udp + 4..udp + 6].copy_from_slice(&len.to_be_bytes());
+                    let mut carrier = x.clone();
+                    carrier.resize(x.len() + pad, 0xa5);
+                    let clock = arm_timers(&mut a.tun);
+                    a.tun.timers[TimerName::TimeLastDataPacketReceived] = Duration::ZERO;
+                    let marks = data_marks(&a.tun);
+                    now += 1;
+                    let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&carrier), now);
+                    if len < 18 {
+                        assert!(rx.report.secondary.is_none(), "declared {}", len);
+                        assert!(matches!(&rx.res, Res::Tunnel(y) if *y == x));
+                        let (timer, bytes) = data_marks(&a.tun);
+                        assert_eq!(timer, clock, "a data packet arrived");
+                        assert_eq!(bytes, marks.1 + x.len());
+                    } else {
+                        assert!(matches!(rx.res, Res::Done), "declared {}", len);
+                        assert_eq!(rx.secondary().claim, Claim::Reply);
+                        assert_eq!(r_matched(&rx, &p), Some(Unmatched::Udp));
+                        assert_eq!(data_marks(&a.tun), marks);
+                    }
+                }
+            }
+            // The retained port expired, or the claim removed by a disable.
+            for (filter, at) in [(Some(retained), 100), (None, 101)] {
+                a.ctx.set_claim(filter);
+                let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&ack), at);
+                assert!(rx.report.secondary.is_none());
+                assert!(matches!(&rx.res, Res::Tunnel(y) if *y == ack));
+            }
+            a.ctx.set_claim(Some(current));
+            let rx = deliver(&mut a, &b.tun.pmtu_seal_raw(&ack), 102);
+            assert_eq!(r_matched(&rx, &p), None, "the real ACK still counts");
+        }
+    }
+
     /// An IPv6 reply in an unaligned padded carrier (PAD-I6-unaligned).
     #[test]
     fn secondary_rx_ipv6_padded_reply() {
