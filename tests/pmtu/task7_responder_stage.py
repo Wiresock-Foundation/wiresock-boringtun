@@ -95,7 +95,7 @@ def prepare(args):
 
 
 RESPONDER = engine.Stage(
-    feature="responder", name="7.R", harness="task7-responder/3", mandatory=lab.MANDATORY,
+    feature="responder", name="7.R", harness="task7-responder/4", mandatory=lab.MANDATORY,
     diagnostic=(), observations={"status", "capture", "application", "oracle"},
     identity_files=engine.IDENTITY_FILES + (
         "task7_responder_stage.py", "task7_responder_lab.py", "task7_responder.py",

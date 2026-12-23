@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -4787,6 +4788,259 @@ class ResponderCellTests(unittest.TestCase):
             self.assertEqual(obs["exposed"], ["a-log"])
 
 
+def recount(samples, counts):
+    """`samples` with the verified (and claimed) count at the given times."""
+    out = []
+    for t, st in samples:
+        if t in counts:
+            st = dict(st, pmtu_secondary_claims=re.sub(
+                "claimed:[0-9]+,verified:[0-9]+", "claimed:%d,verified:%d" % ((counts[t],) * 2),
+                st["pmtu_secondary_claims"]))
+        out.append((t, st))
+    return out
+
+
+ROTATION = R_STORIES["t7-r-rotation"]["samples"]
+R_READINESS = r_status("readiness", "r", None, 1200, "pending", (2, 2, 2, 0), 1, 8)
+R_PRIMARY = r_status("capability", "e", None, 1200, "configured", (2, 2, 2, 0), 1, 8)
+# The rotation cell's samples: E at 5, readiness at 10.5 and U1200 at 11.5
+# under the old key; switched at 20.1; E at 35, readiness at 40.5 and U1200 at
+# 41.5 under the new one, whose requests go out at 40 and 41.
+BEFORE_35, FROM_40 = [x for x in ROTATION if x[0] < 35], [x for x in ROTATION if x[0] > 35]
+# What replaces the sample at 35 when E is not seen first, and the exit: a
+# sign of tier R sooner than E can fail is a measured violation, a later one
+# leaves the order unknown.
+R_UNORDERED = {
+    "R at once": ([(20.2, R_READINESS), (35, R_READINESS)], 1),
+    "R at once, E later": ([(20.2, R_READINESS), (35, R_PRIMARY)], 1),
+    "R at 14.9 s": ([(35, R_READINESS)], 3),
+    "R at 11.9 s, E later": ([(32, R_READINESS), (35, R_PRIMARY)], 3),
+    "nothing": ([], 3),
+    "E only after the request": ([(40.2, R_PRIMARY)], 3),
+}
+# Verified counts at 40.5 and 41.5 that do not carry the new key's claims
+# (3 and 4 do), and what the evaluator says.
+R_UNCOUNTED = {
+    "frozen": ({40.5: 2, 41.5: 2}, "readiness shown at"),
+    "one short": ({40.5: 3, 41.5: 3}, "U1200 shown at"),
+    "one short, then the final count": ({40.5: 2, 41.5: 4}, "readiness shown at"),
+    "one behind": ({40.5: 2, 41.5: 3}, "readiness shown at"),
+    "back below the old count": ({40.5: 1, 41.5: 2}, "ran back"),
+    "back by one": ({40.5: 3, 41.5: 2}, "ran back"),
+    "one too many": ({40.5: 3, 41.5: 5}, "witnessed"),
+}
+
+
+class ResponderRotationOrderTests(unittest.TestCase):
+    """E first after a rotation is seen in the samples, before tier R."""
+
+    cid = "t7-r-rotation"
+
+    def judged(self, samples, **edit):
+        return r_verdict(self, self.cid, samples=samples, **edit)
+
+    def test_primary_seen_first(self):
+        obs, status, why = self.judged(ROTATION)
+        self.assertEqual((status, why), ("PASS", []))
+        rot = obs["rotation"]
+        self.assertEqual((rot["primary_first"], rot["primary_after_s"], rot["first_r_after_s"]),
+                         (True, 14.9, 19.9))
+
+    def test_no_primary_first(self):
+        for name, (samples, want) in R_UNORDERED.items():
+            with self.subTest(name):
+                obs, status, why = self.judged(BEFORE_35 + samples + [
+                    x for x in FROM_40 if x[0] > (samples or [(0,)])[-1][0]])
+                self.assertEqual(status, {1: "FAIL", 3: "INCOMPLETE"}[want], why)
+                self.assertNotIn("primary_first", obs["rotation"])
+                self.assertIn("primary_missing", obs["rotation"])
+                self.assertIn("first_r_after_s" if want == 1 else "primary_first", " ".join(why))
+
+    def test_what_is_no_primary(self):
+        # Another state, tier or key, a responder already selected, a size
+        # still confirmed, or a field that is not there.
+        good = R_PRIMARY
+        for name, st in {
+                "state": dict(good, pmtu_state="recovery"), "tier": dict(good, pmtu_tier="l"),
+                "old key": dict(good, pmtu_secondary_key_id="7"),
+                "selected": dict(good, pmtu_secondary_state="ready"),
+                "confirmed": dict(good, pmtu_confirmed_u="1200"),
+                "no state": {k: v for k, v in good.items() if k != "pmtu_state"},
+                "no tier": {k: v for k, v in good.items() if k != "pmtu_tier"},
+                "no key": {k: v for k, v in good.items() if k != "pmtu_secondary_key_id"},
+                "no secondary state": {k: v for k, v in good.items()
+                                       if k != "pmtu_secondary_state"}}.items():
+            with self.subTest(name):
+                obs, status, why = self.judged(BEFORE_35 + [(35, st)] + FROM_40)
+                self.assertNotEqual(status, "PASS")
+                self.assertNotIn("primary_first", obs.get("rotation", {}))
+
+    def test_polling(self):
+        # Any one sample of E is enough, many are one observation, and E's
+        # recovery or tier R's own wait may follow it.
+        wait = dict(R_PRIMARY, pmtu_state="recovery")
+        for name, samples in {
+                "early": [(20.1, R_PRIMARY)], "late": [(39.9, R_PRIMARY)],
+                "many": [(t, R_PRIMARY) for t in range(21, 40)],
+                "then recovery": [(21, R_PRIMARY), (36, wait)],
+                "then the wait": [(21, R_PRIMARY), (39.9, R_READINESS)]}.items():
+            with self.subTest(name):
+                _, status, why = self.judged(BEFORE_35 + samples + FROM_40)
+                self.assertEqual((status, why), ("PASS", []))
+
+    def test_a_new_session_too(self):
+        up = r_up((1200,), start=40, key=8, verified=2, generation=2)
+        self.assertEqual(self.judged(BEFORE_35 + up)[1:], ("PASS", []))
+
+
+class ResponderVerificationTests(unittest.TestCase):
+    """What tier R shows needs ACKs the client itself counted as verified."""
+
+    def judged(self, samples, cid="t7-r-rotation", **edit):
+        return r_verdict(self, cid, samples=samples, **edit)
+
+    def passes(self, samples, claims, cid="t7-r-rotation", **edit):
+        obs, status, why = self.judged(samples, cid, **edit)
+        self.assertEqual((status, why), ("PASS", []), obs.get("verification"))
+        self.assertEqual([c["claim"] for c in obs["verification"]["claims"]], claims)
+
+    def test_uncounted_claims_of_the_new_key(self):
+        for name, (counts, text) in R_UNCOUNTED.items():
+            with self.subTest(name):
+                obs, status, why = self.judged(recount(ROTATION, counts))
+                self.assertEqual(status, "INCOMPLETE", why)
+                said = json.dumps([obs.get(k, {}).get("unsupported")
+                                   for k in ("verification", "confirmations")])
+                self.assertIn(text, said)
+
+    def test_a_late_increment_does_not_help(self):
+        # The count is complete one sample later, and in the end.
+        end = r_status("complete", "r", 1200, 1200, "ready", (4, 4, 4, 0), 1, 8,
+                       "responder_tunnel_host")
+        samples = recount(ROTATION, {41.5: 3}) + [(42.5, end), (55, end)]
+        obs, status, why = self.judged(samples)
+        self.assertEqual(status, "INCOMPLETE", why)
+        self.assertEqual(obs["final"]["claims"]["verified"], 4)
+        self.assertEqual(len(obs["verification"]["unsupported"]), 1)
+        self.assertIn("U1200 shown at", obs["verification"]["unsupported"][0])
+
+    def test_missing_counts(self):
+        for name, edit in {
+                "no line": lambda s: s.pop("pmtu_secondary_claims"),
+                "no verified": lambda s: s.update(
+                    pmtu_secondary_claims="requests:4,claimed:4,unowned:0"),
+                "no number": lambda s: s.update(
+                    pmtu_secondary_claims="requests:4,claimed:4,verified:x,unowned:0"),
+                "no key": lambda s: s.pop("pmtu_secondary_key_id")}.items():
+            with self.subTest(name):
+                st = dict(ROTATION[-1][1])
+                edit(st)
+                _, status, why = self.judged(ROTATION[:-1] + [(41.5, st)])
+                self.assertNotEqual(status, "PASS", why)
+
+    def test_polls_may_repeat_or_aggregate(self):
+        both = ["readiness", "U1200"] * 2
+        self.passes(ROTATION, both)
+        self.passes(sorted(ROTATION + [(t + 0.2, st) for t, st in ROTATION],
+                           key=lambda x: x[0]), both)
+        # One sample shows readiness and the size at once, with both counts.
+        merged = [x for x in ROTATION if x[0] != 40.5]
+        self.passes(merged, both)
+        for n in (2, 3):
+            obs, status, why = self.judged(recount(merged, {41.5: n}))
+            self.assertEqual(status, "INCOMPLETE", why)
+            self.assertEqual(len(obs["verification"]["unsupported"]), 4 - n)
+
+    def test_the_other_positive_cells(self):
+        for cid in ("t7-r-tunnel-host", "t7-r-beyond-peer", "t7-r-awg31-envelope"):
+            samples = R_STORIES[cid]["samples"]
+            self.assertEqual(self.judged(samples, cid)[1], "PASS")
+            sized = [t for t, st in samples if st["pmtu_confirmed_u"] not in ("none", "")]
+            for t in sized[:2]:
+                with self.subTest(cid, t=t):
+                    n = [rlab.summarize(st, rlab.UNMATCHED)["claims"]["verified"]
+                         for x, st in samples if x < t][-1]
+                    obs, status, why = self.judged(recount(samples, {t: n}), cid)
+                    self.assertEqual(status, "INCOMPLETE", why)
+                    self.assertIn("no increment of its own",
+                                  " ".join(obs["verification"]["unsupported"]))
+
+    def test_the_negative_cells_claim_nothing(self):
+        for cid in ("t7-r-no-service", "t7-r-wrong-credential"):
+            self.passes(R_STORIES[cid]["samples"], [], cid)
+
+    # The rule itself, on exchanges and counts alone.
+
+    def rule(self, exch, samples):
+        """`exch`: (key, L, request, returned); `samples`: (t, generation,
+        key, verified, secondary state, confirmed U)."""
+        exch = [{"key_id": k, "len": n, "t_request": a, "t_returned": b, "seq": i}
+                for i, (k, n, a, b) in enumerate(exch, 1)]
+        raw = [(t, r_status("search", "r" if state == "ready" else "e", u, u or 1200, state,
+                            (n, n, n, 0), g, k, "responder_tunnel_host"))
+               for t, g, k, n, state, u in samples]
+        got = rlab.verification(raw, exch, 0, 0.0)
+        self.assertEqual("supported" in got, not got["unsupported"])
+        return got["unsupported"]
+
+    def test_one_increment_carries_one_claim(self):
+        # The ACK of a repeated size was counted before; the next size's own
+        # was not, although the total covers every claim.
+        exch = [(7, 176, 1, 1.1), (7, 1168, 2, 2.1), (7, 1168, 5, 5.1), (7, 1440, 6, 6.1)]
+        head = [(0, 1, 7, 0, "configured", None), (1.5, 1, 7, 1, "ready", None),
+                (2.5, 1, 7, 2, "ready", 1200), (5.5, 1, 7, 3, "ready", 1200)]
+        self.assertEqual(self.rule(exch, head + [(6.5, 1, 7, 4, "ready", 1472)]), [])
+        self.assertIn("U1472", " ".join(self.rule(exch, head + [(6.5, 1, 7, 3, "ready", 1472)])))
+
+    def test_no_credit_of_an_earlier_run(self):
+        # The old key's last ACK is counted together with the new key's: of
+        # three increments one is the old one's.
+        exch = [(7, 176, 1, 1.1), (7, 1168, 2, 2.1),
+                (8, 176, 60, 60.1), (8, 1168, 61, 61.1)]
+        old = [(0, 1, 7, 0, "configured", None), (1.5, 1, 7, 1, "ready", None)]
+        self.assertEqual(self.rule(exch, old + [(62, 1, 8, 4, "ready", 1200)]), [])
+        self.assertEqual(len(self.rule(exch, old + [(62, 1, 8, 3, "ready", 1200)])), 1)
+        # The same between two sessions of one key.
+        exch = [(7,) + e[1:] for e in exch]
+        old = old + [(3, 1, 7, 2, "ready", 1200)]
+        self.assertEqual(self.rule(exch, old + [(62, 2, 7, 4, "ready", 1200)]), [])
+        for n in (2, 3):
+            self.assertEqual(len(self.rule(exch, old + [(62, 2, 7, n, "ready", 1200)])), 4 - n)
+        # An ACK asked for in the old session and returned in the new one may
+        # explain an increment too.
+        exch = [(7, 176, 1, 1.1), (7, 1168, 2.9, 3.2), (7, 176, 60, 60.1)]
+        old = old[:2] + [(3, 1, 7, 1, "ready", None)]
+        self.assertEqual(self.rule(exch, old + [(62, 2, 7, 3, "ready", None)]), [])
+        self.assertEqual(len(self.rule(exch, old + [(62, 2, 7, 2, "ready", None)])), 1)
+
+    def test_the_ack_of_another_key_size_or_time(self):
+        samples = [(0, 1, 7, 0, "configured", None), (19.5, 1, 7, 0, "configured", None),
+                   (20, 1, 8, 0, "configured", None), (62, 1, 8, 1, "ready", None)]
+        self.assertEqual(self.rule([(8, 176, 60, 60.1)], samples), [])
+        for wrong in ((7, 176, 60, 60.1), (8, 1168, 60, 60.1), (8, 176, 19, 60.1),
+                      (8, 176, 60, 62.1)):
+            with self.subTest(wrong):
+                self.assertIn("no ACK of its own", " ".join(self.rule([wrong], samples)))
+
+    def test_a_run_counts_no_more_than_returned_in_it(self):
+        # The total fits what returned since the start, the run's does not.
+        exch = [(7, 176, 1, 1.1), (7, 1168, 2, 2.1), (8, 176, 60, 60.1)]
+        samples = [(0, 1, 7, 0, "configured", None), (1.5, 1, 7, 1, "ready", None),
+                   (30, 1, 7, 1, "ready", None), (62, 1, 8, 3, "ready", None)]
+        self.assertIn("only 1 witnessed", " ".join(self.rule(exch, samples)))
+        # Said once, however long it lasts.
+        more = samples + [(t, 1, 8, 3, "ready", None) for t in (63, 64)]
+        self.assertEqual(self.rule(exch, more), self.rule(exch, samples))
+        samples[-1] = (62, 1, 8, 2, "ready", None)
+        self.assertEqual(self.rule(exch, samples), [])
+
+    def test_a_second_readiness_needs_a_second_ack(self):
+        samples = [(0, 1, 7, 0, "configured", None), (1.5, 1, 7, 1, "ready", None),
+                   (3, 1, 7, 1, "configured", None), (62, 1, 7, 2, "ready", None)]
+        self.assertEqual(self.rule([(7, 176, 1, 1.1), (7, 176, 60, 60.1)], samples), [])
+        self.assertEqual(len(self.rule([(7, 176, 1, 1.1)], samples)), 2)
+
+
 class ResponderOmissionRestorationTests(EchoOmissionRestorationTests):
     """Omissions and contradictions of 7.R evidence through the real CLI:
     each loses PASS with the stated exit, and exact restoration returns 0."""
@@ -4915,6 +5169,27 @@ class ResponderOmissionRestorationTests(EchoOmissionRestorationTests):
     def test_resealed_udp_lengths(self):
         """The two contradictions of a carrier's UDP length."""
         self.invalid_datagrams("short")
+
+    def test_resealed_rotation_without_primary(self):
+        """A rotation that never shows E first, re-derived, re-bound and
+        re-sealed; the untouched run beside them passes."""
+        for name in ("R at once", "R at 14.9 s", "R at 11.9 s, E later", "nothing"):
+            samples, want = R_UNORDERED[name]
+            with self.subTest(name):
+                self.resealed(want, "rotation.first_r_after_s" if want == 1 else
+                              "missing metric rotation.primary_first",
+                              t7_r_rotation={"samples": BEFORE_35 + samples + FROM_40})
+        self.resealed(0, "offline evaluation exit 0")
+
+    def test_resealed_uncounted_claims(self):
+        """New claims without fresh verified ACKs, the same way."""
+        for name in ("frozen", "one short, then the final count", "back by one"):
+            with self.subTest(name):
+                self.resealed(3, "missing metric verification.supported", t7_r_rotation={
+                    "samples": recount(ROTATION, R_UNCOUNTED[name][0])})
+        self.resealed(3, "missing metric verification.supported", t7_r_tunnel_host={
+            "samples": recount(R_STORIES["t7-r-tunnel-host"]["samples"], {12.5: 2})})
+        self.resealed(0, "offline evaluation exit 0")
 
     def test_resealed_acceptance_without_return(self):
         reqs = [dict(r) for r in R_STORIES["t7-r-rotation"]["reqs"]]
