@@ -73,6 +73,8 @@ REVERSE = {"len": 64, "tag": 3, "interval": 2.0, "count": 300, "port": APP_PORT}
 # long before their common end a packet must be sent to be judged there.
 CAPTURES = ("tun-b", "rb", "ra", "tun-a")
 EDGE_S = 1.0
+# The WireGuard messages besides transport data, by type: their exact sizes.
+WG_CONTROL = {1: 148, 2: 92, 3: 64}
 UNMATCHED = ("fragment", "header", "ip_checksum", "length", "source", "identifier", "sequence",
              "payload", "nonce", "stale_session", "inexact", "late", "stale_path", "duplicate",
              "previous_epoch", "udp", "key_id", "epoch", "mapping", "received_length",
@@ -184,6 +186,62 @@ def rows(path, src, dst, sport=None, dport=None, local=False):
         out.append({"ts": ts, "ip": ip, "len": len(ip), "sport": parts["sport"],
                     "dport": parts["dport"], "payload": payload, "f": codec.r_fields(payload),
                     "sha": hashlib.sha256(payload).hexdigest()})
+    return out
+
+
+def udp_bounds(path):
+    """Refuse a complete capture (SetupError) holding a UDP datagram whose
+    own length field is not its IP packet's whole payload. Nothing in this
+    lab sends one, and the bytes past a shorter UDP length are no part of
+    the datagram: no size, header or identity may be read from them. The IP
+    header's own length and total length bound the payload, so options are
+    respected and link padding is not counted. A fragment is not judged."""
+    for ts, ip in base.raw_ips(path):
+        if ip[0] >> 4 == 4:
+            start, end = (ip[0] & 0x0F) * 4, int.from_bytes(ip[2:4], "big")
+            if ip[9] != 17 or int.from_bytes(ip[6:8], "big") & 0x3FFF:
+                continue
+        else:
+            start, end = 40, 40 + int.from_bytes(ip[4:6], "big")
+            if ip[6] != 17:
+                continue
+        said = int.from_bytes(ip[start + 4:start + 6], "big")
+        if end - start < 8 or said != end - start:
+            raise SetupError("%s: a UDP datagram at %.6f declares %d bytes, its IP packet "
+                             "carries %d" % (os.path.basename(path), ts, said, end - start))
+
+
+def wg_type(d, at):
+    """The little-endian 32-bit message type at offset `at` of outer
+    datagram `d`'s payload, None when it does not hold all four bytes."""
+    field = bytes.fromhex(d["head"])[at:at + 4]
+    return int.from_bytes(field, "little") if len(field) == 4 else None
+
+
+def transport(path, s4, outer, trailers=False):
+    """The WireGuard transport data messages among the outer datagrams of one
+    of R's captures, whatever flow they are on: the whole 32-bit type (these
+    cells leave H4 at its default, 4) behind the S4 bytes of junk, and room
+    for a message. This stage reads every carrier from here, so the shared
+    attribution rules never see another datagram; and since one payload has
+    one type, no earlier or misplaced observation of a carrier is lost.
+
+    On the tunnel's own flow, in either direction, every other datagram must
+    be a handshake or cookie message of its exact size (`trailers`: or
+    longer); the cells prefix those with nothing. One that is neither means
+    the capture is not of this tunnel: SetupError, never a missing carrier
+    or a drop."""
+    flows = ((outer[0], outer[1], WG_A, WG_B), (outer[1], outer[0], WG_B, WG_A))
+    out = []
+    for d in base.datagrams(path):
+        if wg_type(d, s4) == base.WG_DATA and d["u"] >= 32 + s4:
+            out.append(d)
+        elif (d["src"], d["dst"], d["sport"], d["dport"]) in flows:
+            size = WG_CONTROL.get(wg_type(d, 0))
+            if size is None or d["u"] < size or (d["u"] > size and not trailers):
+                raise SetupError("%s: a datagram of U %d at %.6f on the tunnel's flow is no "
+                                 "WireGuard message (type %s at offset %d)" % (
+                                     os.path.basename(path), d["u"], d["ts"], wg_type(d, s4), s4))
     return out
 
 
@@ -551,11 +609,10 @@ def reverse_fates(sent, ra_d, rb_d, s4, sealed, outer, window):
 
 
 def on_flow(d, s4, outer):
-    """Whether outer datagram `d` is B -> A transport data of the tunnel,
-    other than a keepalive."""
-    head = bytes.fromhex(d["head"])
+    """Whether transport data message `d` (`transport`) is the tunnel's, from
+    B to A, and no keepalive."""
     return ((d["src"], d["dst"], d["sport"], d["dport"]) == (outer[1], outer[0], WG_B, WG_A)
-            and d["u"] > 32 + s4 and head[s4:s4 + 1] == bytes([base.WG_DATA]))
+            and d["u"] > 32 + s4)
 
 
 def after_ack_block(samples, phases, ra_d, rb_d, exch, accepted, final, tun_a, sent, proven, s4,
@@ -581,8 +638,9 @@ def after_ack_block(samples, phases, ra_d, rb_d, exch, accepted, final, tun_a, s
     explains -- is `unproven` and withholds the counts of its half: a check on
     them is INCOMPLETE. The captures end a moment before they are stopped
     (`ends`: each one's last packet), so what B sent in the last `EDGE_S` they
-    all cover is reported apart (`at_edge`) and never counted; captures that
-    end much earlier than the phase are unusable."""
+    all cover is reported apart (`at_edge`) and never counted; `cutoff_s` is
+    how long before the end of the phase the counting therefore stops.
+    Captures that end much earlier than the phase are unusable."""
     t0 = phases["t_then"]
     horizon = min([phases["t_then_end"]] + list(ends))
     if phases["t_then_end"] - horizon > 3 * REVERSE["interval"]:
@@ -640,6 +698,7 @@ def after_ack_block(samples, phases, ra_d, rb_d, exch, accepted, final, tun_a, s
            "ack_sized_at_ra": sum(1 for d in ra_d if d["ts"] > t0 and d["sport"] == WG_B
                                   and d["u"] >= ACK_L + 32),
            "at_edge": sum(1 for p in sent if horizon < p["t"] <= phases["t_then_end"]),
+           "cutoff_s": round(phases["t_then_end"] - horizon, 3),
            "stream_sent": len(stream),
            "fates": [{"seq": p["ack"]["seq"], "fate": p.get("fate"), "u": p.get("u"),
                       "to_rb_ms": round((p["t_rb"] - p["t"]) * 1000, 3) if "t_rb" in p else None,
@@ -722,6 +781,8 @@ def derive(ev, cid, peers):
     with open(path("tun-a-report")) as f:
         outer = base.outer_endpoints(cell, f.read(), LAB_TAG)
     source, s4 = cell["source"], cell["s4"]
+    for role in CAPTURES + (("s",) if spec["target"] == "beyond" else ()):
+        udp_bounds(path(role))
     phases = base._load(path("phases"))
     samples = base._load(path("status"))["samples"]
     if not samples:
@@ -750,7 +811,7 @@ def derive(ev, cid, peers):
     exch = exchanges(path("tun-b"), source, target, client)
     reqs = [(r["ts"], r["len"], base.forwarding_digest(r["ip"]))
             for r in requests_of(rows(path("tun-b"), source, target, dport=PORT))]
-    ra_d, rb_d = base.datagrams(path("ra")), base.datagrams(path("rb"))
+    ra_d, rb_d = (transport(path(side), s4, outer, is_open(spec)) for side in ("ra", "rb"))
     proven = set()
     obs["mapping"] = base.mapping(
         ra_d, rb_d, reqs, base.inner_packets(path("tun-b"),

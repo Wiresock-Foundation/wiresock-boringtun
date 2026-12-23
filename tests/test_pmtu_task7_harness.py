@@ -3929,6 +3929,249 @@ R_CONTRADICTIONS = {
 }
 
 
+def on_wire(fn, forward, us, before=None, only=None):
+    """Router capture edit: `fn(ip)` for the tunnel's datagrams A -> B
+    (`forward`) or B -> A of a U in `us`, before the tunnel-host cell's block
+    or after it (None: either, in any cell), or just for those whose place
+    among them is in `only`. The edited packets keep a valid UDP checksum, so
+    nothing but the edited field is wrong with them."""
+    sport = struct.pack("!H", task6_lab.WG_A if forward else task6_lab.WG_B)
+
+    def edit(rows):
+        rows, n, out = sorted(rows, key=lambda r: r[0]), -1, []
+        for t, ip in rows:
+            if ip[20:22] == sport and len(ip) - 28 in us \
+                    and before in (None, t < ReverseEvidence.T0):
+                n += 1
+                if only is None or n in only:
+                    ip = checksummed(fn(ip))
+            out.append((t, ip))
+        return out
+    return edit
+
+
+def checksummed(ip):
+    """An IPv4 UDP packet with the checksum of the datagram it declares."""
+    start = (ip[0] & 0x0F) * 4
+    size = struct.unpack("!H", ip[start + 4:start + 6])[0]
+    udp = ip[start:start + 6] + b"\0\0" + ip[start + 8:start + size]
+    value = _csum(ip[12:20] + struct.pack("!HH", 17, size) + udp) or 0xFFFF
+    return ip[:start + 6] + struct.pack("!H", value) + ip[start + 8:]
+
+
+def typed(value, at=0):
+    """A packet's outer message type replaced by `value`, 32 bits, `at`
+    bytes into the UDP payload."""
+    return lambda ip: ip[:28 + at] + struct.pack("<I", value) + ip[32 + at:]
+
+
+def declared(size):
+    """A packet whose UDP header declares `size` bytes, none removed."""
+    return lambda ip: ip[:24] + struct.pack("!H", size) + ip[26:]
+
+
+REQUEST_US = (208, 1200, 1472)
+# The coordinator's seven contradictions of the 4224062 package: message type
+# 260 (04 01 00 00) for 4, and a UDP length of 40 before the same bytes.
+R_INVALID = {
+    "type260-ack": {"rb": on_wire(typed(260), False, (208,), False)},
+    "type260-stream": {n: on_wire(typed(260), False, (128,)) for n in ("ra", "rb")},
+    "type260-returns": {n: on_wire(typed(260), False, (208,), True) for n in ("ra", "rb")},
+    "type260-requests-before": {n: on_wire(typed(260), True, REQUEST_US, True)
+                                for n in ("ra", "rb")},
+    "type260-requests-after": {n: on_wire(typed(260), True, REQUEST_US, False)
+                               for n in ("ra", "rb")},
+    "short-ack": {"rb": on_wire(declared(40), False, (208,), False)},
+    "short-stream": {n: on_wire(declared(40), False, (128,)) for n in ("ra", "rb")},
+}
+R_INVALID_WHY = {"type260": "is no WireGuard message (type 260 at offset 0)",
+                 "short": "declares 40 bytes, its IP packet carries"}
+
+
+class ResponderWireTests(ReverseEvidence, unittest.TestCase):
+    """R-TYPE and R-ULEN: a carrier is transport data by its whole 32-bit
+    type behind the S4 bytes, inside the UDP datagram its header declares.
+    Anything else on the tunnel's flow is invalid evidence, not a drop, a
+    missing carrier or a delivery."""
+
+    ENVELOPE = "t7-r-awg31-envelope"
+    # Every kind of carrier: direction, sizes, before the block or after it.
+    CARRIERS = {"request before": (True, REQUEST_US, True),
+                "request after": (True, REQUEST_US, False),
+                "returned ACK": (False, (208,), True), "blocked ACK": (False, (208,), False),
+                "stream": (False, (128,), False)}
+
+    def refused(self, why, cid=None, **captures):
+        obs, status, details = r_verdict(self, cid or self.CID, captures={
+            k.replace("_", "-"): v for k, v in captures.items()})
+        self.assertEqual(status, "INCOMPLETE", details)
+        self.assertIn(why, obs.get("incomplete", ""), details)
+
+    def accepted(self, cid=None, **captures):
+        obs, status, details = r_verdict(self, cid or self.CID, captures={
+            k.replace("_", "-"): v for k, v in captures.items()})
+        self.assertEqual(status, "PASS", details)
+        return obs
+
+    def each_carrier(self, fn, why):
+        for name, (forward, us, before) in self.CARRIERS.items():
+            sides = (("ra",), ("rb",), ("ra", "rb"))
+            for at in sides if name != "blocked ACK" else (("rb",),):
+                for only in (None, (1,)):
+                    with self.subTest(name, sides=at, only=only):
+                        self.refused(why, **{n: on_wire(fn, forward, us, before, only)
+                                             for n in at})
+
+    def contradictions(self, kind):
+        for name, captures in R_INVALID.items():
+            if name.startswith(kind):
+                with self.subTest(name):
+                    self.refused(R_INVALID_WHY[kind], **captures)
+
+    def test_type_contradictions(self):
+        self.contradictions("type260")
+
+    def test_length_contradictions(self):
+        self.contradictions("short")
+
+    def test_type_of_each_carrier(self):
+        self.each_carrier(typed(260), "no WireGuard message (type 260")
+
+    def test_every_byte_of_the_type(self):
+        for value in (4 | 1 << 8, 4 | 1 << 16, 4 | 1 << 24, 4 | 0xFF << 24, 5, 0, 1, 1 << 24):
+            with self.subTest(hex(value)):
+                self.refused("(type %d at offset 0)" % value, rb=on_wire(
+                    typed(value), False, (208,), False, (0,)))
+        # The unchanged type through the same edit is the genuine capture.
+        self.assertEqual(self.accepted(rb=on_wire(typed(4), False, (208,)))["ack_block"][
+            "dropped"], 3)
+
+    def test_type_behind_the_s4_bytes(self):
+        ours = (272, 1200, 1328, 1360)
+        edit = lambda fn: {n: on_wire(fn, True, ours) for n in ("ra", "rb")}  # noqa: E731
+        for value in (260, 4 | 1 << 16, 4 | 1 << 24):
+            with self.subTest(value):
+                self.refused("(type %d at offset 64)" % value, self.ENVELOPE,
+                             **edit(typed(value, 64)))
+        # The type where a message without junk has it is no type here.
+        self.refused("at offset 64)", self.ENVELOPE, **edit(
+            lambda ip: typed(0, 64)(typed(4)(ip))))
+        # The junk itself may hold anything.
+        for junk in (260, 1, 0xFFFFFFFF):
+            with self.subTest(junk=junk):
+                self.accepted(self.ENVELOPE, **edit(typed(junk)))
+
+    def test_short_datagrams_have_no_type(self):
+        for size in (0, 3, 4, 31):
+            with self.subTest(size):
+                self.refused("no WireGuard message", rb=self.plus((1035, self.outer(
+                    _outer(0, 5, 1, 32)[:size]))))
+        # A keepalive is the shortest message.
+        self.accepted(rb=self.plus((1035, self.outer(_outer(0, 5, 1, 32)))))
+
+    def test_control_messages(self):
+        def message(kind, size, reverse):
+            data = struct.pack("<I", kind) + bytes(size - 4)
+            ends = (self.B, self.A, task6_lab.WG_B, task6_lab.WG_A)
+            if not reverse:
+                ends = (self.A, self.B, task6_lab.WG_A, task6_lab.WG_B)
+            return _udp(4, *ends, data)
+        for kind, size in ((1, 148), (2, 92), (3, 64)):
+            for reverse in (True, False):
+                with self.subTest(kind, reverse=reverse):
+                    row = self.plus((1035, message(kind, size, reverse)))
+                    self.accepted(ra=row, rb=row)
+                    for bad in (message(kind, size - 1, reverse), message(kind, size + 1, reverse),
+                                message(kind | 256, size, reverse)):
+                        self.refused("no WireGuard message", rb=self.plus((1035, bad)))
+
+    def test_a_long_handshake_is_no_request(self):
+        """With random trailers a handshake message may have a request's
+        size, and any byte at the S4 offset: only the whole type counts."""
+        a, b = echo_lab.lab_endpoints(rlab.MANDATORY.index(self.ENVELOPE) + 1)
+        t0 = 1000 * (rlab.MANDATORY.index(self.ENVELOPE) + 1)
+        for low in (4, 0):
+            data = struct.pack("<I", 1) + bytes(60) + struct.pack("<I", 0x0100 | low)
+            row = self.plus((t0 + 11 - 0.003, _udp(4, a, b, task6_lab.WG_A, task6_lab.WG_B,
+                                                   data + bytes(1200 - len(data)))))
+            with self.subTest(low):
+                self.accepted(self.ENVELOPE, ra=row, rb=row)
+
+    def test_unrelated_traffic(self):
+        for value in (260, 5, 4):
+            noise = [(t, _udp(4, src, dst, 7777, 8888, struct.pack("<I", value) + bytes(204)))
+                     for t in (1011, 1035, 1040.0031)
+                     for src, dst in ((self.B, self.A), (self.A, self.B), ("10.9.9.1", "10.9.9.2"))]
+            with self.subTest(value):
+                self.assertEqual(self.accepted(ra=self.plus(*noise), rb=self.plus(*noise))[
+                    "ack_block"]["dropped"], 3)
+
+    def test_length_of_each_carrier(self):
+        self.each_carrier(declared(40), "declares 40 bytes, its IP packet carries")
+
+    def test_length_by_one_byte(self):
+        for size in (8, 215):
+            with self.subTest(size):
+                self.refused("declares %d bytes, its IP packet carries 216" % size, rb=on_wire(
+                    declared(size), False, (208,), False, (2,)))
+        self.accepted(rb=on_wire(declared(216), False, (208,)))
+
+    def test_length_on_other_flows_and_tunnels(self):
+        short = lambda src, dst, sport, dport: checksummed(declared(40)(  # noqa: E731
+            _udp(4, src, dst, sport, dport, bytes(100))))
+        for n in ("ra", "rb"):
+            with self.subTest(n):
+                self.refused("declares 40 bytes", **{n: self.plus((1035, short(
+                    self.B, self.A, 7777, 8888)))})
+        for n in ("tun_a", "tun_b"):
+            with self.subTest(n):
+                self.refused("declares 40 bytes", **{n: self.plus((1035, short(
+                    "10.77.0.2", "10.77.0.1", 40000, 9000)))})
+
+    def test_bounds_of_the_ip_packet(self):
+        """The IP header's own lengths bound the datagram: options are not
+        payload, link padding is not data."""
+        good = checksummed(_udp(4, self.B, self.A, 7777, 8888, b"abc"))
+
+        def options(size):
+            ip = bytearray(good[:20] + bytes(4) + good[20:])
+            ip[0], ip[2:4], ip[10:12] = 0x46, struct.pack("!H", len(ip)), b"\0\0"
+            ip[28:30] = struct.pack("!H", size)
+            ip[10:12] = struct.pack("!H", _csum(bytes(ip[:24])))
+            return bytes(ip)
+        self.accepted(rb=self.plus((1035, options(11))))
+        self.refused("declares 10 bytes, its IP packet carries 11",
+                     rb=self.plus((1035, options(10))))
+        six = _udp(6, "fd00::1", "fd00::2", 7777, 8888, b"abc")
+        self.accepted(rb=self.plus((1035, six)))
+        self.refused("declares 10 bytes, its IP packet carries 11", rb=self.plus((
+            1035, six[:44] + struct.pack("!H", 10) + six[46:])))
+        d = tempfile.mkdtemp(prefix="t7r-eth-")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "rb.pcap")
+        for ip, fine in ((good, True), (good[:24] + b"\0\x0a" + good[26:], False)):
+            frame = bytes(12) + b"\x08\x00" + ip + bytes(60 - 14 - len(ip))
+            with open(path, "wb") as f:
+                f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+                        + struct.pack("<IIII", 1, 0, len(frame), len(frame)) + frame)
+            write_text(path + ".txt", "tcpdump: listening on rb, link-type EN10MB\n1 packet "
+                       "captured\n1 packet received by filter\n0 packets dropped by kernel\n")
+            try:
+                rlab.udp_bounds(path)
+                said = ""
+            except rlab.SetupError as e:
+                said = str(e)
+            self.assertEqual("declares 10 bytes" in said, not fine, said)
+            self.assertEqual(said == "", fine, said)
+
+    def test_cutoff(self):
+        # Every capture goes on past the phase: its last second is left out.
+        self.assertEqual(self.accepted()["ack_block"]["cutoff_s"], 1.0)
+        early = {n: lambda rows: [r for r in rows if r[0] < 1059.5] for n in rlab.CAPTURES}
+        block = self.accepted(**{k.replace("-", "_"): v for k, v in early.items()})["ack_block"]
+        self.assertEqual((block["cutoff_s"], block["at_edge"]), (2.006, 1))
+
+
 class ResponderBlockedAckTests(ReverseEvidence, unittest.TestCase):
     """R-ACK: a dropped ACK is one accepted exchange's own datagram, seen at
     R's B side on the tunnel's flow and nowhere after it."""
@@ -3997,10 +4240,6 @@ class ResponderBlockedAckTests(ReverseEvidence, unittest.TestCase):
                 self.unproven("no datagram of its size", rb=self.edit(
                     self.ACK, lambda t, data, _: [(t, self.outer((data + bytes(16))[
                         :len(data) + more]))], (0,)), both=True)
-
-    def test_packet_type(self):
-        self.unproven("no datagram of its size", rb=self.edit(
-            self.ACK, lambda t, data, _: [(t, self.outer(b"\x01" + data[1:]))], (0,)))
 
     def test_missing_carrier(self):
         self.unproven("no datagram of its size", rb=self.edit(
@@ -4661,6 +4900,21 @@ class ResponderOmissionRestorationTests(EchoOmissionRestorationTests):
                 self.resealed(3, "missing metric ack_block." + metric,
                               t7_r_tunnel_host={"captures": captures})
         self.resealed(0, "offline evaluation exit 0")
+
+    def invalid_datagrams(self, kind):
+        for name, captures in R_INVALID.items():
+            if name.startswith(kind):
+                with self.subTest(name):
+                    self.resealed(3, R_INVALID_WHY[kind], t7_r_tunnel_host={"captures": captures})
+
+    def test_resealed_message_types(self):
+        """The five contradictions of a carrier's type, each re-derived,
+        re-bound and re-sealed."""
+        self.invalid_datagrams("type260")
+
+    def test_resealed_udp_lengths(self):
+        """The two contradictions of a carrier's UDP length."""
+        self.invalid_datagrams("short")
 
     def test_resealed_acceptance_without_return(self):
         reqs = [dict(r) for r in R_STORIES["t7-r-rotation"]["reqs"]]
