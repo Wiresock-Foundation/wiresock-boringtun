@@ -3566,6 +3566,23 @@ def r_status(state, tier, confirmed=None, operational=1200, secondary="configure
     return st
 
 
+def bound(samples):
+    """`samples` with the generations the controller would show, where a
+    sample does not say: one path and profile, and an evidence generation
+    raised by every new session or key and by every start or end of tier R.
+    A field given as None is left out."""
+    out, last, evidence = [], None, 4
+    for t, st in samples:
+        now = (st.get("pmtu_session_generation"), st.get("pmtu_secondary_key_id"),
+               st.get("pmtu_tier") == "r" or st.get("pmtu_secondary_state") != "configured")
+        evidence += last not in (None, now)
+        last = now
+        st = dict({"pmtu_path_generation": "3", "pmtu_profile_generation": "1",
+                   "pmtu_evidence_generation": str(evidence)}, **st)
+        out.append([t, {k: v for k, v in st.items() if v is not None}])
+    return out
+
+
 def r_up(sizes, scope="responder_tunnel_host", start=10, key=7, generation=1, verified=0, rr=None):
     """Samples of one run: E, readiness, then each confirmed size, one a
     second from `start` on (each half a second after its exchange)."""
@@ -3588,13 +3605,14 @@ def r_down(start, requests, generation=1, verified=0):
 
 def q(t, length, key=7, **kw):
     """One request `t` seconds into the cell; `ack` False: none on B's
-    tunnel; `back` False: R drops the returning datagram; `back_u` its U."""
+    tunnel; `back` False: R drops the returning datagram; `back_u` its U;
+    `epoch` the request's epoch (else one for each key)."""
     return dict({"t": t, "L": length, "key": key, "ack": True, "back": True}, **kw)
 
 
 R_STORIES = {
     "t7-r-tunnel-host": dict(
-        reqs=[q(10, 176), q(11, 1168), q(12, 1440)] + [q(t, 176, back=False) for t in (40, 41, 42)],
+        reqs=[q(10, 176), q(11, 1168), q(12, 1440)] + [q(t, 176, back=False, epoch=17) for t in (40, 41, 42)],
         samples=r_up((1200, 1472)) + [(30, r_status("complete", "r", 1472, 1472, "ready",
                                                     (3, 3, 3, 0), 1, 7, "responder_tunnel_host"))]
         + r_down(50, 6, 2, 3), then=(20, 20, 60), garbage=15),
@@ -3661,7 +3679,7 @@ def synth_r_cell(ev, cid, k, story):
     tun_a = [(t0 + t, _udp(4, "10.77.0.1", source, 40003, 9000,
                            task6_lab.payload(3, n, rlab.REVERSE["len"])))
              for n, t in enumerate(range(21, 60, 2) if spec["then"] == "ack_block" else ())]
-    samples = story.get("status", list)([list(x) for x in story["samples"]])
+    samples = story.get("status", list)(bound(story["samples"]))
     dump("status-trace.json", {"samples": [[t0 + t, st] for t, st in samples]})
     blocked = spec["then"] == "ack_block"
     ra, rb, tun_b, at_s, log = [], [], [], [], []
@@ -3710,7 +3728,8 @@ def synth_r_cell(ev, cid, k, story):
     for i, r in enumerate(story["reqs"], 1):
         t, length, key = t0 + r["t"], r["L"], r["key"]
         k_req, k_ack = codec.r_keys(rlab.credential(cid, key), key)
-        epoch, sport = bytes([key]) * 16, 50000 + key
+        named = r.get("epoch", key)
+        epoch, sport = bytes([named]) * 16, 50000 + named
         req = codec.r_request(length - 28, length + 32 + s4, length, k_req, key, epoch,
                               bytes([i]) * 16, i)
         outer(t - 0.004, a4, b4, task6_lab.WG_A, task6_lab.WG_B,
@@ -4409,6 +4428,30 @@ class ResponderReverseStreamTests(ReverseEvidence, unittest.TestCase):
         self.assertEqual((block["reverse_delivered"], block["at_edge"]), (19, 1))
 
 
+def reverse_gap(gap):
+    """The tunnel-host cell's captures with `gap` s between two deliveries of
+    the reverse stream, those at 29 and 39 s: B sends nothing between them."""
+    def edit(rows):
+        moved = lambda ts: ts + gap - 10 if 1038.9 < ts < 1039.1 else ts  # noqa: E731
+        return [(moved(ts), ip) for ts, ip in rows if not 1030.5 < ts < 1037.5]
+    return {"captures": dict.fromkeys(("tun-b", "rb", "ra", "tun-a"), edit)}
+
+
+class ResponderReverseGapTests(unittest.TestCase):
+    """The longest silence of the reverse stream against its limit, 10 s."""
+
+    def test_the_limit_is_not_rounded(self):
+        for gap, want in ((9.9996, "PASS"), (10.0, "PASS"), (10.000001, "FAIL"),
+                          (10.0004, "FAIL"), (10.001, "FAIL")):
+            with self.subTest(gap=gap):
+                obs, status, why = r_verdict(self, "t7-r-tunnel-host", **reverse_gap(gap))
+                block = obs["ack_block"]
+                self.assertEqual((block["reverse_gap_max_s"], block["reverse_delivered"]),
+                                 (gap, 16))
+                self.assertEqual((status, why), (want, [] if want == "PASS" else [
+                    "ack_block.reverse_gap_max_s = %s, not <= 10" % gap]))
+
+
 class ResponderManifestTests(unittest.TestCase):
     def test_section_valid_and_complete(self):
         self.assertEqual(echo_stage.validate(manifest(), R_STAGE), [])
@@ -4888,6 +4931,43 @@ class ResponderRotationOrderTests(unittest.TestCase):
                 _, status, why = self.judged(BEFORE_35 + samples + FROM_40)
                 self.assertEqual((status, why), ("PASS", []))
 
+    def early(self, source, delay):
+        """The rotation with its first sign of tier R `delay` s after the
+        switch at 20.1 s, in the samples or as the new key's request."""
+        at, seen = 20.1 + delay, BEFORE_35 + [(25, R_PRIMARY)]
+        if source == "sample":
+            return dict(samples=seen + [(at, R_READINESS)] + FROM_40)
+        reqs = R_STORIES[self.cid]["reqs"]
+        return dict(samples=seen + FROM_40, reqs=reqs[:2] + [q(at, 176, 8)] + reqs[3:])
+
+    def test_the_minimum_is_not_rounded(self):
+        for source, name in (("sample", "first_r_shown_after_s"),
+                             ("request", "first_new_request_after_s")):
+            for delay, want in ((9.999, "FAIL"), (9.9996, "FAIL"), (9.999999, "FAIL"),
+                                (10.0, "PASS"), (10.000001, "PASS"), (11, "PASS")):
+                with self.subTest(source, delay=delay):
+                    obs, status, why = self.judged(**self.early(source, delay))
+                    rot = obs["rotation"]
+                    self.assertEqual((rot["first_r_after_s"], rot.get(name),
+                                      rot["primary_first"]),
+                                     (delay, delay, True))
+                    self.assertEqual(status, want, why)
+                    if want == "FAIL":
+                        self.assertIn("rotation.first_r_after_s = %s" % delay, " ".join(why))
+
+    def test_the_earlier_sign_counts(self):
+        both = self.early("request", 12)
+        both["samples"] = self.early("sample", 9.9996)["samples"]
+        self.assertEqual(self.judged(**both)[1], "FAIL")
+        both = self.early("request", 9.9996)
+        both["samples"] = self.early("sample", 12)["samples"]
+        self.assertEqual(self.judged(**both)[1], "FAIL")
+        # No sign at all is no measurement.
+        obs, status, why = self.judged(BEFORE_35 + [(35, R_PRIMARY)],
+                                       reqs=R_STORIES[self.cid]["reqs"][:2])
+        self.assertIsNone(obs["rotation"]["first_r_after_s"])
+        self.assertNotEqual(status, "PASS")
+
     def test_a_new_session_too(self):
         up = r_up((1200,), start=40, key=8, verified=2, generation=2)
         self.assertEqual(self.judged(BEFORE_35 + up)[1:], ("PASS", []))
@@ -4972,14 +5052,17 @@ class ResponderVerificationTests(unittest.TestCase):
     # The rule itself, on exchanges and counts alone.
 
     def rule(self, exch, samples):
-        """`exch`: (key, L, request, returned); `samples`: (t, generation,
-        key, verified, secondary state, confirmed U)."""
-        exch = [{"key_id": k, "len": n, "t_request": a, "t_returned": b, "seq": i}
-                for i, (k, n, a, b) in enumerate(exch, 1)]
-        raw = [(t, r_status("search", "r" if state == "ready" else "e", u, u or 1200, state,
-                            (n, n, n, 0), g, k, "responder_tunnel_host"))
-               for t, g, k, n, state, u in samples]
-        got = rlab.verification(raw, exch, 0, 0.0)
+        """`exch`: (key, L, request, returned) and perhaps its epoch, else a
+        new one with each readiness; `samples`: (t, generation, key, verified,
+        secondary state, confirmed U) and perhaps fields of their own."""
+        epochs = [sum(1 for e in exch[:i + 1] if e[1] == 176) for i in range(len(exch))]
+        exch = [{"key_id": e[0], "len": e[1], "t_request": e[2], "t_returned": e[3], "seq": i,
+                 "epoch": (tuple(e[4:]) or (n,))[0]}
+                for i, (e, n) in enumerate(zip(exch, epochs), 1)]
+        raw = [(t, dict(r_status("search", "r" if state == "ready" else "e", u, u or 1200, state,
+                            (n, n, n, 0), g, k, "responder_tunnel_host"), **dict(*own)))
+               for t, g, k, n, state, u, *own in samples]
+        got = rlab.verification(bound(raw), exch, 0, 0.0)
         self.assertEqual("supported" in got, not got["unsupported"])
         return got["unsupported"]
 
@@ -5039,6 +5122,186 @@ class ResponderVerificationTests(unittest.TestCase):
                    (3, 1, 7, 1, "configured", None), (62, 1, 7, 2, "ready", None)]
         self.assertEqual(self.rule([(7, 176, 1, 1.1), (7, 176, 60, 60.1)], samples), [])
         self.assertEqual(len(self.rule([(7, 176, 1, 1.1)], samples)), 2)
+        # In one binding too, where the epoch stays.
+        samples = [x + ({"pmtu_evidence_generation": "5"},) for x in samples]
+        self.assertEqual(self.rule([(7, 176, 1, 1.1, "a"), (7, 176, 60, 60.1, "a")], samples), [])
+        self.assertEqual(len(self.rule([(7, 176, 1, 1.1)], samples)), 2)
+
+
+def later(samples, t, **fields):
+    """`samples` from `t` on with other generations: `path`, `profile`,
+    `evidence` or `session` as the number to show, or None to leave out."""
+    names = {"session": "pmtu_session_generation", "key": "pmtu_secondary_key_id"}
+    fields = {names.get(k, "pmtu_%s_generation" % k): v if v is None else str(v)
+              for k, v in fields.items()}
+    return [(at, dict(st, **(fields if at >= t else {}))) for at, st in bound(samples)]
+
+
+# The rotation's samples and two repeats of its last one. Generations by then:
+# session 1, path 3, profile 1, evidence 7.
+R_LASTING = ROTATION + [(t, ROTATION[-1][1]) for t in (45, 50)]
+# A binding that changes under what tier R shows, and what the evaluator says.
+# The first four are what the controller resets on; without fresh ACKs none of
+# them keeps a claim. The rest no controller shows at all.
+R_REBOUND = {
+    "path": (dict(path=4, evidence=9), "no ACK of its own"),
+    "profile": (dict(profile=2, evidence=8), "no ACK of its own"),
+    "session": (dict(session=2, evidence=8), "no ACK of its own"),
+    "evidence alone": (dict(evidence=9), "no ACK of its own"),
+    "path, evidence kept": (dict(path=4), "path changed"),
+    "profile, evidence kept": (dict(profile=2), "profile changed"),
+    "session, evidence kept": (dict(session=2), "session changed"),
+    "evidence of the old key": (dict(evidence=5), "evidence generation ran back"),
+    "path back": (dict(path=2, evidence=9), "path generation ran back"),
+    "no live path": (dict(path=0, evidence=9), "without a live binding"),
+}
+
+
+class ResponderBindingTests(unittest.TestCase):
+    """What tier R shows ends with its path, profile, session, credential and
+    evidence generation; nothing of one binding serves another."""
+
+    judged = ResponderVerificationTests.judged
+    passes = ResponderVerificationTests.passes
+    rule = ResponderVerificationTests.rule
+
+    def refused(self, samples, text, cid="t7-r-rotation", **edit):
+        obs, status, why = self.judged(samples, cid, **edit)
+        self.assertEqual(status, "INCOMPLETE", why)
+        self.assertIn(text, json.dumps(obs.get("verification", obs)))
+        return obs
+
+    def test_an_unchanged_binding_may_be_shown_again(self):
+        self.passes(R_LASTING, ["readiness", "U1200"] * 2)
+
+    def test_a_change_after_the_last_size(self):
+        for name, (fields, text) in R_REBOUND.items():
+            with self.subTest(name):
+                obs = self.refused(later(R_LASTING, 45, **fields), text)
+                self.assertIn("no ACK of its own", json.dumps(obs["verification"]))
+
+    def test_a_change_between_readiness_and_the_next_size(self):
+        # U1200's own ACK is counted, but its binding never became ready.
+        for name in ("path", "profile", "session", "evidence alone"):
+            fields, text = R_REBOUND[name]
+            with self.subTest(name):
+                obs = self.refused(later(R_LASTING, 41.5, **fields), text)
+                self.assertIn("readiness shown at", json.dumps(obs["verification"]["unsupported"]))
+
+    def test_a_generation_of_another_credential(self):
+        # The new key's fresh ACKs under the old key's evidence generation.
+        for evidence in (4, 5):
+            obs = self.refused(later(R_LASTING, 40.5, evidence=evidence), "ran back")
+            self.assertEqual(len(obs["verification"]["unsupported"]), 1)
+        self.refused(later(R_LASTING, 35, evidence=5), "key changed")
+
+    def test_a_change_under_readiness_alone(self):
+        ready = [x for x in R_LASTING if x[0] <= 40.5]
+        ready += [(41, ready[-1][1]), (42, ready[-1][1])]
+        reqs = R_STORIES["t7-r-rotation"]["reqs"][:3]
+        self.assertEqual(self.judged(ready, reqs=reqs)[0]["verification"]["unsupported"], [])
+        obs = self.judged(later(ready, 42, evidence=9), reqs=reqs)[0]
+        self.assertIn("readiness shown at", " ".join(obs["verification"]["unsupported"]))
+
+    def test_every_field_is_required(self):
+        # Left out, or no number, for one sample, for the run or throughout.
+        for field in ("session", "key", "path", "profile", "evidence"):
+            for since in (0, 40.5, 50):
+                with self.subTest(field, since=since):
+                    self.refused(later(R_LASTING, since, **{field: None}), "is absent")
+            for value in ("none", "", "-1", "07", "1.0"):
+                with self.subTest(field, value=value):
+                    self.refused(later(R_LASTING, 40.5, **{field: value}), "is no number")
+
+    def test_the_blocked_rekey(self):
+        # The story rekeys while its ACKs are lost; a size kept across the
+        # rekey, or across a new evidence generation, has no ACK behind it.
+        cid = "t7-r-tunnel-host"
+        samples = R_STORIES[cid]["samples"]
+        self.passes(samples, ["readiness", "U1200", "U1472"], cid)
+        kept = samples[-2][1]
+        moved = lambda **fields: later(samples[:-1] + [(35, kept)], 35, **fields) + later(  # noqa: E731
+            samples, 50, evidence=8)[-1:]
+        for fields in (dict(evidence=6), dict(path=4, evidence=6), dict(profile=2, evidence=6)):
+            with self.subTest(**fields):
+                self.refused(moved(**fields), "no ACK of its own", cid)
+        # In a new session that is also a confirmation while no ACK returned.
+        obs, status, why = self.judged(moved(session=2, evidence=6), cid)
+        self.assertEqual((status, obs["ack_block"]["new_confirmations"]), ("FAIL", 1), why)
+        self.assertNotIn("supported", obs["verification"])
+
+    def test_a_new_binding_with_acks_of_its_own(self):
+        # A path change that starts over from E and asks again is supported,
+        # under its own epoch only.
+        fresh = dict(pmtu_path_generation="4", pmtu_evidence_generation="8")
+        again = dict(fresh, pmtu_evidence_generation="9")
+        samples = [(0, 1, 7, 0, "configured", None), (1.5, 1, 7, 1, "ready", None),
+                   (2.5, 1, 7, 2, "ready", 1200), (3.5, 1, 7, 2, "configured", None, fresh),
+                   (4.5, 1, 7, 2, "configured", None, fresh), (62, 1, 7, 3, "ready", None, again),
+                   (63, 1, 7, 4, "ready", 1200, again)]
+        exch = [(7, 176, 1, 1.1, "a"), (7, 1168, 2, 2.1, "a"),
+                (7, 176, 61, 61.1, "b"), (7, 1168, 62.5, 62.6, "b")]
+        self.assertEqual(self.rule(exch, samples), [])
+        old = [e[:4] + ("a",) for e in exch]
+        self.assertIn("readiness shown at", " ".join(self.rule(old, samples)))
+        # One binding asks under one epoch.
+        self.assertIn("U1200 shown at", " ".join(self.rule(
+            exch[:3] + [exch[3][:4] + ("c",)], samples)))
+
+    def test_an_epoch_of_an_earlier_binding(self):
+        # Asked and returned after the change, but under the old epoch.
+        samples = [(0, 1, 7, 0, "configured", None), (1.5, 1, 7, 1, "ready", None),
+                   (3, 2, 7, 1, "configured", None), (4, 2, 7, 1, "configured", None),
+                   (62, 2, 7, 2, "ready", None)]
+        ask = [(7, 176, 1, 1.1, "a"), (7, 176, 60, 60.1, "b")]
+        self.assertEqual(self.rule(ask, samples), [])
+        self.assertEqual(len(self.rule([ask[0], ask[1][:4] + ("a",)], samples)), 1)
+        # Even when the old binding claimed nothing with it.
+        waiting = [samples[0], (1.5, 1, 7, 1, "pending", None)] + samples[2:]
+        self.assertEqual(self.rule(ask, waiting), [])
+        self.assertEqual(len(self.rule([ask[0], ask[1][:4] + ("a",)], waiting)), 1)
+
+    def test_a_poll_is_no_packet_time(self):
+        # A sample is recorded after its status was read: the first request of
+        # tier R may precede the last sample of E, never the one before it.
+        samples = [(8, 1, 7, 0, "configured", None), (9, 1, 7, 0, "configured", None),
+                   (10, 1, 7, 1, "ready", None)]
+        for at in (8.001, 8.998, 9.0, 9.5):
+            self.assertEqual(self.rule([(7, 176, at, 9.6)], samples), [], at)
+        for at in (7.5, 8.0):
+            self.assertEqual(len(self.rule([(7, 176, at, 9.6)], samples)), 1, at)
+        # Only there: not after a new session or key, nor out of tier R.
+        for before in ((9, 1, 8, 0, "configured", None), (9, 2, 7, 0, "configured", None),
+                       (9, 1, 7, 0, "pending", None, {"pmtu_evidence_generation": "4"})):
+            with self.subTest(before):
+                after = (10, 2, 7, 1, "ready", None, {"pmtu_evidence_generation": "9"})
+                if before[4] == "pending":
+                    after = (10, 1) + after[2:]
+                elif before[1] == 2:
+                    after = (10, 3) + after[2:]
+                self.assertEqual(self.rule([(7, 176, 9.5, 9.6)],
+                                           [samples[0], before, after]), [])
+                self.assertEqual(len(self.rule([(7, 176, 8.998, 9.6)],
+                                               [samples[0], before, after])), 1)
+
+    def test_what_no_controller_shows(self):
+        ok = {"session": 1, "key": 7, "path": 3, "profile": 1, "evidence": 5}
+        quiet = {"tier": "e", "secondary_state": "configured"}
+        said = lambda *bs: rlab.unbound([(  # noqa: E731
+            "%d s" % i, dict(ok, **b), quiet) for i, b in enumerate(bs)])
+        for good in (({}, {}), ({}, {"evidence": 6}), ({}, {"path": 4, "evidence": 6}),
+                     ({}, {"key": 6, "evidence": 6}), ({"session": 0}, {}),
+                     ({}, {"session": 0, "evidence": 6}, {"session": 2, "evidence": 7})):
+            self.assertEqual(said(*good), [], good)
+        for bad in (({}, {"evidence": 4}), ({}, {"path": 2, "evidence": 6}),
+                    ({}, {"profile": 0, "evidence": 6}), ({}, {"key": 8}), ({}, {"path": 4}),
+                    ({"session": 2}, {"evidence": 6}), ({}, {"session": 0}),
+                    ({"session": 2}, {"session": 0, "evidence": 6}, {"evidence": 7})):
+            self.assertEqual(len(said(*bad)), 1, bad)
+        for field in ("session", "path", "profile", "evidence"):
+            for s in (dict(quiet, tier="r"), dict(quiet, secondary_state="ready")):
+                self.assertEqual(len(rlab.unbound([("0 s", dict(ok, **{field: 0}), s)])), 1)
+            self.assertEqual(rlab.unbound([("0 s", dict(ok, **{field: 0}), quiet)]), [])
 
 
 class ResponderOmissionRestorationTests(EchoOmissionRestorationTests):
@@ -5190,6 +5453,37 @@ class ResponderOmissionRestorationTests(EchoOmissionRestorationTests):
         self.resealed(3, "missing metric verification.supported", t7_r_tunnel_host={
             "samples": recount(R_STORIES["t7-r-tunnel-host"]["samples"], {12.5: 2})})
         self.resealed(0, "offline evaluation exit 0")
+
+    def test_resealed_changes_of_binding(self):
+        """A claim carried into another binding, the same way; the unchanged
+        binding shown again passes."""
+        for name, (fields, _) in R_REBOUND.items():
+            with self.subTest(name):
+                self.resealed(3, "missing metric verification.supported", t7_r_rotation={
+                    "samples": later(R_LASTING, 45, **fields)})
+        for name in ("path", "profile", "evidence alone"):
+            with self.subTest(name + ", before the size"):
+                self.resealed(3, "missing metric verification.supported", t7_r_rotation={
+                    "samples": later(R_LASTING, 41.5, **R_REBOUND[name][0])})
+        for field in ("session", "path", "profile", "evidence"):
+            with self.subTest("no " + field):
+                self.resealed(3, "pmtu_%s_generation is absent" % field, t7_r_rotation={
+                    "samples": later(R_LASTING, 40.5, **{field: None})})
+        self.resealed(0, "offline evaluation exit 0", t7_r_rotation={"samples": R_LASTING})
+
+    def test_resealed_minimum_delay(self):
+        early = ResponderRotationOrderTests("early").early
+        for source in ("sample", "request"):
+            for delay, want in ((9.999, 1), (9.9996, 1), (10.0, 0)):
+                with self.subTest(source, delay=delay):
+                    self.resealed(want, "rotation.first_r_after_s = %s" % delay if want else
+                                  "offline evaluation exit 0", t7_r_rotation=early(source, delay))
+
+    def test_resealed_reverse_gap(self):
+        for gap, want in ((10.0, 0), (10.0004, 1), (10.001, 1)):
+            with self.subTest(gap=gap):
+                self.resealed(want, "ack_block.reverse_gap_max_s = %s" % gap if want else
+                              "offline evaluation exit 0", t7_r_tunnel_host=reverse_gap(gap))
 
     def test_resealed_acceptance_without_return(self):
         reqs = [dict(r) for r in R_STORIES["t7-r-rotation"]["reqs"]]

@@ -1144,7 +1144,7 @@
   },
   "responder": {
     "schema": 1,
-    "harness": "task7-responder/4",
+    "harness": "task7-responder/5",
     "stage": "7.R",
     "stage_feature": "responder",
     "named_tests": {

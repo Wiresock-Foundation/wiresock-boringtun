@@ -39,6 +39,7 @@ for them.
 import hashlib
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -460,10 +461,61 @@ def exposed(ev, cid):
 # ---------------------------------------------------------------- verdict inputs
 
 
+# What tier R's evidence is bound to, in `standing`'s order.
+BINDING = (("session", "pmtu_session_generation"), ("key", "pmtu_secondary_key_id"),
+           ("path", "pmtu_path_generation"), ("profile", "pmtu_profile_generation"),
+           ("evidence", "pmtu_evidence_generation"))
+
+
+def binding(raw):
+    """The live binding a status sample names, as {field: number}. A field
+    that is absent or no number stands for nothing: SetupError."""
+    out = {}
+    for name, field in BINDING:
+        v = raw.get(field)
+        if not isinstance(v, str) or not re.fullmatch("0|[1-9][0-9]*", v):
+            raise SetupError("%s is %s" % (field, "absent" if v is None else "no number: %r" % v))
+        out[name] = int(v)
+    return out
+
+
 def standing(raw):
-    """What a standing confirmation belongs to: the session generation and
-    the credential in use; a change of either starts over from E."""
-    return "%s/%s" % (raw.get("pmtu_session_generation"), raw.get("pmtu_secondary_key_id"))
+    """What a standing confirmation belongs to: session, credential, path,
+    profile and evidence generation. The controller clears readiness and
+    confirmation when any of the first four changes, and every reset raises
+    the last, so a change of any one starts over from nothing."""
+    return "/".join(str(n) for n in binding(raw).values())
+
+
+def lifetime(raw):
+    """The session and credential alone."""
+    b = binding(raw)
+    return b["session"], b["key"]
+
+
+def unbound(samples):
+    """What the samples' own bindings contradict: a generation that runs
+    back, a change of anything else without a higher evidence generation
+    (only the first session needs none), and tier R at work without a live
+    binding."""
+    bad, top = [], 0
+    for i, (at, b, s) in enumerate(samples):
+        if (s["tier"] == "r" or s["secondary_state"] == "ready") and not all(
+                n for k, n in b.items() if k != "key"):
+            bad.append("tier R shown at %s without a live binding" % at)
+        if i:
+            a = samples[i - 1][1]
+            back = [k for k in ("path", "profile", "evidence") if b[k] < a[k]]
+            back += ["session"] if 0 < b["session"] < top else []
+            other = [k for k in b if k != "evidence" and b[k] != a[k]
+                     and not (k == "session" and top == 0)]
+            if back:
+                bad.append("the %s generation ran back at %s" % (" and ".join(back), at))
+            elif other and b["evidence"] <= a["evidence"]:
+                bad.append("the %s changed at %s without a new evidence generation" % (
+                    " and ".join(other), at))
+        top = max(top, b["session"])
+    return bad
 
 
 def fold_of(spec, until=None, goal=None):
@@ -477,6 +529,14 @@ def folded(spec, samples, until=None):
     return fold.result()
 
 
+def enters_r(before, after):
+    """Whether two consecutive samples (`verification`'s) show E handing over
+    to tier R in one binding: the evidence generation alone rose."""
+    (_, _, a, e), (_, _, b, _) = before, after
+    return all(a[k] == b[k] for k in a if k != "evidence") and b["evidence"] > a["evidence"] \
+        and e["tier"] == "e" and e["secondary_state"] == "configured"
+
+
 def verification(samples, exch, s4, t_app):
     """Whether everything tier R shows rests on ACKs the client itself
     verified: `pmtu_secondary_claims` must grow for it, in time.
@@ -488,8 +548,17 @@ def verification(samples, exch, s4, t_app):
     of a run of samples with one `standing` needs an increment of its own,
     seen after its ACK returned at R's A side and no later than the sample
     that first shows the claim. Its ACK is a witnessed exchange of its size
-    under the run's own key, requested after the previous run's last sample
-    (a readiness: after the last sample that was `ready` before).
+    under the run's own key and epoch, requested after the previous run's
+    last sample (a readiness: after the last sample that was `ready` before).
+
+    A run is one binding (`standing`), and nothing crosses its edge: no
+    readiness, no size, no ACK and no increment. The request's epoch is what
+    names the binding on the wire: it is one for the whole run and first
+    used in it. Polls only bound a request's time. A sample is recorded
+    after its status was read and to the millisecond, so tier R's first
+    request may precede the last recorded sample of E; at that edge alone,
+    where E has asked nothing of the responder, the sample before it is the
+    bound. `unbound` says which bindings no controller could show.
 
     An increment seen at a sample happened since the one before it, so one
     sample may carry several, and a gap between samples hides none. Those
@@ -499,12 +568,14 @@ def verification(samples, exch, s4, t_app):
     count. The counters never run back, and a run adds no more than the
     witnessed ACKs that returned during it. `supported` is present (true)
     only when all of this holds; `unsupported` says what does not."""
-    seen = [(t, standing(raw), str(raw.get("pmtu_secondary_key_id")), summarize(raw, UNMATCHED))
-            for t, raw in samples]
+    seen = [(t, standing(raw), binding(raw), summarize(raw, UNMATCHED)) for t, raw in samples]
     count = [s["claims"]["verified"] for _, _, _, s in seen]
     good = [e for e in exch if not e.get("missing")]
     at = lambda t: "%+.3f s" % (t - t_app)  # noqa: E731
-    bad, claims, first = [], [], 0
+    bad, claims, first = unbound([(at(t), b, s) for t, _, b, s in seen]), [], 0
+    begun = {}
+    for e in exch:
+        begun[e["epoch"]] = min(e["t_request"], begun.get(e["epoch"], e["t_request"]))
     for (t0, _, _, a), (t, _, _, b) in zip(seen, seen[1:]):
         less = sorted(k for k in a["claims"] if b["claims"][k] < a["claims"][k])
         if less:
@@ -513,9 +584,11 @@ def verification(samples, exch, s4, t_app):
         end = first
         while end < len(seen) and seen[end][1] == seen[first][1]:
             end += 1
-        since = seen[first - 1][0] if first else None
-        own = [e for e in good if str(e["key_id"]) == seen[first][2]
-               and (since is None or e["t_request"] > since)]
+        since = edge = seen[first - 1][0] if first else None
+        if first and enters_r(seen[first - 1], seen[first]):
+            since = seen[first - 2][0] if first > 1 else None
+        own = [e for e in good if e["key_id"] == seen[first][2]["key"]
+               and (since is None or begun[e["epoch"]] > since)]
         # What this run may count, by the sample that first shows it.
         credit, start, over = {}, count[first - 1] if first else 0, None
         for j in range(first, end):
@@ -523,13 +596,14 @@ def verification(samples, exch, s4, t_app):
             others = sum(1 for e in good if e not in own and before < e["t_returned"] <= t)
             credit[j] = max(0, count[j] - (count[j - 1] if j else 0) - others)
             came = sum(1 for e in good if e["t_returned"] <= t and (
-                since is None or e["t_returned"] > since - base.MAP_WINDOW_S))
+                edge is None or e["t_returned"] > edge - base.MAP_WINDOW_S))
             if count[j] - start > came and over is None:
                 over = "verified rose by %d by %s, but only %d witnessed ACKs had returned in " \
                     "that time" % (count[j] - start, at(t), came)
         bad += [over] if over else []
         # What it claims, each with the exchange that must carry it.
         mine, ready, last_ready, shown, taken = [], False, since, set(), []
+        epoch = None
         for j in range(first, end):
             t, _, _, s = seen[j]
             wants, u = [], s["confirmed_u"] if s["tier"] == "r" else None
@@ -541,7 +615,8 @@ def verification(samples, exch, s4, t_app):
                 wants.append(("U%d" % u, u - 32 - s4, since))
             for what, length, after in wants:
                 fits = [e for e in own if e["len"] == length and e["t_returned"] <= t
-                        and (after is None or e["t_request"] > after) and e not in taken]
+                        and (after is None or e["t_request"] > after) and e not in taken
+                        and epoch in (None, e["epoch"])]
                 row = {"claim": what, "standing": seen[j][1], "shown_s": round(t - t_app, 3),
                        "verified": count[j]}
                 claims.append(row)
@@ -551,6 +626,7 @@ def verification(samples, exch, s4, t_app):
                     continue
                 e = min(fits, key=lambda e: e["t_returned"])
                 taken.append(e)
+                epoch = e["epoch"]
                 row.update(seq=e["seq"], returned_s=round(e["t_returned"] - t_app, 3))
                 mine.append([j, e["t_returned"], row])
             ready = now_ready
@@ -738,7 +814,9 @@ def after_ack_block(samples, phases, ra_d, rb_d, exch, accepted, final, tun_a, s
     them is INCOMPLETE. The captures end a moment before they are stopped
     (`ends`: each one's last packet), so what B sent in the last `EDGE_S` they
     all cover is reported apart (`at_edge`) and never counted; `cutoff_s` is
-    how long before the end of the phase the counting therefore stops.
+    how long before the end of the phase the counting therefore stops. The
+    longest gap between deliveries keeps the captures' own precision, a
+    microsecond, for the check that compares it.
     Captures that end much earlier than the phase are unusable."""
     t0 = phases["t_then"]
     horizon = min([phases["t_then_end"]] + list(ends))
@@ -746,7 +824,7 @@ def after_ack_block(samples, phases, ra_d, rb_d, exch, accepted, final, tun_a, s
         raise SetupError("a capture ends %.1f s before the blocked phase does"
                          % (phases["t_then_end"] - horizon))
     horizon -= EDGE_S
-    late = [(t, summarize(raw, UNMATCHED), standing(raw)) for t, raw in samples if t >= t0]
+    late = [(t, summarize(raw, UNMATCHED), lifetime(raw)) for t, raw in samples if t >= t0]
     if not late:
         raise SetupError("no status sample after the ACKs were blocked")
     first = late[0]
@@ -815,7 +893,7 @@ def after_ack_block(samples, phases, ra_d, rb_d, exch, accepted, final, tun_a, s
                    dropped_us=fate(acks + stream, "dropped"))
     if not bad["stream"]:
         out.update(reverse_delivered=len(came), crossed_us=fate(acks + stream, "crossed"),
-                   reverse_gap_max_s=round(max(b - a for a, b in zip(edges, edges[1:])), 3),
+                   reverse_gap_max_s=round(max(b - a for a, b in zip(edges, edges[1:])), 6),
                    reverse_hops_max_ms=[round(max([1000 * (p[b] - p[a]) for p in stream
                                                    if "t_a" in p] or [0]), 3)
                                         for a, b in (("t", "t_rb"), ("t_rb", "t_ra"),
@@ -835,7 +913,9 @@ def after_rotation(spec, samples, phases, exch, events):
     work and before the first request of the new key. Without that sample the
     order is unknown (`primary_missing` says why) and the cell INCOMPLETE.
     `first_r_after_s` is the first sign of tier R of either kind; one that
-    comes sooner than E can fail is a measured violation."""
+    comes sooner than E can fail is a measured violation. The delays a check
+    compares keep the captures' own precision, a microsecond: 9.9996 s is not
+    10 s."""
     t0, t1 = phases["t_then"], phases["t_switched"]
     old = [(t, summarize(raw, UNMATCHED)) for t, raw in samples if t < t0]
     new = [(t, summarize(raw, UNMATCHED), raw) for t, raw in samples if t >= t1]
@@ -853,8 +933,11 @@ def after_rotation(spec, samples, phases, exch, events):
                == ("capability", "e", None, "configured")]
     shown = [t for t, s, _ in new if s["tier"] == "r" or s["state"] == "readiness"
              or s["secondary_state"] in ("pending", "ready", "unreachable")]
-    signs = shown[:1] + [e["t_request"] for e in fresh[:1]]
-    order = {"first_r_after_s": round(min(signs) - t1, 3) if signs else None}
+    asked = min([e["t_request"] for e in fresh], default=None)
+    signs = shown[:1] + ([] if asked is None else [asked])
+    order = {name: round(ts[0] - t1, 6) if ts else None for name, ts in (
+        ("first_r_after_s", sorted(signs)), ("first_r_shown_after_s", shown),
+        ("first_new_request_after_s", [] if asked is None else [asked]))}
     if not primary:
         order["primary_missing"] = "no sample shows the new key at E's unconfirmed capability"
     elif signs and primary[0] >= min(signs):
@@ -876,7 +959,6 @@ def after_rotation(spec, samples, phases, exch, events):
                                       and e["t_request"] > t1),
         "new_key_requests_before": sum(1 for e in fresh if e["t_request"] < t0),
         "new_key_requests": len(fresh),
-        "first_new_request_after_s": round(fresh[0]["t_request"] - t1, 3) if fresh else None,
         "epochs_shared": len({e["epoch"] for e in fresh}
                              & {e["epoch"] for e in exch if e["key_id"] == KEY}),
         "confirmed_after": folded(spec, [(t, raw) for t, _, raw in new])["r_confirmed_max"],
