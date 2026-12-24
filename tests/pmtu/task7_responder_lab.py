@@ -38,6 +38,7 @@ for them.
 
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -491,6 +492,50 @@ def lifetime(raw):
     """The session and credential alone."""
     b = binding(raw)
     return b["session"], b["key"]
+
+
+def r_active(raw):
+    """Whether a raw status sample shows tier R selected."""
+    return raw.get("pmtu_tier") == "r" or raw.get("pmtu_state") == "readiness" \
+        or raw.get("pmtu_secondary_state") in ("pending", "ready")
+
+
+def admitted(samples):
+    """The recorded status trace as evidence, or SetupError. Every reading of
+    it below trusts what is established here, for every cell.
+
+    Its clock: each sample has a finite time, and none is before the one
+    recorded ahead of it. Equal times are samples of one recorded instant. A
+    trace that runs back is refused and never sorted: which of its times is
+    wrong is unknown, so it orders nothing and times nothing.
+
+    Its selections: the controller enters tier R from tier E alone, and raises
+    the evidence generation first (contract 9.4). A generation E was seen in
+    is therefore over once tier R is at work, in whatever state R is first
+    sampled and whatever polls lie between. This needs a sample of E: a trace
+    that starts in tier R proves no transition, and leaving R proves none."""
+    last, primary = None, None
+    for i, row in enumerate(samples):
+        if not isinstance(row, (list, tuple)) or len(row) != 2 or not isinstance(row[1], dict):
+            raise SetupError("status sample %d is no time and status" % i)
+        t, raw = row
+        try:
+            timed = not isinstance(t, bool) and isinstance(t, (int, float)) and math.isfinite(t)
+        except OverflowError:
+            timed = False
+        if not timed:
+            raise SetupError("status sample %d has no finite time" % i)
+        if last is not None and t < last:
+            raise SetupError("the status clock runs back at sample %d, by %.6f s" % (i, last - t))
+        last, evidence = t, binding(raw)["evidence"]
+        if r_active(raw):
+            if primary is not None and evidence <= primary:
+                raise SetupError(
+                    "status sample %d shows tier R in evidence generation %d, but E was seen in "
+                    "%d: its selection needs a higher one" % (i, evidence, primary))
+        elif raw.get("pmtu_tier") == "e":
+            primary = max(primary or 0, evidence)
+    return samples
 
 
 def unbound(samples):
@@ -987,7 +1032,7 @@ def derive(ev, cid, peers):
     for role in CAPTURES + (("s",) if spec["target"] == "beyond" else ()):
         udp_bounds(path(role))
     phases = base._load(path("phases"))
-    samples = base._load(path("status"))["samples"]
+    samples = admitted(base._load(path("status"))["samples"])
     if not samples:
         raise SetupError("no status sample was recorded")
     client = {k: codec.r_keys(credential(cid, k), k) for k in (KEY, NEW_KEY)}

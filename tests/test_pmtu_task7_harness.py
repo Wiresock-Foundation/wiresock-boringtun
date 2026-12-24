@@ -3574,7 +3574,8 @@ def bound(samples):
     out, last, evidence = [], None, 4
     for t, st in samples:
         now = (st.get("pmtu_session_generation"), st.get("pmtu_secondary_key_id"),
-               st.get("pmtu_tier") == "r" or st.get("pmtu_secondary_state") != "configured")
+               st.get("pmtu_tier") == "r"
+               or st.get("pmtu_secondary_state", "configured") != "configured")
         evidence += last not in (None, now)
         last = now
         st = dict({"pmtu_path_generation": "3", "pmtu_profile_generation": "1",
@@ -5123,7 +5124,9 @@ class ResponderVerificationTests(unittest.TestCase):
         self.assertEqual(self.rule([(7, 176, 1, 1.1), (7, 176, 60, 60.1)], samples), [])
         self.assertEqual(len(self.rule([(7, 176, 1, 1.1)], samples)), 2)
         # In one binding too, where the epoch stays.
-        samples = [x + ({"pmtu_evidence_generation": "5"},) for x in samples]
+        same = {"pmtu_evidence_generation": "5"}
+        samples = [samples[0], samples[1] + (same,), (3, 1, 7, 1, "pending", None, same),
+                   samples[3] + (same,)]
         self.assertEqual(self.rule([(7, 176, 1, 1.1, "a"), (7, 176, 60, 60.1, "a")], samples), [])
         self.assertEqual(len(self.rule([(7, 176, 1, 1.1)], samples)), 2)
 
@@ -5151,7 +5154,6 @@ R_REBOUND = {
     "path, evidence kept": (dict(path=4), "path changed"),
     "profile, evidence kept": (dict(profile=2), "profile changed"),
     "session, evidence kept": (dict(session=2), "session changed"),
-    "evidence of the old key": (dict(evidence=5), "evidence generation ran back"),
     "path back": (dict(path=2, evidence=9), "path generation ran back"),
     "no live path": (dict(path=0, evidence=9), "without a live binding"),
 }
@@ -5189,11 +5191,14 @@ class ResponderBindingTests(unittest.TestCase):
                 self.assertIn("readiness shown at", json.dumps(obs["verification"]["unsupported"]))
 
     def test_a_generation_of_another_credential(self):
-        # The new key's fresh ACKs under the old key's evidence generation.
+        # The new key's fresh ACKs under the old key's evidence generation, or
+        # E's own first sample under it: neither is a later one than E's.
         for evidence in (4, 5):
-            obs = self.refused(later(R_LASTING, 40.5, evidence=evidence), "ran back")
-            self.assertEqual(len(obs["verification"]["unsupported"]), 1)
-        self.refused(later(R_LASTING, 35, evidence=5), "key changed")
+            self.refused(later(R_LASTING, 40.5, evidence=evidence),
+                         "tier R in evidence generation %d, but E was seen in 6" % evidence)
+        self.refused(later(later(R_LASTING, 35, evidence=5), 40.5, evidence=7), "key changed")
+        back = BEFORE_35 + [(35, R_PRIMARY), (36, dict(R_PRIMARY, pmtu_evidence_generation="5"))]
+        self.refused(back + FROM_40, "evidence generation ran back")
 
     def test_a_change_under_readiness_alone(self):
         ready = [x for x in R_LASTING if x[0] <= 40.5]
@@ -5302,6 +5307,171 @@ class ResponderBindingTests(unittest.TestCase):
             for s in (dict(quiet, tier="r"), dict(quiet, secondary_state="ready")):
                 self.assertEqual(len(rlab.unbound([("0 s", dict(ok, **{field: 0}), s)])), 1)
             self.assertEqual(rlab.unbound([("0 s", dict(ok, **{field: 0}), quiet)]), [])
+
+
+def selection(polls, first=40.5, **fields):
+    """The rotation with E polled at 35 s and at `polls`, then its samples of
+    tier R from `first` on with other `fields` (`later`'s). E is generation 6
+    there, and the first request of the new key goes out at 40 s."""
+    return later(BEFORE_35 + [(t, R_PRIMARY) for t in (35,) + tuple(polls)]
+                 + [x for x in FROM_40 if x[0] >= first], first, **fields)
+
+
+# What the samples say of R's selection, and the exit. A poll recorded after
+# the first request may overlap it once; two bound it.
+R_SELECTIONS = {
+    "a new generation": (selection(()), 0),
+    "a new generation, some later": (selection((), evidence=9), 0),
+    "a new generation, one delayed poll of E": (selection((40.2,)), 0),
+    "a new generation, two polls of E after the ACK": (selection((40.1, 40.2)), 3),
+    "E's generation": (selection((), evidence=6), 3),
+    "E's generation, one delayed poll of E": (selection((40.2,), evidence=6), 3),
+    "E's generation, two polls of E after the ACK": (selection((40.1, 40.2), evidence=6), 3),
+    "E's generation, U1200 sampled at once": (selection((), 41.5, evidence=6), 3),
+    "an earlier generation": (selection((), evidence=5), 3),
+}
+
+
+def clocked(*order):
+    """The rotation with pending samples 9.059917 s (a) and 10.060917 s (b)
+    after the switch at 20.1 s, listed in `order`."""
+    at = {"a": 20.1 + 9.059917, "b": 20.1 + 10.060917}
+    return BEFORE_35 + [(28, R_PRIMARY)] + [(at[n], R_READINESS) for n in order] + FROM_40
+
+
+def swapped(samples, i):
+    """`samples` with rows `i` and `i + 1` in each other's place, unchanged."""
+    out = bound(samples)
+    out[i], out[i + 1] = out[i + 1], out[i]
+    return out
+
+
+class ResponderTraceTests(unittest.TestCase):
+    """The recorded status trace is admitted before anything is read from it:
+    its clock never runs back, and tier R is never at work in a generation E
+    was seen in."""
+
+    cid = "t7-r-rotation"
+
+    def judged(self, samples, cid=None, **edit):
+        return r_verdict(self, cid or self.cid, samples=samples, **edit)
+
+    def refused(self, text, samples, cid=None, **edit):
+        obs, status, why = self.judged(samples, cid, **edit)
+        self.assertEqual(status, "INCOMPLETE", why)
+        self.assertIn(text, obs.get("incomplete", ""))
+
+    def admission(self, trace):
+        """Why `admitted` refuses `trace`, or None if it takes it unchanged."""
+        try:
+            self.assertIs(rlab.admitted(trace), trace)
+        except (task6_lab.SetupError, OverflowError) as e:
+            return "%s: %s" % (type(e).__name__, e)
+
+    def test_an_early_sign_behind_a_later_one(self):
+        for order, want in (("ab", "FAIL"), ("ba", "INCOMPLETE"), ("b", "PASS")):
+            with self.subTest(order):
+                obs, status, why = self.judged(clocked(*order))
+                self.assertEqual(status, want, why)
+                if want == "FAIL":
+                    self.assertEqual(obs["rotation"]["first_r_after_s"], 9.059917)
+        self.refused("the status clock runs back", clocked("b", "a"))
+
+    def test_the_clock_never_runs_back(self):
+        # Wherever it happens, in every cell, and by however little.
+        for i in range(len(ROTATION) - 1):
+            with self.subTest(at=i):
+                self.refused("the status clock runs back", swapped(ROTATION, i))
+        for cid in rlab.MANDATORY:
+            samples = R_STORIES[cid]["samples"]
+            again = [(samples[-1][0] - 1e-6, samples[-1][1])]
+            with self.subTest(cid):
+                self.refused("the status clock runs back", samples + again, cid)
+
+    def test_close_and_equal_times(self):
+        t, last = ROTATION[-1]
+        for step in (0, 1e-6, 0.001):
+            with self.subTest(step=step):
+                self.assertEqual(self.judged(ROTATION + [(t + step, last)] * 2)[1:], ("PASS", []))
+        # E's last sample and R's first at one recorded instant.
+        self.assertEqual(self.judged(selection((40.5,)))[1:], ("PASS", []))
+
+    def test_every_time_is_a_finite_number(self):
+        rows = bound(ROTATION)
+        self.assertIsNone(self.admission(rows))
+        for i in (0, 3, len(rows) - 1):
+            for bad in (None, True, False, "35", "", [], {}, float("nan"), float("inf"),
+                        float("-inf"), 10 ** 400):
+                with self.subTest(at=i, time=str(bad)[:9]):
+                    trace = rows[:i] + [[bad, rows[i][1]]] + rows[i + 1:]
+                    self.assertEqual(self.admission(json.loads(json.dumps(trace))),
+                                     "SetupError: status sample %d has no finite time" % i)
+        for bad in (None, 5, {}, [], [1.0], [1.0, rows[0][1], 2], [1.0, None], [1.0, "status"]):
+            with self.subTest(row=str(bad)[:20]):
+                self.assertEqual(self.admission([bad] + rows),
+                                 "SetupError: status sample 0 is no time and status")
+
+    def test_selection_raises_the_evidence_generation(self):
+        for name, (samples, want) in R_SELECTIONS.items():
+            with self.subTest(name):
+                obs, status, why = self.judged(samples)
+                self.assertEqual(status, {0: "PASS", 3: "INCOMPLETE"}[want], why)
+                if name.startswith(("E's", "an earlier")):
+                    self.assertIn("but E was seen in 6", obs.get("incomplete", ""))
+        # What the late polls refuse is the readiness alone: its ACK is E's.
+        obs = self.judged(R_SELECTIONS["a new generation, two polls of E after the ACK"][0])[0]
+        self.assertIn("readiness shown at", obs["verification"]["unsupported"][0])
+
+    def test_every_first_sample_of_tier_r(self):
+        # Waiting, ready or confirmed, and with polls between that show
+        # neither tier; by any one of the fields that say tier R is at work.
+        for name, st in {
+                "pending": R_READINESS, "ready": FROM_40[0][1], "confirmed": FROM_40[1][1],
+                "the tier alone": dict(R_PRIMARY, pmtu_tier="r"),
+                "the state alone": dict(R_PRIMARY, pmtu_state="readiness"),
+                "the responder alone": dict(R_PRIMARY, pmtu_secondary_state="ready")}.items():
+            for between in ([], [(36, dict(R_PRIMARY, pmtu_tier="none", pmtu_state="recovery"))]):
+                with self.subTest(name, between=len(between)):
+                    trace = bound(BEFORE_35 + [(35, R_PRIMARY)] + between) + [
+                        [37, dict(st, pmtu_path_generation="3", pmtu_profile_generation="1",
+                                  pmtu_evidence_generation="6")]]
+                    self.assertIn("shows tier R in evidence generation 6, but E was seen in 6",
+                                  self.admission(trace) or "")
+                    trace[-1][1]["pmtu_evidence_generation"] = "7"
+                    self.assertIsNone(self.admission(trace))
+
+    def test_an_early_sign_in_e_s_generation(self):
+        # Inconsistent evidence measures nothing, however soon R is shown.
+        early = ResponderRotationOrderTests("early").early
+        for delay in (5, 9.9996, 12):
+            samples = early("sample", delay)["samples"]
+            with self.subTest(delay=delay):
+                self.assertEqual(self.judged(samples)[1], "PASS" if delay == 12 else "FAIL")
+                self.refused("but E was seen in 6", later(samples, 20.1 + delay, evidence=6))
+
+    def test_no_transition_is_invented(self):
+        # A trace that starts in tier R, or leaves it for the fallback in the
+        # same generation, shows no selection; nor does E's own failure.
+        st = lambda *a, **kw: dict(bound([(0, r_status(*a, **kw))])[0][1],  # noqa: E731
+                                   pmtu_evidence_generation="5")
+        up = st("base", "r", None, 1200, "ready")
+        down = st("local_fallback", "l", None, 1200, "unreachable")
+        for trace in ([[1, up]], [[1, up], [2, up]], [[1, up], [2, down]],
+                      [[1, st("capability", "e")], [2, down]],
+                      [[1, st("capability", "e")], [2, st("local_fallback", "l")]]):
+            self.assertIsNone(self.admission(trace))
+        self.assertEqual(self.judged(ROTATION[1:])[1:], ("PASS", []))
+
+    def test_in_the_cells_that_confirm_nothing(self):
+        for cid in ("t7-r-no-service", "t7-r-wrong-credential"):
+            story = R_STORIES[cid]["samples"]
+            end = story[-1][0]
+            wait = [(end - 8, r_status("capability", "e")),
+                    (end - 6, r_status("readiness", "r", None, 1200, "pending"))]
+            with self.subTest(cid):
+                self.assertEqual(self.judged(wait + story[-1:], cid)[1:], ("PASS", []))
+                self.refused("but E was seen in 4", later(wait + story[-1:], end - 6, evidence=4),
+                             cid)
 
 
 class ResponderOmissionRestorationTests(EchoOmissionRestorationTests):
@@ -5478,6 +5648,28 @@ class ResponderOmissionRestorationTests(EchoOmissionRestorationTests):
                 with self.subTest(source, delay=delay):
                     self.resealed(want, "rotation.first_r_after_s = %s" % delay if want else
                                   "offline evaluation exit 0", t7_r_rotation=early(source, delay))
+
+    def test_resealed_status_clock(self):
+        """An early sign of tier R in its place, listed behind a later one, and
+        left out; then a clock that runs back somewhere else."""
+        back = "the status clock runs back at sample"
+        for samples, want, text in (
+                (clocked("a", "b"), 1, "rotation.first_r_after_s = 9.059917"),
+                (clocked("b", "a"), 3, back),
+                (clocked("b"), 0, "offline evaluation exit 0"),
+                (swapped(ROTATION, 1), 3, back),
+                (swapped(ROTATION, len(ROTATION) - 2), 3, back)):
+            with self.subTest([t for t, _ in samples]):
+                self.resealed(want, text, t7_r_rotation={"samples": samples})
+        self.resealed(3, back, t7_r_no_service={"samples": R_STORIES[
+            "t7-r-no-service"]["samples"] + [(1, r_status("capability", "e"))]})
+
+    def test_resealed_selection(self):
+        for name, (samples, want) in R_SELECTIONS.items():
+            text = "offline evaluation exit 0" if not want else "but E was seen in 6" \
+                if not name.startswith("a new") else "missing metric verification.supported"
+            with self.subTest(name):
+                self.resealed(want, text, t7_r_rotation={"samples": samples})
 
     def test_resealed_reverse_gap(self):
         for gap, want in ((10.0, 0), (10.0004, 1), (10.001, 1)):
