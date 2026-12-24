@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "bump": "minor",
-  "base_version": "0.10.0",
-  "version": "0.11.0",
-  "reason": "Stage 7.R adds an opt-in configured responder client for Linux Device peers: per-peer pmtu_secondary=responder with one IPv4 pmtu_secondary_target, pmtu_secondary_port, pmtu_secondary_key_id and a write-only pmtu_secondary_secret. Under endpoint_preferred only, after endpoint probing fails terminally on a qualified transport, HMAC-authenticated ACKs from an operator-run service can confirm a forward size at the asserted scope. The default stays none, endpoint_required stays endpoint-only, and no responder service is shipped. This feature is NOT part of the published 0.11.0 (built from 41ac72dd01a0): the crate versions, manifests, lock and release notes are left at 0.11.0 on purpose, and shipping it needs a new minor version by a separate owner decision. The v1 C ABI, JNI, the DPLPMTUD wire protocol and all dependencies are unchanged."
+  "base_version": "0.11.0",
+  "version": "0.12.0",
+  "reason": "Ship stage 7.R as a new feature on top of the published 0.11.0: an opt-in configured responder client for Linux Device peers (per-peer pmtu_secondary=responder with one IPv4 pmtu_secondary_target, pmtu_secondary_port, pmtu_secondary_key_id, a write-only pmtu_secondary_secret and an asserted pmtu_secondary_scope; the default secondary stays none). Under endpoint_preferred only, after endpoint probing fails terminally on a qualified transport, HMAC-authenticated ACKs from a service the operator runs can confirm a forward size at the asserted scope; endpoint_required stays endpoint-only and no responder service is shipped. A peer whose endpoint probing has stopped now keeps its validated secondary when it is disabled, and a contradictory secondary section for it is refused. Both workspace crates move from 0.11.0 to 0.12.0; external dependencies, their versions and checksums, the v1 C ABI, JNI and the DPLPMTUD wire protocol are unchanged."
 }
