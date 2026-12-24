@@ -42,6 +42,9 @@ REQUIRED_NAMED = ("pmtu::tests::public_constructor_accepts_r",) + tuple(DEVICE +
     "task7_r_switches_with_echo_both_ways",
     "task7_r_update_reserves_new_epoch_before_any_request",
     "task7_r_drift_stops_and_reentry",
+    "task7_r_stopped_secondary_refuses_required",
+    "task7_r_stopped_secondary_removed_once",
+    "task7_r_stopped_secondary_restarts_with_profile",
     "task7_r_held_request_follows_the_facts",
     "task7_r_rekey_branch_r",
     "task7_r_status_and_debug_never_show_the_secret",
@@ -95,7 +98,7 @@ def prepare(args):
 
 
 RESPONDER = engine.Stage(
-    feature="responder", name="7.R", harness="task7-responder/6", mandatory=lab.MANDATORY,
+    feature="responder", name="7.R", harness="task7-responder/7", mandatory=lab.MANDATORY,
     diagnostic=(), observations={"status", "capture", "application", "oracle"},
     identity_files=engine.IDENTITY_FILES + (
         "task7_responder_stage.py", "task7_responder_lab.py", "task7_responder.py",

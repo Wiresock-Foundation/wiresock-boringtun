@@ -194,10 +194,11 @@ def evaluate(sec, observations, named, incomplete=None):
         if obs is not None and not isinstance(obs, dict):
             obs = {"incomplete": "the recorded observation is not a record"}
         st, why = m.evaluate_cell(c, obs)
-        conf = obs.get("confirmations") if isinstance(obs, dict) else None
-        if st != "PASS" and isinstance(conf, dict) and "supported" not in conf:
-            # Name each confirmation (or count) its witnesses do not support.
-            why = why + ["unsupported: %s" % u for u in conf.get("unsupported") or []]
+        for judged in ("confirmations", "verification"):
+            conf = obs.get(judged) if isinstance(obs, dict) else None
+            if st != "PASS" and isinstance(conf, dict) and "supported" not in conf:
+                # Name each claim (or count) its witnesses do not support.
+                why = why + ["unsupported: %s" % u for u in conf.get("unsupported") or []]
         cells[c["id"]] = {"status": st, "details": why, "method": c["method"],
                           "mandatory": c["mandatory"]}
     tests = {}

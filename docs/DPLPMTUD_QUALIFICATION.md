@@ -110,8 +110,8 @@ What it establishes: a confirmed echo size is a forward lower bound at the asser
 | --- | --- | --- |
 | `t7-r-tunnel-host` | reverse path clamped to U 1252, forward open; then every ACK blocked on R while B sends A a small stream of its own | confirmed U above the reverse clamp; afterwards the service still accepts requests and the client confirms nothing more and ends unreachable |
 | `t7-r-beyond-peer` | target S, scope `beyond_peer` | sizes above the segment never reach S and are never confirmed; a smaller size is |
-| `t7-r-no-service` | nothing listens | no confirmation, configured fallback |
-| `t7-r-wrong-credential` | the service holds another secret under the same key identifier | authentic requests rejected by their tag, no ACK, no confirmation, fallback |
+| `t7-r-no-service` | nothing listens | never ready, nothing verified in any sample, no confirmation, configured fallback |
+| `t7-r-wrong-credential` | the service holds another secret under the same key identifier | authentic requests rejected by their tag, no ACK, never ready, nothing verified in any sample, no confirmation, fallback |
 | `t7-r-rotation` | the section 8.7 procedure while running | no request under the old key afterwards, a new epoch, E seen first, no raise before new evidence, then confirmation under the new key |
 | `t7-r-awg31-envelope` | AWG S4 = 64 with random trailers on both ends, forward clamp U 1392 | the 144-byte ACK returns in datagrams of many sizes; positive evidence stands; failed sizes show in `pmtu_rr_upper_u` |
 

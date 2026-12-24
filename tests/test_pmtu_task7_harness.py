@@ -3837,6 +3837,17 @@ class ResponderRecorded(EchoRecorded):
     def cli(self, candidate=None, stage="responder", ev=None):
         return super().cli(candidate, stage, ev)
 
+    def rederive(self, cid):
+        """Judge the run again on cell `cid`'s present files, re-bound and
+        re-sealed as a run of its own."""
+        load = lambda n: json.loads(read_bytes(self.path(n)))  # noqa: E731
+        cells, wit = load("lab-observations.json"), load(echo_stage.WITNESSES)
+        cells[cid] = rlab.derive(self.dir, cid, R_PEERS)
+        wit["cells"][cid] = rlab.inventory(self.dir, cid)
+        self.dump("lab-observations.json", cells)
+        self.dump(echo_stage.WITNESSES, wit)
+        self.finish(load("results.json")["meta"])
+
 
 def r_verdict(test, cid, **edit):
     """One synthetic cell with `edit`, derived and judged by its checks."""
@@ -3849,6 +3860,43 @@ def r_verdict(test, cid, **edit):
     except echo_stage.WITNESS_FAILURES as e:
         obs = {"incomplete": str(e)}
     return (obs,) + matrix.evaluate_cell(cell, obs)
+
+
+NEGATIVE = ("t7-r-no-service", "t7-r-wrong-credential")
+# E, then readiness asked for in vain, then the fallback.
+R_WAITING = [(5, r_status("capability", "e"))] + [
+    (t, r_status("readiness", "r", None, 1200, "pending", (n, 0, 0, 0)))
+    for n, t in enumerate((10.5, 11.5, 12.5), 1)] + r_down(20, 3)
+
+
+def _once(field, value):
+    """An edit of the second waiting sample alone: `field` becomes `value`
+    of it, and the next sample shows what it showed before."""
+    def edit(samples):
+        st = samples[2][1]
+        assert st["pmtu_secondary_state"] == "pending"
+        assert value(st[field]) != st[field]
+        st[field] = value(st[field])
+    return edit
+
+
+# What only one sample of a cell that must claim nothing shows: the exit, and
+# the reasons the evaluator gives.
+R_TRANSIENT = {
+    "ready": (_once("pmtu_secondary_state", lambda v: "ready"), 1, (
+        "observed.secondary_ready_seen = True",
+        "missing metric verification.supported",
+        "unsupported: readiness shown at")),
+    "a verified count, taken back": (
+        _once("pmtu_secondary_claims", lambda v: v.replace("verified:0", "verified:1")), 3, (
+            "missing metric confirmations.supported",
+            "missing metric verification.supported",
+            "unsupported: verified ran back at")),
+    "an evidence generation, taken back": (
+        _once("pmtu_evidence_generation", lambda v: str(int(v) + 1)), 3, (
+            "missing metric verification.supported",
+            "unsupported: the evidence generation ran back at")),
+}
 
 
 class ReverseEvidence:
@@ -4481,6 +4529,15 @@ class ResponderManifestTests(unittest.TestCase):
         del m["responder"]
         self.assertTrue(echo_stage.validate(m, R_STAGE))
 
+    def test_every_cell_requires_supported_evidence(self):
+        for c in responder_section()["cells"]:
+            checks = {ch["metric"]: (ch["op"], ch["value"]) for ch in c["checks"]}
+            with self.subTest(c["id"]):
+                self.assertEqual(checks.get("confirmations.supported"), ("==", True))
+                self.assertEqual(checks.get("verification.supported"), ("==", True))
+                self.assertEqual(checks.get("observed.secondary_ready_seen"),
+                                 ("==", c["id"] not in NEGATIVE))
+
     def test_responder_option_must_name_the_candidates_service(self):
         class A:
             responder = os.path.join(PMTU, "task7_responder.py")
@@ -4755,6 +4812,25 @@ class ResponderCellTests(unittest.TestCase):
         # A wrong-credential run whose requests really were under that key.
         self.check("t7-r-wrong-credential", "INCOMPLETE", "bytes give (authentic)",
                    **self.right_key_story())
+
+    def test_negative_cells_show_supported_silence(self):
+        cells = {c["id"]: c for c in responder_section()["cells"]}
+        for cid in NEGATIVE:
+            obs, status, why = r_verdict(self, cid, samples=R_WAITING)
+            self.assertEqual((status, why), ("PASS", []))
+            for judged in ("confirmations", "verification"):
+                with self.subTest(cid, without=judged):
+                    less = dict(obs, **{judged: {k: v for k, v in obs[judged].items()
+                                                 if k != "supported"}})
+                    self.assertEqual(matrix.evaluate_cell(cells[cid], less),
+                                     ("INCOMPLETE", ["missing metric %s.supported" % judged]))
+            for name, (edit, want, reasons) in R_TRANSIENT.items():
+                with self.subTest(cid, name=name):
+                    samples = bound(R_WAITING)
+                    edit(samples)
+                    _, status, why = r_verdict(self, cid, samples=samples)
+                    self.assertEqual(status, {1: "FAIL", 3: "INCOMPLETE"}[want], why)
+                    self.assertIn(reasons[0], " ".join(why))
 
     @staticmethod
     def right_key_story():
@@ -5685,6 +5761,42 @@ class ResponderOmissionRestorationTests(EchoOmissionRestorationTests):
     def test_resealed_confirmation_without_service(self):
         self.resealed(1, "r_confirmed_max", t7_r_no_service={"samples": r_up((1200,)) + r_down(
             20, 3)})
+
+    def test_resealed_transients_of_the_negative_cells(self):
+        """One contradictory sample in a cell that must claim nothing, the
+        run re-derived, re-bound and re-sealed on it: never a PASS, for the
+        reason named, and the exact files put back pass again."""
+        rec = ResponderRecorded(self, {cid: {"samples": R_WAITING} for cid in NEGATIVE})
+        self.assertEqual((rec.code, rec.cli()[0]), (0, 0), rec.report)
+        for cid in NEGATIVE:
+            trace = "lab/%s/status-trace.json" % cid
+            kept = {n: read_bytes(rec.path(n)) for n in (
+                trace, "lab-observations.json", echo_stage.WITNESSES, "results.json",
+                matrix.CLEANUP_RECORD)}
+            for name, (edit, want, reasons) in R_TRANSIENT.items():
+                with self.subTest(cid, name=name):
+                    o = json.loads(kept[trace])
+                    edit(o["samples"])
+                    rec.dump(trace, o)
+                    rec.rederive(cid)
+                    code, out = rec.cli()
+                    self.assertEqual((rec.code, code), (want, want), out)
+                    for reason in reasons:
+                        self.assertIn(reason, out)
+                    for n, data in kept.items():
+                        with open(rec.path(n), "wb") as f:
+                            f.write(data)
+                    code, out = rec.cli()
+                    self.assertEqual(code, 0, out)
+
+    def test_resealed_measured_failure_of_the_negative_cells(self):
+        """Fully supported evidence of the wrong outcome is a FAIL."""
+        for cid in NEGATIVE:
+            samples = R_WAITING[:-1] + [(20, r_status(
+                "local_fallback", "l", None, 1300, "unreachable", (3, 0, 0, 0)))]
+            with self.subTest(cid):
+                self.resealed(1, "final.operational_u = 1300",
+                              **{cid.replace("-", "_"): {"samples": samples}})
 
     def test_proven_cell_failure_is_one(self):
         self.resealed(1, "old_key_requests_after", t7_r_rotation={
