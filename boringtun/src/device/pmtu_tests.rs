@@ -8643,8 +8643,18 @@ mod echo_device {
     /// Apply a section through the Device's UAPI plan path (validation,
     /// preparation, commit) at `now`.
     fn apply(net: &Net, update: &PmtuUpdate, now: u64) -> Result<(), ConfigRefusal> {
+        apply_routed(net, update, now, true)
+    }
+
+    /// [`apply`], with the targets routed to this peer or not.
+    fn apply_routed(
+        net: &Net,
+        update: &PmtuUpdate,
+        now: u64,
+        routed: bool,
+    ) -> Result<(), ConfigRefusal> {
         let tun = net.tun.clone();
-        let routed = |a: IpAddr| a == IpAddr::V4(TARGET) || a == IpAddr::V4(TARGET2);
+        let routed = |a: IpAddr| routed && (a == IpAddr::V4(TARGET) || a == IpAddr::V4(TARGET2));
         let check = EchoCheck {
             tun: &tun,
             routed: &routed,
@@ -10323,6 +10333,367 @@ mod echo_device {
             let (sent, req) = first_probe(&net, now + 10);
             host_send(&net, &service(OLD).reply(&req).unwrap(), sent + 10);
             assert_eq!(net.status(true).secondary, SecondaryOutcome::Ready);
+        }
+
+        // ------------------------- a stopped secondary on a running owner
+
+        /// Why a configured secondary has stopped while its owner goes on.
+        /// (A stopped *owner* is another thing: it refuses every section but
+        /// a disable.)
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Stop {
+            /// AllowedIPs drift (section 7.1).
+            Route,
+            /// A live device-wide profile its readiness does not fit
+            /// (section 4.4).
+            Profile,
+        }
+
+        impl Stop {
+            fn name(self) -> &'static str {
+                match self {
+                    Stop::Route => "target_not_routed",
+                    Stop::Profile => "secondary_unsupported_profile",
+                }
+            }
+        }
+
+        /// AWG framing E still runs with (bootstrap 1200) and no secondary's
+        /// readiness fits.
+        fn wide() -> AmneziaConfig {
+            AmneziaConfig::new(0, 0, 0, 500)
+        }
+
+        fn kind(is_r: bool) -> &'static str {
+            if is_r {
+                "responder"
+            } else {
+                "echo"
+            }
+        }
+
+        /// Both kinds of secondary, stopped in both ways.
+        fn every_stop() -> impl Iterator<Item = (bool, Stop)> {
+            [false, true]
+                .iter()
+                .flat_map(|&r| [Stop::Route, Stop::Profile].iter().map(move |&s| (r, s)))
+        }
+
+        fn first_of(net: &Net, is_r: bool, from: u64) -> (u64, Vec<u8>) {
+            if is_r {
+                first_probe(net, from)
+            } else {
+                first_request(net, from)
+            }
+        }
+
+        fn answer(is_r: bool, request: &[u8]) -> Vec<u8> {
+            if is_r {
+                service(OLD).reply(request).unwrap()
+            } else {
+                host_reply(request)
+            }
+        }
+
+        /// A, whose secondary has stopped, and what stopped it is over: the
+        /// route is back, the framing restored. Neither restarts it. Toward a
+        /// legacy B it had asked its first question, returned here; toward an
+        /// E-capable one it was never selected.
+        fn stopped_net(is_r: bool, stop: Stop, b: Option<Policy>) -> (Net, u64, Option<Vec<u8>>) {
+            let net = Net::new(Some(Policy::Preferred), b);
+            let settings = if is_r {
+                responder_settings(TARGET, "tunnel_host", Some(1200))
+            } else {
+                echo_settings(Some(1200))
+            };
+            let settings = PmtuSettings {
+                bootstrap_u: Some(1200),
+                ..settings
+            };
+            net.hint_owner(true, settings, false, None);
+            let t = net.establish(&ipv4(200, true));
+            let (t, request) = match b {
+                None => {
+                    let (t, r) = first_of(&net, is_r, t);
+                    (t, Some(r))
+                }
+                Some(_) => (t, None),
+            };
+            match stop {
+                Stop::Route => net.owner(true, |o| o.echo_not_routed(t + 10)),
+                Stop::Profile => {
+                    let live = |a: &AmneziaConfig, now| {
+                        live_profile(&mut net.a.peer.lock(), a, MonotonicMillis(now))
+                    };
+                    live(&wide(), t + 10);
+                    live(&net.amnezia, t + 15);
+                }
+            }
+            is_stopped(&net, stop, t + 20);
+            assert_eq!(net.counters(true).controller_errors, 0);
+            (net, t + 20, request)
+        }
+
+        fn is_stopped(net: &Net, stop: Stop, now: u64) {
+            let lines = net.lines(true, now);
+            assert_eq!(lines["pmtu_secondary_state"], "stopped");
+            assert_eq!(lines["pmtu_secondary_stop"], stop.name());
+            assert_eq!(lines["pmtu_stopped"], "none", "the owner goes on");
+            assert!(net.owner(true, |o| o.claim_filter()).is_none());
+        }
+
+        /// Everything a refused section must leave as it was: settings,
+        /// state, generations, deadlines, counters, the adapter, and the
+        /// work each output class holds.
+        fn frozen(net: &Net, now: u64) -> Vec<String> {
+            let mut lines: Vec<String> = net
+                .lines(true, now)
+                .into_iter()
+                .map(|(k, v)| format!("{}={}", k, v))
+                .collect();
+            lines.sort();
+            lines.push(format!("{:?} {:?}", net.status(true), net.counters(true)));
+            net.owner(true, |o| {
+                lines.push(format!(
+                    "{:?} {:?} {:?} {:?} {:?} {} {:?}",
+                    o.echo_state(),
+                    o.echo_epochs(),
+                    o.output_ids(),
+                    o.codec().initiated_handle(),
+                    o.initiated_network_deadline(),
+                    o.test_recovery_cap(),
+                    o.last_cancel().map(|c| c.reason),
+                ))
+            });
+            lines
+        }
+
+        /// Section 9.4a, UAPI row "required | I or R": a section that leaves
+        /// a secondary configured under `endpoint_required` is refused, also
+        /// while that secondary has stopped, and nothing of it is applied.
+        /// Its removal in the same section makes it valid.
+        #[test]
+        fn task7_r_stopped_secondary_refuses_required() {
+            const REQUIRED: (&str, &str) = ("pmtu_policy", "endpoint_required");
+            for (is_r, stop) in every_stop() {
+                let (net, t, _) = stopped_net(is_r, stop, None);
+                let again = ("pmtu_secondary", kind(is_r));
+                let before = frozen(&net, t + 10);
+                for more in [
+                    vec![],
+                    vec![("pmtu_fallback_u", "none")],
+                    vec![("pmtu_max_outer", "1400")],
+                    vec![again],
+                    vec![again, ("pmtu_fallback_u", "none")],
+                ] {
+                    let mut keys = vec![REQUIRED];
+                    keys.extend(more);
+                    assert_eq!(
+                        apply(&net, &echo_update(&keys), t + 10),
+                        Err(ConfigRefusal::Invalid),
+                        "{} {:?} {:?}",
+                        kind(is_r),
+                        stop,
+                        keys
+                    );
+                    assert_eq!(frozen(&net, t + 10), before, "{:?}", keys);
+                }
+                let s = net.status(true);
+                apply(
+                    &net,
+                    &echo_update(&[REQUIRED, ("pmtu_secondary", "none")]),
+                    t + 10,
+                )
+                .unwrap();
+                let lines = net.lines(true, t + 10);
+                assert_eq!(lines["pmtu_policy"], "endpoint_required");
+                assert_eq!(lines["pmtu_secondary"], "none");
+                removed_once(&net, &s, Reason::ProfileChanged, 1);
+            }
+        }
+
+        /// One committed removal (section 9.4b A and row SU-E): one new
+        /// secondary and one new evidence generation, E restarted at no
+        /// higher size, nothing of the secondary left, no controller error.
+        fn removed_once(net: &Net, before: &Status, reason: Reason, profiles: u64) {
+            let s = net.status(true);
+            assert_eq!(net.counters(true).controller_errors, 0);
+            assert_eq!(s.secondary_generation, before.secondary_generation + 1);
+            assert_eq!(s.binding.evidence, before.binding.evidence + 1);
+            assert_eq!(s.binding.profile, before.binding.profile + profiles);
+            assert_eq!((s.state, s.tier), (State::Capability, Tier::E));
+            assert_eq!((s.reason, s.confirmed), (reason, None));
+            assert!(s.operational.unwrap() <= before.operational.unwrap());
+            assert_eq!(s.secondary, SecondaryOutcome::None);
+            net.owner(true, |o| {
+                assert!(o.echo_state().is_none(), "no adapter, epoch, sink or slot");
+                assert!(o.claim_filter().is_none());
+            });
+        }
+
+        /// Row SU-E for a secondary that had already stopped. E's request is
+        /// outstanding -- accepted, or held on EAGAIN -- when it is removed:
+        /// the one transition retires it, its answer or its bytes count for
+        /// nothing afterwards, and E goes on to its own result.
+        #[test]
+        fn task7_r_stopped_secondary_removed_once() {
+            let none = echo_update(&[("pmtu_secondary", "none")]);
+            for (is_r, stop) in every_stop() {
+                // An E-capable B, whose CAP_ACK is delayed past the removal.
+                let (net, t, _) = stopped_net(is_r, stop, Some(Policy::Preferred));
+                let mut now = t;
+                let mut late = None;
+                while late.is_none() {
+                    now += 250;
+                    assert!(now < t + 60_000, "{:?}", net.status(true));
+                    step_with(&net, now, &mut |to_a, d, _| {
+                        let ack = to_a && d.len() == ACK_U;
+                        if ack {
+                            late = Some(d.clone());
+                        }
+                        !ack
+                    });
+                }
+                let before = net.status(true);
+                assert_eq!(before.state, State::Capability);
+                assert_eq!(before.pending_count, 1, "outstanding");
+                apply(&net, &none, now + 10).unwrap();
+                removed_once(&net, &before, Reason::Config, 0);
+                let lines = net.lines(true, now + 10);
+                assert_eq!(lines["pmtu_secondary"], "none");
+                assert_eq!(lines["pmtu_reason"], "config");
+                net.ingress(true, &late.unwrap(), net.b.addr, false, now + 20);
+                let s = net.status(true);
+                assert_ne!(s.capability, crate::pmtu::CapabilityOutcome::Confirmed);
+                assert_eq!((s.state, s.confirmed), (State::Capability, None));
+                // Removing what is absent is no change at all.
+                let gone = frozen(&net, now + 30);
+                apply(&net, &none, now + 30).unwrap();
+                assert_eq!(frozen(&net, now + 30), gone);
+                let end = super::super::drive_complete(&net, now + 30);
+                assert_eq!(net.status(true).tier, Tier::E);
+                assert!(requests(&net).is_empty() && probes(&net).is_empty());
+                assert_eq!(net.lines(true, end)["pmtu_secondary"], "none");
+                assert_eq!(net.counters(true).controller_errors, 0);
+                drop(net);
+
+                // A legacy B, and E's next request held unsent.
+                let (net, t, _) = stopped_net(is_r, stop, None);
+                let (now, held) = hold(&net, t, Kind::CapReq);
+                let (before, sent) = (net.status(true), net.counters(true));
+                apply(&net, &none, now + 1).unwrap();
+                removed_once(&net, &before, Reason::Config, 0);
+                assert_eq!(net.counters(true).canceled, sent.canceled + 1);
+                net.writable(true, now + 2);
+                assert!(net.take(false).iter().all(|(d, _, _)| *d != held));
+                // E's own terminal failure then ends at the configured L.
+                let mut now = now + 2;
+                let mut caps = 0;
+                while net.status(true).state != State::LocalFallback {
+                    now += 250;
+                    assert!(now < t + 300_000, "{:?}", net.status(true));
+                    net.write(true, &ipv4(208, true), now);
+                    step_with(&net, now, &mut |to_a, d, _| {
+                        caps += usize::from(!to_a && d.len() == CAP_REQ_U);
+                        true
+                    });
+                    assert!(requests(&net).is_empty() && probes(&net).is_empty());
+                }
+                assert!(caps >= 3, "E's demand went on: {} CAP_REQs", caps);
+                assert_eq!(net.counters(true).controller_errors, 0);
+            }
+        }
+
+        /// Naming a stopped secondary again restarts it, alone or together
+        /// with a profile change: one transition, both applied, E first. The
+        /// other change alone leaves it stopped, and a section that names it
+        /// while its route or profile is still unfit changes nothing.
+        #[test]
+        fn task7_r_stopped_secondary_restarts_with_profile() {
+            for (is_r, stop) in every_stop() {
+                for profile in [false, true] {
+                    let (mut net, t, old) = stopped_net(is_r, stop, None);
+                    let old = answer(is_r, &old.unwrap());
+                    let mut keys = vec![("pmtu_secondary", kind(is_r))];
+                    if profile {
+                        keys.push(("pmtu_fallback_u", "none"));
+                    }
+                    let section = echo_update(&keys);
+
+                    // An unrelated change alone: applied, still stopped.
+                    let before = net.status(true);
+                    apply(&net, &echo_update(&[("pmtu_max_outer", "1400")]), t + 1).unwrap();
+                    assert_eq!(net.lines(true, t + 1)["pmtu_max_outer"], "1400");
+                    is_stopped(&net, stop, t + 1);
+                    let s = net.status(true);
+                    assert_eq!(s.secondary_generation, before.secondary_generation);
+                    assert_eq!(s.binding.profile, before.binding.profile + 1);
+
+                    // Still unrouted, then a profile it still does not fit.
+                    let before = frozen(&net, t + 2);
+                    assert_eq!(
+                        apply_routed(&net, &section, t + 2, false),
+                        Err(ConfigRefusal::Invalid)
+                    );
+                    assert_eq!(frozen(&net, t + 2), before);
+                    let narrow = std::mem::replace(&mut net.amnezia, wide());
+                    assert_eq!(apply(&net, &section, t + 2), Err(ConfigRefusal::Invalid));
+                    net.amnezia = narrow;
+                    assert_eq!(frozen(&net, t + 2), before);
+
+                    let before = net.status(true);
+                    apply(&net, &section, t + 3).unwrap();
+                    let s = net.status(true);
+                    let lines = net.lines(true, t + 3);
+                    assert_eq!(lines["pmtu_secondary_state"], "configured", "{:?}", lines);
+                    assert_eq!(lines["pmtu_secondary_stop"], "none");
+                    assert_eq!(lines["pmtu_max_outer"], "1400");
+                    let (fallback, reason) = match profile {
+                        true => ("none", Reason::ProfileChanged),
+                        false => ("1200", Reason::TargetChanged),
+                    };
+                    assert_eq!(lines["pmtu_fallback_u"], fallback);
+                    assert_eq!(s.reason, reason);
+                    assert_eq!(net.counters(true).controller_errors, 0);
+                    assert_eq!(s.secondary_generation, before.secondary_generation + 1);
+                    assert_eq!(s.binding.evidence, before.binding.evidence + 1);
+                    let profiles = before.binding.profile + u64::from(profile);
+                    assert_eq!(s.binding.profile, profiles);
+                    assert_eq!((s.state, s.tier), (State::Capability, Tier::E));
+                    assert_eq!((s.secondary, s.confirmed), (SecondaryOutcome::None, None));
+                    assert!(s.operational.unwrap() <= before.operational.unwrap());
+                    // The restarted adapter's own epoch, reserved at once.
+                    let (epochs, filter) = epochs_and_filter(&net);
+                    assert_eq!(epochs.last().unwrap().0, s.binding.evidence);
+                    assert!(filter.is_some());
+                    // The answer from before the stop earns nothing now.
+                    host_send(&net, &old, t + 4);
+                    assert_eq!(counters(&net).verified, 0);
+                    assert_ne!(net.status(true).secondary, SecondaryOutcome::Ready);
+
+                    // E first, then a readiness that counts.
+                    let mut now = t + 4;
+                    let mut caps = 0;
+                    let request = loop {
+                        now += 250;
+                        assert!(now < t + 300_000, "{:?}", net.status(true));
+                        net.write(true, &ipv4(208, true), now);
+                        step_with(&net, now, &mut |to_a, d, _| {
+                            caps += usize::from(!to_a && d.len() == CAP_REQ_U);
+                            true
+                        });
+                        let asked = if is_r { probes(&net) } else { requests(&net) };
+                        if let Some(r) = asked.into_iter().next() {
+                            break r;
+                        }
+                    };
+                    assert!(caps >= 3, "E failed first: {} CAP_REQs", caps);
+                    host_send(&net, &answer(is_r, &request), now + 10);
+                    assert_eq!(counters(&net).verified, 1);
+                    assert_eq!(net.status(true).secondary, SecondaryOutcome::Ready);
+                    assert_eq!(net.counters(true).controller_errors, 0);
+                }
+            }
         }
 
         /// A sealed request held on EAGAIN leaves only while its flow still

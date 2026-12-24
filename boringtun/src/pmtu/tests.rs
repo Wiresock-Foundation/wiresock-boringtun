@@ -6413,6 +6413,101 @@ fn secondary_update_su2_e_active_inactive_credential_change_no_readiness() {
     }
 }
 
+/// Row SU-E for a secondary whose adapter had stopped: the configuration in
+/// force carries none, so `on_event` refuses none to none as ever (row SU-F,
+/// nothing changed), and the owner's own entry makes the one update of it.
+#[test]
+fn stopped_secondary_removal_is_one_update() {
+    for tier in [Tier::I, Tier::R] {
+        for profile in [false, true] {
+            let (mut c, old) = e_base_for_updates(secondary_profile(tier), 54000, 1400);
+            full_sent(&mut c, old, 56000);
+            let stop = c.secondary_not_routed(MonotonicMillis(56010), [3; 16]);
+            assert_eq!(stop.error, None);
+            let pending = event(&mut c, 57000, Event::Tick).probe.unwrap();
+            assert_eq!(pending.kind, RequestKind::Capability);
+            full_sent(&mut c, pending, 57000);
+            let before = c.status();
+            let demand = before.activation_deadline;
+            let waiting = c.test_pending();
+            assert_eq!(waiting.unwrap().0, pending);
+            assert_eq!(c.test_config().secondary, None);
+
+            let refused = update_secondary(&mut c, 57010, None, [4; 16]);
+            assert_eq!(
+                refused.error,
+                Some(EventError::InvalidConfig(ConfigError::InvalidProfile))
+            );
+            let config = c.test_config();
+            let change = |config: Config, epoch_nonce: [u8; 16]| match profile {
+                false => Event::SecondaryChanged {
+                    config,
+                    epoch_nonce,
+                },
+                true => Event::ProfileChanged {
+                    profile: before.binding.profile + 1,
+                    config,
+                    epoch_nonce,
+                },
+            };
+            // The entry relaxes that one rule: time, nonce and a foreign
+            // field are still refused.
+            let foreign = Config {
+                peer: config.peer + 1,
+                ..config
+            };
+            for (at, event) in [
+                (56999, change(config, [4; 16])),
+                (57010, change(config, [0; 16])),
+                (57010, change(config, [3; 16])),
+                (57010, change(foreign, [4; 16])),
+            ] {
+                let a = c.stopped_secondary_removed(MonotonicMillis(at), event);
+                assert!(a.error.is_some());
+            }
+            assert_eq!(c.status(), before);
+            assert_eq!(c.test_pending(), waiting);
+
+            // At the earliest admissible time: no refusal moved the clock.
+            let a = c.stopped_secondary_removed(MonotonicMillis(57000), change(config, [4; 16]));
+            assert_eq!(a.error, None);
+            let s = c.status();
+            let reason = match profile {
+                false => Reason::Config,
+                true => Reason::ProfileChanged,
+            };
+            assert_eq!(
+                a.cancellation,
+                Some(Cancellation {
+                    handle: pending.handle,
+                    reason
+                })
+            );
+            assert_eq!((s.tier, s.state), (Tier::E, State::Capability));
+            assert_eq!((s.reason, s.secondary), (reason, SecondaryOutcome::None));
+            assert_eq!(s.secondary_generation, before.secondary_generation + 1);
+            assert_eq!(s.binding.evidence, before.binding.evidence + 1);
+            assert!(s.operational <= before.operational);
+            assert_eq!(s.activation_deadline, demand, "the demand goes on");
+            assert!(c.retained_secondary_epoch().is_none());
+            // The retired request's own late answer changes nothing.
+            event(
+                &mut c,
+                57020,
+                Event::Capability(CapabilityConfirmed::new(
+                    rec(pending, 57020),
+                    [2; 16],
+                    1,
+                    u(1472),
+                )),
+            );
+            assert_eq!(c.status().capability, CapabilityOutcome::Pending);
+            let next = event(&mut c, 58000, Event::Tick).probe.unwrap();
+            assert_eq!(next.kind, RequestKind::Capability);
+        }
+    }
+}
+
 fn su3_update(tier: Tier) -> (Controller, ProbeRequest) {
     let (mut c, old) = secondary_base(tier);
     full_sent(&mut c, old, 101015);

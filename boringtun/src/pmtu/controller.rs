@@ -371,12 +371,31 @@ impl Controller {
     }
     /// All timestamps are supplied by the caller. Invalid updates and time regression consume nothing.
     pub fn on_event(&mut self, now: MonotonicMillis, event: Event) -> Actions {
+        self.transition(now, event, false)
+    }
+
+    /// `event`, a secondary or profile change that also removes a configured
+    /// secondary whose adapter had stopped. The stop took it out of the
+    /// configuration in force, so `event` cannot show the removal; it is
+    /// still the one committed update of section 9.4b (row SU-E), with that
+    /// update's secondary generation. Every other event goes to
+    /// [`Self::on_event`], where `none` to `none` stays invalid.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
+    pub(crate) fn stopped_secondary_removed(
+        &mut self,
+        now: MonotonicMillis,
+        event: Event,
+    ) -> Actions {
+        self.transition(now, event, true)
+    }
+
+    fn transition(&mut self, now: MonotonicMillis, event: Event, removes_stopped: bool) -> Actions {
         let mut a = Actions::default();
         if self.now.is_some_and(|last| now.0 < last) {
             a.error = Some(EventError::TimeRegression);
             return a;
         }
-        if let Err(error) = self.validate_event(event) {
+        if let Err(error) = self.validate_event(event, removes_stopped) {
             a.error = Some(error);
             return a;
         }
@@ -407,7 +426,13 @@ impl Controller {
                 config,
                 epoch_nonce,
             } => {
-                self.change(config, epoch_nonce, Change::Path(path), &mut a);
+                self.change(
+                    config,
+                    epoch_nonce,
+                    Change::Path(path),
+                    removes_stopped,
+                    &mut a,
+                );
                 true
             }
             Event::ProfileChanged {
@@ -415,7 +440,13 @@ impl Controller {
                 config,
                 epoch_nonce,
             } => {
-                self.change(config, epoch_nonce, Change::Profile(profile), &mut a);
+                self.change(
+                    config,
+                    epoch_nonce,
+                    Change::Profile(profile),
+                    removes_stopped,
+                    &mut a,
+                );
                 true
             }
             Event::SecondaryChanged {
@@ -423,7 +454,13 @@ impl Controller {
                 epoch_nonce,
             } => {
                 let reason = self.secondary_update_reason(config);
-                self.change(config, epoch_nonce, Change::Secondary(reason), &mut a);
+                self.change(
+                    config,
+                    epoch_nonce,
+                    Change::Secondary(reason),
+                    removes_stopped,
+                    &mut a,
+                );
                 if self.config.policy == Policy::Disabled {
                     return a;
                 }
@@ -888,7 +925,7 @@ impl Controller {
             _ => Ok(()),
         }
     }
-    fn validate_event(&self, event: Event) -> Result<(), EventError> {
+    fn validate_event(&self, event: Event, removes_stopped: bool) -> Result<(), EventError> {
         let restart = match event {
             Event::PathChanged {
                 path,
@@ -927,7 +964,7 @@ impl Controller {
                     return Err(EventError::InvalidBinding);
                 }
                 self.target_keeps_credential(&config)?;
-                if config.secondary != self.config.secondary
+                if (removes_stopped || config.secondary != self.config.secondary)
                     && self.secondary_generation == u64::MAX
                 {
                     return Err(EventError::Exhausted);
@@ -945,7 +982,9 @@ impl Controller {
                     secondary: self.config.secondary,
                     ..config
                 }) != self.config
-                    || (config.secondary.is_none() && self.config.secondary.is_none())
+                    || (config.secondary.is_none()
+                        && self.config.secondary.is_none()
+                        && !removes_stopped)
                 {
                     return Err(EventError::InvalidConfig(ConfigError::InvalidProfile));
                 }
@@ -983,7 +1022,14 @@ impl Controller {
         }
         self.recovery_cap = self.recovery_cap.min(self.hard_max);
     }
-    fn change(&mut self, config: Config, nonce: [u8; 16], change: Change, a: &mut Actions) {
+    fn change(
+        &mut self,
+        config: Config,
+        nonce: [u8; 16],
+        change: Change,
+        removes_stopped: bool,
+        a: &mut Actions,
+    ) {
         let reason = match change {
             Change::Path(_) => Reason::PathChanged,
             Change::Profile(_) => Reason::ProfileChanged,
@@ -999,7 +1045,10 @@ impl Controller {
         // A path or profile change that also replaces the secondary is that
         // secondary update too (section 9.4b A.1): one transition, one new
         // secondary generation. Reserved by validate_event before admission.
-        if matches!(change, Change::Secondary(_)) || config.secondary != self.config.secondary {
+        if matches!(change, Change::Secondary(_))
+            || config.secondary != self.config.secondary
+            || removes_stopped
+        {
             self.secondary_generation += 1;
         }
         // A path change invalidates delivery evidence but keeps the previous

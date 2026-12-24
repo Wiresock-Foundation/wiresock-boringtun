@@ -2683,6 +2683,26 @@ impl PeerPmtu {
         strict: bool,
         endpoint: Option<SocketAddr>,
     ) -> Result<PreparedProfile, ConfigRefusal> {
+        self.prepare_change(settings, amnezia, strict, endpoint, false)
+    }
+
+    /// [`Self::prepare_profile`]; with `restart`, `settings` also name the
+    /// configured secondary again, whose adapter had stopped: it is validated
+    /// and runs again with the very transition that applies any other change
+    /// of theirs.
+    fn prepare_change(
+        &self,
+        settings: PmtuSettings,
+        amnezia: &AmneziaConfig,
+        strict: bool,
+        endpoint: Option<SocketAddr>,
+        restart: bool,
+    ) -> Result<PreparedProfile, ConfigRefusal> {
+        // What the section leaves configured decides, running or stopped
+        // (section 9.4a): the filter below is about the runtime only.
+        if strict && settings.policy == Policy::Required && settings.secondary.is_some() {
+            return Err(ConfigRefusal::Invalid);
+        }
         let mandatory = match preflight(&settings, amnezia) {
             Ok(m) => m,
             Err(e) if strict => return Err(e),
@@ -2692,7 +2712,7 @@ impl PeerPmtu {
         let local_u = local_u(self.pin, self.family, headers);
         // The secondary the controller runs: the section's, unless an
         // unchanged one is stopped (a stop lasts until it is named again).
-        let changed = settings.secondary != self.settings.secondary;
+        let changed = restart || settings.secondary != self.settings.secondary;
         let secondary_only = changed
             && PmtuSettings {
                 secondary: self.settings.secondary.clone(),
@@ -2712,6 +2732,7 @@ impl PeerPmtu {
             local_u.max(1),
             self.pin.is_some_and(|p| p.qualified),
         )?;
+        let mut fits = config.secondary_accepted();
         if secondary_only {
             // A same-path secondary update repeats the configuration in
             // force in every other field (section 9.4b part C), including a
@@ -2720,9 +2741,10 @@ impl PeerPmtu {
                 secondary: config.secondary,
                 ..self.controller.config()
             };
+            fits &= config.secondary_accepted();
         }
         let mut secondary_dropped = false;
-        if config.secondary.is_some() && !config.secondary_accepted() {
+        if !fits {
             if strict {
                 return Err(ConfigRefusal::Invalid);
             }
@@ -2797,46 +2819,11 @@ impl PeerPmtu {
             config,
             nonce,
             secondary_only,
+            restart,
             secondary_dropped,
             echo_epoch,
             echo_source: None,
         })
-    }
-
-    /// Restart a stopped secondary adapter with its unchanged settings: one
-    /// `SecondaryChanged` with the secondary back in the configuration.
-    pub(super) fn prepare_secondary_restart(
-        &self,
-        amnezia: &AmneziaConfig,
-        endpoint: Option<SocketAddr>,
-    ) -> Result<PreparedProfile, ConfigRefusal> {
-        let mut p = self.prepare_profile(self.settings.clone(), amnezia, true, endpoint)?;
-        let headers = self.headers();
-        let config = controller_config(
-            &self.settings,
-            &p.mandatory,
-            self.id,
-            self.family,
-            headers,
-            local_u(self.pin, self.family, headers).max(1),
-            self.pin.is_some_and(|pin| pin.qualified),
-        )?;
-        if config.secondary.is_some() && !config.secondary_accepted() {
-            return Err(ConfigRefusal::Invalid);
-        }
-        let config = Config {
-            secondary: config.secondary,
-            ..self.controller.config()
-        };
-        Controller::new(config, p.nonce).map_err(|_| ConfigRefusal::Invalid)?;
-        if let Some(s) = config.secondary {
-            // The restarted adapter's epoch (section 9.4b A.4).
-            p.echo_epoch = Some(Epoch::draw(s.tier, &self.entropy).ok_or(ConfigRefusal::Entropy)?);
-        }
-        p.config = config;
-        p.gen = self.profile_gen;
-        p.secondary_only = true;
-        Ok(p)
     }
 
     /// The controller's view of the secondary after a committed change: the
@@ -2873,6 +2860,11 @@ impl PeerPmtu {
             return;
         }
         let epoch = p.echo_epoch.take();
+        // The section removes a secondary that had stopped: the controller's
+        // configuration has carried none since the stop.
+        let removes_stopped = self.echo.is_some()
+            && p.settings.secondary.is_none()
+            && self.controller.config().secondary.is_none();
         if p.secondary_only {
             if p.gen != self.profile_gen {
                 self.fail_closed(now, "stale_profile_plan");
@@ -2882,16 +2874,16 @@ impl PeerPmtu {
             // the pending request is retired by the controller, nothing is
             // raised; never a selection or readiness event.
             let now = now.0.max(self.last_now);
-            let restart = self.echo.as_ref().is_some_and(|a| a.stopped.is_some());
-            self.update_echo(p.settings.secondary.clone(), p.secondary_dropped, restart);
+            let echo = p.settings.secondary.clone();
+            self.update_echo(echo, p.secondary_dropped, p.restart);
             self.settings = p.settings;
-            self.pending_probe = None;
-            self.event(
+            self.commit_event(
                 now,
                 Event::SecondaryChanged {
                     config: p.config,
                     epoch_nonce: p.nonce,
                 },
+                removes_stopped,
             );
             self.install_echo_epoch(epoch, p.echo_source, now);
             return;
@@ -2916,16 +2908,35 @@ impl PeerPmtu {
             }
         }
         self.pending_probe = None;
-        self.update_echo(echo, p.secondary_dropped, false);
-        self.event(
+        self.update_echo(echo, p.secondary_dropped, p.restart);
+        self.commit_event(
             now,
             Event::ProfileChanged {
                 profile: self.profile_gen,
                 config: p.config,
                 epoch_nonce: p.nonce,
             },
+            removes_stopped,
         );
         self.install_echo_epoch(epoch, p.echo_source, now);
+    }
+
+    /// The controller's one transition of a committed change. A request that
+    /// waited to be sealed goes with the transition that retires it, never
+    /// without one.
+    fn commit_event(&mut self, now: u64, event: Event, removes_stopped: bool) {
+        if self.stopped.is_some() {
+            return;
+        }
+        let now_ms = MonotonicMillis(now);
+        let a = match removes_stopped {
+            true => self.controller.stopped_secondary_removed(now_ms, event),
+            false => self.controller.on_event(now_ms, event),
+        };
+        if a.error.is_none() {
+            self.pending_probe = None;
+        }
+        self.absorb(now, a);
     }
 
     /// An owner just attached with a configured secondary: its first epoch is
@@ -5773,6 +5784,9 @@ pub(super) struct PreparedProfile {
     /// Only the secondary changed: one `SecondaryChanged` (section 9.4b),
     /// no profile generation.
     secondary_only: bool,
+    /// The section names the stopped secondary again: its adapter runs from
+    /// the commit on, with whatever else the commit changes.
+    restart: bool,
     /// A live change made the configured secondary unsupportable: it stops
     /// with `secondary_unsupported_profile` while E continues (section 4.4).
     secondary_dropped: bool,
@@ -6004,26 +6018,17 @@ fn prepare_profile_plan(
     if next.policy == Policy::Disabled && (echo_keys || current.is_some()) {
         validate_inert(&next, amnezia, endpoint)?;
     }
+    // A stopped secondary adapter restarts when the section names the
+    // secondary again, even with unchanged values.
+    let restart = echo_keys
+        && next.secondary.is_some()
+        && current
+            .and_then(|o| o.echo.as_ref())
+            .is_some_and(|a| a.stopped.is_some());
     match (current, next.policy) {
         (None, Policy::Disabled) if next.secondary != inert => Ok(Plan::Inert(next.secondary)),
         (None, Policy::Disabled) => Ok(Plan::Keep),
         (Some(_), Policy::Disabled) => Ok(disable_plan(next.secondary)),
-        // A stopped secondary adapter restarts when the section names the
-        // secondary again, even with unchanged values.
-        (Some(owner), _)
-            if next == base
-                && echo_keys
-                && owner.echo.as_ref().is_some_and(|a| a.stopped.is_some()) =>
-        {
-            Ok(Plan::Update(
-                Box::new(
-                    owner
-                        .prepare_secondary_restart(amnezia, endpoint)?
-                        .with_source(check.tun),
-                ),
-                update.activate,
-            ))
-        }
         (None, _) => {
             PeerPmtu::validate(&next, amnezia, endpoint)?;
             ensure()?;
@@ -6033,11 +6038,11 @@ fn prepare_profile_plan(
             }
             Ok(Plan::Attach(Box::new(owner), update.activate))
         }
-        (Some(_), _) if next == base => Ok(unchanged(update.activate)),
+        (Some(_), _) if next == base && !restart => Ok(unchanged(update.activate)),
         (Some(owner), _) => Ok(Plan::Update(
             Box::new(
                 owner
-                    .prepare_profile(next, amnezia, true, endpoint)?
+                    .prepare_change(next, amnezia, true, endpoint, restart)?
                     .with_source(check.tun),
             ),
             update.activate,

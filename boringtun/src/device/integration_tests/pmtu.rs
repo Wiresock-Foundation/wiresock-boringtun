@@ -5341,6 +5341,260 @@ mod task7_i_uapi {
         );
     }
 
+    // ------------------------- a stopped secondary on a running owner
+
+    /// The two kinds of secondary a section can name again, by its keys.
+    fn kinds() -> [(&'static str, String); 2] {
+        [
+            (
+                "echo",
+                "pmtu_secondary=echo\npmtu_secondary_target=10.96.0.2".to_owned(),
+            ),
+            ("responder", responder()),
+        ]
+    }
+
+    /// Stop the configured secondary of `peer`, whose owner goes on, and end
+    /// the cause again: another peer takes the target's prefix and gives it
+    /// up, or the Device's framing outgrows the secondary's readiness and
+    /// shrinks back. Neither end restarts it.
+    fn stop_secondary(d: &mut Dev, peer: &PublicKey, stop: &str) {
+        let other = encode(key().as_bytes());
+        let steps = match stop {
+            "target_not_routed" => [
+                format!("public_key={}\nallowed_ip=10.96.0.2/32", other),
+                format!("public_key={}\nremove=true", other),
+            ],
+            _ => ["s4=500".to_owned(), "s4=0".to_owned()],
+        };
+        for step in &steps {
+            assert_eq!(d.set(step), UAPI_OK, "{}", step);
+            let st = d.status(peer);
+            assert_eq!(st.get("pmtu_secondary_state"), Some("stopped"));
+            assert_eq!(st.get("pmtu_secondary_stop"), Some(stop));
+            assert_eq!(st.get("pmtu_stopped"), Some("none"));
+        }
+    }
+
+    /// A peer with `keys`, on a qualified path and a clock that stands still.
+    fn stopped_peer(keys: &str, stop: &str) -> (Dev, PublicKey) {
+        let process = Arc::new(ProcessPmtu::with_manual_clock(1));
+        let mut d = Dev::new(false, &process);
+        install_tun(&d, IP_A, IP6_A);
+        let peer = key();
+        let s = section(
+            &peer,
+            &format!(
+                "endpoint=127.0.0.1:9\npmtu_policy=endpoint_preferred\npmtu_fallback_u=1200\n\
+                 pmtu_bootstrap_u=1200\n{}",
+                keys
+            ),
+        );
+        assert_eq!(d.set(&s), UAPI_OK);
+        stop_secondary(&mut d, &peer, stop);
+        (d, peer)
+    }
+
+    /// The one owner's controller errors and both generations.
+    fn owner_facts(d: &Dev) -> (u64, u64, u64) {
+        let dv = d.handle.device.read();
+        let peer = dv.pmtu.owners.values().next().unwrap().lock();
+        let o = peer.pmtu.as_ref().unwrap();
+        let s = o.controller_status();
+        (
+            o.counters().controller_errors,
+            s.secondary_generation,
+            s.binding.evidence,
+        )
+    }
+
+    const STOPS: [&str; 2] = ["target_not_routed", "secondary_unsupported_profile"];
+
+    /// Contract section 9.4a: `endpoint_required` with a secondary that
+    /// stays configured is EINVAL also while it is stopped. Nothing of the
+    /// section is applied: `get=1` prints the same text before and after.
+    #[test]
+    fn uapi_stopped_secondary_required_refused() {
+        isolated(
+            module_path!(),
+            "uapi_stopped_secondary_required_refused",
+            SCENARIO_LIMIT,
+            || {
+                for (name, keys) in kinds() {
+                    for stop in STOPS {
+                        let (mut d, peer) = stopped_peer(&keys, stop);
+                        let required = |more: &str| {
+                            format!(
+                                "public_key={}\npmtu_policy=endpoint_required{}",
+                                encode(peer.as_bytes()),
+                                more
+                            )
+                        };
+                        let (before, facts) = (d.get(), owner_facts(&d));
+                        for more in [
+                            String::new(),
+                            "\npmtu_fallback_u=none".to_owned(),
+                            format!("\npmtu_secondary={}", name),
+                            format!(
+                                "\nendpoint=127.0.0.1:10\npersistent_keepalive_interval=25\n\
+                                 preshared_key={}\nreplace_allowed_ips=true\n\
+                                 allowed_ip=10.96.0.0/16\npmtu_max_outer=1400",
+                                "11".repeat(32)
+                            ),
+                        ] {
+                            assert_eq!(d.set(&required(&more)), EINVAL, "{} {}", stop, more);
+                            assert_eq!(d.get(), before, "{} {}: not applied", stop, more);
+                            assert_eq!(owner_facts(&d), facts);
+                        }
+                        assert_eq!(d.set(&required("\npmtu_secondary=none")), UAPI_OK);
+                        let st = d.status(&peer);
+                        assert_eq!(st.get("pmtu_policy"), Some("endpoint_required"));
+                        assert_eq!(st.get("pmtu_secondary"), Some("none"));
+                        assert_eq!(owner_facts(&d), (0, facts.1 + 1, facts.2 + 1));
+                    }
+                }
+            },
+        );
+    }
+
+    /// Row SU-E: `pmtu_secondary=none` on a preferred peer whose secondary
+    /// has stopped is one committed removal; repeated, it is no change.
+    #[test]
+    fn uapi_stopped_secondary_removed_once() {
+        isolated(
+            module_path!(),
+            "uapi_stopped_secondary_removed_once",
+            SCENARIO_LIMIT,
+            || {
+                for (_, keys) in kinds() {
+                    for stop in STOPS {
+                        let (mut d, peer) = stopped_peer(&keys, stop);
+                        let facts = owner_facts(&d);
+                        assert_eq!(facts.0, 0);
+                        let none = section(&peer, "pmtu_secondary=none");
+                        assert_eq!(d.set(&none), UAPI_OK);
+                        let st = d.status(&peer);
+                        assert_eq!(st.get("pmtu_secondary"), Some("none"));
+                        assert_eq!(st.get("pmtu_policy"), Some("endpoint_preferred"));
+                        assert_eq!(owner_facts(&d), (0, facts.1 + 1, facts.2 + 1));
+                        let gone = d.get();
+                        assert_eq!(d.set(&none), UAPI_OK);
+                        assert_eq!(d.get(), gone);
+                        assert_eq!(owner_facts(&d), (0, facts.1 + 1, facts.2 + 1));
+                    }
+                }
+            },
+        );
+    }
+
+    /// The whole Device: a drifted route stops the secondary, a section
+    /// gives the route back, names the secondary again and changes the
+    /// profile, and discovery then runs to a confirmed Base through it.
+    #[cfg(feature = "mock-instant")]
+    fn uapi_stopped_secondary_restarts_with_profile_body() {
+        use crate::pmtu::responder::tests::Service;
+        for (name, keys) in kinds() {
+            let process = Arc::new(ProcessPmtu::with_manual_clock(1));
+            let mut a = Side::policy("endpoint_preferred")
+                .activated()
+                .with("pmtu_fallback_u=1200");
+            for line in keys.lines() {
+                a = a.with(line);
+            }
+            let mut pair =
+                Pair::on_process_tun(process, false, false, a, Side::policy("legacy"), "", true);
+            let peer_b = pair.b.public;
+            let take = format!(
+                "public_key={}\nallowed_ip={}/32",
+                encode(key().as_bytes()),
+                IP_B
+            );
+            assert_eq!(pair.a.set(&take), UAPI_OK);
+            let again = |routed: bool, more: &str| {
+                let route = match routed {
+                    true => format!("\nallowed_ip={}/32", IP_B),
+                    false => String::new(),
+                };
+                format!("public_key={}{}{}", encode(peer_b.as_bytes()), route, more)
+            };
+            let restart = format!("\npmtu_secondary={}\npmtu_fallback_u=none", name);
+            // Unrouted: refused whole. The change alone: applied, stopped.
+            assert_eq!(pair.a.set(&again(false, &restart)), EINVAL);
+            let st = pair.a_status();
+            assert_eq!(st.get("pmtu_secondary_stop"), Some("target_not_routed"));
+            assert_eq!(st.get("pmtu_fallback_u"), Some("1200"));
+            assert_eq!(pair.a.set(&again(false, "\npmtu_fallback_u=1190")), UAPI_OK);
+            let st = pair.a_status();
+            assert_eq!(st.get("pmtu_secondary_state"), Some("stopped"));
+            assert_eq!(st.get("pmtu_fallback_u"), Some("1190"));
+            let facts = {
+                let dv = pair.a.handle.device.read();
+                let peer = dv.pmtu.owners.values().next().unwrap().lock();
+                peer.pmtu.as_ref().unwrap().controller_status()
+            };
+            assert_eq!(pair.a.set(&again(true, &restart)), UAPI_OK);
+            assert_eq!(
+                owner_facts(&pair.a),
+                (
+                    0,
+                    facts.secondary_generation + 1,
+                    facts.binding.evidence + 1
+                )
+            );
+            let st = pair.a_status();
+            assert_eq!(
+                st.get("pmtu_secondary_state"),
+                Some("configured"),
+                "{}",
+                name
+            );
+            assert_eq!(st.get("pmtu_secondary_stop"), Some("none"));
+            assert_eq!(st.get("pmtu_fallback_u"), Some("none"));
+
+            pair.traffic = Some(5_000);
+            let start = pair.now();
+            pair.last_traffic = start;
+            let mut secret = [0u8; 32];
+            secret.iter_mut().zip(0x21u8..).for_each(|(b, v)| *b = v);
+            let service = Service::new(7, &secret);
+            let (mut echoed, mut served) = (0, 0);
+            let tier = if name == "echo" { "i" } else { "r" };
+            let s = pair
+                .run_until(400_000, 250, |p, s| {
+                    answer_echo(p, &mut echoed);
+                    let new: Vec<Vec<u8>> = p.b_inbox[served..].to_vec();
+                    served = p.b_inbox.len();
+                    for q in new {
+                        if q.len() >= 172 && q[9] == 17 && q[28..36] == *b"BTPMTUR1" {
+                            p.b.tun_send(&service.reply(&q).expect("accepted"));
+                        }
+                    }
+                    s.is("pmtu_tier", tier) && s.u("pmtu_confirmed_u").is_some()
+                })
+                .unwrap_or_else(|| panic!("{}: {}", name, pair.a_status().summary()));
+            assert!(s.u("pmtu_confirmed_u").unwrap() >= 1200, "{}", s.summary());
+            assert_eq!(owner_facts(&pair.a).0, 0);
+            let caps = pair
+                .relay
+                .log()
+                .iter()
+                .filter(|r| r.dir == Dir::AtoB && r.len == CAP_REQ_U)
+                .count();
+            assert!(caps >= 3, "E failed terminally first: {} CAP_REQs", caps);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn uapi_stopped_secondary_restarts_with_profile() {
+        isolated(
+            module_path!(),
+            "uapi_stopped_secondary_restarts_with_profile",
+            SCENARIO_LIMIT,
+            uapi_stopped_secondary_restarts_with_profile_body,
+        );
+    }
+
     // -------------------------------------------- PR #129 review repairs
 
     /// Internet checksum, odd lengths included.
