@@ -1,0 +1,2190 @@
+# Copyright (c) 2026 Vadim Smirnov (doing business as WireSock). All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Unit tests for the version 2 C-host evaluator (stage 7.F).
+
+A model writes a complete evidence directory by hand -- the driver's log,
+full captures, the service's and the peers' records -- as the contract says a
+conforming run looks. The evaluator must pass it whole, and each test then
+breaks one observation and says what the verdict has to become. No product
+code runs here.
+"""
+
+import contextlib
+import copy
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "pmtu"))
+
+import task7_ffi_v2_conformance as conf  # noqa: E402
+import task7_responder as service  # noqa: E402
+import task7_vectors as codec  # noqa: E402
+
+SCENARIOS = os.path.join(HERE, "pmtu", "task7_ffi_v2_scenarios.json")
+MANIFEST = conf.load(SCENARIOS)
+WALL = 1_790_000_000_000_000
+OUTER_A, OUTER_B = ("10.240.1.1", 51820), ("10.241.1.2", 51821)
+SOURCE, TARGET, NEW_TARGET, BEYOND = "10.77.0.2", "10.77.0.1", "10.77.0.3", "10.78.0.10"
+LIBRARY = "/lab/target/debug/libboringtun.so"
+SENTINEL, NULL = "0x00007ffc00001230", "0x0000000000000000"
+KEY, NEW_KEY = 7, 8
+
+
+def ip4(text):
+    return bytes(map(int, text.split(".")))
+
+
+def addr16(text):
+    return text if isinstance(text, bytes) else ip4(text) + bytes(12)
+
+
+def config(tier=0, policy=1, target=TARGET, scope=1, **kw):
+    v = dict(policy=policy, family=4, base_u=1200, floor_u=548, maximum_u=1472, fallback_u=1300,
+             bootstrap_u=548, receive_max_u=1472, host_features=15 if tier else 7, profile_id=1)
+    if tier:
+        v.update(tier=tier, scope=scope, inner_family=4, port=4797 if tier == 2 else 0,
+                 target=addr16(target), source=addr16(SOURCE))
+    v.update(kw)
+    return conf.pack("config2", **v)
+
+
+def path(token=1, **kw):
+    return conf.pack("path1", **dict(dict(path=token, profile=1, hard_u=1472, ip_header=20,
+                                          qualification=31, family=4), **kw))
+
+
+def secondary(mask, tier=0, target=None, **kw):
+    v = dict(mask=mask)
+    if tier and mask & 1:
+        v.update(tier=tier, scope=1, inner_family=4, port=4797 if tier == 2 else 0,
+                 target=addr16(target), source=addr16(SOURCE))
+    v.update(kw)
+    return conf.pack("secondary2", **v)
+
+
+def cred(key_id=KEY, **kw):
+    return dict(dict(declared=64, backing=64, version=2, align=0, key_id=key_id,
+                     secret_zero=False, clean=True, unchanged=True), **kw)
+
+
+def rec(name, raw, tail=0, **kw):
+    b = raw + bytes(tail)
+    declared = struct.unpack("<I", b[:4])[0]
+    return dict(dict(name=name, view="slot", align=0, declared=declared, before=b.hex(),
+                     after=b.hex()), **kw)
+
+
+def prefill(record, declared=None):
+    size = conf.RECORDS[record]["size"]
+    n = declared or size
+    head = struct.pack("<IIII", n, int(record[-1]), 0, 0)
+    return head + b"\xa5" * (size - 16) + bytes(max(0, n - size))
+
+
+def publish(before, record, body):
+    size = conf.RECORDS[record]["size"]
+    return before[:16] + body[16:] + before[size:]
+
+
+def slot(before, after):
+    return {"view": "slot", "sentinel": SENTINEL, "before": before, "after": after}
+
+
+class Host:
+    """The records one conforming driver process writes."""
+
+    def __init__(self, name, tier="none", **cell):
+        self.name, self.records, self.t, self.next = name, [], 1000, 100
+        self.wire, self.tun_b, self.tun_a = {"ra": [], "rb": []}, [], []
+        self.files, self.attempts, self.key = {}, 0, ("setup", name, tier, "default")
+        self.attempt, self.control, self.tokens, self.ctx = "a0", False, 0, None
+        self.state, self.counter = {}, 0
+        self.cell = dict(dict(program=name, tier=tier, source=SOURCE, target=TARGET,
+                              new_target=NEW_TARGET, port=4797, outer_a="%s:%d" % OUTER_A,
+                              outer_b="%s:%d" % OUTER_B, key_id=KEY, new_key_id=NEW_KEY), **cell)
+        self.emit("start", program=name, abi="v2", slack_ms=50, sentinel=SENTINEL,
+                  library=LIBRARY)
+
+    def emit(self, record, **kw):
+        r = {"suite": "v2", "run_id": "model", "process_id": self.name + ":1", "role": "driver",
+             "seq": len(self.records), "t": self.t, "wall": WALL + self.t * 1000,
+             "case": self.key[0], "subcase": self.key[1], "tier": self.key[2],
+             "fixture": self.key[3], "attempt_id": self.attempt, "control": self.control,
+             "record": record}
+        r.update(kw)
+        self.records.append(r)
+        return r
+
+    @contextlib.contextmanager
+    def clause(self, case, sub, tier="none", fixture="default"):
+        saved = self.key, self.attempt, self.control
+        self.attempts += 1
+        self.key, self.attempt = (case, sub, tier, fixture), "a%d" % self.attempts
+        self.control = (case, sub) in conf.CONTROLS
+        yield
+        self.key, self.attempt, self.control = saved
+
+    def end(self):
+        self.emit("end", exit=0)
+        return self
+
+    # -- calls ---------------------------------------------------------
+
+    def base_status(self):
+        return dict(state=1, tier=1, capability=1, path=1, session=1, profile=1, evidence=1,
+                    operational_u=548, configured_u=1472, value_flags=161, deadline=self.t + 16000,
+                    **{})
+
+    def status_body(self, record="status2", **over):
+        v = dict(self.base_status(), **self.state)
+        v.update(over)
+        if record == "status1":
+            v = {k: x for k, x in v.items() if k in conf.RECORDS["status1"]["fields"]}
+        return conf.pack(record, **v)
+
+    def create(self, cfg, pth=None, credential=None, ret=0, out=None, version=2, s4=0, **kw):
+        pth = pth or path()
+        api = conf.API % ("create", version)
+        inputs = [rec("config", cfg) if isinstance(cfg, bytes) else cfg,
+                  rec("path", pth) if isinstance(pth, bytes) else pth]
+        r = dict(api=api, api_version=version, now=self.t, inputs=inputs, credential=credential,
+                 s4=s4, attached=False, live=[], subject="none", subject_created_by="none",
+                 probe=None)
+        r["return"] = ret
+        if ret == 0:
+            self.tokens += 1
+            pointer = "0x000055550000%04x" % (self.tokens * 16)
+            r["out"] = out or slot(SENTINEL, pointer)
+            name = "status%d" % version
+            before = prefill(name)
+            after = publish(before, name, self.status_body(name))
+            r["probe"] = {"api": conf.API % ("status", version), "return": 0, "now": self.t,
+                          "pointer": pointer, "out": self.out(name, before, after)}
+            self.ctx = r["subject"] = "ctx-%d" % self.tokens
+            r["subject_created_by"] = "create_v%d" % version
+            self.by = r["subject_created_by"]
+        else:
+            r["out"] = out or slot(SENTINEL, NULL)
+        r.update(kw)
+        return self.emit("create", **r)
+
+    def out(self, name, before, after, view="slot", **kw):
+        return dict(dict(name=name, view=view, align=0,
+                         declared=struct.unpack("<I", before[:4])[0], before=before.hex(),
+                         after=after.hex()), **kw)
+
+    def call(self, op, version=2, ret=0, inputs=(), out=None, **kw):
+        r = dict(api=conf.API % (op, version), api_version=version, subject=self.ctx,
+                 subject_created_by=self.by, now=self.t, inputs=list(inputs), out=out)
+        r["return"] = ret
+        r.update(kw)
+        return self.emit("call", **r)
+
+    def status(self, version=2, declared=None, ret=0, **over):
+        name = "status%d" % version
+        before = prefill(name, declared)
+        after = publish(before, name, self.status_body(name, **over)) if ret == 0 else before
+        return self.call("status", version, ret, out=self.out(name, before, after))
+
+    def result(self, op, ret, version=2, declared=None, output=b"", dst=None, inputs=None,
+               untouched=False, **fields):
+        name = "result%d" % version
+        before = prefill(name, declared)
+        v = dict(path=self.state.get("path", 1), session=1, profile=1, evidence=1,
+                 deadline=self.t + 16000)
+        v.update(fields)
+        after = before if untouched else publish(before, name, conf.pack(name, **v))
+        limits = conf.pack("limits1", transport_u=65507, control_u=65507, candidate_u=65507)
+        if inputs is None:
+            inputs = [rec("limits", limits)]
+        d = dst or {"len": 65536, "output": output.hex(), "clean": True}
+        return self.call(op, version, ret, inputs, self.out(name, before, after), dst=d)
+
+    def idle(self, **kw):
+        return self.result("poll", 1, reason=0, **kw)
+
+    def event(self, kind, out, ret=0, actual=0, code=0, accepted=0):
+        raw = conf.pack("event1", kind=kind, code=code, handle=out["handle"], accepted=accepted,
+                        path=1, profile=1, actual_u=actual)
+        return self.call("event", 1, ret, [rec("event", raw)])
+
+    def datagram(self, u, response=False):
+        self.counter += 1
+        head = struct.pack("<IIQ", 4, 5, self.counter)
+        fill = hashlib.sha512(b"%s %d %d" % (self.name.encode(), self.counter, response)).digest()
+        return (head + fill * (u // 64 + 1))[:u]
+
+    def cross(self, raw, outward=True, only=("ra", "rb")):
+        a, b = (OUTER_A, OUTER_B) if outward else (OUTER_B, OUTER_A)
+        pkt = codec.udp_packet(ip4(a[0]), ip4(b[0]), a[1], b[1], raw)
+        for side in only:
+            self.wire.setdefault(side, []).append((self.t, pkt))
+
+    def output(self, u, flags, op="poll", raw=None, inputs=None, **fields):
+        raw = raw or self.datagram(u)
+        self.next += 1
+        d = self.t + (16000 if not flags & 128 else 2000)
+        self.result(op, 0, output=raw, inputs=inputs, kind=1, handle=self.next, output_len=len(raw),
+                    event_flags=32 | flags, deadline=fields.pop("deadline", d), **fields)
+        return {"handle": self.next, "raw": raw, "deadline": d}
+
+    def send(self, out, actual=None, ret=0, only=("ra", "rb")):
+        n = len(out["raw"])
+        self.emit("send", handle=out["handle"], len=n, n=n, errno=0, accepted=self.t,
+                  bytes=out["raw"].hex())
+        self.cross(out["raw"], only=only)
+        return self.event(conf.SENT, out, ret, actual or n, accepted=self.t)
+
+    def receive(self, u, inner=b"", ret=1, raw=None, only=("ra", "rb"), **fields):
+        raw = raw or self.datagram(u, True)
+        self.cross(raw, False, only)
+        self.emit("recv", len=len(raw), truncated=False, bytes=raw.hex(),
+                  **{"from": "%s:%d" % OUTER_B})
+        src = {"len": len(raw), "bytes": raw.hex()}
+        fields.setdefault("consumed", 1)
+        r = self.result("read", ret, output=inner, output_len=len(inner), **fields)
+        r["src"] = src
+        if inner:
+            self.emit("tun", dir="write", bytes=inner.hex())
+        return raw
+
+    def write(self, dst=None, ret=0, **fields):
+        inner = conf.pack("inner1", ipv4=ip4(SOURCE), address_flags=1)
+        limits = conf.pack("limits1", transport_u=65507, control_u=65507, candidate_u=65507)
+        inputs = [rec("inner", inner), rec("limits", limits)]
+        if ret == 0:
+            return self.output(116, 256, "write", inputs=inputs, consumed=1, **fields)
+        r = self.result("write", ret, inputs=inputs, dst=dst, **fields)
+        r["src"] = {"len": 84, "bytes": "45" + "00" * 83}
+        return r
+
+    def update(self, raw, credential=None, ret=0, now=None, **kw):
+        r = self.call("secondary", 2, ret, [rec("update", raw)], credential=credential, **kw)
+        r["now"] = self.t if now is None else now
+        return r
+
+    def wait(self, ms):
+        """The driver sleeps until its next advertised deadline."""
+        self.t += ms
+
+
+def pcap(path_, packets):
+    with open(path_, "wb") as f:
+        f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 262144, 101))
+        for t, raw in packets:
+            us = WALL + t * 1000 + 200
+            f.write(struct.pack("<IIII", us // 10**6, us % 10**6, len(raw), len(raw)) + raw)
+    with open(path_ + ".txt", "w") as f:
+        f.write("%d packets captured\n%d packets received by filter\n0 packets dropped by kernel\n"
+                % (len(packets), len(packets)))
+
+
+# ---------------------------------------------------------------- the programs
+
+
+def silent_e(h):
+    """Three capability requests nobody answers, 16 s apart."""
+    for _ in range(3):
+        h.status()
+        h.send(h.output(192, 128 | 64))
+        h.wait(16000)
+        h.idle()
+
+
+def request(h, tier, u, key_id, target, seq):
+    """The inner packet of one secondary request of size `u`."""
+    n = u - 32
+    if tier == "I":
+        body = (b"BTPMTUI1" + struct.pack("!Q", seq) + bytes(n))[:n - 28]
+        icmp = struct.pack("!BBHHH", 8, 0, 0, 77, seq) + body
+        icmp = icmp[:2] + struct.pack("!H", codec.csum(icmp)) + icmp[4:]
+        head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, n, 0, 0x4000, 64, 1, 0, ip4(SOURCE),
+                           ip4(target))
+        return head[:10] + struct.pack("!H", codec.csum(head)) + head[12:] + icmp
+    k_req, _ = codec.r_keys(conf.credential(h.name, key_id), key_id)
+    p = codec.r_request(n - 28, u, n, k_req, key_id=key_id, epoch=bytes([key_id]) * 16,
+                        nonce=struct.pack("<QQ", seq, 1), seq=seq)
+    return codec.udp_packet(ip4(SOURCE), ip4(target), 50000, 4797, p)
+
+
+def answer(h, tier, req, key_id):
+    if tier == "I":
+        return codec.reply(req)
+    p = codec.udp_parts(req)
+    _, k_ack = codec.r_keys(conf.credential(h.name, key_id), key_id)
+    return codec.udp_packet(p["dst"], p["src"], 4797, p["sport"], codec.r_ack(p["payload"], k_ack))
+
+
+def ask(h, tier, u, key_id=KEY, target=None, log="service", seq=1, answered=True, **fields):
+    """One secondary request, sent; its ACK's arrival at B's tunnel."""
+    out = h.output(u, conf.EV_SECONDARY, **fields)
+    h.send(out)
+    req = request(h, tier, u, key_id, target or h.cell["target"], seq)
+    h.tun_b.append((h.t + 5, req))
+    ack = answer(h, tier, req, key_id) if answered else None
+    if ack:
+        h.tun_b.append((h.t + 10, ack))
+    if tier == "R" and answered:
+        p, a = codec.udp_parts(req)["payload"], codec.udp_parts(ack)["payload"]
+        at = (WALL + (h.t + 7) * 1000) / 1e6
+        h.files.setdefault(log, []).append(dict(
+            service.described(p), event="datagram", t=at + 1e-4, t_in=at, src=SOURCE,
+            sport=50000, len=len(p), verdict="accepted", sha256=hashlib.sha256(p).hexdigest(),
+            ack_sha256=hashlib.sha256(a).hexdigest(), ack_len=len(a)))
+    return req, ack
+
+
+def got(h, tier, ack, disposition):
+    h.receive(len(ack) + -len(ack) % 16 + 32, event_flags=3 | conf.EV_CONSUMED,
+              disposition=disposition)
+
+
+def bring_up(h, tier, scope_asserted=1, target=TARGET):
+    code = conf.TIER_CODE[tier]
+    h.create(config(code, scope=scope_asserted, target=target),
+             credential=cred() if tier == "R" else None)
+    h.state.update(scope_asserted=scope_asserted, outcome=0)
+    silent_e(h)
+
+
+def ready(h, tier, key_id=KEY, target=None, seq=1, log="service"):
+    u = {"I": 96, "R": 208}[tier]
+    _, ack = ask(h, tier, u, key_id, target, log, seq)
+    h.wait(40)
+    got(h, tier, ack, 2)
+    h.state.update(outcome=2, state=2, tier=conf.TIER_CODE[tier])
+    h.status()
+
+
+def base(h, tier, scope, key_id=KEY, seq=2, log="service"):
+    h.wait(1000)
+    _, ack = ask(h, tier, 1200, key_id, None, log, seq)
+    h.wait(45)
+    got(h, tier, ack, 1)
+    h.state.update(state=3, confirmed_u=1200, operational_u=1200, value_flags=161 | 4,
+                   scope=scope)
+    h.status()
+
+
+def positive(name, tier, scope, asserted=1, target=TARGET):
+    h = Host(name, tier, target=target)
+    bring_up(h, tier, asserted, target)
+    ready(h, tier)
+    base(h, tier, scope)
+    return h.end()
+
+
+def restarted(h, key_id, target, log, tier):
+    """After an accepted update: E again, then readiness to the new identity."""
+    silent_e(h)
+    ready(h, tier, key_id, target, 9, log)
+
+
+def retarget(name, tier):
+    h = Host(name, tier)
+    bring_up(h, tier)
+    key = conf.key_of(next(i for i in MANIFEST["instances"] if i["program"] == name))
+    with h.clause(*key):
+        held = h.output({"I": 96, "R": 208}[tier], conf.EV_SECONDARY)
+        h.state.update(state=8, tier=conf.TIER_CODE[tier], outcome=1, outstanding=1, pending=1)
+        h.status()
+        mask, new = (1, None) if tier == "I" else (3, cred(NEW_KEY))
+        h.update(secondary(mask, conf.TIER_CODE[tier], NEW_TARGET), new)
+        h.state.update(state=1, tier=1, outcome=0, reason=23, secondary_generation=1, evidence=2,
+                       outstanding=0, pending=0)
+        h.status()
+        h.write(ret=2, dst={"len": 65536, "output": "", "clean": True})
+        h.result("poll", 0, kind=6, handle=held["handle"], reason=23, evidence=2)
+        h.event(conf.SENT, held, -7, len(held["raw"]), accepted=h.t)
+    restarted(h, NEW_KEY if tier == "R" else KEY, NEW_TARGET, "service-new", tier)
+    return h.end()
+
+
+def recredential():
+    h = Host("recredential-R", "R")
+    bring_up(h, "R")
+    ready(h, "R")
+    with h.clause("V2-08", "S4", "R"):
+        h.status()
+        h.update(secondary(1, 2, NEW_TARGET), None, -3, now=h.t + 1)
+        h.status()
+    with h.clause("V2-08", "S3", "R"):
+        h.status()
+        h.update(secondary(2), cred(NEW_KEY))
+        h.state.update(state=1, tier=1, outcome=0, reason=24, secondary_generation=1, evidence=2)
+        h.status()
+    restarted(h, NEW_KEY, TARGET, "service", "R")
+    return h.end()
+
+
+def rotate():
+    h = Host("rotate-R", "R")
+    bring_up(h, "R")
+    ready(h, "R")
+    base(h, "R", 2)
+    h.wait(1000)
+    _, late = ask(h, "R", 1336, KEY, None, "service", 3)
+    h.wait(300)
+    with h.clause("V2-12", "S1", "R"):
+        h.status()
+        h.update(secondary(2), cred(NEW_KEY))
+        h.state.update(state=1, tier=1, outcome=0, reason=24, secondary_generation=1, evidence=2,
+                       confirmed_u=0, scope=0, value_flags=161)
+        h.status()
+        got(h, "R", late, 4)
+        h.status()
+    restarted(h, NEW_KEY, TARGET, "service", "R")
+    return h.end()
+
+
+def ping(h, seq):
+    """An application echo from A's TUN to B's and back."""
+    body = struct.pack("!BBHHH", 8, 0, 0, 1, seq) + b"app" + bytes(53)
+    body = body[:2] + struct.pack("!H", codec.csum(body)) + body[4:]
+    head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 84, seq, 0, 64, 1, 0, ip4(SOURCE), ip4(TARGET))
+    req = head[:10] + struct.pack("!H", codec.csum(head)) + head[12:] + body
+    h.tun_a.append((h.t, req))
+    h.emit("tun", dir="read", bytes=req.hex())
+    out = h.write()
+    h.send(out)
+    h.tun_b.append((h.t + 2, req))
+    rep = codec.reply(req)
+    h.tun_b.append((h.t + 3, rep))
+    h.wait(5)
+    h.receive(116, rep, 0, kind=2, event_flags=3)
+    h.tun_a.append((h.t, rep))
+
+
+def confirmed_e(h, u=1200, state=4):
+    h.state.update(state=state, tier=1, capability=2, confirmed_u=u, operational_u=u, scope=1,
+                   value_flags=161 | 4)
+    h.status()
+
+
+def converge(h, create=True):
+    """The authenticated endpoint tier against a peer that answers it."""
+    h.send(h.output(192, 128 | 64))
+    h.wait(20)
+    h.receive(192, event_flags=3)
+    h.state.update(capability=2, state=2)
+    h.status()
+    h.wait(1000)
+    h.send(h.output(1200, 64))
+    h.wait(20)
+    h.receive(192, event_flags=3)
+    confirmed_e(h, 1200, 3)
+
+
+def held_status(h, held):
+    h.state.update(outstanding=held)
+    h.status()
+
+
+def lifecycle():
+    h = Host("lifecycle", peer_log=True)
+    h.create(config())
+    h.files["peer"] = [{"t": 1, "create": 0, "ctx": 1},
+                       {"t": 2, "status": {"ret": 0, "tier": 1, "confirmed": 1200}}]
+    converge(h)
+    ping(h, 1)
+    h.idle()
+    h.emit("wake", reason="deadline", until=h.t + 16000, advertised=h.t + 16000,
+           at=h.t + 16001, slept=16001)
+    h.wait(16001)
+    h.idle()
+    confirmed_e(h, 1472)
+    with h.clause("V2-01", "S2"):
+        held_status(h, 0)
+        o = h.write()
+        held_status(h, 1)
+        h.event(conf.WOULD_BLOCK, o)
+        held_status(h, 1)
+        h.event(conf.WRITABLE, o)
+        held_status(h, 1)
+        h.send(o)
+        held_status(h, 0)
+    with h.clause("V2-13", "S1"):
+        held_status(h, 0)
+        dst = {"len": 32, "before": "cc" * 32, "after": "cc" * 32}
+        h.write(dst, -8, code=8, required_len=116, allowed_len=1472)
+        held_status(h, 0)
+        o = h.write()
+        held_status(h, 1)
+        h.send(o)
+        held_status(h, 0)
+    with h.clause("V2-13", "S2"):
+        o = h.write()
+        held_status(h, 1)
+        h.wait(300)
+        h.send(o)
+        held_status(h, 0)
+    with h.clause("V2-13", "S3"):
+        o = h.write()
+        held_status(h, 1)
+        h.event(conf.SENT, o, -14, 115, accepted=h.t)
+        held_status(h, 0)
+        h.event(conf.SENT, o, -7, 116, accepted=h.t)
+        held_status(h, 0)
+    with h.clause("V2-13", "S4"):
+        o = h.write()
+        held_status(h, 1)
+        h.wait(16000)
+        h.idle()
+        held_status(h, 0)
+        h.event(conf.SENT, o, -7, 116, accepted=o["deadline"] - 1)
+        held_status(h, 0)
+    return h.end()
+
+
+def cross():
+    h = Host("cross")
+    h.create(conf.pack("config2", policy=1, family=4)[:64], version=1)
+    r = h.records[-1]
+    r["inputs"][0] = rec("config", struct.pack("<IIII", 64, 1, 0, 0) + bytes(48))
+    converge(h)
+    with h.clause("V2-03", "S1"):
+        for v in (1, 2):
+            o = h.output(116, 256, "write", consumed=1) if v == 2 else None
+            if v == 1:
+                raw = h.datagram(116)
+                h.next += 1
+                h.result("write", 0, 1, output=raw, kind=1, handle=h.next, output_len=116,
+                         event_flags=32 | 256, consumed=1)
+                o = {"handle": h.next, "raw": raw, "deadline": h.t + 16000}
+            h.send(o)
+            inner = b"\x45" + bytes(83)
+            raw = h.datagram(116, True)
+            h.cross(raw, False)
+            h.emit("recv", len=116, truncated=False, bytes=raw.hex(), **{"from": "x"})
+            r = h.result("read", 0, v, output=inner, output_len=84, kind=2, consumed=1,
+                         event_flags=3)
+            r["src"] = {"len": 116, "bytes": raw.hex()}
+            h.result("poll", 1, v)
+            h.status(v)
+    return h.end()
+
+
+def held_trace(name, tier, sub):
+    """V2-11.S4 and S5.clock: a held ordinary output and one refused update."""
+    h = Host(name, tier)
+    code = conf.TIER_CODE[tier]
+    h.create(config(code), credential=cred() if tier == "R" else None)
+    converge(h)
+    with h.clause("V2-11", sub, tier):
+        o = h.write()
+        h.t = o["deadline"] - 1
+        h.state.update(outstanding=1, deadline=o["deadline"])
+        t = h.t
+        h.status()
+        if sub == "S4":
+            bad = secondary(1, 3, "239.1.2.3") if tier == "I" else secondary(1, 2, NEW_TARGET)
+            h.update(bad, None, -3, now=t + 1)
+            h.status()
+            h.t = t + 1
+            dst = {"len": 32, "before": "cc" * 32, "after": "cc" * 32}
+            h.write(dst, -8, code=8, required_len=116, allowed_len=1472)
+            h.event(conf.SENT, o, -7, 116, accepted=t)
+            h.t = t
+            h.status(ret=-3)
+            h.t = t + 1
+        else:
+            mask, new = (1, None) if tier == "I" else (3, cred(NEW_KEY))
+            h.update(secondary(mask, code, NEW_TARGET), new, -3, now=t - 1)
+            h.status()
+    return h.end()
+
+
+def hint_program(name, report):
+    h = Host(name, mtu=1400)
+    h.create(config(hint_features=1))
+    h.files["peer"] = [{"t": 1, "create": 0}]
+    converge(h)
+    fixture = "report" if report else "no-hint-control"
+    h.wait(1000)
+    h.files["branch"] = [{"event": "start"}]
+    with h.clause("V2-09", "S1", "none", fixture):
+        o = h.output(1472, 64, deadline=h.t + 2000)
+        h.send(o, only=("ra", "alt"))
+        accepted = h.t
+        sha = hashlib.sha256(o["raw"]).hexdigest()
+        h.files["branch"].append({"event": "forwarded", "sha256": sha,
+                                  "t": (WALL + h.t * 1000 + 900) / 1e6, "len": 1472})
+        ack = h.datagram(136, True)
+        h.state.update(state=3, outstanding=1, pending=1, evidence_expiry=900000,
+                       confirmation_due=600000, secondary_generation=0)
+        h.status()
+        h.wait(30)
+        h.emit("errqueue", errno=90, origin=2, type=3, code=4, info=1400,
+               quote=o["raw"][:520].hex(), **{"from": "10.241.1.1", "to": "%s:%d" % OUTER_B})
+        raw = conf.pack("hint2", origin=2, icmp_type=3, icmp_code=4, kind=1, mtu=1400, path=1,
+                        received_at=h.t, dst_family=4, dst_port=OUTER_B[1],
+                        dst_address=addr16(OUTER_B[0]), quote_flags=1)
+        quote = {"len": 520, "bytes": o["raw"][:520].hex()}
+        if report:
+            h.call("hint", 2, 0, [rec("hint", raw)], quote=quote)
+            h.state.update(pending=0, outstanding=0, hints_applied=1, os_hint_u=1372,
+                           os_hint_grade=1, value_flags2=4 | 8 | 32, search_bound_u=1368)
+            h.status()
+        h.files["branch"].append({"event": "released", "t": (WALL + (h.t + 50) * 1000) / 1e6,
+                                  "sha256": hashlib.sha256(ack).hexdigest(), "len": 136})
+        h.wait(80)
+        h.receive(136, raw=ack, event_flags=3)
+        if not report:
+            h.state.update(confirmed_u=1472, operational_u=1472, pending=0, outstanding=0)
+        h.status()
+        if report:
+            h.event(conf.SENT, o, -7, 1472, accepted=accepted)
+    if report:
+        with h.clause("V2-10", "S1"):
+            h.status()
+            h.call("hint", 2, 1, [rec("hint", raw)], quote=quote)
+            h.state.update(hints_ignored=1)
+            h.status()
+        h.wait(1000)
+        with h.clause("V2-09", "S1", "none", fixture):
+            h.attempt = h.records[-1]["attempt_id"]
+            h.send(h.output(1336, 64))
+    if report:
+        # The replacement belongs to the report's own attempt.
+        first = next(r["attempt_id"] for r in h.records if r["case"] == "V2-09")
+        for r in h.records:
+            if r["case"] == "V2-09":
+                r["attempt_id"] = first
+    return h.end()
+
+
+CREATE_MUTATIONS = {
+    "path-version": ("path", dict(abi_version=7)), "config-version": ("config", dict(abi_version=1)),
+    "config-header-reserved": ("config", dict(header_reserved=1)),
+    "config-reserved": ("config", dict(reserved=b"\1" + bytes(11))),
+    "hint-flags": ("config", dict(hint_features=2)), "target": ("config", dict(target=addr16("239.1.2.3"))),
+    "host": ("config", dict(host_features=7)), "required": ("config", dict(policy=2)),
+    "disabled": ("config", dict(policy=0)),
+}
+
+
+def create_fixture(h, inst):
+    """One V2-04 or V2-05.S1 attempt, its input broken as its row says."""
+    e, tier = inst["expect"], inst["tier"]
+    code = conf.TIER_CODE[tier]
+    faults = [f for f in (e["fault"], e.get("also")) if f]
+    values = {"config": dict(policy=e.get("policy", 1)), "path": {}}
+    credential, s4, tail, over = cred() if tier == "R" else None, 0, 0, {}
+    out = None
+    for f in faults:
+        if f in CREATE_MUTATIONS:
+            values[CREATE_MUTATIONS[f][0]].update(CREATE_MUTATIONS[f][1])
+        elif f == "key-id":
+            credential.update(key_id=0)
+        elif f == "credential-size":
+            credential.update(declared=63)
+        elif f == "credential-version":
+            credential.update(version=1)
+        elif f == "credential-missing":
+            credential = None
+        elif f == "credential-unexpected":
+            credential = cred()
+        elif f == "size-admission":
+            s4 = 1064
+        elif f == "config-tail":
+            tail = 8
+        elif f == "overlap":
+            tail = 0 if inst["subcase"] != "S3.overlap.tail" else 8
+    cfg = bytearray(config(code, **values["config"]) + bytes(tail))
+    if tail:
+        cfg[:4] = struct.pack("<I", 120 + tail)
+    if "config-tail" in faults:
+        cfg[-1 if "overlap" in faults else 120] = 1
+    cfg = rec("config", bytes(cfg))
+    pth = rec("path", path(**values["path"]))
+    if "path-null" in faults:
+        pth = {"name": "path", "view": "absent"}
+    if "path-misaligned" in faults:
+        pth = rec("path", path(), align=1, view="backing")
+    if e["view"] == "absent":
+        out = {"view": "absent"}
+    elif "out-misaligned" in faults:
+        out = {"view": "backing", "of": "slot", "align": 1, "offset": 1, "width": 8,
+               "before": "cc" * 24, "after": "cc" * 24}
+    elif e["view"] == "backing":
+        out = {"view": "backing", "of": "config", "align": 0, "width": 8,
+               "offset": 120 if tail else 104, "before": cfg["before"], "after": cfg["after"]}
+    elif e["after"] == "sentinel":
+        out = slot(SENTINEL, SENTINEL)
+    quiet = inst["subcase"] == "S1" and inst["case"] == "V2-04"
+    if quiet:
+        marker(h, "begin")
+    h.create(cfg, pth, credential, e["return"], out, s4=s4)
+    if quiet:
+        h.wait(300)
+        marker(h, "end")
+    if e["return"] == 0:
+        h.call("destroy", 1, None)
+
+
+def marker(h, edge):
+    text = "BTV2MARK %s %s" % (h.attempt, edge)
+    h.emit("mark", edge=edge, text=text)
+    h.wire["ra"].append((h.t, codec.udp_packet(ip4(OUTER_A[0]), ip4(OUTER_B[0]), 40000, 9,
+                                               text.encode())))
+
+
+def region_fixture(h, inst):
+    """One V2-01.S4 control on the idle subject."""
+    e, f = inst["expect"], inst["fixture"]
+    name = conf.OUT_RECORD[e["api"]]
+    size, declared = conf.RECORDS[name]["size"], e.get("declared")
+    declared = declared or conf.RECORDS[name]["size"]
+    op = e["api"].split("_")[2]
+    before = bytearray(prefill(name, declared))
+    if "overlap" in f:
+        before = bytearray(prefill(name, 116) + b"\xcc" * 60)
+    fault = e.get("fault")
+    if fault:
+        width = 4 if "word" in fault else 1
+        before[fault["offset"]:fault["offset"] + width] = fault.get(
+            "word", fault.get("byte")).to_bytes(width, "little")
+    before, out = bytes(before), None
+    dst = {"len": 64, "before": "cc" * 64, "after": "cc" * 64}
+    body = None
+    if e["return"] >= 0:
+        body = self_body(h, name)
+    if f == "semantic-write":
+        body = conf.pack(name, code=3)
+    after = publish(before, name, body) if body else before
+    if e.get("view") == "absent":
+        out = {"name": name, "view": "absent"}
+    else:
+        out = h.out(name, before, after, e.get("view", "slot"))
+        if f.endswith("misaligned"):
+            pad = b"\xcc"
+            out.update(align=1, offset=1, before=(pad + before + pad).hex(),
+                       after=(pad + after + pad).hex())
+        if "overlap" in f:
+            out.update(offset=0)
+            dst = {"len": 64, "of": name, "offset": 112}
+    h.status()
+    limits = rec("limits", conf.pack("limits1", transport_u=65507, control_u=65507,
+                                     candidate_u=65507))
+    inputs = [] if op == "status" else [limits]
+    if op == "write":
+        inputs = [rec("inner", conf.pack("inner1", ipv4=ip4(SOURCE), address_flags=0)), limits]
+    r = h.call(op, 2, e["return"], inputs, out)
+    if op != "status":
+        r["dst"] = dst
+    if op == "write":
+        r["src"] = {"len": 84, "bytes": "45" + "00" * 83}
+    h.status()
+
+
+def self_body(h, name):
+    if name == "status2":
+        return h.status_body()
+    return conf.pack(name, path=1, session=1, profile=1, evidence=1, deadline=h.t + 16000)
+
+
+def update_fixture(h, inst):
+    """One refused `secondary_v2`, between two equal status snapshots."""
+    e, tier, sub = inst["expect"], inst["tier"], inst["subcase"]
+    code, mask = conf.TIER_CODE[tier], e["mask"]
+    faults = {e["fault"], e.get("also")} - {None}
+    by = {"kind": 1}.get(e["fault"], 2)
+    s4 = 500 if "size-admission" in faults else 0
+    if by == 1:
+        h.create(conf.pack("config2", policy=1, family=4)[:64], version=1)
+        h.records[-1]["inputs"][0] = rec("config", struct.pack("<IIII", 64, 1, 0, 0) + bytes(48))
+    elif "required" in faults or "feature" in faults or s4:
+        h.create(config(0, 2 if "required" in faults else 1,
+                        host_features=7 if "feature" in faults else 15), s4=s4)
+    else:
+        h.create(config(code), credential=cred() if tier == "R" else None)
+    m = 1 if tier == "I" else 3
+    m = mask if mask is not None else m
+    raw = secondary(m, code, "239.1.2.3" if "target" in faults else NEW_TARGET,
+                    **({"abi_version": 1} if "update-version" in faults else {}))
+    if m & 4 and tier == "R":
+        raw = secondary(m)
+    credential = cred(NEW_KEY) if tier == "R" and m & 2 else None
+    if "credential-missing" in faults:
+        credential = None
+    if "credential-unexpected" in faults:
+        credential = cred()
+    if "credential-size" in faults:
+        credential.update(declared=63)
+    if "credential-version" in faults:
+        credential.update(version=1)
+    up = rec("update", raw)
+    if e["fault"] == "update-null":
+        up = {"name": "update", "view": "absent"}
+    if e["fault"] == "update-misaligned":
+        up.update(align=1, view="backing")
+    if e["fault"] == "overlap":
+        b = struct.pack("<I", 144) + raw[4:]
+        up = {"name": "update", "view": "backing", "align": 0, "declared": 144,
+              "before": b.hex() + "xx" * 64, "after": b.hex() + "xx" * 64, "unchanged": True}
+        credential = cred(of="update", offset=80)
+    h.wait(10)
+    h.status(by)
+    now = h.t - 1 if "clock" in faults else h.t + 1
+    r = h.call("secondary", 2, e["return"], [up], credential=credential)
+    r["now"] = now
+    h.status(by)
+    h.call("destroy", 1, None)
+
+
+def fixtures():
+    h = Host("fixtures")
+    rows = [i for i in MANIFEST["instances"] if i["program"] == "fixtures"]
+    for i in rows:
+        if i["case"] == "V2-04" or (i["case"], i["subcase"]) == ("V2-05", "S1"):
+            with h.clause(*conf.key_of(i)):
+                h.wait(5)
+                create_fixture(h, i)
+    h.create(config())
+    for i in rows:
+        if (i["case"], i["subcase"]) == ("V2-01", "S4"):
+            with h.clause(*conf.key_of(i)):
+                region_fixture(h, i)
+    for i in rows:
+        if i["case"] == "V2-02":
+            with h.clause(*conf.key_of(i)):
+                old_calls(h, i)
+    h.call("destroy", 1, None)
+    for i in rows:
+        if i["case"] == "V2-11" or (i["case"], i["subcase"]) == ("V2-05", "S2"):
+            with h.clause(*conf.key_of(i)):
+                h.state = {}
+                update_fixture(h, i)
+    h.state = {}
+    for i in rows:
+        if i["case"] == "V2-10":
+            with h.clause(*conf.key_of(i)):
+                hint_fixture(h, i)
+    return h.end()
+
+
+def old_calls(h, i):
+    f = i["fixture"]
+    h.status()
+    if i["subcase"] == "S1":
+        h.result(f, -2, 1, declared=100 if f == "write" else None, untouched=True,
+                 dst={"len": 64, "before": "cc" * 64, "after": "cc" * 64})
+    elif i["subcase"] == "S2":
+        h.status(1, 200, -2)
+    elif f == "path":
+        h.call("path", 1, 0, [rec("path", path(5))])
+        h.state.update(path=5, evidence=2)
+    elif f == "update":
+        h.call("update", 1, 0, [rec("update", conf.pack("update1", mask=1, padding_mtu=1400,
+                                                       new_profile=9))])
+        h.state.update(profile=9)
+    else:
+        o = h.output(148, 128)
+        h.state.update(outstanding=1)
+        h.status()
+        h.send(o)
+        h.state.update(outstanding=0)
+    h.status()
+
+
+def hint_fixture(h, i):
+    f = i["expect"]["fault"]
+    if f == "kind":
+        h.create(conf.pack("config2", policy=1, family=4)[:64], version=1)
+        h.records[-1]["inputs"][0] = rec("config", struct.pack("<IIII", 64, 1, 0, 0) + bytes(48))
+    else:
+        h.create(config(hint_features=0 if f == "hints-off" else 1))
+    v = 1 if f == "kind" else 2
+    n = 1281 if f == "quote-length" else 64
+    raw = conf.pack("hint2", origin=2, icmp_type=3, icmp_code=4, kind=1, mtu=1400, path=1,
+                    received_at=h.t + (1 if f == "future-time" else 0), dst_family=4,
+                    dst_port=OUTER_B[1], dst_address=addr16(OUTER_B[0]), quote_flags=1)
+    h.status(v)
+    h.call("hint", 2, i["expect"]["return"], [rec("hint", raw)],
+           quote={"len": n, "bytes": "04" * n})
+    h.status(v)
+    h.call("destroy", 1, None)
+
+
+def build():
+    out = [fixtures(), lifecycle(), cross(), recredential(), rotate(),
+           positive("echo-tunnel_host", "I", 4), positive("echo-beyond_peer", "I", 5, 2, BEYOND),
+           positive("responder-tunnel_host", "R", 2),
+           positive("responder-beyond_peer", "R", 3, 2, BEYOND),
+           retarget("retarget-I", "I"), retarget("retarget-R", "R"),
+           hint_program("hint-report", True), hint_program("hint-control", False)]
+    for t in "IR":
+        out += [held_trace("expiry-" + t, t, "S4"), held_trace("regress-" + t, t, "S5.clock")]
+    return {h.name: h for h in out}
+
+
+def write_program(root, h):
+    d = os.path.join(root, "programs", h.name)
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    with open(os.path.join(d, "host.jsonl"), "w", newline="\n") as f:
+        f.writelines(json.dumps(r) + "\n" for r in h.records)
+    with open(os.path.join(d, "cell.json"), "w") as f:
+        json.dump(h.cell, f)
+    for side in ("ra", "rb", "alt"):
+        if side in h.wire:
+            pcap(os.path.join(d, side + ".pcap"), sorted(h.wire[side], key=lambda x: x[0]))
+    pcap(os.path.join(d, "tun-a.pcap"), h.tun_a)
+    pcap(os.path.join(d, "tun-b.pcap"), h.tun_b)
+    for name, rows in h.files.items():
+        rows = list(rows)
+        if name.startswith("service"):
+            keys = [NEW_KEY] if name == "service-new" else [KEY, NEW_KEY]
+            t0 = rows[0]["t_in"] - 1 if rows else 1.0
+            rows = [{"event": "start", "t": t0, "keys": keys}] + rows + [
+                {"event": "stop", "t": (rows[-1]["t"] if rows else t0) + 1,
+                 "counts": {"accepted": len(rows)}}]
+        with open(os.path.join(d, name + ".jsonl"), "w", newline="\n") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+
+
+MODEL = None
+
+
+def model():
+    """The conforming evidence, built once: {program: Host}."""
+    global MODEL
+    if MODEL is None:
+        MODEL = build()
+    return MODEL
+
+
+class Evidence:
+    """A copy of the model's evidence directory that tests may break."""
+
+    def __init__(self, root):
+        self.root, self.hosts = root, dict(model())
+        with open(os.path.join(root, "run.json"), "w") as f:
+            json.dump({"run_id": "model", "binaries": {"library": {"path": LIBRARY}}}, f)
+        for h in self.hosts.values():
+            write_program(root, h)
+
+    def broken(self, name, edit):
+        h = copy.deepcopy(self.hosts[name])
+        edit(h)
+        for n, r in enumerate(h.records):
+            r["seq"] = n
+        write_program(self.root, h)
+
+    def restore(self, name):
+        write_program(self.root, self.hosts[name])
+
+
+def instance(case, sub, tier="none", fixture="default"):
+    return next(i for i in MANIFEST["instances"] if conf.key_of(i) == (case, sub, tier, fixture))
+
+
+def of(h, case, sub, tier="none", fixture="default", record=None, api=None):
+    """The records of one clause, optionally of one kind."""
+    return [r for r in h.records
+            if (r["case"], r["subcase"], r["tier"], r["fixture"]) == (case, sub, tier, fixture)
+            and (record is None or r["record"] == record)
+            and (api is None or r.get("api", "").split("_")[2:3] == [api])]
+
+
+def drop(h, rows):
+    ids = {id(r) for r in rows}
+    h.records = [r for r in h.records if id(r) not in ids]
+
+
+def poke(out, record, **values):
+    """Overwrite fields of a logged record after the call."""
+    raw = bytearray.fromhex(out["after"])
+    for name, v in values.items():
+        at, width = conf.RECORDS[record]["fields"][name]
+        raw[at:at + width] = v if isinstance(v, bytes) else v.to_bytes(width, "little")
+    out["after"] = bytes(raw).hex()
+
+
+def calls(h, api, **fields):
+    """The calls of `api` whose published record holds `fields`."""
+    out = []
+    for r in h.records:
+        if r["record"] != "call" or r["api"] != api:
+            continue
+        name = conf.OUT_RECORD.get(api)
+        v = conf.unpack(name, conf.unhex(r["out"]["after"])) if name else {}
+        if all(v.get(k) == x for k, x in fields.items()):
+            out.append(r)
+    return out
+
+
+POLL, READ, WRITE, STATUS = (conf.API % (n, 2) for n in ("poll", "read", "write", "status"))
+UPDATE, HINT, EVENT = conf.API % ("secondary", 2), conf.API % ("hint", 2), conf.API % ("event", 1)
+
+
+class EvaluatorTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="t7f-model-")
+        cls.ev = Evidence(cls.tmp)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp)
+
+    def verdict(self, inst):
+        j = conf.Judge()
+        conf.judge_instance(j, inst, conf.Run(self.tmp, MANIFEST))
+        return j.status(), j.fails + j.missing
+
+    def expect(self, want, inst, edit, program=None):
+        """`edit` one program's evidence; the instance's verdict is `want`,
+        and PASS again once the evidence is restored."""
+        program = program or inst["program"]
+        try:
+            self.ev.broken(program, edit)
+            got_, why = self.verdict(inst)
+        finally:
+            self.ev.restore(program)
+        self.assertEqual(got_, want, (conf.name_of(conf.key_of(inst)), why))
+
+    # ---------------------------------------------------- the whole model
+
+    def test_the_conforming_model_passes_whole(self):
+        run = conf.Run(self.tmp, MANIFEST)
+        res = conf.evaluate(MANIFEST, run, conf.FEATURES)
+        bad = {k: v for k, v in res["instances"].items() if v["status"] != conf.PASS}
+        self.assertEqual(bad, {})
+        self.assertEqual(res["exit"], 0)
+        self.assertEqual(len(res["instances"]), 133)
+
+    def test_controls_are_never_counted_as_coverage(self):
+        run = conf.Run(self.tmp, MANIFEST)
+        res = conf.evaluate(MANIFEST, run, conf.FEATURES)
+        for i in MANIFEST["instances"]:
+            self.assertEqual(conf.name_of(conf.key_of(i)) in res["coverage"],
+                             not i.get("control"))
+
+    def test_features_select_the_instances(self):
+        run = conf.Run(self.tmp, MANIFEST)
+        only_i = conf.evaluate(MANIFEST, run, ("hints", "echo"))["instances"]
+        self.assertIn("V2-11.S4/I/default", only_i)
+        self.assertNotIn("V2-11.S4/R/default", only_i)
+        self.assertEqual({conf.name_of(k) for k in conf.mandatory(("hints", "echo"))},
+                         set(only_i))
+
+    # ---------------------------------------------------- E-1, E-8, E-9
+
+    def test_another_suite_refuses_the_run(self):
+        def edit(h):
+            h.records[5]["suite"] = "v1"
+        with self.assertRaises(conf.Refused):
+            try:
+                self.ev.broken("cross", edit)
+                conf.Run(self.tmp, MANIFEST)
+            finally:
+                self.ev.restore("cross")
+
+    def test_every_missing_instance_is_incomplete(self):
+        by = {}
+        for i in MANIFEST["instances"]:
+            by.setdefault(i["program"], []).append(i)
+        for program, rows in sorted(by.items()):
+            for i in rows:
+                if i["span"] != "attempt":
+                    continue
+
+                def edit(h, key=conf.key_of(i)):
+                    drop(h, of(h, *key))
+                with self.subTest(conf.name_of(conf.key_of(i))):
+                    self.expect(conf.INCOMPLETE, i, edit)
+
+    def test_a_missing_program_is_incomplete(self):
+        for name in sorted(self.ev.hosts):
+            d = os.path.join(self.tmp, "programs", name)
+            os.rename(d, d + ".away")
+            try:
+                for i in MANIFEST["instances"]:
+                    if i["program"] == name:
+                        self.assertEqual(self.verdict(i)[0], conf.INCOMPLETE, name)
+            finally:
+                os.rename(d + ".away", d)
+
+    def test_a_log_that_did_not_end_is_incomplete(self):
+        def edit(h):
+            h.records.pop()
+        self.expect(conf.INCOMPLETE, instance("V2-06", "S1", "I", "tunnel_host"), edit)
+
+    def test_a_failure_wins_over_a_missing_observation(self):
+        def edit(h):
+            drop(h, of(h, "V2-04", "S4.tail"))
+            of(h, "V2-04", "S4.flags")[0]["return"] = -3
+        try:
+            self.ev.broken("fixtures", edit)
+            res = conf.evaluate(MANIFEST, conf.Run(self.tmp, MANIFEST), conf.FEATURES)
+        finally:
+            self.ev.restore("fixtures")
+        self.assertEqual(res["exit"], 1)
+        self.assertEqual(res["instances"]["V2-04.S4.tail/none/default"]["status"], conf.INCOMPLETE)
+        self.assertEqual(res["instances"]["V2-04.S4.flags/none/default"]["status"], conf.FAIL)
+
+    def test_missing_alone_exits_three(self):
+        try:
+            self.ev.broken("fixtures", lambda h: drop(h, of(h, "V2-04", "S4.tail")))
+            res = conf.evaluate(MANIFEST, conf.Run(self.tmp, MANIFEST), conf.FEATURES)
+        finally:
+            self.ev.restore("fixtures")
+        self.assertEqual(res["exit"], 3)
+
+    # ---------------------------------------------------- E-2, E-3, E-4, E-7
+
+    def test_an_action_without_a_creation_is_incomplete(self):
+        def edit(h):
+            drop(h, [r for r in h.records if r["record"] == "create"])
+        self.expect(conf.INCOMPLETE, instance("V2-06", "S1", "I", "tunnel_host"), edit)
+
+    def test_two_creations_of_one_token_fail(self):
+        def edit(h):
+            c = next(r for r in h.records if r["record"] == "create")
+            h.records.insert(h.records.index(c) + 1, copy.deepcopy(c))
+        self.expect(conf.FAIL, instance("V2-06", "S1", "I", "tunnel_host"), edit)
+
+    def test_a_relabelled_constructor_fails(self):
+        def edit(h):
+            for r in h.records:
+                if r["record"] == "call":
+                    r["subject_created_by"] = "create_v2"
+        self.expect(conf.FAIL, instance("V2-03", "S1"), edit)
+
+    def test_a_version_1_subject_never_covers_a_version_2_clause(self):
+        def edit(h):
+            for r in h.records:
+                if r.get("subject_created_by") == "create_v2":
+                    r["subject_created_by"] = "create_v1"
+                if r["record"] == "create":
+                    r["api"], r["api_version"] = conf.API % ("create", 1), 1
+        self.expect(conf.FAIL, instance("V2-06", "S1", "I", "tunnel_host"), edit)
+
+    def test_a_control_not_marked_as_one_fails(self):
+        for key in (("V2-03", "S1", "none"), ("V2-10", "S5", "none"), ("V2-11", "S5.kind", "I")):
+            def edit(h, key=key):
+                for r in of(h, *key):
+                    r["control"] = False
+            self.expect(conf.FAIL, instance(*key), edit)
+
+    # ---------------------------------------------------- E-5: creation
+
+    def create_edit(self, key, change):
+        def edit(h):
+            change(of(h, *key, record="create")[0], h)
+        return edit
+
+    def test_creation_storage(self):
+        size = ("V2-04", "S3.size", "R")
+        tail = ("V2-04", "S3.overlap.tail")
+        kid = ("V2-04", "S2.key-id", "R")
+        att = ("V2-04", "S4.attach")
+        zero = "00"
+        cases = [
+            (conf.FAIL, size, lambda r, h: r["out"].update(after=NULL)),
+            (conf.INCOMPLETE, size, lambda r, h: r["out"].pop("after")),
+            (conf.FAIL, kid, lambda r, h: r["out"].update(after=SENTINEL)),
+            (conf.FAIL, kid, lambda r, h: r.update(subject="ctx-99",
+                                                   subject_created_by="create_v2")),
+            (conf.FAIL, tail, lambda r, h: r["out"].update(
+                after=r["out"]["after"][:-2] + "01")),
+            (conf.INCOMPLETE, tail, lambda r, h: r["out"].pop("before")),
+            (conf.FAIL, tail, lambda r, h: r.update(out=slot(SENTINEL, SENTINEL))),
+            (conf.FAIL, ("V2-04", "S3.pointer.out-null"),
+             lambda r, h: r.update(out=slot(NULL, NULL))),
+            (conf.FAIL, ("V2-04", "S3.pointer.out-misaligned"),
+             lambda r, h: r["out"].update(after=zero * 24)),
+            (conf.FAIL, att, lambda r, h: r["out"].update(after=SENTINEL)),
+            (conf.INCOMPLETE, att, lambda r, h: r.update(probe=None)),
+            (conf.FAIL, att, lambda r, h: r["probe"].update({"return": -1})),
+            (conf.FAIL, att, lambda r, h: r["probe"].update(pointer="0x0000000000000008")),
+            (conf.FAIL, ("V2-04", "S4.flags"),
+             lambda r, h: r["inputs"][0].update(after=zero + r["inputs"][0]["after"][2:])),
+            (conf.INCOMPLETE, ("V2-04", "S4.flags"), lambda r, h: r["inputs"][0].pop("after")),
+            (conf.FAIL, kid, lambda r, h: r["credential"].update(unchanged=False)),
+        ]
+        for n, (want, key, change) in enumerate(cases):
+            with self.subTest(n):
+                self.expect(want, instance(*key), self.create_edit(key, change))
+
+    def test_a_fixture_must_carry_its_own_fault_and_no_other(self):
+        """The trigger is read from the input bytes: a valid record under a
+        fault's name, a second fault, or another fixture's are all wrong."""
+        def valid(r, h):
+            r["inputs"][0] = rec("config", config(2 if r["tier"] == "R" else 0, 0))
+
+        def second(r, h):
+            r["inputs"][0] = rec("config", config(2, 0, host_features=7))
+        for key, change in ((("V2-04", "S4.flags"), valid), (("V2-04", "S4.reserved"), valid),
+                            (("V2-04", "S2.key-id", "R"), second),
+                            (("V2-04", "S2.target", "R"), valid)):
+            with self.subTest(key):
+                self.expect(conf.FAIL, instance(*key), self.create_edit(key, change))
+
+    def test_wrong_return_codes_fail(self):
+        for i in MANIFEST["instances"]:
+            if i["program"] != "fixtures" or i["fixture"] != "default" or i["case"] == "V2-02":
+                continue
+
+            def edit(h, i=i):
+                want = i["expect"]["return"]
+                for r in of(h, *conf.key_of(i)):
+                    if r["record"] == "create" and r["return"] == want != 0:
+                        r["return"] = -6
+                    if r["record"] == "call" and r["api"] in (UPDATE, HINT):
+                        r["return"] = -6
+            if i["expect"]["return"] == 0:
+                continue
+            with self.subTest(conf.name_of(conf.key_of(i))):
+                self.expect(conf.FAIL, i, edit)
+
+    def test_disabled_creation_is_silent(self):
+        i = instance("V2-04", "S1", "I")
+
+        def traffic(h):
+            at = of(h, "V2-04", "S1", "I", record="create")[0]["t"]
+            h.wire["ra"].append((at + 100, codec.udp_packet(
+                ip4(OUTER_A[0]), ip4(OUTER_B[0]), OUTER_A[1], OUTER_B[1], b"\1" * 148)))
+
+        def no_marker(h):
+            a = of(h, "V2-04", "S1", "I")[0]["attempt_id"]
+            h.wire["ra"] = [p for p in h.wire["ra"] if ("%s end" % a).encode() not in p[1]]
+        self.expect(conf.FAIL, i, traffic)
+        self.expect(conf.INCOMPLETE, i, no_marker)
+        try:
+            os.unlink(os.path.join(self.tmp, "programs", "fixtures", "ra.pcap"))
+            self.assertEqual(self.verdict(i)[0], conf.INCOMPLETE)
+        finally:
+            self.ev.restore("fixtures")
+
+    # ---------------------------------------------------- E-6: output bytes
+
+    def region(self, fixture, change):
+        key = ("V2-01", "S4", "none", fixture)
+        api = {"r": "poll", "s": "status"}[fixture[0]] if fixture != "semantic-write" else "write"
+
+        def edit(h):
+            rows = of(h, *key, record="call", api=api)
+            change(rows[0] if api != "status" else rows[1])
+        return instance(*key), edit
+
+    def test_output_regions(self):
+        def cut(r):
+            r["out"].update(before=r["out"]["before"][:224], after=r["out"]["after"][:224])
+
+        def kept(field):
+            return lambda r: poke(r["out"], conf.OUT_RECORD[r["api"]], **{field: b"\xa5" * 12})
+
+        def byte(at, value):
+            def change(r):
+                a = r["out"]["after"]
+                r["out"]["after"] = a[:at * 2] + value + a[at * 2 + 2:]
+            return change
+
+        def zeroed(r):
+            b = r["out"]["before"]
+            r["out"]["before"] = b[:32] + "00" * (len(b) // 2 - 16)
+        cases = [
+            (conf.FAIL, "result-exact", kept("reserved")),
+            (conf.FAIL, "status-extended", kept("reserved")),
+            (conf.FAIL, "status-extended", byte(180, "a5")),
+            (conf.FAIL, "status-extended", byte(275, "01")),
+            (conf.FAIL, "status-extended", byte(64, "ff")),
+            (conf.FAIL, "result-extended", byte(114, "01")),
+            (conf.FAIL, "result-extended", byte(8, "01")),
+            (conf.INCOMPLETE, "result-extended", cut),
+            (conf.INCOMPLETE, "result-exact", zeroed),
+            (conf.FAIL, "result-tail", byte(114, "00")),
+            (conf.FAIL, "status-tail", byte(275, "00")),
+            (conf.FAIL, "result-version", byte(20, "02")),
+            (conf.FAIL, "result-short", byte(111, "00")),
+            (conf.FAIL, "status-misaligned", byte(17, "00")),
+            (conf.FAIL, "result-overlap", byte(114, "cc")),
+            (conf.FAIL, "semantic-write", byte(20, "00")),
+            (conf.FAIL, "semantic-write", byte(40, "a5")),
+            (conf.FAIL, "semantic-write", lambda r: r["dst"].update(after="cc" * 63 + "00")),
+            (conf.INCOMPLETE, "semantic-write", lambda r: r["dst"].pop("after")),
+            (conf.FAIL, "result-null", lambda r: r["dst"].update(after="cc" * 63 + "00")),
+        ]
+        for n, (want, fixture, change) in enumerate(cases):
+            with self.subTest((n, fixture)):
+                self.expect(want, *self.region(fixture, change))
+
+    def test_a_v1_call_on_a_v2_context_writes_nothing(self):
+        for fixture in ("write", "read", "poll"):
+            def edit(h, fixture=fixture):
+                r = of(h, "V2-02", "S1", "none", fixture, "call", fixture)[0]
+                r["out"]["after"] = r["out"]["after"][:40] + "00" + r["out"]["after"][42:]
+            self.expect(conf.FAIL, instance("V2-02", "S1", "none", fixture), edit)
+
+        def moved(h):
+            poke(of(h, "V2-02", "S2", api="status")[-1]["out"], "status2", evidence=9)
+        self.expect(conf.FAIL, instance("V2-02", "S2"), moved)
+
+    def test_v1_non_result_calls_need_their_effect(self):
+        for f, field in (("path", "path"), ("update", "profile"), ("event", "outstanding")):
+            def edit(h, f=f, field=field):
+                rows = of(h, "V2-02", "S3", "none", f, "call", "status")
+                poke(rows[-1]["out"], "status2", **{field: conf.unpack(
+                    "status2", conf.unhex(rows[-2 if f == "event" else 0]["out"]["after"]))[field]})
+            self.expect(conf.FAIL, instance("V2-02", "S3", "none", f), edit)
+
+    def test_cross_version_results_have_no_v2_values(self):
+        i = instance("V2-03", "S1")
+        for fields in (dict(reason=22), dict(event_flags=32 | 512), dict(disposition=1)):
+            def edit(h, fields=fields):
+                poke(of(h, "V2-03", "S1", api="read")[1]["out"], "result2", **fields)
+            self.expect(conf.FAIL, i, edit)
+        for fields in (dict(scope=2), dict(value_flags2=4), dict(secondary_generation=1)):
+            def edit(h, fields=fields):
+                poke(of(h, "V2-03", "S1", api="status")[1]["out"], "status2", **fields)
+            self.expect(conf.FAIL, i, edit)
+
+        def no_v1(h):
+            drop(h, [r for r in of(h, "V2-03", "S1", api="read") if r["api"].endswith("v1")])
+        self.expect(conf.INCOMPLETE, i, no_v1)
+
+    # ---------------------------------------------------- V2-01, V2-13
+
+    def test_lifecycle(self):
+        i = instance("V2-01", "S1")
+
+        def twice(h):
+            e = next(r for r in h.records if r.get("api") == EVENT)
+            h.records.insert(h.records.index(e) + 1, copy.deepcopy(e))
+
+        def none(h):
+            drop(h, [next(r for r in h.records if r.get("api") == EVENT)])
+
+        def late(h):
+            s = next(r for r in h.records if r["record"] == "send")
+            s["accepted"] += 20000
+
+        def unconfirmed(h):
+            for r in calls(h, STATUS):
+                poke(r["out"], "status2", confirmed_u=0, value_flags=161)
+
+        def undelivered(h):
+            h.tun_b = []
+
+        def no_peer(h):
+            h.files["peer"] = []
+        self.expect(conf.FAIL, i, twice)
+        self.expect(conf.FAIL, i, none)
+        self.expect(conf.FAIL, i, late)
+        self.expect(conf.INCOMPLETE, i, unconfirmed)
+        self.expect(conf.INCOMPLETE, i, undelivered)
+        self.expect(conf.INCOMPLETE, i, no_peer)
+
+    def test_a_blocked_output_is_sent_unchanged(self):
+        i = instance("V2-01", "S2")
+
+        def other_bytes(h):
+            s = of(h, "V2-01", "S2", record="send")[0]
+            s["bytes"] = s["bytes"][:-2] + "00"
+
+        def no_writable(h):
+            drop(h, [of(h, "V2-01", "S2", api="event")[1]])
+
+        def lost(h):
+            poke(of(h, "V2-01", "S2", api="status")[2]["out"], "status2", outstanding=0)
+        self.expect(conf.FAIL, i, other_bytes)
+        self.expect(conf.INCOMPLETE, i, no_writable)
+        self.expect(conf.FAIL, i, lost)
+
+    def test_deadlines_are_the_only_timer(self):
+        i = instance("V2-01", "S3")
+
+        def late(h):
+            w = next(r for r in h.records if r["record"] == "wake")
+            w["at"] += 100
+
+        def own_timer(h):
+            w = next(r for r in h.records if r["record"] == "wake")
+            w["until"] -= 5000
+            w["at"] -= 5000
+
+        def limited(h):
+            w = next(r for r in h.records if r["record"] == "wake" and r["case"] == "setup")
+            w["limit"] = w["until"]
+
+        def none(h):
+            drop(h, [r for r in h.records if r["record"] == "wake"])
+        self.expect(conf.FAIL, i, late)
+        self.expect(conf.FAIL, i, own_timer)
+        self.expect(conf.FAIL, i, limited)
+        self.expect(conf.INCOMPLETE, i, none)
+
+    def test_what_a_call_may_leave_behind(self):
+        i = instance("V2-01", "S1")
+
+        def first(h, op):
+            return next(r for r in h.records if r["record"] == "call" and r["return"] >= 0
+                        and r["api"] == "wireguard_pmtu_%s_v2" % op and "output" in r["dst"])
+
+        def terminal(code):
+            def edit(h):
+                r = copy.deepcopy(first(h, "write"))
+                r.update({"return": code, "dst": {"len": 65536, "output": "", "clean": True}})
+                body = {f: 0 for f in ("kind", "handle", "output_len", "event_flags")}
+                poke(r["out"], "result2", code=-code, consumed=1, **body)
+                h.records.insert(h.records.index(first(h, "write")), r)
+            return edit
+
+        def scratch(op):
+            def edit(h):
+                first(h, op)["dst"]["clean"] = False
+            return edit
+        for edit in (scratch("read"), terminal(-13), terminal(-12)):
+            self.expect(conf.PASS, i, edit)
+        for edit in (scratch("write"), scratch("poll"), terminal(-3)):
+            self.expect(conf.FAIL, i, edit)
+
+    def test_only_a_shrinking_timer_may_change_an_unchanged_status(self):
+        """Two statuses at one admitted `now`, of one version and across
+        versions: only a present WireGuard deadline may differ, downwards,
+        within the real time between the calls and never below that `now`."""
+        def pairs(h, key):
+            rows = of(h, *key, api="status")
+            return (rows[0], rows[-1]) if key[0] == "V2-01" else (
+                next((a, b) for a in rows for b in rows if a["seq"] < b["seq"]
+                     and a["now"] == b["now"] and a["api"] != b["api"]))
+
+        def edit(key, first=None, second=None, wall=0, by=None):
+            def change(h):
+                a, b = pairs(h, key)
+                for r, values in ((a, first or {}), (b, second or {})):
+                    if by is not None and r is b:
+                        values = {"deadline": conf.body_of(a)["deadline"] + by}
+                    values = {k: v(r) if callable(v) else v for k, v in values.items()}
+                    poke(r["out"], r["out"]["name"], **values)
+                b["wall"] += wall
+            return change
+
+        def flags(r):
+            return conf.body_of(r)["value_flags"] & ~128
+
+        def now(less):
+            return lambda r: r["now"] - less
+        for key in (("V2-01", "S4", "none", "result-version"), ("V2-03", "S1")):
+            i = instance(*key)
+            for n, (want, change) in enumerate((
+                    (conf.PASS, edit(key, by=0)), (conf.PASS, edit(key, by=-1)),
+                    (conf.PASS, edit(key, by=-40, wall=40000)),
+                    (conf.PASS, edit(key, {"deadline": now(0)}, {"deadline": now(0)})),
+                    (conf.FAIL, edit(key, by=1)), (conf.FAIL, edit(key, by=-40)),
+                    (conf.FAIL, edit(key, by=-1, wall=-1000)),
+                    # Due at the admitted time, then before it.
+                    (conf.FAIL, edit(key, {"deadline": now(0)}, {"deadline": now(1)})),
+                    (conf.FAIL, edit(key, {"deadline": now(1)}, {"deadline": now(1)})),
+                    # No deadline: zero and nothing else, in both calls.
+                    (conf.PASS, edit(key, {"value_flags": flags, "deadline": 0},
+                                     {"value_flags": flags, "deadline": 0})),
+                    (conf.FAIL, edit(key, {"value_flags": flags}, {"value_flags": flags})),
+                    (conf.FAIL, edit(key, {"value_flags": flags, "deadline": 1},
+                                     {"value_flags": flags, "deadline": 0})),
+                    (conf.FAIL, edit(key, {}, {"value_flags": flags, "deadline": 0})),
+                    (conf.FAIL, edit(key, {}, {"evidence": 99})),
+                    (conf.FAIL, edit(key, {}, {"outstanding": 9})))):
+                with self.subTest(case=key[0], row=n, want=want):
+                    self.expect(want, i, change)
+
+    def test_buffers_and_ownership(self):
+        def short_consumed(h):
+            poke(of(h, "V2-13", "S1", api="write")[0]["out"], "result2", consumed=1)
+
+        def short_wrote(h):
+            of(h, "V2-13", "S1", api="write")[0]["dst"]["after"] = "00" + "cc" * 31
+
+        def no_retry(h):
+            drop(h, of(h, "V2-13", "S1", api="write")[1:])
+
+        def resealed(h):
+            s = of(h, "V2-13", "S2", record="send")[0]
+            s["bytes"] = "00" + s["bytes"][2:]
+
+        def terminal(h):
+            of(h, "V2-13", "S3", api="event")[1]["return"] = 0
+
+        def no_history(h):
+            rows = of(h, "V2-13", "S4", record="call")
+            at = next(n for n, r in enumerate(rows) if r["api"] == EVENT)
+            drop(h, [r for r in rows[1:at]])
+
+        def too_early(h):
+            for r in of(h, "V2-13", "S4", record="call")[1:]:
+                r["now"] -= 1000
+
+        def ledger(h):
+            poke(of(h, "V2-13", "S2", api="status")[0]["out"], "status2", outstanding=0)
+        for want, sub, edit in ((conf.FAIL, "S1", short_consumed), (conf.FAIL, "S1", short_wrote),
+                                (conf.INCOMPLETE, "S1", no_retry), (conf.FAIL, "S2", resealed),
+                                (conf.FAIL, "S3", terminal), (conf.INCOMPLETE, "S4", no_history),
+                                (conf.INCOMPLETE, "S4", too_early), (conf.FAIL, "S5", ledger)):
+            with self.subTest((sub, edit.__name__)):
+                self.expect(want, instance("V2-13", sub), edit)
+
+    # ---------------------------------------------------- V2-06, V2-07
+
+    def positive_edits(self):
+        def tier(h):
+            for r in calls(h, STATUS, confirmed_u=1200):
+                poke(r["out"], "status2", tier=1)
+
+        def scope(h):
+            for r in calls(h, STATUS, confirmed_u=1200):
+                poke(r["out"], "status2", scope=1)
+
+        def observed(h):
+            for r in calls(h, STATUS, confirmed_u=1200):
+                poke(r["out"], "status2", observed_u=1200, value_flags=161 | 4 | 2048)
+
+        def early(h):
+            for r in calls(h, STATUS, outcome=2, confirmed_u=0):
+                poke(r["out"], "status2", confirmed_u=1200, value_flags=161 | 4)
+
+        def disposition(h):
+            poke(calls(h, READ, disposition=1)[0]["out"], "result2", disposition=2)
+
+        def no_ready_receipt(h):
+            drop(h, calls(h, READ, disposition=2))
+
+        def no_base_receipt(h):
+            drop(h, calls(h, READ, disposition=1))
+
+        def deadline(h):
+            r = calls(h, READ, disposition=1)[0]
+            at = h.records.index(r)
+            r["now"] += 16000 - 45
+            for x in h.records[at + 1:]:
+                if "now" in x:
+                    x["now"] += 16000
+
+        def twice_sent(h):
+            o = calls(h, POLL, kind=1, output_len=1200)[0]
+            e = next(r for r in h.records[h.records.index(o):] if r.get("api") == EVENT)
+            h.records.insert(h.records.index(e) + 1, copy.deepcopy(e))
+
+        def wrong_length(h):
+            h.tun_b = [(t, p) for t, p in h.tun_b if len(p) != 1168]
+
+        def two_caps(h):
+            o = next(r for r in calls(h, POLL, kind=1))
+            at = h.records.index(o)
+            drop(h, h.records[at:at + 3])
+
+        def delivered(h):
+            r = calls(h, READ, disposition=1)[0]
+            h.records.insert(h.records.index(r) + 1, dict(r, record="tun", dir="write",
+                                                          bytes=h.tun_b[-1][1].hex()))
+
+        def off_wire(h):
+            raw = bytes.fromhex(calls(h, POLL, output_len=1200)[0]["dst"]["output"])
+            h.wire["rb"] = [p for p in h.wire["rb"] if raw not in p[1]]
+        return [(conf.FAIL, tier), (conf.FAIL, scope), (conf.FAIL, observed), (conf.FAIL, early),
+                (conf.FAIL, disposition), (conf.INCOMPLETE, no_ready_receipt),
+                (conf.INCOMPLETE, no_base_receipt), (conf.FAIL, deadline),
+                (conf.FAIL, twice_sent), (conf.INCOMPLETE, wrong_length),
+                (conf.FAIL, two_caps), (conf.FAIL, delivered), (conf.INCOMPLETE, off_wire)]
+
+    def test_secondary_positives(self):
+        for case, tier in (("V2-06", "I"), ("V2-07", "R")):
+            for fixture in ("tunnel_host", "beyond_peer"):
+                for want, edit in self.positive_edits():
+                    with self.subTest((case, fixture, edit.__name__)):
+                        self.expect(want, instance(case, "S1", tier, fixture), edit)
+
+    def test_responder_evidence_is_joined(self):
+        i = instance("V2-07", "S1", "R", "tunnel_host")
+
+        def tun(h, change):
+            h.tun_b = [(t, change(p)) for t, p in h.tun_b]
+
+        def forged(h):
+            """An ACK of the right shape under another key."""
+            last = codec.udp_parts(h.tun_b[-1][1])
+            p = codec.r_ack(codec.udp_parts(h.tun_b[-2][1])["payload"], b"x" * 32)
+            h.tun_b[-1] = (h.tun_b[-1][0], codec.udp_packet(last["src"], last["dst"], 4797,
+                                                            50000, p))
+
+        def crossed(h):
+            """The Base request answered with the readiness ACK."""
+            h.tun_b[-1] = (h.tun_b[-1][0], h.tun_b[1][1])
+
+        def two_acks(h):
+            h.tun_b.append((h.tun_b[-1][0] + 1, h.tun_b[-1][1]))
+
+        def no_log(h):
+            del h.files["service"]
+
+        def refused(h):
+            h.files["service"][1]["verdict"] = "replay"
+
+        def bad_request(h):
+            raw = bytearray(h.tun_b[2][1])
+            raw[60] ^= 1
+            h.tun_b[2] = (h.tun_b[2][0], bytes(raw))
+        for want, edit in ((conf.FAIL, forged), (conf.FAIL, crossed), (conf.FAIL, two_acks),
+                           (conf.INCOMPLETE, no_log), (conf.FAIL, refused),
+                           (conf.FAIL, bad_request)):
+            with self.subTest(edit.__name__):
+                self.expect(want, i, edit)
+
+    def test_an_exposed_secret_fails(self):
+        i = instance("V2-07", "S1", "R", "tunnel_host")
+
+        def edit(h):
+            h.records[3]["note"] = conf.credential(h.name, KEY).hex()
+        self.expect(conf.FAIL, i, edit)
+
+        def derived(h):
+            h.files["note"] = [{"k": codec.r_keys(conf.credential(h.name, KEY), KEY)[1].hex()}]
+        self.expect(conf.FAIL, i, derived)
+
+    # ---------------------------------------------------- V2-08, V2-12
+
+    def test_a_canceled_request(self):
+        for key in (("V2-08", "S1", "I"), ("V2-08", "S2", "R")):
+            i = instance(*key)
+
+            def new_handle(h):
+                r = of(h, *key, api="write")[0]
+                poke(r["out"], "result2", handle=999)
+
+            def consumed(h):
+                poke(of(h, *key, api="write")[0]["out"], "result2", consumed=1)
+
+            def reason(h):
+                for r in of(h, *key, api="status")[1:]:
+                    poke(r["out"], "status2", reason=24)
+
+            def not_first(h):
+                r = calls(h, POLL, kind=6)[0]
+                poke(r["out"], "result2", kind=5, handle=0)
+
+            def other_handle(h):
+                poke(calls(h, POLL, kind=6)[0]["out"], "result2", handle=5)
+
+            def accepted(h):
+                of(h, *key, api="event")[-1]["return"] = 0
+
+            def still_ready(h):
+                poke(of(h, *key, api="status")[1]["out"], "status2", outcome=2)
+
+            def two_steps(h):
+                poke(of(h, *key, api="status")[1]["out"], "status2", secondary_generation=2)
+
+            def was_sent(h):
+                o = of(h, *key, api="poll")[0]
+                h.cross(bytes.fromhex(o["dst"]["output"]))
+
+            def no_barrier(h):
+                drop(h, of(h, *key, api="write"))
+
+            def no_late_sent(h):
+                drop(h, of(h, *key, api="event"))
+
+            def old_target(h):
+                h.tun_b = [(t, p) for t, p in h.tun_b if ip4(NEW_TARGET) not in p[:20]]
+
+            def e_skipped(h):
+                last = calls(h, POLL, kind=1, event_flags=32 | 512)[-1]
+                caps = [r for r in calls(h, POLL, kind=1, event_flags=32 | 192)
+                        if r["seq"] < last["seq"]][-1]
+                at = h.records.index(caps)
+                drop(h, h.records[at:at + 3])
+            for want, edit in ((conf.FAIL, new_handle), (conf.FAIL, consumed),
+                               (conf.FAIL, reason), (conf.FAIL, not_first),
+                               (conf.FAIL, other_handle), (conf.FAIL, accepted),
+                               (conf.FAIL, still_ready), (conf.FAIL, two_steps),
+                               (conf.FAIL, was_sent), (conf.INCOMPLETE, no_barrier),
+                               (conf.INCOMPLETE, no_late_sent), (conf.INCOMPLETE, old_target),
+                               (conf.FAIL, e_skipped)):
+                with self.subTest((key, edit.__name__)):
+                    self.expect(want, i, edit)
+
+    def test_a_credential_change(self):
+        for key in (("V2-08", "S3", "R"), ("V2-12", "S1", "R")):
+            i = instance(*key)
+
+            def reason(h):
+                for r in of(h, *key, api="status")[1:]:
+                    poke(r["out"], "status2", reason=23)
+
+            def old_key(h):
+                req = request(h, "R", 208, KEY, TARGET, 9)
+                at = [n for n, (t, p) in enumerate(h.tun_b)
+                      if codec.udp_parts(p)["dport"] == 4797][-1]
+                h.tun_b[at] = (h.tun_b[at][0], req)
+            for want, edit in ((conf.FAIL, reason), (conf.FAIL, old_key)):
+                with self.subTest((key, edit.__name__)):
+                    self.expect(want, i, edit)
+
+    def test_an_old_acknowledgement_is_no_evidence(self):
+        i = instance("V2-12", "S1", "R")
+
+        def evidence(h):
+            poke(of(h, "V2-12", "S1", "R", api="read")[0]["out"], "result2", disposition=1)
+
+        def confirms(h):
+            poke(of(h, "V2-12", "S1", "R", api="status")[-1]["out"], "status2", confirmed_u=1336,
+                 value_flags=161 | 4)
+
+        def never_came(h):
+            drop(h, of(h, "V2-12", "S1", "R", api="read"))
+        self.expect(conf.FAIL, i, evidence)
+        self.expect(conf.FAIL, i, confirms)
+        self.expect(conf.INCOMPLETE, i, never_came)
+
+    # ---------------------------------------------------- V2-09, V2-10
+
+    def test_a_size_report_retires_a_sent_request(self):
+        i = instance("V2-09", "S1", "none", "report")
+        key = ("V2-09", "S1", "none", "report")
+
+        def canceled(h):
+            r = of(h, *key, api="read")[0]
+            at = h.records.index(r)
+            h.records.insert(at, copy.deepcopy(r))
+            c = h.records[at]
+            c["api"] = POLL
+            c["return"] = 0
+            sent = of(h, *key, api="poll")[0]
+            handle = conf.unpack("result2", conf.unhex(sent["out"]["after"]))["handle"]
+            poke(c["out"], "result2", kind=6, handle=handle, consumed=0)
+
+        def accepted(h):
+            poke(of(h, *key, api="status")[-1]["out"], "status2", confirmed_u=1472,
+                 operational_u=1472)
+
+        def lease(h):
+            poke(of(h, *key, api="status")[-1]["out"], "status2", evidence_expiry=950000)
+
+        def too_big(h):
+            poke(of(h, *key, api="poll")[-1]["out"], "result2", output_len=1400)
+
+        def no_replacement(h):
+            at = h.records.index(of(h, *key, api="poll")[-1])
+            drop(h, h.records[at:at + 3])
+
+        def no_ack(h):
+            drop(h, of(h, *key, api="read"))
+
+        def late_ack(h):
+            rows = of(h, *key, api="read")
+            at = h.records.index(rows[0])
+            for r in h.records[at:]:
+                if "now" in r:
+                    r["now"] += 16000
+
+        def not_ours(h):
+            q = of(h, *key, api="hint")[0]["quote"]
+            q["bytes"] = "00" * q["len"]
+
+        def no_report(h):
+            drop(h, of(h, *key, record="errqueue"))
+
+        def grade(h):
+            for r in of(h, *key, api="status")[1:]:
+                poke(r["out"], "status2", os_hint_grade=2)
+
+        def not_forwarded(h):
+            h.files["branch"] = [b for b in h.files["branch"] if b["event"] != "forwarded"]
+
+        def crossed_bottleneck(h):
+            raw = bytes.fromhex(of(h, *key, api="poll")[0]["dst"]["output"])
+            h.cross(raw, only=("rb",))
+        for want, edit in ((conf.FAIL, canceled), (conf.FAIL, accepted), (conf.FAIL, lease),
+                           (conf.FAIL, too_big), (conf.INCOMPLETE, no_replacement),
+                           (conf.INCOMPLETE, no_ack), (conf.INCOMPLETE, late_ack),
+                           (conf.FAIL, not_ours), (conf.INCOMPLETE, no_report),
+                           (conf.FAIL, grade), (conf.INCOMPLETE, not_forwarded),
+                           (conf.FAIL, crossed_bottleneck)):
+            with self.subTest(edit.__name__):
+                self.expect(want, i, edit)
+
+        def unconfirmed(h):
+            for r in calls(h, STATUS, confirmed_u=1472):
+                poke(r["out"], "status2", confirmed_u=1200)
+        self.expect(conf.INCOMPLETE, i, lambda h: drop(h, h.records), "hint-control")
+        self.expect(conf.FAIL, instance("V2-09", "S1", "none", "no-hint-control"), unconfirmed)
+
+    def test_hint_negatives(self):
+        def applied(h):
+            poke(of(h, "V2-10", "S1", api="status")[-1]["out"], "status2", hints_applied=2)
+
+        def not_counted(h):
+            poke(of(h, "V2-10", "S1", api="status")[-1]["out"], "status2", hints_ignored=0)
+
+        def another(h):
+            r = of(h, "V2-10", "S1", api="hint")[0]["inputs"][0]
+            r["before"] = r["after"] = r["before"][:64] + "0a050000" + r["before"][72:]
+        self.expect(conf.FAIL, instance("V2-10", "S1"), applied)
+        self.expect(conf.FAIL, instance("V2-10", "S1"), not_counted)
+        self.expect(conf.FAIL, instance("V2-10", "S1"), another)
+
+        def moved(sub):
+            return lambda h: poke(of(h, "V2-10", sub, api="status")[-1]["out"], "status2",
+                                  hints_ignored=1)
+
+        def valid_quote(h):
+            of(h, "V2-10", "S2", api="hint")[0]["quote"].update(len=1280, bytes="04" * 1280)
+        for sub in ("S2", "S3"):
+            self.expect(conf.FAIL, instance("V2-10", sub), moved(sub))
+        self.expect(conf.FAIL, instance("V2-10", "S2"), valid_quote)
+
+    # ---------------------------------------------------- V2-05.S2, V2-11
+
+    def test_a_refused_update_changes_nothing(self):
+        for i in MANIFEST["instances"]:
+            if i["program"] != "fixtures" or (i["case"], i["subcase"]) != ("V2-05", "S2") \
+                    and i["case"] != "V2-11":
+                continue
+            key = conf.key_of(i)
+            name = "status1" if i.get("control") else "status2"
+
+            def moved(h):
+                poke(of(h, *key, api="status")[-1]["out"], name, evidence=9)
+
+            def one_snapshot(h):
+                drop(h, of(h, *key, api="status")[1:])
+            with self.subTest(conf.name_of(key)):
+                self.expect(conf.FAIL, i, moved)
+                self.expect(conf.INCOMPLETE, i, one_snapshot)
+
+    def test_an_update_fixture_carries_its_own_fault(self):
+        def valid(tier):
+            mask = 1 if tier == "I" else 3
+            return rec("update", secondary(mask, conf.TIER_CODE[tier], NEW_TARGET))
+        for tier in "IR":
+            for sub in ("S1", "S2"):
+                key = ("V2-11", sub, tier)
+
+                def edit(h):
+                    r = of(h, *key, api="secondary")[0]
+                    r["inputs"][0] = valid(tier)
+                    r["credential"] = cred(NEW_KEY) if tier == "R" else None
+                with self.subTest(key):
+                    self.expect(conf.FAIL, instance(*key), edit)
+
+    def test_clock_and_admission_pair(self):
+        for tier in "IR":
+            s4, clock = ("V2-11", "S4", tier), ("V2-11", "S5.clock", tier)
+            good = secondary(1 if tier == "I" else 3, conf.TIER_CODE[tier], NEW_TARGET)
+
+            def valid_input(h):
+                r = of(h, *s4, api="secondary")[0]
+                r["inputs"][0] = rec("update", good)
+                r["credential"] = cred(NEW_KEY) if tier == "R" else None
+
+            def not_at_d(h):
+                of(h, *s4, api="secondary")[0]["now"] -= 1
+
+            def no_short_write(h):
+                drop(h, of(h, *s4, api="write")[1:])
+
+            def moved(h):
+                poke(of(h, *s4, api="status")[1]["out"], "status2", outstanding=0)
+
+            def clock_kept(h):
+                r = of(h, *s4, api="status")[-1]
+                r["return"] = 0
+
+            def live(h):
+                of(h, *s4, api="event")[-1]["return"] = 0
+
+            def cancels(h):
+                r = of(h, *s4, api="write")[-1]
+                poke(r["out"], "result2", kind=6)
+
+            def multicast(h):
+                r = of(h, *clock, api="secondary")[0]
+                r["inputs"][0] = rec("update", secondary(1 if tier == "I" else 3,
+                                                         conf.TIER_CODE[tier], "239.1.2.3"))
+
+            def no_regression(h):
+                of(h, *clock, api="secondary")[0]["now"] += 2
+
+            def nothing_held(h):
+                drop(h, of(h, *clock, api="write"))
+                for r in of(h, *clock, api="status"):
+                    poke(r["out"], "status2", outstanding=0)
+            for want, key, edit in (
+                    (conf.FAIL, s4, valid_input), (conf.FAIL, s4, not_at_d),
+                    (conf.INCOMPLETE, s4, no_short_write), (conf.FAIL, s4, moved),
+                    (conf.FAIL, s4, clock_kept), (conf.FAIL, s4, live), (conf.FAIL, s4, cancels),
+                    (conf.FAIL, clock, multicast), (conf.FAIL, clock, no_regression),
+                    (conf.INCOMPLETE, clock, nothing_held)):
+                with self.subTest((key, edit.__name__)):
+                    self.expect(want, instance(*key), edit)
+
+    def test_an_alias_never_fills_an_exact_clause(self):
+        """A record under the generic case name, or another tier's, is not
+        the instance's."""
+        for key, other in ((("V2-11", "S4", "I", "default"), ("V2-11", "", "I", "default")),
+                           (("V2-04", "S3.size", "R", "default"), ("V2-04b", "S2", "R", "default"))):
+            def edit(h):
+                for r in of(h, *key):
+                    r["case"], r["subcase"], r["tier"], r["fixture"] = other
+            self.expect(conf.INCOMPLETE, instance(*key), edit)
+
+
+class ManifestTest(unittest.TestCase):
+    def test_the_inventory_is_the_plans(self):
+        self.assertEqual(conf.validate(MANIFEST), [])
+
+    def test_a_changed_inventory_is_refused(self):
+        def less(m):
+            m["instances"].pop(40)
+
+        def twice(m):
+            m["instances"].append(copy.deepcopy(m["instances"][0]))
+
+        def feature(m):
+            m["features"] = ["echo"]
+
+        def unmarked(m):
+            next(r for r in m["instances"] if r.get("control")).pop("control")
+
+        def optional(m):
+            next(r for r in m["instances"] if r["tier"] == "I")["features"] = []
+
+        def unknown(m):
+            m["instances"][0]["skip"] = True
+        for edit in (less, twice, feature, unmarked, optional, unknown):
+            m = copy.deepcopy(MANIFEST)
+            edit(m)
+            with self.subTest(edit.__name__):
+                self.assertNotEqual(conf.validate(m), [])
+
+    def test_the_command_line_validates(self):
+        out = subprocess.run([sys.executable, "-B", conf.__file__, "--validate", "--scenarios",
+                              SCENARIOS], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+
+class CommandTest(unittest.TestCase):
+    """The real command line over sealed evidence of a candidate."""
+
+    FEATURES = "hints,echo,responder"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.repo, cls.sealed = [os.path.join(cls.tmp.name, n) for n in ("repo", "sealed")]
+        os.makedirs(cls.repo)
+        cls.git("init", "-q")
+        cls.base = cls.commit("base")
+        root = os.path.dirname(HERE)
+        for rel in conf.IDENTITY:
+            to = os.path.join(cls.repo, rel)
+            os.makedirs(os.path.dirname(to), exist_ok=True)
+            shutil.copyfile(os.path.join(root, rel), to)
+        cls.candidate = cls.commit("candidate")
+        os.makedirs(cls.sealed)
+        Evidence(cls.sealed)
+        ident, errors = conf.identity(cls.repo, cls.candidate)
+        assert not errors, errors
+        sha = hashlib.sha256(b"model").hexdigest()
+        binaries = {k: {"path": LIBRARY, "sha256": sha} for k in conf.BINARIES}
+        binaries["host"]["reproduced_sha256"] = sha
+        binaries["responder"]["sha256"] = ident["tests/pmtu/task7_responder.py"]
+        cls.meta = {
+            "schema": conf.SCHEMA, "suite": "v2", "run_id": "model", "host_abi": "v2",
+            "features": list(conf.FEATURES), "candidate": cls.candidate, "base": cls.base,
+            "candidate_tree": cls.git("rev-parse", cls.candidate + "^{tree}"),
+            "identity": ident, "binaries": binaries, "programs": {}}
+        result = conf.seal(cls.sealed, dict(cls.meta), MANIFEST)
+        assert result["exit"] == 0
+        cls.close(cls.sealed, 0)
+
+    @classmethod
+    def tearDownClass(cls):
+        def writable(f, path, _):
+            os.chmod(path, 0o700)
+            f(path)
+        shutil.rmtree(cls.repo, onerror=writable)
+        cls.tmp.cleanup()
+
+    @classmethod
+    def git(cls, *a):
+        return subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "user.name=t", "-c",
+                               "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+                               "-C", cls.repo] + list(a), check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    @classmethod
+    def commit(cls, message):
+        cls.git("add", "-A")
+        cls.git("commit", "-q", "--allow-empty", "-m", message)
+        return cls.git("rev-parse", "HEAD")
+
+    @staticmethod
+    def close(ev, code, **over):
+        """The wrapper's final record of a run that ended with `code`."""
+        for n in ("before", "after"):
+            with open(os.path.join(ev, "host-state-%s.txt" % n), "w") as f:
+                f.write("unchanged\n")
+
+        def sha(name):
+            with open(os.path.join(ev, name), "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        rec = {"schema": 1, "completed": True, "host_state": "unchanged", "matrix_exit": code,
+               "harness_exit": code, "results_sha256": sha("results.json"),
+               "before_sha256": sha("host-state-before.txt"),
+               "after_sha256": sha("host-state-after.txt")}
+        with open(os.path.join(ev, "final-cleanup.json"), "w") as f:
+            json.dump(dict(rec, **over), f)
+
+    def evidence(self):
+        ev = os.path.join(self.tmp.name, "case")
+        shutil.rmtree(ev, ignore_errors=True)
+        shutil.copytree(self.sealed, ev)
+        return ev
+
+    def evaluate(self, ev, **over):
+        a = {"--candidate": self.candidate, "--base": self.base, "--repo": self.repo,
+             "--host-abi": "v2", "--features": self.FEATURES, "--scenarios": SCENARIOS,
+             "--evidence-dir": ev}
+        a.update(over)
+        cmd = [sys.executable, "-B", conf.__file__, "--evaluate"]
+        for k, v in a.items():
+            cmd += [k, v] if v else []
+        out = subprocess.run(cmd, capture_output=True, text=True)
+        return out.returncode, out.stdout + out.stderr
+
+    def expect(self, code, text, ev, **over):
+        got, out = self.evaluate(ev, **over)
+        self.assertEqual(got, code, out)
+        self.assertIn(text, out)
+
+    @staticmethod
+    def edit_json(ev, name, change):
+        path = os.path.join(ev, name)
+        with open(path) as f:
+            d = json.load(f)
+        change(d)
+        with open(path, "w") as f:
+            json.dump(d, f)
+
+    def test_sealed_evidence_passes(self):
+        self.expect(0, "offline evaluation exit 0", self.sealed)
+
+    def test_the_inventory_validates(self):
+        out = subprocess.run([sys.executable, "-B", conf.__file__, "--validate", "--scenarios",
+                              SCENARIOS], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_another_abi_or_feature_set_is_refused(self):
+        for over in ({"--host-abi": "v1"}, {"--host-abi": None}, {"--features": "hints,echo"},
+                     {"--features": "echo,hints,responder"}, {"--features": None}):
+            with self.subTest(over):
+                self.expect(3, "INVALID", self.sealed, **over)
+
+    def test_another_candidate_or_base_is_refused(self):
+        self.expect(3, "INCOMPLETE", self.sealed, **{"--candidate": self.base})
+        self.expect(3, "INCOMPLETE", self.sealed, **{"--candidate": "0" * 40})
+        self.expect(3, "the run's base", self.sealed, **{"--base": self.candidate})
+        self.expect(3, "not an ancestor", self.sealed, **{"--base": "0" * 40})
+
+    def test_changed_evidence_is_refused(self):
+        def append(ev):
+            with open(os.path.join(ev, "programs", "lifecycle", "host.jsonl"), "a") as f:
+                f.write("\n")
+
+        def remove(ev):
+            os.remove(os.path.join(ev, "programs", "lifecycle", "ra.pcap"))
+
+        def add(ev):
+            open(os.path.join(ev, "programs", "lifecycle", "extra.txt"), "w").close()
+        for change in (append, remove, add):
+            with self.subTest(change.__name__):
+                ev = self.evidence()
+                change(ev)
+                self.expect(3, "is not the file the run bound", ev)
+
+    def test_a_record_of_another_run_is_refused(self):
+        def put(*path):
+            def change(d):
+                *way, last, value = path
+                for p in way:
+                    d = d[p]
+                d[last] = value
+            return change
+        header = "boringtun/src/wireguard_ffi.h"
+        for change, text in (
+                (put("host_abi", "v1"), "host_abi"), (put("suite", "v1"), "suite"),
+                (put("features", ["hints", "echo"]), "features"),
+                (put("schema", True), "schema"), (put("candidate_tree", "0" * 40), "tree"),
+                (put("identity", header, "0" * 64), "identity"),
+                (put("binaries", "host", "reproduced_sha256", "0" * 64), "compiles to"),
+                (put("binaries", "responder", "sha256", "0" * 64), "test service"),
+                (put("binaries", "library", "sha256", None), "executables"),
+                (put("inputs", {}), "bound no evidence")):
+            with self.subTest(text):
+                ev = self.evidence()
+                self.edit_json(ev, "run.json", change)
+                self.expect(3, text, ev)
+
+    def test_contradictory_results_or_cleanup_lose_the_pass(self):
+        def verdict(d):
+            next(iter(d["instances"].values()))["status"] = "INCOMPLETE"
+        for name, change, text in (
+                ("results.json", verdict, "recorded instances"),
+                ("results.json", lambda d: d.update(exit=1), "recorded exit"),
+                ("results.json", lambda d: d.update(coverage=[]), "recorded coverage"),
+                ("results.json", lambda d: d.update(run_sha256="0" * 64), "this run record"),
+                ("final-cleanup.json", lambda d: d.update(host_state="changed"), "host verdict"),
+                ("final-cleanup.json", lambda d: d.update(completed=1), "cleanup not completed"),
+                ("final-cleanup.json", lambda d: d.update(matrix_exit=0.0), "not integers"),
+                ("final-cleanup.json", lambda d: d.update(harness_exit=3), "disagree")):
+            with self.subTest(text):
+                ev = self.evidence()
+                self.edit_json(ev, name, change)
+                if name == "results.json":
+                    self.close(ev, 0)
+                self.expect(3, text, ev)
+        for name in ("final-cleanup.json", "results.json", "run.json", "host-state-after.txt"):
+            with self.subTest(name):
+                ev = self.evidence()
+                os.remove(os.path.join(ev, name))
+                self.expect(3, "INCOMPLETE", ev)
+
+    def resealed(self, program, edit):
+        """Edited evidence with every binding made anew: only what the
+        evidence itself says can take its PASS away."""
+        ev = self.evidence()
+        e = Evidence.__new__(Evidence)
+        e.root, e.hosts = ev, dict(model())
+        e.broken(program, edit)
+        code = conf.seal(ev, dict(self.meta), MANIFEST)["exit"]
+        self.close(ev, code)
+        return ev
+
+    def test_resealed_contradictions_lose_the_pass(self):
+        def code(h):
+            of(h, "V2-04", "S4.flags", record="create")[0]["return"] = 0
+
+        def library(h):
+            h.records[0]["library"] = "/usr/lib/libboringtun.so"
+
+        def cut(h):
+            del h.records[-1]
+        for program, edit, want in (("fixtures", code, 1), ("lifecycle", library, 3),
+                                    ("lifecycle", cut, 3)):
+            with self.subTest(edit.__name__):
+                self.expect(want, "offline evaluation exit %d" % want,
+                            self.resealed(program, edit))
+
+
+if __name__ == "__main__":
+    unittest.main()

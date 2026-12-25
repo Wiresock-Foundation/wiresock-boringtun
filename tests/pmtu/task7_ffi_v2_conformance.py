@@ -1,0 +1,2506 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Vadim Smirnov (doing business as WireSock). All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Conformance of a C host on the version 2 PMTU entry points (stage 7.F).
+
+    python3 -B tests/pmtu/task7_ffi_v2_conformance.py --validate --scenarios FILE
+    python3 -B tests/pmtu/task7_ffi_v2_conformance.py --evaluate --candidate SHA \\
+        --base SHA --repo DIR --host-abi v2 --features hints,echo,responder \\
+        --scenarios FILE --evidence-dir DIR
+
+`task7_ffi_v2_conformance.sh` runs the lab (`--run`, namespaces only) and then
+evaluates it. The evaluator reads the driver's log
+(`programs/<name>/host.jsonl`), the captures and the peers' own records, and
+derives every verdict from the bytes they hold: which rule an input breaks is
+computed here from the input (contract S1-D13 section 13.4), what a record must
+look like after a call from the record before it, and what crossed the tunnel
+from full captures. Nothing the driver says about a verdict is read.
+
+A mandatory instance is one (case, subcase, tier, fixture) of the scenario
+file. PASS needs its trigger, its order and every observation. An observed
+contradiction is FAIL even when something else is missing; a missing one is
+INCOMPLETE. Exit status: 0 every mandatory instance passed; 1 a FAIL; 3
+anything else, a run that is not this candidate's included.
+"""
+
+import argparse
+import base64
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import task6_pcap  # noqa: E402
+import task7_matrix as matrix  # noqa: E402
+import task7_vectors as codec  # noqa: E402
+
+FEATURES = ("hints", "echo", "responder")
+TIER_FEATURE = {"I": "echo", "R": "responder"}
+TIER_CODE = {"none": 0, "R": 2, "I": 3}
+PASS, FAIL, INCOMPLETE = "PASS", "FAIL", "INCOMPLETE"
+
+# ---------------------------------------------------------------- the records
+# Offsets and widths from the contract's tables (sections 13.2 and R3 6), not
+# from the C header or the library.
+
+HDR = {"struct_size": (0, 4), "abi_version": (4, 4), "flags": (8, 4), "header_reserved": (12, 4)}
+
+
+def _layout(size, fields):
+    out, at = dict(HDR), 16
+    for name, width in fields:
+        out[name] = (at, width)
+        at += width
+    assert at == size, (at, size)
+    return {"size": size, "fields": out}
+
+
+def _u32(*names):
+    return [(n, 4) for n in names]
+
+
+def _u64(*names):
+    return [(n, 8) for n in names]
+
+
+_RESULT = (_u32("kind", "code") + _u64("handle", "path", "session", "profile", "evidence")
+           + _u32("output_len", "required_len", "allowed_len", "consumed") + _u64("deadline")
+           + _u32("event_flags", "reason"))
+_STATUS = (_u32("state", "tier", "capability", "reason")
+           + _u64("path", "session", "profile", "evidence")
+           + _u32("operational_u", "configured_u", "hinted_u", "confirmed_u", "inner_mps", "upper_u")
+           + _u64("confirmation_age", "deadline")
+           + _u32("value_flags", "attempts", "queued", "pending")
+           + _u64("confirmation_due", "evidence_expiry", "activation", "readiness")
+           + _u32("scope", "upper_provenance", "operational_provenance", "observed_u",
+                  "outstanding", "inbound_base_seen") + [("reserved0", 16)])
+RECORDS = {
+    "config2": _layout(120, _u32("policy", "family", "base_u", "floor_u", "maximum_u",
+                                 "fallback_u", "bootstrap_u", "receive_max_u", "host_features",
+                                 "profile_id", "tier", "scope", "inner_family", "port")
+                       + [("target", 16), ("source", 16)] + _u32("hint_features")
+                       + [("reserved", 12)]),
+    "path1": _layout(56, _u64("path", "profile") + _u32("hard_u", "ip_header", "qualification",
+                                                        "family") + [("reserved", 8)]),
+    "secondary2": _layout(80, _u32("mask", "tier", "scope", "inner_family", "port")
+                          + [("target", 16), ("source", 16), ("reserved", 12)]),
+    "hint2": _layout(96, _u32("origin", "icmp_type", "icmp_code", "kind", "mtu")
+                     + _u64("path", "received_at") + _u32("dst_family", "dst_port")
+                     + [("dst_address", 16)] + _u32("quote_flags") + [("reserved", 16)]),
+    "limits1": _layout(32, _u32("transport_u", "control_u", "candidate_u") + [("reserved", 4)]),
+    "inner1": _layout(64, [("ipv4", 4), ("ipv6", 16)] + _u32("address_flags")
+                      + [("reserved", 24)]),
+    "event1": _layout(64, _u32("kind", "code") + _u64("handle", "accepted", "path", "profile")
+                      + _u32("actual_u", "limit_u")),
+    "update1": _layout(48, _u32("mask", "padding_mtu", "keepalive_low", "keepalive_high")
+                       + _u64("new_profile") + [("reserved", 8)]),
+    "result1": _layout(96, _RESULT),
+    "result2": _layout(112, _RESULT + _u32("disposition") + [("reserved", 12)]),
+    "status1": _layout(192, _STATUS),
+    "status2": _layout(272, _STATUS + _u32("outcome", "rr_upper_u", "local_bound_u", "os_hint_u",
+                                           "os_hint_grade", "value_flags2")
+                       + _u64("os_hint_age", "secondary_generation")
+                       + _u32("reverse_envelope_u", "hints_applied", "hints_ignored",
+                              "claimed_unmatched", "scope_asserted", "search_bound_u",
+                              "l_hint_cap_u") + [("reserved", 12)]),
+}
+CREDENTIAL_SIZE = 64
+MAX_RECORD = 1024
+API = "wireguard_pmtu_%s_v%d"
+# Which output record a call publishes.
+OUT_RECORD = {API % (n, v): "%s%d" % ("status" if n == "status" else "result", v)
+              for n in ("write", "read", "poll", "status") for v in (1, 2)}
+CODE_ONLY = {API % x for x in (("path", 1), ("update", 1), ("event", 1), ("secondary", 2),
+                               ("hint", 2))}
+EV_SECONDARY, EV_CONSUMED, EV_PROBE, EV_CONTROL = 512, 1024, 64, 128
+SENT, WOULD_BLOCK, REFUSED, UNKNOWN, WRITABLE = 1, 2, 3, 4, 5
+T_START = 16000
+HAS_DEADLINE = 128  # value_flags: a next deadline is present
+KEY_ID, NEW_KEY_ID = 7, 8
+
+
+def pack(record, **values):
+    """The bytes of `record` with the given fields, every other one zero."""
+    lay = RECORDS[record]
+    out = bytearray(lay["size"])
+    values.setdefault("struct_size", lay["size"])
+    values.setdefault("abi_version", int(record[-1]))
+    for name, v in values.items():
+        at, width = lay["fields"][name]
+        out[at:at + width] = v if isinstance(v, (bytes, bytearray)) else int(v).to_bytes(
+            width, "little")
+    return bytes(out)
+
+
+def unpack(record, raw):
+    """{field: value} of a record's known part; None when `raw` is shorter."""
+    lay = RECORDS[record]
+    if raw is None or len(raw) < lay["size"]:
+        return None
+    return {n: raw[a:a + w] if w > 8 or n in ("ipv4", "reserved", "ipv6")
+            else int.from_bytes(raw[a:a + w], "little") for n, (a, w) in lay["fields"].items()}
+
+
+HEX = re.compile(r"^(?:[0-9a-f]{2}|xx)*$")
+
+
+def unhex(text):
+    """The bytes of a logged hex string (a withheld byte, `xx`, reads as 0),
+    or None when it is not one."""
+    if not isinstance(text, str) or not HEX.match(text):
+        return None
+    return bytes.fromhex(text.replace("xx", "00"))
+
+
+def credential(program, key_id):
+    """The disposable TEST-ONLY secret of key `key_id` in one program's lab:
+    derived, so the evidence never has to hold it."""
+    return hashlib.sha256(b"BTPMTUR1 TEST-ONLY v2 host|%s|%d" % (program.encode(),
+                                                                 key_id)).digest()
+
+
+def tunnel_key(program, side):
+    """The disposable tunnel key of one end, derived for the same reason."""
+    return hashlib.sha256(b"BTPMTU TEST-ONLY v2 tunnel|%s|%s" % (program.encode(),
+                                                                 side.encode())).digest()
+
+
+# ---------------------------------------------------------------- the manifest
+
+
+def load(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def key_of(r):
+    return (r.get("case"), r.get("subcase"), r.get("tier"), r.get("fixture"))
+
+
+def name_of(key):
+    return "%s.%s/%s/%s" % key
+
+
+RESULT_CONTROLS = ("exact", "extended", "tail", "version", "flags", "reserved", "short",
+                   "oversize", "null", "misaligned")
+
+
+def mandatory(features):
+    """The exact instances plan section 7 requires for `features`, written
+    out here so a shortened scenario file cannot shorten the run."""
+    out = [("V2-01", s, "none", "default") for s in ("S1", "S2", "S3")]
+    out += [("V2-01", "S4", "none", "%s-%s" % (r, c)) for r in ("result", "status")
+            for c in RESULT_CONTROLS if (r, c) != ("status", "exact")]
+    out += [("V2-01", "S4", "none", f) for f in ("result-overlap", "result-overlap+version",
+                                                  "semantic-write")]
+    out += [("V2-02", "S1", "none", f) for f in ("write", "read", "poll")]
+    out += [("V2-02", "S2", "none", "default")]
+    out += [("V2-02", "S3", "none", f) for f in ("path", "update", "event")]
+    out += [("V2-03", "S1", "none", "default"), ("V2-04", "S1", "none", "default")]
+    out += [("V2-04", s, "none", "default") for s in (
+        "S3.pointer", "S3.pointer.record-misaligned", "S3.pointer.out-null",
+        "S3.pointer.out-misaligned", "S3.overlap", "S3.overlap.tail", "S4.version.shared",
+        "S4.version.v2", "S4.tail", "S4.header-reserved", "S4.reserved", "S4.flags", "S4.attach")]
+    out += [("V2-04", "S3.overlap.tail", "none", "overlap.tail+tail"),
+            ("V2-04", "S4.version.v2", "none", "version+unknown-flag")]
+    out += [("V2-13", "S%d" % n, "none", "default") for n in range(1, 6)]
+    tiers = [t for t in ("I", "R") if TIER_FEATURE[t] in features]
+    for t in tiers:
+        out += [("V2-04", "S1", t, "default"), ("V2-04", "S2.target", t, "default"),
+                ("V2-04", "S2.target", t, "target+host"), ("V2-04", "S2.host", t, "default"),
+                ("V2-04", "S2.host", t, "host+size-admission"),
+                ("V2-04", "S4.size-admission", t, "default"),
+                ("V2-04", "S4.size-admission", t, "size-admission+required"),
+                ("V2-05", "S1", t, "default"), ("V2-05", "S2", t, "default"),
+                ("V2-05", "S2", t, "required+field")]
+        out += [("V2-11", s, t, "default") for s in (
+            "S1", "S2", "S3", "S4", "S5.clock", "S5.pointer", "S5.overlap", "S5.feature",
+            "S5.kind", "S5.size-admission")]
+        out += [("V2-11", "S5.pointer", t, "misaligned"),
+                ("V2-11", "S5.overlap", t, "overlap+version"),
+                ("V2-11", "S5.size-admission", t, "target+size-admission"),
+                ("V2-11", "S5.size-admission", t, "size-admission+clock")]
+    if "I" in tiers:
+        out += [("V2-04", "S4.presence.unexpected", "I", f)
+                for f in ("default", "unexpected-credential+target")]
+        out += [("V2-06", "S1", "I", f) for f in ("tunnel_host", "beyond_peer")]
+        out += [("V2-08", "S1", "I", "default")]
+    if "R" in tiers:
+        out += [("V2-04", "S2.key-id", "R", "default"), ("V2-04", "S3.pointer", "R", "pointer+size"),
+                ("V2-04", "S4.flags", "R", "flags+missing-credential")]
+        out += [("V2-04", "S3.size", "R", f) for f in ("default", "size+overlap", "size+version")]
+        out += [("V2-04", "S4.presence.missing", "R", f)
+                for f in ("default", "missing-credential+target")]
+        out += [("V2-07", "S1", "R", f) for f in ("tunnel_host", "beyond_peer")]
+        out += [("V2-08", s, "R", "default") for s in ("S2", "S3", "S4")]
+        out += [("V2-11", "S1", "R", "unknown-mask+missing-credential"),
+                ("V2-11", "S5.short-r", "R", "default"), ("V2-11", "S5.short-r", "R", "size+version"),
+                ("V2-11", "S5.r-target", "R", "default"),
+                ("V2-11", "S5.r-target", "R", "r-target+clock"), ("V2-12", "S1", "R", "default")]
+    if "hints" in features:
+        out += [("V2-09", "S1", "none", f) for f in ("report", "no-hint-control")]
+        out += [("V2-10", "S%d" % n, "none", "default") for n in range(1, 6)]
+    return out
+
+
+CONTROLS = {("V2-03", "S1"), ("V2-10", "S5"), ("V2-11", "S5.kind")}
+INSTANCE_FIELDS = {"case", "subcase", "tier", "fixture", "program", "span", "subject", "features",
+                   "expect", "control", "alias"}
+
+
+def validate(manifest):
+    """Why `manifest` is not the stage's inventory; [] when it is."""
+    errors = []
+    if not isinstance(manifest, dict) or manifest.get("schema") != 1 \
+            or manifest.get("suite") != "v2":
+        return ["not a schema-1 inventory of suite v2"]
+    if tuple(manifest.get("features") or ()) != FEATURES:
+        errors.append("the features are not exactly %s" % ",".join(FEATURES))
+    rows = manifest.get("instances")
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        return errors + ["no instance list"]
+    seen = {}
+    for r in rows:
+        key = key_of(r)
+        if key in seen:
+            errors.append("%s: listed twice" % name_of(key))
+        seen[key] = r
+        if set(r) - INSTANCE_FIELDS or not isinstance(r.get("expect"), dict):
+            errors.append("%s: unknown or missing fields" % name_of(key))
+        if r.get("span") not in ("attempt", "program") or not r.get("program"):
+            errors.append("%s: no program or span" % name_of(key))
+        if r.get("subject") not in ("none", "create_v1", "create_v2"):
+            errors.append("%s: no subject provenance" % name_of(key))
+        if bool(r.get("control")) != (key[:2] in CONTROLS):
+            errors.append("%s: a control must be marked, and nothing else" % name_of(key))
+        if (r.get("subject") == "create_v1") != (key[:2] in CONTROLS):
+            errors.append("%s: only a control has a version 1 subject" % name_of(key))
+        need = {TIER_FEATURE[key[2]]} if key[2] in TIER_FEATURE else set()
+        if key[0] in ("V2-09", "V2-10"):
+            need.add("hints")
+        if set(r.get("features") or ()) != need:
+            errors.append("%s: features %r, not %r" % (name_of(key), r.get("features"),
+                                                       sorted(need)))
+    want = set(mandatory(FEATURES))
+    errors += ["%s: mandatory, not listed" % name_of(k) for k in sorted(want - set(seen))]
+    errors += ["%s: not in the plan's inventory" % name_of(k)
+               for k in sorted(set(seen) - want, key=str)]
+    return errors
+
+
+# ---------------------------------------------------------------- the evidence
+
+
+class Refused(Exception):
+    """Evidence that is no run of this suite at all."""
+
+
+class Program:
+    """One driver process: its log, its cell record and its witness files."""
+
+    def __init__(self, ev, name):
+        self.name, self.dir = name, os.path.join(ev, "programs", name)
+        self.broken, self.records, self.cell, self.view = [], [], {}, None
+        try:
+            with open(os.path.join(self.dir, "host.jsonl"), "rb") as f:
+                raw = f.read()
+        except OSError:
+            self.broken.append("no driver log")
+            return
+        lines = raw.split(b"\n")
+        if lines[-1] != b"":
+            self.broken.append("the driver log ends in a partial line")
+        for n, line in enumerate(lines[:-1]):
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                rec = None
+            if not isinstance(rec, dict):
+                self.broken.append("line %d is no record" % (n + 1))
+                continue
+            if rec.get("suite") != "v2":
+                raise Refused("%s line %d: suite %r, not v2" % (name, n + 1, rec.get("suite")))
+            self.records.append(rec)
+        try:
+            self.cell = load(os.path.join(self.dir, "cell.json"))
+        except (OSError, ValueError):
+            self.broken.append("no cell record")
+        self._structure()
+
+    def _structure(self):
+        rs = self.records
+        if not rs or rs[0].get("record") != "start":
+            self.broken.append("the log does not begin with its start record")
+        elif rs[0].get("abi") != "v2" or rs[0].get("program") != self.name:
+            raise Refused("%s: the start record is of abi %r, program %r" % (
+                self.name, rs[0].get("abi"), rs[0].get("program")))
+        if not rs or rs[-1].get("record") != "end" or rs[-1].get("exit") != 0:
+            self.broken.append("the driver did not end normally")
+        if [r.get("seq") for r in rs] != list(range(len(rs))):
+            self.broken.append("the log's sequence numbers are not 0..n")
+        if len({r.get("process_id") for r in rs}) > 1:
+            self.broken.append("records of more than one process")
+        if any(r.get("role") != "driver" for r in rs):
+            self.broken.append("a record that is not the driver's")
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+
+class Run:
+    def __init__(self, ev, manifest):
+        self.ev, self.manifest = ev, manifest
+        self.meta = load(os.path.join(ev, "run.json"))
+        self.programs = {n: Program(ev, n)
+                         for n in sorted({r["program"] for r in manifest["instances"]})}
+        for p in self.programs.values():
+            if any(r.get("run_id") != self.meta.get("run_id") for r in p.records):
+                raise Refused("%s: records of another run" % p.name)
+
+
+class Judge:
+    """Collects one instance's contradictions and missing observations."""
+
+    def __init__(self):
+        self.fails, self.missing = [], []
+
+    def fail(self, why):
+        self.fails.append(why)
+        return False
+
+    def lack(self, why):
+        self.missing.append(why)
+        return False
+
+    def check(self, ok, why):
+        """An observation that must hold."""
+        return bool(ok) or self.fail(why)
+
+    def need(self, ok, why):
+        """An observation that must exist."""
+        return bool(ok) or self.lack(why)
+
+    def status(self):
+        return FAIL if self.fails else INCOMPLETE if self.missing else PASS
+
+
+def evaluate(manifest, run, features):
+    """{instance name: {status, why, control}} and the exit status."""
+    out = {}
+    for inst in manifest["instances"]:
+        if not set(inst["features"]) <= set(features):
+            continue
+        j = Judge()
+        judge_instance(j, inst, run)
+        out[name_of(key_of(inst))] = {"status": j.status(), "control": bool(inst.get("control")),
+                                      "why": (j.fails + j.missing)[:12]}
+    states = {v["status"] for v in out.values()}
+    code = 1 if FAIL in states else 0 if states == {PASS} else 3
+    return {"instances": out, "exit": code,
+            "coverage": sorted(k for k, v in out.items() if v["status"] == PASS
+                               and not v["control"])}
+
+
+# ---------------------------------------------------------------- reading a program
+
+
+def _bytes(rec, name):
+    return unhex(rec.get(name)) if isinstance(rec, dict) else None
+
+
+def body_of(r):
+    """The decoded known part of the record a call left, or None."""
+    name = OUT_RECORD.get(r.get("api"))
+    out = r.get("out")
+    if name is None or not isinstance(out, dict) or out.get("view") != "slot":
+        return None
+    return unpack(name, _bytes(out, "after"))
+
+
+def input_of(r, name, record):
+    """An input record of a call as it was before the call, decoded."""
+    for x in r.get("inputs") or ():
+        if x.get("name") == name:
+            return unpack(record, _bytes(x, "before"))
+    return None
+
+
+def op_of(r):
+    """write, read, poll, status, secondary, ... of a call record."""
+    return r.get("api", "").split("_")[2] if r.get("record") == "call" else None
+
+
+class View:
+    """Decoded views of one program, each computed once."""
+
+    def __init__(self, p):
+        self.p, self._pcap, self._out, self._exposed = p, {}, None, None
+
+    def of(self, key):
+        return [r for r in self.p.records if key_of(r) == key]
+
+    def packets(self, name):
+        """[(microseconds, IP bytes)] of a complete full capture, else None."""
+        if name not in self._pcap:
+            try:
+                got = []
+                for ts, link, frame in task6_pcap.frames(self.p.path(name + ".pcap"), full=True):
+                    ip = task6_pcap.ip_of(link, frame)
+                    if ip:
+                        got.append((int(round(ts * 1e6)), bytes(ip)))
+            except task6_pcap.CaptureError:
+                got = None
+            self._pcap[name] = got
+        return self._pcap[name]
+
+    def datagrams(self, name, outward):
+        """[(microseconds, UDP payload)] of the tunnel's own flow in one
+        direction, or None without the capture."""
+        pkts = self.packets(name)
+        if pkts is None:
+            return None
+        ends = [self.p.cell.get("outer_a", ":0"), self.p.cell.get("outer_b", ":0")]
+        want = tuple(ends if outward else ends[::-1])
+        out = []
+        for ts, ip in pkts:
+            d = outer_udp(ip)
+            if d and d[:2] == want:
+                out.append((ts, d[2]))
+        return out
+
+    def rows(self, name):
+        """The records of a peer's own JSON-lines file, or None."""
+        try:
+            with open(self.p.path(name + ".jsonl"), "rb") as f:
+                raw = f.read()
+            out = [json.loads(x) for x in raw.split(b"\n") if x.strip()]
+        except (OSError, ValueError):
+            return None
+        return out if all(isinstance(x, dict) for x in out) else None
+
+    def outputs(self):
+        """Every network output, in order, with the reports and sends made of
+        its handle."""
+        if self._out is None:
+            self._out, by = [], {}
+            for r in self.p.records:
+                b = body_of(r)
+                if r.get("record") == "call" and b and "kind" in b and r.get("return") == 0 \
+                        and b["kind"] == 1:
+                    o = {"handle": b["handle"], "u": b["output_len"], "flags": b["event_flags"],
+                         "deadline": b["deadline"], "raw": _bytes(r.get("dst"), "output"),
+                         "rec": r, "seq": r["seq"], "now": r["now"], "events": [], "sends": []}
+                    by[r.get("subject"), o["handle"]] = o
+                    self._out.append(o)
+                elif op_of(r) == "event":
+                    e = input_of(r, "event", "event1")
+                    o = by.get((r.get("subject"), e["handle"])) if e else None
+                    if o:
+                        o["events"].append(dict(e, ret=r.get("return"), seq=r["seq"],
+                                                now=r["now"], rec=r))
+                elif r.get("record") == "send":
+                    o = next((o for o in reversed(self._out) if o["handle"] == r.get("handle")),
+                             None)
+                    if o:
+                        o["sends"].append(r)
+        return self._out
+
+    def exposed(self):
+        """The witness files of this program that show a credential or a key
+        derived from one, raw or in hex."""
+        if self._exposed is None:
+            needles = []
+            for key in (tunnel_key(self.p.name, "a"), tunnel_key(self.p.name, "b")):
+                needles += [key, key.hex().encode(), base64.b64encode(key)]
+            for key_id in {self.p.cell.get(k) for k in ("key_id", "new_key_id")} - {None}:
+                secret = credential(self.p.name, key_id)
+                for n in (secret,) + codec.r_keys(secret, key_id):
+                    needles += [n, n.hex().encode()]
+            self._exposed = []
+            for name in sorted(os.listdir(self.p.dir)):
+                with open(self.p.path(name), "rb") as f:
+                    data = f.read()
+                if any(n in data or n in data.lower() for n in needles):
+                    self._exposed.append(name)
+        return self._exposed
+
+
+def outer_udp(ip):
+    """(source, destination, payload) of an unfragmented IPv4 UDP packet;
+    the header's own lengths bound the payload."""
+    if len(ip) < 28 or ip[0] >> 4 != 4 or ip[9] != 17 or ip[6] & 0x3F or ip[7]:
+        return None
+    at, end = (ip[0] & 15) * 4, struct.unpack("!H", ip[2:4])[0]
+    sport, dport, length = struct.unpack("!HHH", ip[at:at + 6])
+    if at + length != end or end > len(ip):
+        return None
+    dot = [".".join(map(str, ip[a:a + 4])) for a in (12, 16)]
+    return "%s:%d" % (dot[0], sport), "%s:%d" % (dot[1], dport), ip[at + 8:end]
+
+
+# ---------------------------------------------------------------- admission, from the input
+
+
+def ready_u(tier, s4, family=4):
+    """Section 4.4: the readiness size on the 8-byte grid."""
+    raw = {(3, 4): 60, (3, 6): 80, (2, 4): 172, (2, 6): 192}[tier, family] + 32 + s4
+    return raw + -raw % 8
+
+
+def unicast4(raw):
+    a = ipaddress.IPv4Address(raw[:4])
+    return not (any(raw[4:]) or a.is_multicast or a.is_unspecified or a.is_loopback
+                or raw[:4] == b"\xff" * 4)
+
+
+def _record_faults(name, x, record, checks=()):
+    """The record phase of one input record, as fault names."""
+    raw, v = _bytes(x, "before"), unpack(record, _bytes(x, "before"))
+    if v is None:
+        return None
+    out = []
+    if v["abi_version"] != int(record[-1]):
+        out.append(name + "-version")
+    if v["flags"]:
+        out.append(name + "-flags")
+    if v["header_reserved"]:
+        out.append(name + "-header-reserved")
+    if "reserved" in v and any(v["reserved"]):
+        out.append(name + "-reserved")
+    out += [fault for fault, bad in checks if bad(v)]
+    if any(raw[RECORDS[record]["size"]:x["declared"]]):
+        out.append(name + "-tail")
+    return out
+
+
+def _credential_faults(c):
+    if not c:
+        return []
+    return ["credential-version"] * (c["version"] != 2) + ["credential-reserved"] * (not c["clean"])
+
+
+def _target_faults(v, tier):
+    """The address, port and scope rules of a tier's own fields (C2/U4)."""
+    out = []
+    if v["scope"] not in (1, 2) or v["inner_family"] != 4:
+        out.append("scope")
+    if not unicast4(v["target"]) or v["target"] == v["source"]:
+        out.append("target")
+    if not unicast4(v["source"]):
+        out.append("source")
+    if (v["port"] != 0) if tier == 3 else not 0 < v["port"] < 65536:
+        out.append("port")
+    return out
+
+
+def _key_faults(c):
+    return (["key-id"] if c["key_id"] == 0 else []) + (["secret"] if c["secret_zero"] else [])
+
+
+def create_faults(r):
+    """Every rule of `create_v2` this attempt's own inputs break, in the
+    order of section 13.4: [(phase, fault, code)]. None when the record does
+    not hold the inputs."""
+    x = {i.get("name"): i for i in r.get("inputs") or ()}
+    cfg, pth, cr, out = x.get("config"), x.get("path"), r.get("credential"), r.get("out")
+    if not cfg or not pth or not isinstance(out, dict) or "credential" not in r:
+        return None
+    found = []
+
+    def add(phase, code, names):
+        found.extend((phase, n, code) for n in names)
+    for name, i in (("config", cfg), ("credential", cr), ("path", pth)):
+        if i and i.get("view") == "absent":
+            add("M1", -1, [name + "-null"])
+        elif i and i.get("align", 0) % 4:
+            add("M1", -1, [name + "-misaligned"])
+    if out.get("view") == "absent":
+        add("M1", -1, ["out-null"])
+    elif out.get("align", 0) % 8:
+        add("M1", -1, ["out-misaligned"])
+    for name, i, known in (("config", cfg, 120), ("credential", cr, 64), ("path", pth, 56)):
+        if i and i.get("view") != "absent" and not known <= i["declared"] <= MAX_RECORD:
+            add("M2", -1, [name + "-size"])
+    if out.get("view") == "backing" and out.get("of") in x \
+            and 0 <= out["offset"] < x[out["of"]]["declared"]:
+        add("M3", -1, ["overlap"])
+    c = unpack("config2", _bytes(cfg, "before"))
+    names = _record_faults("config", cfg, "config2", (
+        ("hint-flags", lambda v: v["hint_features"] & ~1), ("profile", lambda v: v["profile_id"] != 1)))
+    if c is None or names is None:
+        return None
+    add("record", -2, names)
+    add("record", -2, _credential_faults(cr))
+    p = None
+    if pth.get("view") != "absent":
+        p, names = unpack("path1", _bytes(pth, "before")), _record_faults("path", pth, "path1")
+        if p is None:
+            return None
+        add("record", -2, names)
+    if c["tier"] == 2 and not cr:
+        add("C1", -1, ["credential-missing"])
+    if c["tier"] != 2 and cr:
+        add("C1", -1, ["credential-unexpected"])
+    if c["policy"] > 2 or c["family"] not in (4, 6) or c["tier"] not in (0, 2, 3):
+        add("C2", -3, ["value"])
+    if p and (p["family"] != c["family"] or not p["path"] or not p["profile"]
+              or p["hard_u"] + p["ip_header"] + 8 > 1500):
+        add("C2", -3, ["path-value"])
+    if c["tier"] == 0:
+        if any((c["scope"], c["inner_family"], c["port"], any(c["target"]), any(c["source"]))):
+            add("C2", -3, ["inactive-field"])
+    else:
+        add("C2", -3, _target_faults(c, c["tier"]))
+        if cr and c["tier"] == 2:
+            add("C2", -3, _key_faults(cr))
+        if c["host_features"] & 15 != 15:
+            add("C3", -10, ["host"])
+    if c["hint_features"] & 1 and c["host_features"] & 7 != 7:
+        add("C3", -10, ["hint-host"])
+    if c["tier"]:
+        if ready_u(c["tier"], r.get("s4", 0)) > min(c["floor_u"] or 548, c["bootstrap_u"] or 548):
+            add("C4", -10, ["size-admission"])
+        if c["policy"] == 2:
+            add("C5", -10, ["required"])
+    if not found:
+        found.append(("C5", "disabled", 1) if c["policy"] == 0 else ("attach", None, 0))
+    return found
+
+
+def update_faults(r, subject, clock):
+    """As `create_faults`, for one `secondary_v2` call on `subject` (its
+    creation record), whose owner clock stands at `clock`."""
+    up = next((i for i in r.get("inputs") or () if i.get("name") == "update"), None)
+    cr = r.get("credential")
+    if up is None or "credential" not in r:
+        return None
+    if up.get("view") == "absent":
+        return [("M1", "update-null", -1)]
+    found = []
+
+    def add(phase, code, names):
+        found.extend((phase, n, code) for n in names)
+    if up.get("align", 0) % 4:
+        add("M1", -1, ["update-misaligned"])
+    if cr and cr.get("align", 0) % 4:
+        add("M1", -1, ["credential-misaligned"])
+    if not 80 <= up["declared"] <= MAX_RECORD:
+        add("M2", -1, ["update-size"])
+    if cr and not CREDENTIAL_SIZE <= cr["declared"] <= MAX_RECORD:
+        add("M2", -1, ["credential-size"])
+    shared = bool(cr and cr.get("of") == "update" and cr["offset"] < up["declared"])
+    if shared:
+        add("M3", -1, ["overlap"])
+    names = _record_faults("update", up, "secondary2",
+                           (("unknown-mask", lambda v: v["mask"] & ~7),))
+    if names is None:
+        return None
+    # In a shared allocation the extension is the credential's own header.
+    add("record", -2, [n for n in names if not (shared and n == "update-tail")])
+    add("record", -2, _credential_faults(cr))
+    v = unpack("secondary2", _bytes(up, "before"))
+    mask = v["mask"] & 7
+    if mask & 2 and not cr:
+        add("U1", -1, ["credential-missing"])
+    if not mask & 2 and cr:
+        add("U1", -1, ["credential-unexpected"])
+    if subject.get("api_version") == 1:
+        return found + [("U2", "kind", -10)]
+    cfg = next((i for i in subject.get("inputs") or () if i.get("name") == "config"), None)
+    cfg = unpack("config2", _bytes(cfg, "before"))
+    if cfg is None:
+        return None
+    tier = v["tier"] if mask & 1 else cfg["tier"]
+    if mask & 3 and tier in (2, 3) and cfg["host_features"] & 15 != 15:
+        add("U2", -10, ["feature"])
+    if mask & 3 and cfg["policy"] == 2:
+        add("U3", -10, ["required"])
+    if mask == 0 or (mask & 4 and mask & 3):
+        add("U4", -3, ["mask-combination"])
+    elif mask == 4 and not cfg["tier"]:
+        add("U4", -3, ["nothing-configured"])
+    if mask & 1:
+        if tier not in (2, 3):
+            add("U4", -3, ["value"])
+        else:
+            add("U4", -3, _target_faults(v, tier))
+        if tier == 2 and not mask & 2:
+            add("U4", -3, ["r-target-only"])
+    elif any((v["tier"], v["scope"], v["inner_family"], v["port"], any(v["target"]),
+              any(v["source"]))):
+        add("U4", -3, ["inactive-field"])
+    if mask & 2 and cr:
+        if tier != 2:
+            add("U4", -3, ["credential-tier"])
+        add("U4", -3, _key_faults(cr))
+    if mask & 3 and tier in (2, 3) and ready_u(tier, subject.get("s4", 0)) > min(
+            cfg["floor_u"] or 548, cfg["bootstrap_u"] or 548):
+        add("U5", -10, ["size-admission"])
+    if r["now"] < clock:
+        add("U6", -3, ["clock"])
+    return found
+
+
+def check_trigger(j, found, e):
+    """The observed inputs break exactly the fixture's rule (and its named
+    second one, and one its setup cannot avoid), and the first decides the
+    return."""
+    if not j.need(found is not None, "the attempt does not hold its inputs"):
+        return
+    names = [f[1] for f in found]
+    want = [e["fault"]] + [e[k] for k in ("also", "inherent") if k in e]
+    if names == [None] and want == [None]:
+        names = want
+    j.check(names == want, "the inputs break %s, not %s" % (names, want))
+    if found:
+        j.check((found[0][0], found[0][2]) == (e["phase"], e["return"]),
+                "phase %s gives %d, not %s and %d" % (found[0][0], found[0][2], e["phase"],
+                                                      e["return"]))
+
+
+# ---------------------------------------------------------------- what every call must show
+
+
+def check_inputs(j, r):
+    where = "%s at %s" % (r.get("api"), r.get("seq"))
+    for i in r.get("inputs") or ():
+        if i.get("view") == "absent":
+            continue
+        a, b = i.get("before"), i.get("after")
+        if j.need(unhex(a) is not None and unhex(b) is not None,
+                  "%s: no bytes of input %s" % (where, i.get("name"))):
+            j.check(a == b and i.get("unchanged", True) is True,
+                    "%s: input %s changed" % (where, i.get("name")))
+    cr = r.get("credential")
+    if cr:
+        j.check(cr.get("unchanged") is True, "%s: the credential changed" % where)
+
+
+def published(name, ret):
+    """Whether a call returning `ret` writes its output record's body."""
+    return ret == 0 if name.startswith("status") else ret not in (-1, -2)
+
+
+def check_output(j, r):
+    """Section 13.4's byte regions for one call: what may be written is
+    complete, everything else is the byte it was."""
+    api, ret, out = r.get("api"), r.get("return"), r.get("out")
+    where = "%s at %s" % (api, r.get("seq"))
+    check_inputs(j, r)
+    name = OUT_RECORD.get(api)
+    if name is None:
+        j.check(out is None, "%s: a code-only call with an output record" % where)
+        return
+    if not j.need(isinstance(out, dict), "%s: no output evidence" % where):
+        return
+    if out.get("view") == "absent":
+        j.check(ret == -1 and "after" not in out, "%s: an absent record was read" % where)
+    else:
+        a, b = _bytes(out, "before"), _bytes(out, "after")
+        size, off = RECORDS[name]["size"], out.get("offset", 0)
+        if not j.need(a is not None and b is not None and len(a) == len(b)
+                      and len(a) >= off + out.get("declared", 0),
+                      "%s: the output record is not shown whole" % where):
+            return
+        if not published(name, ret):
+            j.check(a == b, "%s: returned %s and wrote" % (where, ret))
+        else:
+            j.check(out["view"] == "slot", "%s: published through a refused argument" % where)
+            j.need(set(a[16:size]) == {0xA5}, "%s: the body was not marked before" % where)
+            j.check(a[:16] == b[:16] and a[size:] == b[size:],
+                    "%s: the header or the extension changed" % where)
+            check_body(j, where, name, ret, unpack(name, b))
+    if name.startswith("status") and ret == 0:
+        j.check(deadline_valid(r), "%s: the next deadline is not one" % where)
+    dst = r.get("dst")
+    if name.startswith("status") or dst is None:
+        return
+    body = body_of(r) or {}
+    if "of" in dst:
+        return
+    if "output" in dst:
+        raw = _bytes(dst, "output")
+        n = body.get("output_len", 0) if published(name, ret) else 0
+        # A read decrypts in place and leaves the rest of dst unspecified
+        # (contract 5.1a); a write or a poll owns its output alone.
+        j.check(raw is not None and len(raw) == n
+                and (name.startswith("result") and op_of(r) == "read" or dst.get("clean") is True),
+                "%s: the destination is not the %d bytes it owns" % (where, n))
+    elif j.need("before" in dst and "after" in dst, "%s: no destination bytes" % where):
+        j.check(ret == 0 or dst["before"] == dst["after"],
+                "%s: returned %s and wrote the destination" % (where, ret))
+
+
+def check_body(j, where, name, ret, v):
+    for f in ("reserved", "reserved0"):
+        j.check(not any(v.get(f, b"")), "%s: reserved bytes are not zero" % where)
+    if not name.startswith("result"):
+        return
+    j.check(v["code"] == (-ret if ret < 0 else 0), "%s: code %d for return %d" % (
+        where, v["code"], ret))
+    if ret < 0 and not v["event_flags"] & 3:
+        # Only -12 and -13 end the packet they refuse (DPLPMTUD_FFI.md, Results).
+        fields = ("kind", "handle", "output_len") + (() if ret in (-12, -13) else ("consumed",))
+        j.check(not any(v[f] for f in fields), "%s: a refusal with an output" % where)
+    j.check(not v["event_flags"] & ~2047 and v.get("disposition", 0) <= 7,
+            "%s: undefined flags" % where)
+
+
+def verify_creation(j, c):
+    """A token stands for a context only when the creation shows it: return
+    0, a new pointer in a valid slot, and a status call on that pointer."""
+    where = "creation of %s" % c.get("subject")
+    out, probe = c.get("out") or {}, c.get("probe")
+    j.check(c.get("return") == 0, "%s: returned %s" % (where, c.get("return")))
+    check_inputs(j, c)
+    if j.need(out.get("view") == "slot" and "before" in out and "after" in out,
+              "%s: no slot evidence" % where):
+        j.check(out["before"] == out.get("sentinel") != out["after"]
+                and int(out["after"], 16) and out["after"] not in c.get("live", []),
+                "%s: no new pointer was published" % where)
+    if j.need(isinstance(probe, dict), "%s: attachment was not verified" % where):
+        j.check(probe.get("return") == 0 and probe.get("pointer") == out.get("after")
+                and probe.get("api") == API % ("status", c["api_version"])
+                and probe.get("now") == c["now"],
+                "%s: the attachment probe is not of this context" % where)
+        if probe.get("return") == 0:
+            check_output(j, dict(probe, seq=c.get("seq")))
+
+
+def check_provenance(j, inst, p, rows):
+    """E-2 to E-4 and E-7 for the actions in `rows`."""
+    made = {}
+    for c in p.records:
+        if c.get("record") == "create" and c.get("subject") != "none":
+            made.setdefault(c["subject"], []).append(c)
+    seen = set()
+    for r in rows:
+        if r.get("record") == "create" and r.get("subject") != "none":
+            token = r["subject"]
+        elif r.get("record") == "call":
+            token = r.get("subject")
+        else:
+            continue
+        cs = made.get(token, [])
+        if not j.need(cs, "%s has no creation record" % token):
+            return
+        c = cs[0]
+        by = "create_v%s" % c.get("api_version")
+        if token not in seen:
+            seen.add(token)
+            j.check(len(cs) == 1, "%s was created twice" % token)
+            j.check(c.get("api") == API % ("create", c.get("api_version"))
+                    and c.get("subject_created_by") == by, "%s: falsified constructor" % token)
+            j.check(by == inst["subject"], "provenance_mismatch: %s is by %s, the clause takes %s"
+                    % (token, by, inst["subject"]))
+            verify_creation(j, c)
+        if r.get("subject_created_by") != by:
+            j.fail("%s at %s: subject said to be by %s, created by %s" % (
+                r.get("api"), r.get("seq"), r.get("subject_created_by"), by))
+        j.check(r["seq"] >= c["seq"], "%s used before its creation" % token)
+
+
+def judge_instance(j, inst, run):
+    p, key = run.programs[inst["program"]], key_of(inst)
+    for why in p.broken:
+        j.lack("%s: %s" % (p.name, why))
+    if not p.records:
+        return
+    if p.view is None:
+        p.view = View(p)
+    own = p.view.of(key)
+    if inst["span"] == "program" and not own:
+        own = p.records if inst["case"] in WHOLE_PROGRAM else []
+    if not j.need(own, "no record of this instance"):
+        return
+    if own is not p.records:
+        j.need(len({r.get("attempt_id") for r in own}) == 1, "more than one attempt")
+        j.check(all(r.get("control") is bool(inst.get("control")) for r in own),
+                "the records' control mark is not the clause's")
+    rows = own
+    if inst["span"] == "program" and own is not p.records:
+        rows = [r for r in p.records if r.get("case") == "setup" or key_of(r) == key]
+    lib = (run.meta.get("binaries") or {}).get("library") or {}
+    j.need(lib.get("path") and p.records[0].get("library") == lib["path"],
+           "the driver did not load the candidate's library")
+    for name in p.view.exposed():
+        j.fail("%s shows a credential" % name)
+    check_provenance(j, inst, p, rows)
+    for r in rows:
+        if r.get("record") == "call":
+            check_output(j, r)
+        if r.get("record") == "error":
+            j.lack("the driver reported: %s" % r.get("what"))
+    CLAUSES[inst["case"], inst["subcase"].split(".")[0]](j, inst, p, own, run)
+
+
+# ---------------------------------------------------------------- helpers of the clauses
+
+
+def only(j, rows, what):
+    """The one record of `rows`, or None with the reason recorded."""
+    if not j.need(rows, "no " + what):
+        return None
+    j.need(len(rows) == 1, "%d records of %s" % (len(rows), what))
+    return rows[0]
+
+
+def ops(rows, *names, version=None):
+    return [r for r in rows if op_of(r) in names
+            and (version is None or r.get("api_version") == version)]
+
+
+def statuses(rows):
+    """[(record, decoded)] of every successful status call."""
+    return [(r, body_of(r)) for r in ops(rows, "status") if r.get("return") == 0 and body_of(r)]
+
+
+def around(j, rows, r, what="the call"):
+    """The status right before and right after `r`, taken at one time."""
+    before = [s for s in statuses(rows) if s[0]["seq"] < r["seq"]]
+    after = [s for s in statuses(rows) if s[0]["seq"] > r["seq"]]
+    if not j.need(before and after, "no status on both sides of " + what):
+        return None, None
+    return before[-1], after[0]
+
+
+def deadline_valid(r):
+    """A status call's next deadline: absent and zero, or present and not
+    before the time the call was admitted at."""
+    v = body_of(r)
+    if not v or r["return"] != 0:
+        return False
+    return v["deadline"] >= r["now"] if v["value_flags"] & HAS_DEADLINE else v["deadline"] == 0
+
+
+def same_status(a, b, end=None):
+    """Two accepted status calls of one `now`, `a` before `b`, tell the same,
+    byte for byte. One field may differ: a deadline present in both, where it
+    is a WireGuard timer -- `now` plus the wait that timer has left on the
+    library's own clock, rounded up. It can only have shrunk, by the real
+    time between the calls, and never below `now`."""
+    if a["now"] != b["now"] or not (deadline_valid(a) and deadline_valid(b)):
+        return False
+    one, two = (bytearray(_bytes(r["out"], "after")[16:end]) for r in (a, b))
+    x, y = body_of(a), body_of(b)
+    passed = b["wall"] - a["wall"]
+    if x["value_flags"] & y["value_flags"] & HAS_DEADLINE and a["seq"] < b["seq"] \
+            and 0 <= passed and 0 <= x["deadline"] - y["deadline"] <= passed // 1000 + 2:
+        at, width = RECORDS["status2"]["fields"]["deadline"]
+        one[at - 16:at - 16 + width] = two[at - 16:at - 16 + width] = bytes(width)
+    return one == two
+
+
+def unchanged(j, rows, r, what="the call"):
+    a, b = around(j, rows, r, what)
+    if a and j.need(a[0]["now"] == b[0]["now"], "the two status calls are not of one time"):
+        j.check(same_status(a[0], b[0]), "%s changed the status" % what)
+    return a, b
+
+
+def creation(p, r):
+    return next((c for c in p.records if c.get("record") == "create"
+                 and c.get("subject") == r.get("subject") != "none"), {})
+
+
+def config_of(p, r):
+    cfg = next((i for i in creation(p, r).get("inputs") or () if i.get("name") == "config"), None)
+    return unpack("config2", _bytes(cfg, "before")) or {}
+
+
+def text4(raw):
+    return ".".join(map(str, raw[:4]))
+
+
+# ---------------------------------------------------------------- V2-01, V2-02, V2-03
+
+
+def judge_lifecycle(j, inst, p, rows, run):
+    e, v = inst["expect"], p.view
+    setup = [o for o in v.outputs() if o["rec"].get("case") == "setup"]
+    canceled = {b["handle"] for r in p.records for b in [body_of(r)] if b and b.get("kind") == 6}
+    j.need(setup, "no network output")
+    for o in setup:
+        ends = [x for x in o["events"] if x["kind"] in (SENT, REFUSED, UNKNOWN)]
+        j.check(len(ends) == 1 or (not ends and o["handle"] in canceled),
+                "handle %d has %d terminal reports" % (o["handle"], len(ends)))
+        j.check(all(s["accepted"] < o["deadline"] for s in o["sends"]),
+                "handle %d was sent after its deadline" % o["handle"])
+    done = [s for _, s in statuses(p.records) if s["confirmed_u"] and s["value_flags"] & 4]
+    if j.need(done, "nothing was confirmed"):
+        s = done[0]
+        got = {k: s[k] for k in ("tier", "scope", "confirmed_u", "capability")}
+        j.check(got == {k: e[k] for k in got}, "the first confirmation is %r" % got)
+    peer = v.rows("peer")
+    j.need(peer and any(x.get("create") == 0 for x in peer)
+           and any(isinstance(x.get("status"), dict) and x["status"].get("confirmed", 0) >= 1200
+                   for x in peer), "the version 1 peer shows no confirmed context")
+    a, b = v.packets("tun-a"), v.packets("tun-b")
+    if j.need(a is not None and b is not None, "no complete capture of both tunnels"):
+        src, dst = p.cell.get("source"), p.cell.get("target")
+
+        def echoes(pkts, kind, s, d):
+            return {x[20:] for _, x in pkts if len(x) >= 28 and x[9] == 1 and x[20] == kind
+                    and (text4(x[12:16]), text4(x[16:20])) == (s, d)}
+        wrote = {(_bytes(r, "bytes") or b"")[20:] for r in p.records
+                 if r.get("record") == "tun" and r.get("dir") == "write"}
+        j.need(echoes(a, 8, src, dst) & echoes(b, 8, src, dst),
+               "no application packet crossed from A to B")
+        j.need(echoes(b, 0, dst, src) & echoes(a, 0, dst, src) & wrote,
+               "no application packet crossed from B to A")
+
+
+def ledger(j, rows):
+    """`outstanding` and `pending` of every status against the outputs the
+    host itself holds, from the calls alone."""
+    held = {}
+    for r in rows:
+        if r.get("record") != "call":
+            continue
+        # A call at or after its deadline ends an unsent output.
+        held = {h: d for h, d in held.items() if r["now"] < d}
+        b = body_of(r)
+        if op_of(r) in ("write", "read", "poll") and b and b["kind"] == 1:
+            j.need(b["event_flags"] & 256, "discovery was not idle")
+            held[b["handle"]] = b["deadline"]
+        elif op_of(r) == "event":
+            e = input_of(r, "event", "event1")
+            if e and e["kind"] in (SENT, REFUSED, UNKNOWN) and r["return"] in (0, -14):
+                held.pop(e["handle"], None)
+        elif op_of(r) == "status" and b and r["return"] == 0:
+            j.check((b["outstanding"], b["pending"]) == (len(held), 0),
+                    "status at %d: %d outstanding, %d pending; the host holds %d" % (
+                        r["seq"], b["outstanding"], b["pending"], len(held)))
+
+
+def first_output(j, p, rows, what="output"):
+    ids = {r["seq"] for r in rows}
+    return only(j, [o for o in p.view.outputs() if o["seq"] in ids][:1], what)
+
+
+def judge_blocked(j, inst, p, rows, run):
+    o = first_output(j, p, rows)
+    if not o:
+        return
+    names = {SENT: "sent", WOULD_BLOCK: "would_block", WRITABLE: "writable"}
+    got = [names.get(x["kind"]) for x in o["events"]]
+    want = [x[0] for x in inst["expect"]["events"]]
+    if j.need(got == want, "the reports are %s, not %s" % (got, want)):
+        j.check([x["ret"] for x in o["events"]] == [x[1] for x in inst["expect"]["events"]],
+                "a report was refused")
+        s = only(j, o["sends"], "send")
+        if s:
+            j.check(o["events"][1]["seq"] < s["seq"] < o["events"][2]["seq"],
+                    "it was not sent between Writable and Sent")
+            j.check(_bytes(s, "bytes") == o["raw"], "the bytes sent are not the bytes returned")
+    j.need(len(statuses(rows)) >= 5, "no status around every step")
+    ledger(j, rows)
+
+
+def judge_wakes(j, inst, p, rows, run):
+    slack = p.records[0].get("slack_ms", 0)
+    j.check(0 < slack <= 100, "the declared slack is %r ms" % slack)
+    advertised, held, ran, by_deadline = 0, {}, 0, 0
+    for r in p.records:
+        b = body_of(r)
+        if r.get("record") == "call":
+            held = {h: d for h, d in held.items() if r["now"] < d}
+            if op_of(r) == "event":
+                e = input_of(r, "event", "event1")
+                if e and e["kind"] in (SENT, REFUSED, UNKNOWN):
+                    held.pop(e["handle"], None)
+            elif b and b.get("kind") == 1:
+                held[b["handle"]] = b["deadline"]
+            elif b and published(OUT_RECORD[r["api"]], r["return"]) and r["return"] >= 0:
+                advertised = b["deadline"]
+        if r.get("record") != "wake":
+            continue
+        ran += 1
+        j.check(r.get("limit") is None or r.get("case") == "V2-13",
+                "a sleep outside the holding clauses has the driver's own limit")
+        due = min([x for x in [advertised, r.get("limit")] + list(held.values()) if x],
+                  default=None)
+        j.check(r["until"] == due, "slept until %s, the library's next deadline is %s" % (
+            r["until"], due))
+        j.check(r["at"] <= r["until"] + slack, "woke %d ms after a deadline" % (
+            r["at"] - r["until"]))
+        by_deadline += r["reason"] == "deadline"
+    j.need(ran and by_deadline, "no sleep ended by an advertised deadline")
+
+
+def judge_region(j, inst, p, rows, run):
+    e, f = inst["expect"], inst["fixture"]
+    record, op = OUT_RECORD[e["api"]], e["api"].split("_")[2]
+    tries = ops(rows, op, version=2)
+    if op == "status":
+        j.need(len(tries) == 3, "%d status calls, not the control between two" % len(tries))
+        r = tries[1] if len(tries) == 3 else None
+    else:
+        r = only(j, tries, "%s call" % op)
+    if r is None:
+        return
+    j.check(r["return"] == e["return"], "returned %s, not %d" % (r["return"], e["return"]))
+    a, b = unchanged(j, rows, r)
+    out = r.get("out") or {}
+    if not j.check(out.get("view") == e.get("view", "slot"), "the record's view is %r" %
+                   out.get("view")):
+        return
+    size = RECORDS[record]["size"]
+    if out["view"] != "absent":
+        declared, off = e.get("declared", 116 if "overlap" in f else size), out.get("offset", 0)
+        raw = _bytes(out, "before") or b""
+        want = bytearray(struct.pack("<IIII", declared, 2, 0, 0) + bytes(size - 16)
+                         + bytes(max(0, declared - size)))
+        x = e.get("fault")
+        if x:
+            width = 4 if "word" in x else 1
+            want[x["offset"]:x["offset"] + width] = x.get("word", x.get("byte")).to_bytes(
+                width, "little")
+        got = raw[off:off + len(want)]
+        j.check(got[:16] == want[:16] and got[size:] == want[size:len(got)]
+                and out.get("declared") == declared, "the record is not this control's")
+        j.need(set(got[16:size]) == {0xA5}, "the body was not marked before the call")
+        j.check(bool(out.get("align", 0) % 4) == f.endswith("misaligned"), "wrong alignment")
+        dst = r.get("dst") or {}
+        over = dst.get("of") == record and 0 <= dst.get("offset", -1) < declared
+        j.check(over == ("overlap" in f), "the destination %s the record"
+                % ("overlaps" if over else "does not overlap"))
+    if not a or "publish" not in e:
+        return
+    v = body_of(r)
+    if not v:
+        return
+    if f == "semantic-write":
+        inner = input_of(r, "inner", "inner1")
+        if j.need(inner, "no inner facts"):
+            j.check(any(inner["ipv4"]) and not inner["address_flags"] & 1,
+                    "the inner facts are not this control's")
+        j.check(_bytes(out, "after")[16:size] == pack(record, code=e["code"])[16:],
+                "an early refusal shows more than its code")
+    elif op == "status":
+        j.check(same_status(a[0], r, size),
+                "the published status is not the same-time snapshot")
+    else:
+        s = a[1]
+        want = dict({k: s[k] for k in ("path", "session", "profile", "evidence", "deadline",
+                                       "reason")},
+                    kind=0, handle=0, output_len=0, required_len=0, consumed=0, disposition=0)
+        got = {k: v[k] for k in want}
+        j.check(got == want, "the idle result is %r, the status says %r" % (got, want))
+
+
+def judge_old_calls(j, inst, p, rows, run):
+    e = inst["expect"]
+    r = only(j, [r for r in rows if r.get("api") == e["api"]], e["api"])
+    if not r:
+        return
+    j.check(r["return"] == e["return"], "returned %s, not %d" % (r["return"], e["return"]))
+    if inst["subcase"] != "S3":
+        unchanged(j, rows, r, "a refused version 1 call")
+        if inst["fixture"] in ("write", "default"):
+            j.need(r["out"].get("declared", 0) > RECORDS[OUT_RECORD[e["api"]]]["size"],
+                   "no extension was given")
+        return
+    a, b = around(j, rows, r)
+    if not a:
+        return
+    a, b = a[1], b[1]
+    if inst["fixture"] == "path":
+        x = input_of(r, "path", "path1")
+        j.check(x and a["path"] != x["path"] == b["path"], "the new path is not in effect")
+    elif inst["fixture"] == "update":
+        x = input_of(r, "update", "update1")
+        j.check(x and a["profile"] != x["new_profile"] == b["profile"],
+                "the new profile is not in effect")
+    else:
+        o = first_output(j, p, rows)
+        x = input_of(r, "event", "event1")
+        j.check(o and x and (x["kind"], x["handle"]) == (SENT, o["handle"])
+                and b["outstanding"] == a["outstanding"] - 1, "Sent did not end the output")
+
+
+def judge_cross(j, inst, p, rows, run):
+    e = inst["expect"]
+    shape = {"write": (1,), "read": (2, 3), "poll": (0,)}
+    for op in ("write", "read", "poll", "status"):
+        one, two = [[r for r in ops(rows, op, version=v) if op == "status"
+                     or (body_of(r) or {}).get("kind") in shape[op]] for v in (1, 2)]
+        if not j.need(one and two, "no %s through both versions" % op):
+            continue
+        if op == "status":  # one instant, seen through both versions
+            one, two = next((([x], [y]) for x in one for y in two if x["now"] == y["now"]),
+                            (one, two))
+        a, b = body_of(one[0]), body_of(two[0])
+        if not j.need(a and b, "no published %s record" % op):
+            continue
+        j.check(one[0]["return"] == two[0]["return"], "%s returns differ" % op)
+        if op == "status":
+            if j.need(one[0]["now"] == two[0]["now"], "the status calls are not of one time"):
+                j.check(same_status(*sorted((one[0], two[0]), key=lambda r: r["seq"]), end=192),
+                        "the common status differs")
+            j.check(not any(_bytes(two[0]["out"], "after")[192:272]),
+                    "the status extension is not zero")
+            j.check(b["scope"] <= e["scope_max"], "scope %d" % b["scope"])
+        else:
+            j.check((a["kind"], a["output_len"]) == (b["kind"], b["output_len"]),
+                    "%s outputs differ" % op)
+    for r in ops(rows, "write", "read", "poll", version=2):
+        b = body_of(r)
+        j.check(b and b["reason"] <= e["reason_max"] and b["disposition"] == 0
+                and not b["event_flags"] & (EV_SECONDARY | EV_CONSUMED),
+                "%s shows a version 2 value" % r["api"])
+
+
+# ---------------------------------------------------------------- V2-04, V2-05.S1
+
+
+def judge_create(j, inst, p, rows, run):
+    e, start = inst["expect"], p.records[0]
+    c = only(j, [r for r in rows if r.get("record") == "create"], "creation")
+    if not c:
+        return
+    j.check(c.get("api") == API % ("create", 2), "called %s" % c.get("api"))
+    check_trigger(j, create_faults(c), e)
+    j.check(c["return"] == e["return"], "returned %s, not %d" % (c["return"], e["return"]))
+    cfg = next((i for i in c["inputs"] if i.get("name") == "config"), None)
+    cfg = unpack("config2", _bytes(cfg, "before"))
+    if cfg:
+        j.check(cfg["tier"] == TIER_CODE[inst["tier"]], "the tier is %d" % cfg["tier"])
+        j.check(cfg["policy"] == e.get("policy", cfg["policy"]), "policy %d" % cfg["policy"])
+    check_inputs(j, c)
+    token = (c.get("subject"), c.get("subject_created_by"))
+    out = c.get("out") or {}
+    j.check(out.get("view") == e["view"], "the out argument's view is %r" % out.get("view"))
+    if e["after"] == "new":
+        j.check(token[0] != "none", "an attached context has no token")
+        verify_creation(j, c)
+        return
+    j.check(token == ("none", "none"), "a refused attempt names a subject")
+    if e["view"] == "absent":
+        j.check("before" not in out and "after" not in out, "an absent slot was read")
+    elif out.get("view") == e["view"] and j.need("before" in out and "after" in out,
+                                                 "the slot is not shown before and after"):
+        if e["view"] == "backing":
+            a, b = _bytes(out, "before"), _bytes(out, "after")
+            if j.need(a and b and len(a) >= out["offset"] + out["width"], "no backing bytes"):
+                j.check(a == b, "a refused argument's backing changed")
+        else:
+            j.check(out["before"] == out.get("sentinel") == start.get("sentinel")
+                    and int(out["before"], 16), "the slot was not preset")
+            want = {"sentinel": out["before"], "null": "0x%016x" % 0}[e["after"]]
+            j.check(out["after"] == want, "the slot holds %s, not %s" % (out["after"], want))
+    if (inst["case"], inst["subcase"]) == ("V2-04", "S1"):
+        quiet(j, p, c)
+
+
+def quiet(j, p, c):
+    """No tunnel datagram left A between the attempt's two markers."""
+    pkts = p.view.packets("ra")
+    if not j.need(pkts is not None, "no complete capture of A's link"):
+        return
+    found = [(ts, outer_udp(ip)) for ts, ip in pkts]
+    found = [(ts, d) for ts, d in found if d]
+    at = {}
+    for ts, d in found:
+        for edge in ("begin", "end"):
+            if d[2] == ("BTV2MARK %s %s" % (c["attempt_id"], edge)).encode():
+                at[edge] = ts
+    if j.need(len(at) == 2, "the attempt's window is not in the capture"):
+        j.need(at["begin"] <= c["wall"] + 5000 and at["end"] - at["begin"] >= 200000,
+               "the window does not cover the attempt")
+        own = p.cell.get("outer_a")
+        j.check(not any(at["begin"] < ts < at["end"] and d[0] == own for ts, d in found),
+                "a disabled creation sent")
+
+
+# ---------------------------------------------------------------- refused updates
+
+
+def judge_update(j, inst, p, rows, run):
+    e = inst["expect"]
+    r = only(j, ops(rows, "secondary"), "secondary call")
+    if not r:
+        return
+    j.check(r["return"] == e["return"], "returned %s, not %d" % (r["return"], e["return"]))
+    a, _ = unchanged(j, rows, r, "a refused update")
+    if not a:
+        return
+    clock = a[0]["now"]
+    found = update_faults(r, creation(p, r), clock)
+    check_trigger(j, found, e)
+    v = input_of(r, "update", "secondary2")
+    if v and e["mask"] is not None:
+        j.check(v["mask"] == e["mask"], "mask %d, not %d" % (v["mask"], e["mask"]))
+    if found and "clock" not in [f[1] for f in found]:
+        j.need(r["now"] > clock, "the call was not later than the status it must not move")
+    j.check(not [o for o in p.view.outputs() if o["rec"] in rows and o["seq"] > r["seq"]],
+            "a refused update produced an output")
+
+
+def held_output(j, p, rows):
+    o = first_output(j, p, rows, "held output")
+    if o:
+        j.need(o["flags"] & 256 and not o["sends"], "the output is not an unsent ordinary one")
+    return o
+
+
+def judge_atomic(j, inst, p, rows, run):
+    sub = inst["subcase"]
+    if sub == "S4":
+        return judge_expiry(j, inst, p, rows)
+    if sub != "S5.clock":
+        return judge_update(j, inst, p, rows, run)
+    o = held_output(j, p, rows)
+    r = only(j, ops(rows, "secondary"), "secondary call")
+    judge_update(j, inst, p, rows, run)
+    if not o or not r:
+        return
+    a, b = around(j, rows, r)
+    if a:
+        j.check(r["now"] == a[0]["now"] - 1, "the call is at %d, the clock at %d" % (
+            r["now"], a[0]["now"]))
+        j.need(a[1]["outstanding"] == b[1]["outstanding"] >= 1 and a[0]["now"] < o["deadline"],
+               "no live output was held across the call")
+
+
+def judge_expiry(j, inst, p, rows):
+    """The refusal at d leaves the clock at d-1; the next admitted call at d
+    is the first to enter, and ends the held output."""
+    e = inst["expect"]
+    o = held_output(j, p, rows)
+    r = only(j, ops(rows, "secondary"), "secondary call")
+    if not o or not r:
+        return
+    d = o["deadline"]
+    j.check(r["return"] == e["return"], "returned %s, not %d" % (r["return"], e["return"]))
+    j.check(r["now"] == d, "the call is at %d, the output's deadline is %d" % (r["now"], d))
+    snaps = ops(rows, "status")
+    if not j.need(len(snaps) == 3 and snaps[0]["seq"] < r["seq"] < snaps[1]["seq"],
+                  "not the three status calls of this trace"):
+        return
+    unchanged(j, rows, r, "a refused update")
+    j.check(all(s["now"] == d - 1 for s in snaps), "the status calls are not at %d" % (d - 1))
+    check_trigger(j, update_faults(r, creation(p, r), snaps[0]["now"]), e)
+    v = input_of(r, "update", "secondary2")
+    j.check(v and v["mask"] == e["mask"], "not mask %d" % e["mask"])
+    before = body_of(snaps[0])
+    j.need(before and before["outstanding"] >= 1, "the output was not live before the call")
+    w = [x for x in ops(rows, "write") if x["seq"] > snaps[1]["seq"]]
+    w = only(j, w, "short write after the refusal")
+    if w:
+        b = body_of(w)
+        j.check(w["return"] == -8 and w["now"] == d and b and b["required_len"] == 116
+                and (w.get("dst") or {}).get("len") == 32
+                and (w.get("src") or {}).get("len") == 84, "the short write is not the trace's")
+        j.check(w["seq"] < snaps[2]["seq"], "the last status is not after the short write")
+    late = [x for x in o["events"] if w and x["seq"] > w["seq"]]
+    late = only(j, late, "Sent of the expired handle")
+    if late:
+        j.check((late["kind"], late["ret"], late["now"]) == (SENT, -7, d),
+                "Sent of the expired handle returned %s" % late["ret"])
+    j.check(snaps[1]["return"] == 0 and snaps[2]["return"] == -3,
+            "the clock moved too early or not at all")
+    j.check(not any(b and b.get("kind") == 6 for b in map(body_of, rows)),
+            "a local deadline was reported as a cancellation")
+
+
+# ---------------------------------------------------------------- V2-13
+
+
+def judge_short(j, inst, p, rows, run):
+    e, w = inst["expect"], ops(rows, "write")
+    if not j.need(w, "no write"):
+        return
+    b = body_of(w[0])
+    j.check(w[0]["return"] == e["return"] and b and b["required_len"] == e["required_len"]
+            and b["consumed"] == 0 and (w[0].get("dst") or {}).get("len") == e["dst_len"],
+            "the short write is not refused as it must be")
+    if j.need(len(w) == 2, "no second write with room"):
+        o = first_output(j, p, rows)
+        j.check(w[1]["return"] == 0 and o and o["u"] == e["required_len"]
+                and (body_of(w[1]) or {}).get("consumed") == 1, "the retry was refused")
+        if o:
+            j.check([(x["kind"], x["ret"]) for x in o["events"]] == [(SENT, 0)],
+                    "the retry was not sent")
+
+
+def judge_retained(j, inst, p, rows, run):
+    o = first_output(j, p, rows)
+    s = only(j, o["sends"], "send") if o else None
+    if s:
+        j.need(s["t"] - o["rec"]["t"] >= 200, "the output was not held")
+        j.check(_bytes(s, "bytes") == o["raw"], "the bytes sent are not the bytes returned")
+        j.check([(x["kind"], x["ret"]) for x in o["events"]] == [(SENT, 0)], "Sent was refused")
+    ledger(j, rows)
+
+
+def judge_short_sent(j, inst, p, rows, run):
+    e, o = inst["expect"], first_output(j, p, rows)
+    if o and j.need(len(o["events"]) == 2, "not the two reports of this trace"):
+        a, b = o["events"]
+        j.check((a["kind"], a["actual_u"], a["ret"]) == (SENT, o["u"] - 1, e["return"]),
+                "a short Sent returned %s" % a["ret"])
+        j.check(b["ret"] == e["then"], "a report of a finished handle returned %s" % b["ret"])
+
+
+def judge_local_deadline(j, inst, p, rows, run):
+    o = first_output(j, p, rows)
+    if not o:
+        return
+    j.check(not o["sends"], "the output was sent")
+    x = only(j, o["events"], "report")
+    if x:
+        past = [r for r in ops(rows, "poll", "status") if o["seq"] < r["seq"] < x["seq"]
+                and r["now"] >= o["deadline"] and r["return"] >= 0]
+        j.need(past, "no call at or after the output's deadline before the report")
+        j.check((x["kind"], x["ret"]) == (SENT, inst["expect"]["return"]),
+                "Sent of the expired handle returned %s" % x["ret"])
+
+
+def judge_accounting(j, inst, p, rows, run):
+    rows = []
+    for sub in ("S1", "S2", "S3", "S4"):
+        part = p.view.of(("V2-13", sub, "none", "default"))
+        j.need(part, "no record of V2-13." + sub)
+        rows += part
+    acts = [r for r in rows if op_of(r) in ("write", "event")]
+    after = {}
+    for r in rows:
+        if r in acts:
+            last = r["seq"]
+            after[last] = False
+        elif op_of(r) == "status" and after:
+            after[last] = True
+    j.need(after and all(after.values()), "a call without a status after it")
+    ledger(j, rows)
+
+
+# ---------------------------------------------------------------- the secondary tiers
+
+
+def e_requests(p, after, before):
+    """The endpoint tier's own requests between two records: transport
+    messages with no application or secondary flag, more than a keepalive."""
+    return [o for o in p.view.outputs() if after < o["seq"] < before and o["raw"]
+            and o["raw"][0] == 4 and o["u"] > 32 and not o["flags"] & (256 | EV_SECONDARY)]
+
+
+def sent_once(j, o, what):
+    """The acceptance time of `o`'s one full Sent, or None."""
+    done = [x for x in o["events"] if x["kind"] == SENT and x["ret"] == 0]
+    if not j.need(o["events"], "%s was never reported" % what):
+        return None
+    if not j.check(len(o["events"]) == len(done) == 1 and done[0]["actual_u"] == o["u"],
+                   "%s has reports %s" % (what, [(x["kind"], x["ret"]) for x in o["events"]])):
+        return None
+    return done[0]["accepted"]
+
+
+def on_wire(j, p, o, what, sides=("ra", "rb")):
+    for side in sides:
+        got = p.view.datagrams(side, True)
+        if j.need(got is not None, "no complete capture %s" % side):
+            n = sum(x == o["raw"] for _, x in got)
+            j.need(n, "%s is not in capture %s" % (what, side))
+            j.check(n <= 1, "%s crossed %s %d times" % (what, side, n))
+
+
+def e_failed_first(j, p, after, o, what):
+    """Three unanswered requests of the endpoint tier, then `o`."""
+    caps = e_requests(p, after, o["seq"])
+    if j.check(len(caps) == 3, "%s follows %d endpoint requests, not 3" % (what, len(caps))):
+        at = [sent_once(j, c, "an endpoint request") for c in caps]
+        if None not in at:
+            j.check(all(b - a >= T_START for a, b in zip(at, at[1:] + [o["now"]])),
+                    "%s came before the third request's timeout" % what)
+
+
+def tier_packets(j, p, tier):
+    """The tier's own packets at B's tunnel: (requests, replies), each
+    [(microseconds, IP bytes, payload)]."""
+    pkts = p.view.packets("tun-b")
+    if not j.need(pkts is not None, "no complete capture of B's tunnel"):
+        return None, None
+    src, reqs, reps = p.cell.get("source"), [], []
+    for ts, x in pkts:
+        if len(x) < 28 or x[0] >> 4 != 4:
+            continue
+        ends = text4(x[12:16]), text4(x[16:20])
+        if tier == "I" and x[9] == 1 and x[28:36] == b"BTPMTUI1":
+            (reqs if x[20] == 8 and ends[0] == src else reps).append((ts, x, x[20:]))
+        elif tier == "R" and x[9] == 17:
+            ports = struct.unpack("!HH", x[20:24])
+            if p.cell.get("port") not in ports:
+                continue
+            out = ends[0] == src and ports[1] == p.cell["port"]
+            d = codec.udp_parts(x, offload=not out)
+            if not d:
+                j.fail("a damaged datagram of the responder's port")
+                continue
+            (reqs if out else reps).append((ts, x, d["payload"]))
+    return reqs, reps
+
+
+def check_request(j, p, tier, o, req, key_id, target, what):
+    """The inner packet of one secondary output, independently decoded."""
+    _, x, payload = req
+    j.check(len(x) == o["u"] - 32, "%s: L %d for U %d" % (what, len(x), o["u"]))
+    j.check(text4(x[16:20]) == target and x[6] & 0x40 and not x[6] & 0x3F and not x[7],
+            "%s: to %s, not one unfragmented packet to %s" % (what, text4(x[16:20]), target))
+    if tier == "I":
+        j.check(codec.checksums_ok(x), "%s: checksum" % what)
+        return
+    f = codec.r_fields(payload)
+    if not j.check(f and f["key_id"] == key_id, "%s: key %s, not %s" % (
+            what, f and f["key_id"], key_id)):
+        return
+    k_req, _ = codec.r_keys(credential(p.name, key_id), key_id)
+    why = codec.r_request_error(payload, k_req, o["u"], len(x))
+    j.check(why is None, "%s: %s" % (what, why))
+
+
+def replies_to(p, tier, req, reps, key_id):
+    if tier == "I":
+        def same(y):
+            return y[20] == 0 and y[24:] == req[1][24:] and y[12:16] == req[1][16:20]
+        return [r for r in reps if same(r[1])]
+    _, k_ack = codec.r_keys(credential(p.name, key_id), key_id)
+    return [r for r in reps if codec.r_ack_error(r[2], req[2], k_ack) is None]
+
+
+def service_accepted(j, p, name, req, ack, what):
+    rows = p.view.rows(name)
+    if not j.need(rows and rows[-1].get("event") == "stop", "no complete %s log" % name):
+        return
+    sha = hashlib.sha256(req[2]).hexdigest()
+    got = [r for r in rows if r.get("event") == "datagram" and r.get("sha256") == sha]
+    if j.need(got, "%s is not in the service's log" % what):
+        j.check(len(got) == 1 and got[0].get("verdict") == "accepted" and got[0].get("ack_sha256")
+                == (hashlib.sha256(ack[2]).hexdigest() if ack else got[0].get("ack_sha256")),
+                "the service did not answer %s once" % what)
+
+
+def judge_positive(j, inst, p, rows, run):
+    """V2-06 and V2-07: readiness, then Base, each one request with its own
+    reply at the subject, after the endpoint tier failed."""
+    e, tier, v = inst["expect"], inst["tier"], p.view
+    c = only(j, [r for r in p.records if r.get("record") == "create"], "creation")
+    if not c:
+        return
+    cfg = config_of(p, c)
+    target = {"tunnel_host": "10.77.0.1", "beyond_peer": "10.78.0.10"}[inst["fixture"]]
+    j.check(cfg and (cfg["policy"], cfg["tier"], cfg["scope"], text4(cfg["target"])) == (
+        1, TIER_CODE[tier], 1 + (inst["fixture"] == "beyond_peer"), target),
+        "the subject is not configured for this fixture")
+    secs = [o for o in v.outputs() if o["flags"] & EV_SECONDARY]
+    if not j.need(len(secs) >= 2, "%d secondary requests" % len(secs)):
+        return
+    sizes = [o["u"] for o in secs[:2]]
+    j.check(sizes == [e["ready_u"], e["base_u"]], "the requests are of U %s" % sizes)
+    e_failed_first(j, p, -1, secs[0], "readiness")
+    reqs, reps = tier_packets(j, p, tier)
+    if reqs is None:
+        return
+    key_id = p.cell.get("key_id")
+    for k, (o, want) in enumerate(zip(secs, (2, 1))):
+        what = ("the readiness request", "the Base request")[k]
+        accepted = sent_once(j, o, what)
+        on_wire(j, p, o, what)
+        mine = [r for r in reqs if len(r[1]) == o["u"] - 32]
+        reply = None
+        if j.need(mine, "%s did not leave B's tunnel" % what):
+            req = mine[0]
+            check_request(j, p, tier, o, req, key_id, target, what)
+            back = replies_to(p, tier, req, reps, key_id)
+            if j.need(back or reps, "%s was not answered" % what):
+                j.check(len(back) == 1, "%s has %d authentic replies" % (what, len(back)))
+            reply = back[0] if back else None
+            if tier == "R":
+                service_accepted(j, p, "service", req, reply, what)
+        end = secs[k + 1]["seq"] if k + 1 < len(secs) else len(p.records)
+        got = [r for r in ops(p.records, "read") if o["seq"] < r["seq"] < end
+               and (body_of(r) or {}).get("event_flags", 0) & EV_CONSUMED]
+        if not j.need(got, "the subject received no reply to %s" % what):
+            continue
+        r, b = got[0], body_of(got[0])
+        j.check((b["disposition"], b["kind"], b["output_len"], b["consumed"]) == (want, 0, 0, 1),
+                "the reply to %s has disposition %d, kind %d" % (what, b["disposition"], b["kind"]))
+        if accepted is not None:
+            j.check(accepted <= r["now"] < accepted + T_START,
+                    "the reply to %s came %d ms after its Sent" % (what, r["now"] - accepted))
+        raw = _bytes(r.get("src"), "bytes")
+        if reply:
+            n = len(reply[1])
+            j.check(raw is not None and len(raw) == n + -n % 16 + 32,
+                    "the reply to %s was carried in U %s" % (what, raw and len(raw)))
+        for side in ("rb", "ra"):
+            seen = v.datagrams(side, False)
+            j.need(seen is not None and any(x == raw for _, x in seen),
+                   "the reply to %s is not in capture %s" % (what, side))
+        after = [s for s in statuses(p.records) if r["seq"] < s[0]["seq"] < end]
+        if not j.need(after, "no status after the reply to %s" % what):
+            continue
+        if k == 0:
+            j.check(after[0][1]["outcome"] == 2, "readiness gave outcome %d" % after[0][1]["outcome"])
+            for _, s in after:
+                j.check(not s["confirmed_u"] and not s["value_flags"] & 4,
+                        "readiness confirmed U %d" % s["confirmed_u"])
+        else:
+            s = after[0][1]
+            seen = {x: s[x] for x in ("tier", "scope", "confirmed_u")}
+            j.check(seen == {x: e[x] for x in seen} and s["value_flags"] & 4,
+                    "the Base reply gave %r" % seen)
+            j.check(not s["observed_u"] and not s["value_flags"] & 2048,
+                    "a request/response tier shows an observed size")
+    if tier == "R" and len(reqs) >= len(secs):
+        known = [x for q in reqs for x in replies_to(p, tier, q, reps, key_id)]
+        j.check(all(x in known for x in reps), "a reply that answers no request of this run")
+    magic = b"BTPMTUI1" if tier == "I" else codec.R_MAGIC
+    j.check(not any(magic in (_bytes(r, "bytes") or b"") for r in p.records
+                    if r.get("record") == "tun"), "a secondary reply was delivered")
+
+
+def accepted_update(j, inst, p, rows):
+    """The one admitted update of a clause: (call, status before, after)."""
+    e = inst["expect"]
+    r = only(j, ops(rows, "secondary"), "secondary call")
+    if not r:
+        return None, None, None
+    j.check(r["return"] == 0, "the update returned %s" % r["return"])
+    v = input_of(r, "update", "secondary2")
+    j.check(v and v["mask"] == e["mask"], "not mask %d" % e["mask"])
+    a, b = around(j, rows, r, "the update")
+    if not a:
+        return r, None, None
+    found = update_faults(r, creation(p, r), a[0]["now"])
+    j.check(found == [], "the update breaks %s" % found)
+    cr = r.get("credential")
+    if e["mask"] & 2:
+        j.check(cr and cr["key_id"] == p.cell.get("new_key_id"), "not the new credential")
+    if e["mask"] & 1:
+        j.check(v and text4(v["target"]) == p.cell.get("new_target") != text4(
+            config_of(p, r).get("target", b"\0" * 4)), "not the new target")
+    s, t = a[1], b[1]
+    j.check((t["tier"], t["state"]) == (1, 1) and t["outcome"] != 2,
+            "after the update: tier %d, state %d, outcome %d" % (t["tier"], t["state"],
+                                                                 t["outcome"]))
+    j.check(t["reason"] == e["reason"], "reason %d, not %d" % (t["reason"], e["reason"]))
+    j.check(t["secondary_generation"] == s["secondary_generation"] + 1
+            and t["evidence"] == s["evidence"] + 1, "not one step of both generations")
+    j.check(not t["confirmed_u"] and not t["value_flags"] & 4, "a confirmation outlived it")
+    return r, a, b
+
+
+def restarted(j, inst, p, r):
+    """After update `r`: E again until its third timeout, then readiness to
+    the identity now configured."""
+    tier, v = inst["tier"], p.view
+    new = bool(inst["expect"]["mask"] & 1)
+    target = p.cell.get("new_target" if new else "target")
+    key_id = p.cell.get("new_key_id")
+    later = [o for o in v.outputs() if o["seq"] > r["seq"] and o["flags"] & EV_SECONDARY]
+    if not j.need(later, "no secondary request after the update"):
+        return
+    o, what = later[0], "the first request after the update"
+    j.check(o["u"] == ready_u(TIER_CODE[tier], 0), "%s is of U %d" % (what, o["u"]))
+    e_failed_first(j, p, r["seq"], o, what)
+    sent_once(j, o, what)
+    on_wire(j, p, o, what)
+    reqs, reps = tier_packets(j, p, tier)
+    if reqs is None:
+        return
+    mine = [q for q in reqs if q[0] >= o["rec"]["wall"]]
+    if j.need(mine, "%s did not leave B's tunnel" % what):
+        check_request(j, p, tier, o, mine[0], key_id, target, what)
+        if tier == "R":
+            back = replies_to(p, tier, mine[0], reps, key_id)
+            service_accepted(j, p, "service-new" if new else "service", mine[0],
+                             back[0] if back else None, what)
+
+
+def judge_retarget(j, inst, p, rows, run):
+    o = first_output(j, p, rows, "withheld request")
+    r, a, _ = accepted_update(j, inst, p, rows)
+    if not o or not r:
+        return
+    j.need(o["flags"] & EV_SECONDARY and o["seq"] < r["seq"], "no secondary request was pending")
+    if a:
+        j.need(a[1]["pending"] == 1, "the request was not pending at the update")
+    for side in ("ra", "rb"):
+        got = p.view.datagrams(side, True)
+        if j.need(got is not None, "no complete capture %s" % side):
+            j.check(not any(x == o["raw"] for _, x in got), "the withheld request was sent")
+    then = [x for x in rows if x["seq"] > r["seq"]]
+    polls, writes = ops(then, "poll"), ops(then, "write")
+    end = polls[0]["seq"] if polls else len(p.records)
+    writes = [w for w in writes if w["seq"] < end]
+    if j.need(writes, "no write while the cancellation was unread"):
+        b = body_of(writes[0])
+        j.check(writes[0]["return"] == 2 and b and not b["handle"] and not b["consumed"]
+                and b["kind"] == 0, "a write passed the unread cancellation")
+    if j.need(polls, "no poll after the update"):
+        b = body_of(polls[0])
+        j.check(polls[0]["return"] == 0 and b
+                and (b["kind"], b["handle"], b["reason"]) == (6, o["handle"],
+                                                              inst["expect"]["reason"]),
+                "the first poll is not the cancellation: %r" % (b and (b["kind"], b["handle"],
+                                                                       b["reason"]),))
+        late = [x for x in o["events"] if x["seq"] > polls[0]["seq"]]
+        if j.need(late, "no late Sent of the canceled handle"):
+            j.check((late[0]["kind"], late[0]["ret"]) == (SENT, -7),
+                    "a late Sent returned %s" % late[0]["ret"])
+    restarted(j, inst, p, r)
+
+
+def judge_recredential(j, inst, p, rows, run):
+    if inst["subcase"] == "S4":
+        return judge_update(j, inst, p, rows, run)
+    if inst["subcase"] in ("S1", "S2") and inst["case"] == "V2-08":
+        return judge_retarget(j, inst, p, rows, run)
+    r, a, _ = accepted_update(j, inst, p, rows)
+    if not r:
+        return
+    if a:
+        j.need(a[1]["outcome"] == 2, "the old credential was not in use")
+    restarted(j, inst, p, r)
+
+
+def judge_rotation(j, inst, p, rows, run):
+    judge_recredential(j, inst, p, rows, run)
+    r = next(iter(ops(rows, "secondary")), None)
+    if not r:
+        return
+    a, _ = around(j, rows, r, "the update")
+    if a:
+        j.need(a[1]["confirmed_u"] >= 1200 and a[1]["tier"] == 2, "nothing was confirmed before")
+    old = [o for o in p.view.outputs() if o["flags"] & EV_SECONDARY and o["seq"] < r["seq"]]
+    got = [x for x in ops(rows, "read") if x["seq"] > r["seq"]
+           and (body_of(x) or {}).get("event_flags", 0) & EV_CONSUMED]
+    if not j.need(old and got, "no old acknowledgement arrived after the update"):
+        return
+    # The last old request was answered in time, and not yet read.
+    reqs, reps = tier_packets(j, p, "R")
+    mine = [q for q in reqs or () if len(q[1]) == old[-1]["u"] - 32 and q[0] < r["wall"]]
+    back = replies_to(p, "R", mine[-1], reps, p.cell.get("key_id")) if mine else []
+    j.need(back and back[0][0] < r["wall"], "the old request was not answered before the update")
+    b = body_of(got[0])
+    j.check(b["disposition"] in (3, 4) and b["kind"] == 0,
+            "an old acknowledgement has disposition %d" % b["disposition"])
+    after = [s for _, s in statuses(p.records) if _["seq"] > got[0]["seq"]]
+    if j.need(after, "no status after the old acknowledgement"):
+        j.check(not after[0]["confirmed_u"] and after[0]["tier"] == 1,
+                "an old acknowledgement confirmed U %d" % after[0]["confirmed_u"])
+
+
+# ---------------------------------------------------------------- V2-09, V2-10
+
+
+def candidate(j, inst, p, rows):
+    """The fully sent search request at the bottleneck: (output, accepted)."""
+    o = first_output(j, p, rows, "search request")
+    if not o:
+        return None, None
+    j.need(o["flags"] & EV_PROBE and o["u"] == inst["expect"]["candidate_u"],
+           "the first request is of U %d, flags %d" % (o["u"], o["flags"]))
+    accepted = next((x["accepted"] for x in o["events"] if x["ret"] == 0), None)
+    j.need(accepted is not None, "the request was not fully sent")
+    ra, rb = p.view.datagrams("ra", True), p.view.datagrams("rb", True)
+    if j.need(ra is not None and rb is not None, "no complete capture of both links"):
+        j.need(sum(x == o["raw"] for _, x in ra) == 1, "the request did not leave A once")
+        j.check(not any(x == o["raw"] for _, x in rb), "the request crossed the bottleneck")
+    branch = p.view.rows("branch") or []
+    sha = hashlib.sha256(o["raw"] or b"").hexdigest()
+    j.need([b for b in branch if b.get("event") == "forwarded" and b.get("sha256") == sha],
+           "the exact request was not handed to the peer")
+    return o, accepted
+
+
+def released(j, p, rows, o, accepted):
+    """The read of the peer's held answer, timely, before any other search
+    request; None when it is not established."""
+    if not o or accepted is None:
+        return None
+    freed = {b.get("sha256") for b in p.view.rows("branch") or [] if b.get("event") == "released"}
+    got = [r for r in ops(rows, "read") if r["seq"] > o["seq"]
+           and hashlib.sha256(_bytes(r.get("src"), "bytes") or b"").hexdigest() in freed]
+    if not j.need(freed and got, "the peer's held answer did not reach the subject"):
+        return None
+    r = got[0]
+    if not j.need(accepted <= r["now"] < accepted + T_START, "the answer came after its deadline"):
+        return None
+    j.need(not [x for x in p.view.outputs() if o["seq"] < x["seq"] < r["seq"]
+                and x["flags"] & EV_PROBE], "another request was admitted before the answer")
+    return r
+
+
+LEASE = ("confirmed_u", "operational_u", "confirmation_due", "evidence_expiry")
+
+
+def judge_report(j, inst, p, rows, run):
+    e = inst["expect"]
+    o, accepted = candidate(j, inst, p, rows)
+    if inst["fixture"] == "no-hint-control":
+        j.check(not ops(rows, "hint"), "a report was submitted in the control")
+        r = released(j, p, rows, o, accepted)
+        after = [s for x, s in statuses(rows) if r and x["seq"] > r["seq"]]
+        if r and j.need(after, "no status after the answer"):
+            j.check((after[0]["confirmed_u"], after[0]["operational_u"]) == (e["confirmed_u"],) * 2,
+                    "the answer confirmed U %d" % after[0]["confirmed_u"])
+        return
+    control = next(i for i in run.manifest["instances"] if i["case"] == "V2-09"
+                   and i["fixture"] == "no-hint-control")
+    other = Judge()
+    judge_instance(other, control, run)
+    j.need(other.status() == PASS, "the control without a report did not succeed")
+    h = next(iter(ops(rows, "hint")), None)
+    if not o or not j.need(h, "no report was submitted"):
+        return
+    q = [r for r in rows if r.get("record") == "errqueue" and o["seq"] < r["seq"] < h["seq"]]
+    if j.need(q, "the socket gave no size report"):
+        x = q[-1]
+        quote = _bytes(x, "quote") or b""
+        j.check((x.get("origin"), x.get("type"), x.get("code"), x.get("info")) == (
+            2, 3, 4, e["mtu"]) and x.get("to") == p.cell.get("outer_b"), "not this path's report")
+        j.check(len(quote) >= 32 and (o["raw"] or b"").startswith(quote),
+                "the report quotes another datagram")
+        sent = _bytes(h.get("quote"), "bytes")
+        j.check(sent and quote.startswith(sent), "the submitted quote is not the socket's")
+    v = input_of(h, "hint", "hint2")
+    j.check(h["return"] == 0 and v and (v["mtu"], v["origin"], v["kind"]) == (e["mtu"], 2, 1),
+            "the report returned %s" % h["return"])
+    a, b = around(j, rows, h, "the report")
+    if not a:
+        return
+    a, b = a[1], b[1]
+    j.check((b["os_hint_grade"], b["os_hint_u"], b["search_bound_u"], b["hints_applied"],
+             b["hints_ignored"]) == (e["grade"], e["raw_u"], e["grid_u"], a["hints_applied"] + 1,
+                                     a["hints_ignored"]) and b["value_flags2"] & 36 == 36,
+            "the report gave grade %d, raw %d, bound %d" % (b["os_hint_grade"], b["os_hint_u"],
+                                                            b["search_bound_u"]))
+    j.check(b["confirmed_u"] == e["confirmed_u"] and all(a[k] == b[k] for k in LEASE),
+            "the report changed the confirmation")
+    r = released(j, p, rows, o, accepted)
+    if r:
+        x = body_of(r)
+        j.need(r["seq"] > h["seq"], "the answer was read before the report")
+        j.check(r["return"] == 1 and x and (x["kind"], x["output_len"], x["consumed"]) == (0, 0, 1),
+                "the retired request's answer gave %s" % r["return"])
+        after = [s for y, s in statuses(rows) if y["seq"] > r["seq"]]
+        if j.need(after, "no status after the answer"):
+            j.check(all(s[k] == b[k] for s in after for k in LEASE + ("search_bound_u",)),
+                    "a retired request's answer changed the confirmation")
+    j.check(not any(x and x.get("kind") == 6 and x["handle"] == o["handle"]
+                    for x in map(body_of, p.records)), "a fully sent request was canceled")
+    dup = [x for x in o["events"] if x["seq"] > h["seq"]]
+    if j.need(dup, "no second Sent of the retired handle"):
+        j.check(dup[0]["ret"] == -7, "a second Sent returned %s" % dup[0]["ret"])
+    more = [x for x in p.view.outputs() if x["seq"] > h["seq"] and x["flags"] & EV_PROBE]
+    if j.need(more, "no replacement was admitted"):
+        j.check(more[0]["u"] <= e["grid_u"] and more[0]["handle"] != o["handle"],
+                "the replacement is of U %d" % more[0]["u"])
+
+
+def judge_hint(j, inst, p, rows, run):
+    e = inst["expect"]
+    h = only(j, ops(rows, "hint"), "report")
+    if not h:
+        return
+    j.check(h["return"] == e["return"], "returned %s, not %d" % (h["return"], e["return"]))
+    v, quote = input_of(h, "hint", "hint2"), _bytes(h.get("quote"), "bytes")
+    if not j.need(v and quote is not None and len(quote) == h["quote"].get("len"),
+                  "the report is not shown whole"):
+        return
+    if inst["subcase"] == "S1":
+        first = next((r for r in ops(p.records, "hint") if r["seq"] < h["seq"]), None)
+        if j.need(first, "no earlier report"):
+            j.check(first["return"] == 0 and input_of(first, "hint", "hint2") == v
+                    and _bytes(first["quote"], "bytes") == quote, "not the same report")
+        a, b = around(j, rows, h, "the report")
+        if a and j.need(a[0]["now"] == b[0]["now"], "the two status calls are not of one time"):
+            j.check(dict(a[1], hints_ignored=a[1]["hints_ignored"] + 1) == b[1],
+                    "a duplicate changed more than its counter")
+        return
+    unchanged(j, rows, h, "a refused report")
+    made, cfg, found = creation(p, h), config_of(p, h), []
+    if made.get("api_version") == 1:
+        found.append("kind")
+    elif not cfg.get("hint_features", 0) & 1:
+        found.append("hints-off")
+    if len(quote) > 1280:
+        found.append("quote-length")
+    if v["received_at"] > h["now"]:
+        found.append("future-time")
+    if (v["origin"], v["kind"], v["quote_flags"]) != (2, 1, 1) or not v["path"] \
+            or v["dst_family"] != 4 or not v["dst_port"] or h["now"] < made.get("now", 0):
+        found.append("value")
+    j.check(found == [e["fault"]], "the report breaks %s, not %s" % (found, [e["fault"]]))
+
+
+WHOLE_PROGRAM = ("V2-01", "V2-06", "V2-07", "V2-13")
+CLAUSES = {
+    ("V2-01", "S1"): judge_lifecycle, ("V2-01", "S2"): judge_blocked,
+    ("V2-01", "S3"): judge_wakes, ("V2-01", "S4"): judge_region,
+    ("V2-02", "S1"): judge_old_calls, ("V2-02", "S2"): judge_old_calls,
+    ("V2-02", "S3"): judge_old_calls, ("V2-03", "S1"): judge_cross,
+    ("V2-05", "S1"): judge_create, ("V2-05", "S2"): judge_update,
+    ("V2-06", "S1"): judge_positive, ("V2-07", "S1"): judge_positive,
+    ("V2-09", "S1"): judge_report, ("V2-12", "S1"): judge_rotation,
+    ("V2-13", "S1"): judge_short, ("V2-13", "S2"): judge_retained,
+    ("V2-13", "S3"): judge_short_sent, ("V2-13", "S4"): judge_local_deadline,
+    ("V2-13", "S5"): judge_accounting,
+}
+CLAUSES.update({("V2-04", s): judge_create for s in ("S1", "S2", "S3", "S4")})
+CLAUSES.update({("V2-08", s): judge_recredential for s in ("S1", "S2", "S3", "S4")})
+CLAUSES.update({("V2-10", "S%d" % n): judge_hint for n in range(1, 6)})
+CLAUSES.update({("V2-11", s): judge_atomic for s in ("S1", "S2", "S3", "S4", "S5")})
+
+
+# ---------------------------------------------------------------- the lab (`--run`)
+# Everything below runs only as root in the disposable lab, inside namespaces
+# this run creates. It produces evidence and never a verdict.
+
+ACK_U = 136  # the endpoint tier's acknowledgement with S4 = 0 (R3, vector C2)
+WORKERS = 6
+# Program: (peer, tier's service keys, limit in seconds). Peer `v1` is the
+# unchanged version 1 host, `awg` the pinned stock amneziawg-go.
+PROGRAMS = {
+    "fixtures": (None, (), 60),
+    "lifecycle": ("v1", (), 120), "cross": ("v1", (), 90),
+    "expiry-I": ("v1", (), 120), "expiry-R": ("v1", (), 120),
+    "regress-I": ("v1", (), 90), "regress-R": ("v1", (), 90),
+    "hint-report": ("v1", (), 90), "hint-control": ("v1", (), 90),
+    "echo-tunnel_host": ("awg", (), 150), "echo-beyond_peer": ("awg", (), 150),
+    "responder-tunnel_host": ("awg", (KEY_ID,), 150),
+    "responder-beyond_peer": ("awg", (KEY_ID,), 150),
+    "retarget-I": ("awg", (), 200), "retarget-R": ("awg", (KEY_ID,), 200),
+    "recredential-R": ("awg", (KEY_ID, NEW_KEY_ID), 200),
+    "rotate-R": ("awg", (KEY_ID, NEW_KEY_ID), 240),
+}
+
+
+def private_file(path, text):
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(text)
+    return path
+
+
+def build(repo, candidate, ev, work, host):
+    """The candidate's library and both C hosts from an export of the exact
+    commit; the driver given with `--host` must be what the candidate's
+    source compiles to."""
+    src, target = os.path.join(work, "src"), os.path.join(work, "target")
+    matrix.export_candidate(repo, candidate, src)
+    with open(os.path.join(ev, "build.log"), "w") as log:
+        subprocess.run(["cargo", "+stable", "build", "--locked", "-p", "boringtun",
+                        "--no-default-features", "--features", "ffi-bindings"], cwd=src,
+                       env=dict(os.environ, CARGO_TARGET_DIR=target), stdout=log,
+                       stderr=subprocess.STDOUT, check=True)
+        lib = os.path.join(target, "debug", "libboringtun.so")
+
+        def gcc(name, out, runpath):
+            subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                            "tests/pmtu/" + name, "-Iboringtun/src", "-L" + os.path.dirname(lib),
+                            "-Wl,-rpath," + runpath, "-lboringtun", "-o", out], cwd=src,
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
+        dynamic = subprocess.run(["readelf", "-d", host], capture_output=True, text=True,
+                                 check=True).stdout
+        given = re.search(r"\((?:RUNPATH|RPATH)\)[^\[]*\[([^\]]*)\]", dynamic)
+        again = os.path.join(work, "task7-ffi-v2-host")
+        gcc("task7_ffi_v2_host.c", again, given.group(1) if given else os.path.dirname(lib))
+        v1 = os.path.join(work, "task5-ffi-host")
+        gcc("task5_ffi_host.c", v1, os.path.dirname(lib))
+    return {"host": {"path": host, "sha256": matrix.sha256_file(host),
+                     "reproduced_sha256": matrix.sha256_file(again)},
+            "library": {"path": os.path.realpath(lib), "sha256": matrix.sha256_file(lib)},
+            "v1_host": {"path": v1, "sha256": matrix.sha256_file(v1)}}
+
+
+def make_lab(ev, src, args):
+    """The lab object; its modules are imported here, so that evaluating
+    evidence needs none of them."""
+    import task6_lab
+    import task7_responder_lab as responder
+
+    class Cell(responder.Cell7R):
+        def __init__(self, lab, name, k):
+            super().__init__(lab, name, k)
+            os.rmdir(self.dir)
+            self.dir = os.path.join(lab.ev, "programs", name)
+            os.makedirs(self.dir)
+            for side in "ab":
+                private = tunnel_key(name, side)
+                public = task6_lab.x25519(private, (9).to_bytes(32, "little"))
+                self.keys[side] = (private.hex(), public.hex())
+
+        def file(self, name):
+            return os.path.join(self.dir, name)
+
+    class Lab(responder.Lab7R):
+        def next_cell(self, name):
+            with self.lock:
+                self.k += 1
+                return Cell(self, name, self.k)
+
+        def program(self, name):
+            peer, keys, limit = PROGRAMS[name]
+            c = self.next_cell(name)
+            hints, beyond = name.startswith("hint-"), name.endswith("beyond_peer")
+            c.topology(mtu_rb=1400 if hints else 1500)
+            if hints:
+                # The one case whose router may report a size (plan 7, V2-09).
+                c.ex("r", "nft", "delete", "table", "inet", "t6")
+                self.alternate(c)
+            if beyond:
+                c.segment()
+                # This stage needs the whole Base request at the target.
+                c.ex("x", "ip", "link", "set", "xs", "mtu", "1500")
+                c.ex("s", "ip", "link", "set", "eth0", "mtu", "1500")
+            outer = {"a": "%s:%d" % (c.addr4["a"], task6_lab.WG_A),
+                     "b": "%s:%d" % (c.addr4["b"], task6_lab.WG_B)}
+            cell = {"program": name, "tier": name[-1] if name[-2] == "-" else
+                    {"echo": "I", "responder": "R"}.get(name.split("-")[0], "none"),
+                    "peer": peer, "source": c.inner4["a"], "new_target": "10.77.0.3",
+                    "target": c.seg["s"] if beyond else c.inner4["b"], "port": 4797,
+                    "outer_a": outer["a"], "outer_b": outer["b"], "key_id": KEY_ID,
+                    "new_key_id": NEW_KEY_ID, "mtu": 1400 if hints else 1500}
+            with open(c.file("cell.json"), "w") as f:
+                json.dump(cell, f, indent=1, sort_keys=True)
+            for dev in ("ra", "rb"):
+                c.full_capture("r", dev, dev)
+            self.tun(c, "a")
+            c.full_capture("a", c.ifname["a"], "tun-a")
+            if peer == "v1":
+                self.tun(c, "b")
+                self.v1_peer(c, outer)
+            elif peer == "awg":
+                c.start("b", self.args.awg_go, kind="amneziawg-go")
+                self.ipv4_only(c, "b")
+                c.ex("b", "ip", "addr", "add", "10.77.0.3/24", "dev", c.ifname["b"])
+                c.configure("b", 4)
+            if peer:
+                c.full_capture("b", c.ifname["b"], "tun-b")
+            if keys:
+                first = keys if name in ("recredential-R", "rotate-R") else keys[:1]
+                self.service(c, "service", "s" if beyond else "b", cell["target"], first)
+            if name == "retarget-R":
+                self.service(c, "service-new", "b", cell["new_target"], (NEW_KEY_ID,))
+            driver = ["env", "LD_LIBRARY_PATH=" + os.path.dirname(self.library), self.args.host,
+                      "--abi", "v2", "--program", name, "--run-id", self.args.run_id, "--log",
+                      c.file("host.jsonl"), "--secrets", self.secrets(c, name), "--ifname", "eth0",
+                      "--listen", outer["a"], "--peer", outer["b"], "--tun", c.ifname["a"],
+                      "--force-wouldblock", "1"]
+            if hints:
+                driver += ["--ctl", self.branch(c, outer)]
+            if peer:
+                c.bg("a", ["ping", "-n", "-i", "1", "-s", "56", c.inner4["b"]], c.file("ping.log"))
+            p = c.bg("a", driver, c.file("driver.log"))
+            try:
+                code = p.wait(timeout=limit)
+            except subprocess.TimeoutExpired:
+                code = "stopped after %d s" % limit
+            # What is still in flight reaches its capture before they stop.
+            time.sleep(1.0)
+            c.stop()
+            return {"driver_exit": code}
+
+        @staticmethod
+        def ipv4_only(c, side):
+            """No router solicitations of the kernel's among the packets."""
+            c.ex(side, "sysctl", "-q", "-w",
+                 "net.ipv6.conf.%s.disable_ipv6=1" % c.ifname[side])
+
+        @staticmethod
+        def tun(c, side):
+            """A persistent TUN device, there before its process so that the
+            capture on it misses nothing."""
+            dev = c.ifname[side]
+            c.ex(side, "ip", "tuntap", "add", "dev", dev, "mode", "tun")
+            Lab.ipv4_only(c, side)
+            c.ex(side, "ip", "addr", "add", c.inner4[side] + "/24", "dev", dev)
+            c.ex(side, "ip", "link", "set", dev, "up")
+
+        def v1_peer(self, c, outer):
+            key = [base64.b64encode(bytes.fromhex(x)).decode()
+                   for x in (c.keys["b"][0], c.keys["a"][1])]
+            c.bg("b", [self.v1_host, "--log", c.file("peer.jsonl"), "--family", "4",
+                       "--connected", "1", "--ifname", "eth0", "--listen", outer["b"], "--peer",
+                       outer["a"], "--key", key[0], "--peer-key", key[1], "--index", "2",
+                       "--inner4", c.inner4["b"], "--tun", c.ifname["b"], "--duration-ms",
+                       "600000"], c.file("peer.err"))
+
+        def secrets(self, c, name):
+            key = [base64.b64encode(bytes.fromhex(x)).decode()
+                   for x in (c.keys["a"][0], c.keys["b"][1])]
+            lines = ["private " + key[0], "peer " + key[1]]
+            lines += ["credential %d %s" % (k, credential(name, k).hex())
+                      for k in (KEY_ID, NEW_KEY_ID)]
+            return private_file(os.path.join(self.private, name + ".secrets"),
+                                "\n".join(lines) + "\n")
+
+        def service(self, c, role, side, bind, keys):
+            path = private_file(os.path.join(self.private, "%s.%s.json" % (c.name, role)),
+                                json.dumps({"keys": [{"key_id": k, "secret_hex": credential(
+                                    c.name, k).hex()} for k in keys]}))
+            c.bg(side, ["python3", "-I", self.args.responder, "--bind", bind, "--port", "4797",
+                        "--credentials", path, "--log", c.file(role + ".jsonl")],
+                 c.file(role + ".err"))
+            for _ in range(100):
+                if os.path.exists(c.file(role + ".jsonl")):
+                    return
+                time.sleep(0.05)
+            raise task6_lab.SetupError("the %s did not start" % role)
+
+        @staticmethod
+        def alternate(c):
+            """A second link from R to B that fits the candidate. Only the
+            branch process uses it, with whole frames."""
+            task6_lab.sh(["ip", "link", "add", "alt", "netns", c.ns["r"], "type", "veth", "peer",
+                          "name", "alt", "netns", c.ns["b"]])
+            for side in "rb":
+                c.ex(side, "ip", "link", "set", "alt", "mtu", "1500", "up")
+            c.ex("b", "sysctl", "-q", "-w", "net.ipv4.conf.all.rp_filter=0",
+                 "net.ipv4.conf.alt.rp_filter=0")
+            c.full_capture("r", "alt", "alt")
+
+        def branch(self, c, outer):
+            fifo = os.path.join(self.private, c.name + ".ctl")
+            os.mkfifo(fifo, 0o600)
+
+            def mac(side, dev):
+                return c.ex(side, "cat", "/sys/class/net/%s/address" % dev).stdout.strip()
+            c.bg("r", ["python3", "-B", os.path.abspath(__file__), "--branch", "--log",
+                       c.file("branch.jsonl"), "--ctl", fifo, "--outer-a", outer["a"],
+                       "--outer-b", outer["b"], "--mac-a", mac("a", "eth0"), "--mac-b",
+                       mac("b", "alt")], c.file("branch.err"))
+            for _ in range(100):
+                if os.path.exists(c.file("branch.jsonl")):
+                    return fifo
+                time.sleep(0.05)
+            raise task6_lab.SetupError("the branch did not start")
+
+        def one(self, name):
+            try:
+                return name, self.program(name)
+            except Exception as e:  # its missing evidence is INCOMPLETE
+                return name, {"error": "%s: %s" % (type(e).__name__, str(e)[:600])}
+
+    lab = Lab(ev, src, args)
+    lab.private = os.path.join(args.work_dir, "private")
+    os.mkdir(lab.private, 0o700)
+    return lab
+
+
+def branch(args):
+    """V2-09's branch on R. The bottleneck drops the candidate and reports
+    it. This process saw the candidate on A's link and hands the peer that
+    very datagram once, over the alternate link. The peer's acknowledgement
+    is held and released once, on the driver's word; until then nothing of
+    the peer's reaches A."""
+    import select
+    import socket
+    log = open(args.log, "w")
+
+    def note(event, **kw):
+        log.write(json.dumps(dict(kw, event=event, t=time.time())) + "\n")
+        log.flush()
+
+    def nft(text):
+        subprocess.run(["nft", "-f", "-"], input=text, text=True, check=True)
+
+    def raw(dev):
+        s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+        s.bind((dev, 0x0800))
+        return s
+
+    def give(sock, dev, mac, datagram, ends):
+        """The same payload and addresses in a frame with a whole checksum:
+        the captured one may have left that to the device."""
+        (sip, sport), (dip, dport) = [e.rsplit(":", 1) for e in ends]
+        pkt = codec.udp_packet(ipaddress.ip_address(sip).packed, ipaddress.ip_address(dip).packed,
+                               int(sport), int(dport), datagram)
+        own = open("/sys/class/net/%s/address" % dev).read().strip()
+        sock.send(b"".join(bytes.fromhex(m.replace(":", "")) for m in (mac, own)) + b"\x08\0" + pkt)
+
+    ra, rb, alt = raw("ra"), raw("rb"), raw("alt")
+    ctl = os.open(args.ctl, os.O_RDWR | os.O_NONBLOCK)
+    nft("table ip t7v2 {\n chain hold { type filter hook forward priority -30; policy accept; }\n}\n")
+    note("start")
+    forwarded = held = None
+    word = False
+    while True:
+        for s in select.select([ra, rb, ctl], [], [])[0]:
+            if s is ctl:
+                word = b"release" in os.read(ctl, 4096)
+                continue
+            frame, (_, _, kind, _, _) = s.recvfrom(65536)
+            d = outer_udp(frame[14:]) if kind != socket.PACKET_OUTGOING else None
+            if d is None or d[2][:1] != b"\x04":
+                continue
+            if s is ra and forwarded is None and d[1] == args.outer_b and len(d[2]) == 1472:
+                nft('add rule ip t7v2 hold iifname "rb" meta l4proto udp drop\n')
+                give(alt, "alt", args.mac_b, d[2], (args.outer_a, args.outer_b))
+                forwarded = d[2]
+                note("forwarded", sha256=hashlib.sha256(d[2]).hexdigest(), len=len(d[2]))
+            elif s is rb and forwarded and held is None and d[1] == args.outer_a \
+                    and len(d[2]) == ACK_U:
+                held = d[2]
+                note("held", sha256=hashlib.sha256(d[2]).hexdigest(), len=len(d[2]))
+        # Once, when both the answer and the driver's word are here.
+        if held and word:
+            give(ra, "ra", args.mac_a, held, (args.outer_b, args.outer_a))
+            note("released", sha256=hashlib.sha256(held).hexdigest(), len=len(held))
+            nft("flush chain ip t7v2 hold\n")
+            word = False
+
+
+# ---------------------------------------------------------------- the run and its record
+
+SCHEMA = 1
+IDENTITY = tuple("tests/pmtu/" + n for n in (
+    "task7_ffi_v2_conformance.py", "task7_ffi_v2_conformance.sh", "task7_ffi_v2_host.c",
+    "task7_ffi_v2_scenarios.json", "task5_ffi_host.c", "task6_lab.py", "task6_pcap.py",
+    "task7_echo_lab.py", "task7_matrix.py", "task7_matrix.sh", "task7_responder.py",
+    "task7_responder_lab.py", "task7_vectors.py")) + ("boringtun/src/wireguard_ffi.h",)
+SCENARIOS = "tests/pmtu/task7_ffi_v2_scenarios.json"
+BINARIES = ("awg_go", "host", "library", "responder", "v1_host")
+
+
+def identity(repo, candidate):
+    """({path: sha256 in the candidate}, errors): the files that make this
+    evidence and judge it, and whether the ones running here are those."""
+    ident, errors = {}, []
+    root = os.path.dirname(os.path.dirname(HERE))
+    for rel in IDENTITY:
+        blob = matrix.candidate_blob(repo, candidate, rel)
+        if blob is None:
+            errors.append("%s is absent from the candidate" % rel)
+            continue
+        ident[rel] = hashlib.sha256(blob).hexdigest()
+        try:
+            mine = matrix.sha256_file(os.path.join(root, *rel.split("/")))
+        except OSError:
+            mine = None
+        if mine != ident[rel]:
+            errors.append("%s here is not the candidate's" % rel)
+    return ident, errors
+
+
+def inputs_of(ev):
+    """{relative path: sha256} of every file under `programs/`."""
+    out = {}
+    for root, _, names in os.walk(os.path.join(ev, "programs")):
+        for n in names:
+            path = os.path.join(root, n)
+            out[os.path.relpath(path, ev).replace(os.sep, "/")] = matrix.sha256_file(path)
+    return out
+
+
+def source_errors(args, features):
+    """(tree, identity, errors) of what the caller named."""
+    tree, why = matrix.resolve_candidate(args.repo, args.candidate)
+    if why:
+        return None, {}, [why]
+    errors = []
+    try:
+        matrix.git(args.repo, "merge-base", "--is-ancestor", args.base, args.candidate)
+    except (OSError, subprocess.CalledProcessError):
+        errors.append("the base %s is not an ancestor of the candidate" % args.base)
+    ident, bad = identity(args.repo, args.candidate)
+    if ident.get(SCENARIOS) != matrix.sha256_file(args.scenarios):
+        bad.append("the scenario file is not the candidate's")
+    if features != FEATURES:
+        bad.append("the features %s are not this stage's" % ",".join(features))
+    return tree, ident, errors + bad
+
+
+def write_json(path, obj):
+    with open(path + ".tmp", "w") as f:
+        json.dump(obj, f, indent=1, sort_keys=True)
+    os.replace(path + ".tmp", path)
+
+
+def seal(ev, meta, manifest):
+    """Bind the evidence to its run and derive the verdict from exactly it."""
+    meta["inputs"] = inputs_of(ev)
+    write_json(os.path.join(ev, "run.json"), meta)
+    try:
+        result = evaluate(manifest, Run(ev, manifest), FEATURES)
+    except Refused as e:
+        result = {"instances": {}, "coverage": [], "exit": 3, "refused": str(e)}
+    result["run_sha256"] = matrix.sha256_file(os.path.join(ev, "run.json"))
+    write_json(os.path.join(ev, "results.json"), result)
+    return result
+
+
+def report(result):
+    for name, v in sorted(result["instances"].items()):
+        if v["status"] != PASS:
+            print("%-11s%s: %s" % (v["status"], name, "; ".join(v["why"])[:700]))
+    if "refused" in result:
+        print("REFUSED: " + result["refused"])
+    count = {s: sum(v["status"] == s for v in result["instances"].values())
+             for s in (PASS, FAIL, INCOMPLETE)}
+    print("instances: %d PASS, %d FAIL, %d INCOMPLETE; %d count as version 2 coverage" % (
+        count[PASS], count[FAIL], count[INCOMPLETE], len(result["coverage"])))
+    return result["exit"]
+
+
+def run(args, manifest):
+    import concurrent.futures
+    import shutil
+    import uuid
+    ev = args.evidence_dir
+    tree, ident, errors = source_errors(args, FEATURES)
+    for path in (args.host, args.awg_go, args.responder):
+        if not os.path.isfile(path):
+            errors.append("%s does not exist" % path)
+    if errors:
+        for e in errors:
+            print("INCOMPLETE: " + e)
+        return 3
+    os.makedirs(args.work_dir, mode=0o700, exist_ok=True)
+    args.run_id, args.tag = uuid.uuid4().hex, "t7v"
+    args.host, args.responder = os.path.abspath(args.host), os.path.abspath(args.responder)
+    binaries = build(args.repo, args.candidate, ev, args.work_dir, args.host)
+    for key in ("awg_go", "responder"):
+        path = getattr(args, key)
+        binaries[key] = {"path": path, "sha256": matrix.sha256_file(path)}
+    lab = make_lab(ev, os.path.join(args.work_dir, "src"), args)
+    lab.library, lab.v1_host = binaries["library"]["path"], binaries["v1_host"]["path"]
+    why = lab.oracle_provenance("awg_go")
+    if why:
+        print("INCOMPLETE: " + why)
+        return 3
+    names = [n for n in PROGRAMS if not args.only or n in args.only.split(",")]
+    try:
+        with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
+            programs = dict(pool.map(lab.one, names))
+    finally:
+        lab.cleanup()
+        shutil.rmtree(lab.private, ignore_errors=True)
+    for n, v in sorted(programs.items()):
+        print("program %-24s %s" % (n, json.dumps(v)))
+    meta = {"schema": SCHEMA, "suite": "v2", "run_id": args.run_id, "host_abi": args.host_abi,
+            "features": list(FEATURES), "candidate": args.candidate, "candidate_tree": tree,
+            "base": args.base, "identity": ident, "binaries": binaries, "programs": programs,
+            "awg_go_version": lab.meta["awg_go"]["go_version_m"]}
+    return report(seal(ev, meta, manifest))
+
+
+def record_errors(meta, args, tree, ident, ev):
+    """Why `run.json` is not a record of this candidate's run with exactly
+    the evidence now in `ev`."""
+    errors = []
+    want = {"schema": SCHEMA, "suite": "v2", "host_abi": "v2", "features": list(FEATURES),
+            "candidate": args.candidate, "candidate_tree": tree, "base": args.base,
+            "identity": ident}
+    for key, v in want.items():
+        if not matrix._same_json(meta.get(key), v):
+            errors.append("the run's %s is not this one's" % key)
+    now, bound = inputs_of(ev), meta.get("inputs")
+    if not isinstance(bound, dict) or not bound:
+        errors.append("the run bound no evidence files")
+    else:
+        for name in sorted(set(now) | set(bound)):
+            if now.get(name) != bound.get(name):
+                errors.append("%s is not the file the run bound" % name)
+    bins = meta.get("binaries")
+    if not isinstance(bins, dict) or sorted(bins) != sorted(BINARIES) or not all(
+            isinstance(b, dict) and matrix.SHA256_HEX.match(str(b.get("sha256")))
+            for b in bins.values()):
+        return errors + ["the run recorded no identity of its executables"]
+    if bins["host"]["sha256"] != bins["host"].get("reproduced_sha256"):
+        errors.append("the driver is not what the candidate's source compiles to")
+    if bins["responder"]["sha256"] != ident.get("tests/pmtu/task7_responder.py"):
+        errors.append("the test service is not the candidate's")
+    return errors
+
+
+def evaluate_only(args, manifest):
+    ev = args.evidence_dir
+    try:
+        meta = load(os.path.join(ev, "run.json"))
+        old = load(os.path.join(ev, "results.json"))
+    except (OSError, ValueError) as e:
+        print("INCOMPLETE: no readable record of a run: %s" % e)
+        return 3
+    tree, ident, errors = source_errors(args, FEATURES)
+    if not isinstance(meta, dict) or not isinstance(old, dict):
+        errors.append("the record is malformed")
+    if not errors:
+        errors = record_errors(meta, args, tree, ident, ev)
+    if errors:
+        for e in errors:
+            print("INCOMPLETE: " + e)
+        print("INCOMPLETE: not a qualification of this candidate")
+        return 3
+    try:
+        result = evaluate(manifest, Run(ev, manifest), FEATURES)
+    except Refused as e:
+        print("REFUSED: %s" % e)
+        return 3
+    code = report(result)
+    loose = ["the recorded %s is not what the evidence gives" % k
+             for k in ("instances", "coverage", "exit") if not matrix._same_json(
+                 old.get(k), json.loads(json.dumps(result[k])))]
+    if old.get("run_sha256") != matrix.sha256_file(os.path.join(ev, "run.json")):
+        loose.append("the results are not of this run record")
+    loose += matrix.cleanup_record_errors(ev, code)
+    for e in loose:
+        print("INCOMPLETE: " + e)
+    # A proven failure stays one; anything else needs the whole record.
+    code = code if code == 1 or not loose else 3
+    print("offline evaluation exit %d" % code)
+    return code
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    mode = ap.add_mutually_exclusive_group(required=True)
+    for m in ("validate", "run", "evaluate", "branch"):
+        mode.add_argument("--" + m, action="store_true")
+    for name in ("scenarios", "candidate", "base", "repo", "host-abi", "features", "evidence-dir",
+                 "work-dir", "host", "awg-go", "responder", "only", "log", "ctl", "outer-a",
+                 "outer-b", "mac-a", "mac-b"):
+        ap.add_argument("--" + name)
+    args = ap.parse_args(argv)
+    if args.branch:
+        return branch(args)
+    try:
+        manifest = load(args.scenarios or os.path.join(HERE, "task7_ffi_v2_scenarios.json"))
+        errors = validate(manifest)
+    except (OSError, ValueError) as e:
+        errors = [str(e)]
+    if not args.validate:
+        if args.host_abi != "v2":
+            errors.append("--host-abi v2 is the only suite")
+        if tuple((args.features or "").split(",")) != FEATURES:
+            errors.append("--features must be exactly %s" % ",".join(FEATURES))
+        need = ("scenarios", "candidate", "base", "repo", "evidence_dir") + (
+            ("work_dir", "host", "awg_go", "responder") if args.run else ())
+        errors += ["--%s is required" % n.replace("_", "-") for n in need if not getattr(args, n)]
+    for e in errors:
+        print("INVALID: " + e)
+    if errors:
+        return 3
+    if args.validate:
+        print("scenario inventory valid: %d instances" % len(manifest["instances"]))
+        return 0
+    try:
+        return run(args, manifest) if args.run else evaluate_only(args, manifest)
+    except Exception as e:  # never a verdict: such evidence qualifies nothing
+        print("INCOMPLETE: aborted: %s: %s" % (type(e).__name__, e))
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
