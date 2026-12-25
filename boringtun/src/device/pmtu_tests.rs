@@ -643,7 +643,7 @@ fn pmtu_peer_config_validation_is_atomic() {
         ("pmtu_activate", "false"),
         ("pmtu_activate", "1"),
     ] {
-        let before = u;
+        let before = u.clone();
         assert_eq!(u.parse(k, v), Some(Err(())), "{}={}", k, v);
         assert_eq!(u, before, "{}={} changed the staged section", k, v);
     }
@@ -658,7 +658,7 @@ fn pmtu_peer_config_validation_is_atomic() {
         receive_max_u: 9000,
         ..PmtuSettings::default()
     };
-    let next = u.apply(base);
+    let next = u.apply(base).unwrap();
     assert_eq!(next.policy, Policy::Preferred);
     assert_eq!(next.max_outer, 1400);
     assert_eq!(next.fallback_u, None);
@@ -770,7 +770,7 @@ fn pmtu_same_path_updates_do_not_raise_cap() {
     };
     net.owner(true, |o| {
         o.profile_changed(
-            larger,
+            larger.clone(),
             &AmneziaConfig::default(),
             MonotonicMillis(7_000),
             true,
@@ -3476,10 +3476,10 @@ fn pmtu_failed_update_changes_nothing() {
             },
             None,
         ),
-        (ipv4_only, Some(v6)),
+        (ipv4_only.clone(), Some(v6)),
     ] {
         let refused = net.owner(true, |o| {
-            o.prepare_profile(settings, &net.amnezia, true, endpoint)
+            o.prepare_profile(settings.clone(), &net.amnezia, true, endpoint)
                 .err()
         });
         assert!(refused.is_some(), "{:?} {:?}", settings, endpoint);
@@ -3488,7 +3488,7 @@ fn pmtu_failed_update_changes_nothing() {
     // Valid on the current family: prepared, then committed as validated.
     let prepared = net
         .owner(true, |o| {
-            o.prepare_profile(ipv4_only, &net.amnezia, true, None)
+            o.prepare_profile(ipv4_only.clone(), &net.amnezia, true, None)
         })
         .unwrap();
     assert_eq!(
@@ -3767,9 +3767,10 @@ fn pmtu_attached_tun_facts_follow_the_kernel_name() {
 fn pmtu_echo_source_needs_facts_that_clear_the_target() {
     let target = IpAddr::V4(Ipv4Addr::new(10, 9, 0, 2));
     let mut settings = PmtuSettings {
-        secondary: Some(EchoSettings {
+        secondary: Some(SecondarySettings {
             target,
             scope: crate::pmtu::SecondaryScope::TunnelHost,
+            responder: None,
         }),
         ..PmtuSettings::default()
     };
@@ -7073,7 +7074,7 @@ fn he28a(n: u64) -> (Net, Vec<u8>) {
         bootstrap_u: Some(600),
         ..hint_settings(Policy::Preferred)
     };
-    net.hint_owner(false, settings, false, None);
+    net.hint_owner(false, settings.clone(), false, None);
     net.hint_owner(true, settings, true, None);
     connect_hinted(&net, true, true);
     bring_up(&net, n - 2000, n - 1960);
@@ -7813,10 +7814,11 @@ mod echo_device {
     const TARGET: Ipv4Addr = Ipv4Addr::new(10, 9, 0, 2);
     const TARGET2: Ipv4Addr = Ipv4Addr::new(10, 9, 0, 3);
 
-    fn echo(target: Ipv4Addr) -> EchoSettings {
-        EchoSettings {
+    fn echo(target: Ipv4Addr) -> SecondarySettings {
+        SecondarySettings {
             target: target.into(),
             scope: SecondaryScope::TunnelHost,
+            responder: None,
         }
     }
 
@@ -8641,8 +8643,18 @@ mod echo_device {
     /// Apply a section through the Device's UAPI plan path (validation,
     /// preparation, commit) at `now`.
     fn apply(net: &Net, update: &PmtuUpdate, now: u64) -> Result<(), ConfigRefusal> {
+        apply_routed(net, update, now, true)
+    }
+
+    /// [`apply`], with the targets routed to this peer or not.
+    fn apply_routed(
+        net: &Net,
+        update: &PmtuUpdate,
+        now: u64,
+        routed: bool,
+    ) -> Result<(), ConfigRefusal> {
         let tun = net.tun.clone();
-        let routed = |a: IpAddr| a == IpAddr::V4(TARGET) || a == IpAddr::V4(TARGET2);
+        let routed = |a: IpAddr| routed && (a == IpAddr::V4(TARGET) || a == IpAddr::V4(TARGET2));
         let check = EchoCheck {
             tun: &tun,
             routed: &routed,
@@ -8950,8 +8962,10 @@ mod echo_device {
     /// Drive A (echo toward a silent B, fallback 1300) to L; L1 from a
     /// matched OS report lowers L to 1096 (op = rc). Returns the time.
     fn l1_state(net: &Net) -> u64 {
-        let mut settings = echo_settings(Some(1300));
-        settings.secondary = Some(echo(TARGET));
+        l1_state_with(net, echo_settings(Some(1300)))
+    }
+
+    fn l1_state_with(net: &Net, settings: PmtuSettings) -> u64 {
         net.hint_owner(true, settings, true, None);
         connect_hinted(net, true, true);
         let mut now = net.establish(&ipv4(200, true));
@@ -9185,9 +9199,10 @@ mod echo_device {
         net.hint_owner(
             true,
             PmtuSettings {
-                secondary: Some(EchoSettings {
+                secondary: Some(SecondarySettings {
                     target: beyond.into(),
                     scope: SecondaryScope::BeyondPeer,
+                    responder: None,
                 }),
                 ..echo_settings(None)
             },
@@ -9471,5 +9486,1543 @@ mod echo_device {
             .collect();
         assert_eq!(echo, vec!["pmtu_secondary"], "{:?}", echo);
         assert_eq!(lines["pmtu_secondary"], "none");
+    }
+    // ------------------------------------------------ stage 7.R, responder
+
+    mod responder {
+        //! The tier-R adapter through the same owner entry points. A has a
+        //! configured responder toward a legacy B; the service behind B's
+        //! TUN is `pmtu::responder::tests::Service`, written from section 8
+        //! alone. It verifies a request before it answers, and its ACK
+        //! returns through B's own tunnel. A confirmation is A's matcher
+        //! accepting that ACK, never the service having accepted a request.
+
+        use super::*;
+        use crate::pmtu::responder::tests::{udp_packet, Service};
+        use std::convert::TryInto;
+        use std::io::Write;
+
+        const PORT: u16 = 4797;
+        /// Disposable test credentials: (key identifier, secret).
+        const OLD: (u32, [u8; 32]) = (7, [0x21; 32]);
+        const NEW: (u32, [u8; 32]) = (8, [0x43; 32]);
+
+        fn hex(b: &[u8]) -> String {
+            b.iter().map(|x| format!("{:02x}", x)).collect()
+        }
+
+        fn service(c: (u32, [u8; 32])) -> Service {
+            Service::new(c.0, &c.1)
+        }
+
+        /// The section lines naming a responder credential, plus `more`.
+        fn update(c: Option<(u32, [u8; 32])>, more: &[(&str, &str)]) -> PmtuUpdate {
+            let mut u = echo_update(more);
+            if let Some((id, secret)) = c {
+                for (k, v) in [
+                    ("pmtu_secondary_key_id", id.to_string()),
+                    ("pmtu_secondary_secret", hex(&secret)),
+                ] {
+                    assert_eq!(u.parse(k, &v), Some(Ok(())), "{}", k);
+                }
+            }
+            u
+        }
+
+        /// Settings with a responder at `target`, as the UAPI builds them.
+        fn responder_settings(
+            target: Ipv4Addr,
+            scope: &str,
+            fallback: Option<u32>,
+        ) -> PmtuSettings {
+            update(
+                Some(OLD),
+                &[
+                    ("pmtu_secondary", "responder"),
+                    ("pmtu_secondary_target", &target.to_string()),
+                    ("pmtu_secondary_port", "4797"),
+                    ("pmtu_secondary_scope", scope),
+                ],
+            )
+            .apply(PmtuSettings {
+                policy: Policy::Preferred,
+                fallback_u: fallback,
+                ..PmtuSettings::default()
+            })
+            .unwrap()
+        }
+
+        /// A with a responder at B's TUN address toward legacy B.
+        fn responder_net(fallback: Option<u32>) -> Net {
+            let net = Net::new(Some(Policy::Preferred), None);
+            net.hint_owner(
+                true,
+                responder_settings(TARGET, "tunnel_host", fallback),
+                false,
+                None,
+            );
+            net
+        }
+
+        /// Responder requests that reached B's TUN since the last call.
+        fn probes(net: &Net) -> Vec<Vec<u8>> {
+            net.b
+                .sink
+                .v4
+                .borrow_mut()
+                .drain(..)
+                .filter(|p| p.len() >= 172 && p[9] == 17 && p[28..36] == *b"BTPMTUR1")
+                .collect()
+        }
+
+        fn key_id(r: &[u8]) -> u32 {
+            u32::from_le_bytes(r[40..44].try_into().unwrap())
+        }
+
+        fn sequence(r: &[u8]) -> u64 {
+            u64::from_le_bytes(r[76..84].try_into().unwrap())
+        }
+
+        fn client_port(r: &[u8]) -> u16 {
+            u16::from_be_bytes([r[20], r[21]])
+        }
+
+        /// Run A with application traffic until B's TUN sees a request.
+        fn first_probe(net: &Net, from: u64) -> (u64, Vec<u8>) {
+            let mut now = from;
+            loop {
+                assert!(
+                    now < from + 300_000,
+                    "no responder request: {:?}",
+                    net.status(true)
+                );
+                now += 250;
+                net.write(true, &ipv4(208, true), now);
+                net.tick(now);
+                if let Some(r) = probes(net).into_iter().next() {
+                    return (now, r);
+                }
+            }
+        }
+
+        /// The service host behind B: its credentials, its address, and what
+        /// it saw. `reverse` logs every datagram toward A while an ACK is on
+        /// its way, dropped ones included.
+        struct Host {
+            services: Vec<Service>,
+            target: [u8; 4],
+            inner_max: Option<usize>,
+            requests: Vec<usize>,
+            answered: Vec<(usize, u32)>,
+            reverse: Vec<usize>,
+        }
+
+        impl Host {
+            fn new(target: Ipv4Addr, services: Vec<Service>) -> Host {
+                Host {
+                    services,
+                    target: target.octets(),
+                    inner_max: None,
+                    requests: Vec::new(),
+                    answered: Vec::new(),
+                    reverse: Vec::new(),
+                }
+            }
+        }
+
+        fn step(net: &Net, now: u64, fwd: usize, rev: usize, host: &mut Host) {
+            net.write(true, &ipv4(208, true), now);
+            let mut through = |to_a: bool, d: &mut Vec<u8>, _: &mut SocketAddr| {
+                d.len() <= if to_a { rev } else { fwd }
+            };
+            step_with(net, now, &mut through);
+            let mut sent = false;
+            for r in probes(net) {
+                if host.inner_max.is_some_and(|m| r.len() > m) {
+                    continue;
+                }
+                host.requests.push(r.len());
+                assert_eq!(r[16..20], host.target);
+                assert_eq!([r[22], r[23]], PORT.to_be_bytes());
+                if let Some(ack) = host.services.iter().find_map(|s| s.reply(&r)) {
+                    host.answered.push((r.len(), key_id(&r)));
+                    assert_eq!(ack.len(), 172, "one 144-byte ACK");
+                    net.write(false, &ack, now);
+                    sent = true;
+                }
+            }
+            let reverse = &mut host.reverse;
+            let mut through = |to_a: bool, d: &mut Vec<u8>, _: &mut SocketAddr| {
+                if to_a && sent {
+                    reverse.push(d.len());
+                }
+                d.len() <= if to_a { rev } else { fwd }
+            };
+            step_with(net, now, &mut through);
+        }
+
+        fn run(
+            net: &Net,
+            from: u64,
+            limit: u64,
+            fwd: usize,
+            rev: usize,
+            host: &mut Host,
+            done: impl Fn(&Net) -> bool,
+        ) -> u64 {
+            let mut now = from;
+            while !done(net) {
+                assert!(
+                    now < from + limit,
+                    "{:?} {:?}",
+                    net.status(true),
+                    counters(net)
+                );
+                now += 250;
+                step(net, now, fwd, rev, host);
+            }
+            now
+        }
+
+        /// Asymmetry 1 (contract section 7.4 for R): forward 1500, reverse
+        /// 1280. The 144-byte ACK fits the reverse path, so the confirmation
+        /// follows the forward limit.
+        #[test]
+        fn task7_r_forward_1500_reverse_1280() {
+            let (fwd, rev) = (1472usize, 1252usize);
+            let net = responder_net(None);
+            let t = net.establish(&ipv4(200, true));
+            let mut host = Host::new(TARGET, vec![service(OLD)]);
+            run(&net, t, 3_600_000, fwd, rev, &mut host, complete);
+            let s = net.status(true);
+            let c = s.confirmed.unwrap().get() as usize;
+            assert!(c <= fwd && c > rev && fwd - c <= 8, "C {}", c);
+            assert_eq!(s.tier, Tier::R);
+            assert_eq!(s.scope, crate::pmtu::Scope::ResponderTunnelHost);
+            assert_eq!(s.upper, None);
+            assert_eq!(host.reverse.iter().max(), Some(&208), "172 padded, sealed");
+            let lines = net.lines(true, 0);
+            assert_eq!(lines["pmtu_tier"], "r");
+            assert_eq!(lines["pmtu_scope"], "responder_tunnel_host");
+            assert_eq!(lines["pmtu_observed_u"], "none", "never `observed`");
+        }
+
+        /// Asymmetry 2: forward 1280, reverse 1500. The search ends at the
+        /// forward limit; failures above it set `rr_upper` only.
+        #[test]
+        fn task7_r_forward_1280_reverse_1500() {
+            let (fwd, rev) = (1252usize, 1472usize);
+            let net = responder_net(None);
+            let t = net.establish(&ipv4(200, true));
+            let mut host = Host::new(TARGET, vec![service(OLD)]);
+            run(&net, t, 3_600_000, fwd, rev, &mut host, complete);
+            let s = net.status(true);
+            let c = s.confirmed.unwrap().get() as usize;
+            assert!(c <= fwd && fwd - c <= 8, "C {} vs forward {}", c, fwd);
+            assert!(s.rr_upper.is_some_and(|u| u.get() as usize > c));
+            assert_eq!(s.upper, None);
+        }
+
+        /// No service, or one that holds another secret under the same key
+        /// identifier: three readiness attempts, `unreachable`, the
+        /// configured L. Requests reaching the host confirm nothing.
+        #[test]
+        fn task7_r_no_service_unconfirmed() {
+            for services in [
+                vec![],
+                vec![service((OLD.0, NEW.1))],
+                vec![service((NEW.0, OLD.1))],
+            ] {
+                let net = responder_net(Some(1300));
+                let t = net.establish(&ipv4(200, true));
+                let mut host = Host::new(TARGET, services);
+                run(&net, t, 600_000, 1472, 1472, &mut host, |n| {
+                    n.status(true).state == State::LocalFallback
+                });
+                let s = net.status(true);
+                assert_eq!(s.secondary, SecondaryOutcome::Unreachable);
+                assert_eq!((s.tier, s.confirmed), (Tier::L, None));
+                assert_eq!(s.operational.map(|u| u.get()), Some(1200));
+                assert_eq!(net.lines(true, 0)["pmtu_secondary_state"], "unreachable");
+                assert_eq!(counters(&net).requests, 3);
+                assert_eq!(host.requests, vec![176; 3], "L of U 208, delivered");
+                assert!(host.answered.is_empty());
+                assert_eq!(counters(&net).claimed, 0);
+            }
+        }
+
+        /// A service beyond the peer behind an inner segment of MTU 1000:
+        /// base 1200 fails, the floor confirms, and the confirmed size fits
+        /// the segment; scope `responder_tunnel_plus_path`.
+        #[test]
+        fn task7_r_beyond_peer_scope() {
+            let beyond = Ipv4Addr::new(10, 9, 1, 10);
+            let net = Net::new(Some(Policy::Preferred), None);
+            let set = responder_settings(beyond, "beyond_peer", None);
+            net.hint_owner(true, set, false, None);
+            let t = net.establish(&ipv4(200, true));
+            let mut host = Host::new(beyond, vec![service(OLD)]);
+            host.inner_max = Some(1000);
+            run(&net, t, 3_600_000, 1472, 1472, &mut host, complete);
+            let s = net.status(true);
+            let c = s.confirmed.unwrap().get();
+            assert!((548..=1032).contains(&c), "C {}", c);
+            assert_eq!(s.scope, crate::pmtu::Scope::ResponderTunnelPlusPath);
+        }
+
+        /// Section 8.7 rotation: the service learns the new key, the client
+        /// switches (one transition, reason 24, no raise, E first), the
+        /// service forgets the old one. The old request's ACK, valid under
+        /// the old key, is no evidence after the switch.
+        #[test]
+        fn task7_r_rotation() {
+            let net = responder_net(Some(1200));
+            let t = net.establish(&ipv4(200, true));
+            let mut host = Host::new(TARGET, vec![service(OLD)]);
+            let ready = |n: &Net| n.status(true).confirmed.is_some();
+            let t = run(&net, t, 600_000, 1472, 1472, &mut host, ready);
+            assert!(host.answered.iter().all(|(_, k)| *k == OLD.0));
+            // One more request of the old credential, not answered yet.
+            let (t, req) = first_probe(&net, t);
+            let before = net.status(true);
+            host.services.push(service(NEW));
+            apply(&net, &update(Some(NEW), &[]), t + 10).unwrap();
+            let s = net.status(true);
+            assert_eq!(s.reason, Reason::CredentialChanged);
+            assert_eq!((s.state, s.tier), (State::Capability, Tier::E));
+            assert_eq!(s.secondary_generation, before.secondary_generation + 1);
+            assert_eq!(s.binding.evidence, before.binding.evidence + 1);
+            assert_eq!(s.confirmed, None);
+            assert!(s.operational.unwrap() <= before.operational.unwrap());
+            assert_eq!(net.lines(true, t + 10)["pmtu_secondary_key_id"], "8");
+            let verified = counters(&net).verified;
+            host_send(&net, &service(OLD).reply(&req).unwrap(), t + 20);
+            let c = counters(&net);
+            assert_eq!(c.verified, verified, "the old credential's ACK");
+            assert_eq!(net.status(true).confirmed, None);
+            // The old key is removed at the service; the new one confirms.
+            host.services.remove(0);
+            host.answered.clear();
+            run(&net, t + 20, 900_000, 1472, 1472, &mut host, ready);
+            assert_eq!(net.status(true).tier, Tier::R);
+            assert_eq!(host.answered[0], (176, NEW.0), "readiness again");
+            assert!(host.answered.iter().all(|(_, k)| *k == NEW.0));
+        }
+
+        /// A configured responder changes nothing for an E-capable peer: E
+        /// completes as without one and no responder request exists.
+        #[test]
+        fn task7_r_e_regression_unchanged() {
+            let outcome = |with: bool| {
+                let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+                let set = match with {
+                    true => responder_settings(TARGET, "tunnel_host", None),
+                    false => PmtuSettings {
+                        policy: Policy::Preferred,
+                        ..PmtuSettings::default()
+                    },
+                };
+                net.hint_owner(true, set, false, None);
+                let t = net.establish(&ipv4(200, true));
+                let mut host = Host::new(TARGET, vec![service(OLD)]);
+                run(&net, t, 600_000, 1392, 1392, &mut host, complete);
+                assert!(host.requests.is_empty());
+                if with {
+                    assert_eq!(counters(&net).requests, 0);
+                }
+                let s = net.status(true);
+                (s.tier, s.confirmed, s.operational, s.upper, s.scope)
+            };
+            let with = outcome(true);
+            assert_eq!(with.0, Tier::E);
+            assert_eq!(with, outcome(false));
+        }
+
+        /// Required is E-only for a responder too.
+        #[test]
+        fn task7_r_required_refuses_secondary() {
+            let net = Net::new(Some(Policy::Required), None);
+            let required = PmtuSettings {
+                policy: Policy::Required,
+                ..responder_settings(TARGET, "tunnel_host", None)
+            };
+            assert!(matches!(
+                PeerPmtu::new(&net.process, required, &net.amnezia, Some(net.b.addr)),
+                Err(ConfigRefusal::Invalid)
+            ));
+            let before = net.status(true);
+            let r = apply(&net, &enable(OLD, TARGET), 10);
+            assert_eq!(r, Err(ConfigRefusal::Invalid));
+            assert_eq!(net.status(true), before);
+            assert!(net.owner(true, |o| o.echo_state()).is_none());
+        }
+
+        /// A section that enables a responder at `target`.
+        fn enable(c: (u32, [u8; 32]), target: Ipv4Addr) -> PmtuUpdate {
+            update(
+                Some(c),
+                &[
+                    ("pmtu_secondary", "responder"),
+                    ("pmtu_secondary_target", &target.to_string()),
+                    ("pmtu_secondary_port", "4797"),
+                    ("pmtu_secondary_scope", "tunnel_host"),
+                ],
+            )
+        }
+
+        /// SU-2, SU-3R and SU-4 (Device form), the CT-4 no-raise value and
+        /// CT-7a'/7b' with a responder: every update restarts E once with its
+        /// own reason, and raises nothing.
+        #[test]
+        fn uapi_responder_update_follows_e_first() {
+            // SU-2: E complete, the responder configured and not selected.
+            for (c, more, reason) in [
+                (NEW, vec![], Reason::CredentialChanged),
+                (
+                    NEW,
+                    vec![("pmtu_secondary_target", "10.9.0.3")],
+                    Reason::TargetChanged,
+                ),
+            ] {
+                let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+                net.hint_owner(
+                    true,
+                    responder_settings(TARGET, "tunnel_host", None),
+                    false,
+                    None,
+                );
+                let t = net.establish(&ipv4(200, true));
+                let t = super::super::drive_complete(&net, t);
+                let before = net.status(true);
+                apply(&net, &update(Some(c), &more), t + 10).unwrap();
+                let s = net.status(true);
+                assert_eq!((s.state, s.tier), (State::Capability, Tier::E));
+                assert_eq!(s.reason, reason);
+                assert_eq!(s.secondary_generation, before.secondary_generation + 1);
+                assert_eq!(s.binding.evidence, before.binding.evidence + 1);
+                assert!(s.operational <= before.operational);
+                super::super::drive_complete(&net, t + 10);
+                assert_eq!(net.status(true).tier, Tier::E);
+                assert_eq!(counters(&net).requests, 0, "never a selection");
+            }
+
+            // SU-3R: readiness pending; target and credential change together.
+            let net = responder_net(Some(1200));
+            let t = net.establish(&ipv4(200, true));
+            let (sent, req) = first_probe(&net, t);
+            assert_eq!((req.len(), key_id(&req)), (176, OLD.0));
+            let before = net.status(true);
+            assert_eq!(before.tier, Tier::R);
+            // Without a new credential the target stays (section 8.7), and
+            // the credential in use, named again, is not a new one.
+            for c in [None, Some(OLD)] {
+                assert_eq!(
+                    apply(
+                        &net,
+                        &update(c, &[("pmtu_secondary_target", "10.9.0.3")]),
+                        sent + 20
+                    ),
+                    Err(ConfigRefusal::Invalid)
+                );
+                assert_eq!(net.status(true), before);
+            }
+            apply(
+                &net,
+                &update(Some(NEW), &[("pmtu_secondary_target", "10.9.0.3")]),
+                sent + 30,
+            )
+            .unwrap();
+            let s = net.status(true);
+            assert_eq!((s.state, s.tier), (State::Capability, Tier::E));
+            assert_eq!(s.reason, Reason::TargetChanged, "23, once");
+            assert_eq!(s.secondary_generation, before.secondary_generation + 1);
+            assert_eq!(s.binding.evidence, before.binding.evidence + 1);
+            host_send(&net, &service(OLD).reply(&req).unwrap(), sent + 40);
+            assert_eq!(counters(&net).verified, 0);
+            let mut caps = 0;
+            let mut now = sent + 40;
+            let next = loop {
+                now += 250;
+                net.write(true, &ipv4(208, true), now);
+                let mut log = |to_a: bool, d: &mut Vec<u8>, _: &mut SocketAddr| {
+                    caps += usize::from(!to_a && d.len() == CAP_REQ_U);
+                    true
+                };
+                step_with(&net, now, &mut log);
+                if let Some(r) = probes(&net).into_iter().next() {
+                    break r;
+                }
+                assert!(now < sent + 300_000, "{:?}", net.status(true));
+            };
+            assert!(caps >= 1, "E restarted first");
+            assert_eq!(next[16..20], TARGET2.octets());
+            assert_eq!((next.len(), key_id(&next)), (176, NEW.0));
+            drop(net);
+
+            // SU-4: a probe pending, then disable. Everything the responder
+            // reserved is gone at once; the ACK is ordinary traffic.
+            let net = responder_net(None);
+            let t = net.establish(&ipv4(200, true));
+            let mut host = Host::new(TARGET, vec![service(OLD)]);
+            let t = run(&net, t, 600_000, 1472, 1472, &mut host, |n| {
+                n.status(true).confirmed.is_some()
+            });
+            let (sent, req) = first_probe(&net, t);
+            let before = net.status(true);
+            apply(&net, &echo_update(&[("pmtu_secondary", "none")]), sent + 10).unwrap();
+            let s = net.status(true);
+            assert_eq!((s.state, s.tier), (State::Capability, Tier::E));
+            assert_eq!(s.reason, Reason::Config);
+            assert!(s.operational.unwrap() <= before.operational.unwrap());
+            assert!(net.owner(true, |o| o.echo_state()).is_none());
+            assert!(net.owner(true, |o| o.claim_filter()).is_none());
+            let delivered = net.a.sink.v4.borrow().len();
+            host_send(&net, &service(OLD).reply(&req).unwrap(), sent + 20);
+            assert_eq!(net.a.sink.v4.borrow().len(), delivered + 1);
+            drop(net);
+
+            // CT-4, CT-7a', CT-7b': from the L1-lowered 1096, and a local
+            // bound of 1000 or 500, each update keeps the reported size.
+            for (bound, op) in [(None, "1096"), (Some(1000), "1000"), (Some(500), "none")] {
+                for u in [
+                    enable(NEW, TARGET),
+                    enable(NEW, TARGET2),
+                    echo_update(&[("pmtu_secondary", "none")]),
+                ] {
+                    let net = Net::new(Some(Policy::Preferred), None);
+                    let t = l1_state(&net);
+                    if let Some(b) = bound {
+                        let binding = net.status(true).binding;
+                        net.owner(true, |o| {
+                            o.test_event(
+                                t + 100,
+                                Event::LocalBound {
+                                    binding,
+                                    maximum: crate::pmtu::UdpPayloadBytes::new(b).unwrap(),
+                                },
+                            )
+                        });
+                    }
+                    apply(&net, &u, t + 1000).unwrap();
+                    let lines = net.lines(true, t + 1000);
+                    assert_eq!(lines["pmtu_operational_u"], op, "{:?}", lines);
+                    if bound == Some(500) {
+                        assert_eq!(lines["pmtu_reason"], "bootstrap_profile_too_large");
+                    }
+                    assert_eq!(
+                        net.owner(true, |o| o.test_recovery_cap()),
+                        bound.unwrap_or(1096)
+                    );
+                }
+            }
+        }
+
+        /// CT-7a'/7b' with the responder itself configured before L1 and a
+        /// credential-only, then a target-and-credential update.
+        #[test]
+        fn uapi_responder_update_retains_local_bound() {
+            for (bound, op, reason) in [
+                (1000u32, "1000", None),
+                (500, "none", Some("bootstrap_profile_too_large")),
+            ] {
+                for (more, own) in [
+                    (vec![], "credential_changed"),
+                    (
+                        vec![("pmtu_secondary_target", "10.9.0.3")],
+                        "target_changed",
+                    ),
+                ] {
+                    let net = Net::new(Some(Policy::Preferred), None);
+                    let t =
+                        l1_state_with(&net, responder_settings(TARGET, "tunnel_host", Some(1300)));
+                    let binding = net.status(true).binding;
+                    net.owner(true, |o| {
+                        o.test_event(
+                            t + 100,
+                            Event::LocalBound {
+                                binding,
+                                maximum: crate::pmtu::UdpPayloadBytes::new(bound).unwrap(),
+                            },
+                        )
+                    });
+                    apply(&net, &update(Some(NEW), &more), t + 1000).unwrap();
+                    let lines = net.lines(true, t + 1000);
+                    assert_eq!(lines["pmtu_operational_u"], op, "{:?}", lines);
+                    assert_eq!(lines["pmtu_reason"], reason.unwrap_or(own));
+                    assert_eq!(net.owner(true, |o| o.test_recovery_cap()), bound);
+                }
+            }
+        }
+
+        /// I to R and back, with a request in flight each way: one restart
+        /// of E, no raise, the other tier's request is claim-only until its
+        /// bound, and the new tier runs after E's terminal failure.
+        #[test]
+        fn task7_r_switches_with_echo_both_ways() {
+            // I in flight -> R.
+            let net = echo_net(Some(1200));
+            let t = net.establish(&ipv4(200, true));
+            let (sent, req) = first_request(&net, t);
+            let before = net.status(true);
+            apply(&net, &enable(OLD, TARGET), sent + 10).unwrap();
+            let s = net.status(true);
+            assert_eq!((s.state, s.tier), (State::Capability, Tier::E));
+            assert_eq!(s.reason, Reason::TargetChanged);
+            assert_eq!(s.secondary_generation, before.secondary_generation + 1);
+            assert!(s.operational.unwrap() <= before.operational.unwrap());
+            let f = net.owner(true, |o| o.claim_filter()).unwrap();
+            assert!(f.acks[0].is_some() && f.acks[1].is_none());
+            let old = f.reserved[1].expect("the echo epoch, claim-only");
+            assert_eq!(old.identifier, identifier(&req));
+            assert_eq!(f.reserved[0], None);
+            let until = old.expires.unwrap();
+            assert!(until <= sent + 10 + 16_000 && until > sent + 10);
+            let delivered = net.a.sink.v4.borrow().len();
+            host_send(&net, &host_reply(&req), sent + 20);
+            assert_eq!(net.a.sink.v4.borrow().len(), delivered, "claimed");
+            assert_eq!(counters(&net).verified, 0);
+            let (t, req) = first_probe(&net, sent + 20);
+            assert_eq!(req.len(), 176, "readiness of the new tier");
+            assert!(net.owner(true, |o| o.claim_filter()).unwrap().reserved[1].is_none());
+            host_send(&net, &service(OLD).reply(&req).unwrap(), t + 10);
+            assert_eq!(net.status(true).secondary, SecondaryOutcome::Ready);
+
+            // R with a probe in flight -> I. A tier change names its target.
+            let (sent, req) = first_probe(&net, t + 10);
+            assert_eq!(
+                apply(&net, &echo_update(&[("pmtu_secondary", "echo")]), sent + 5),
+                Err(ConfigRefusal::Invalid)
+            );
+            let port = client_port(&req);
+            apply(
+                &net,
+                &echo_update(&[
+                    ("pmtu_secondary", "echo"),
+                    ("pmtu_secondary_target", "10.9.0.2"),
+                ]),
+                sent + 10,
+            )
+            .unwrap();
+            let lines = net.lines(true, sent + 10);
+            assert_eq!(lines["pmtu_secondary"], "echo");
+            assert_eq!(
+                lines["pmtu_secondary_scope"], "beyond_peer",
+                "not inherited"
+            );
+            assert!(!lines.contains_key("pmtu_secondary_key_id"));
+            let f = net.owner(true, |o| o.claim_filter()).unwrap();
+            assert!(f.reserved[0].is_some());
+            assert_eq!(f.acks[1].unwrap().client_port, port);
+            let verified = counters(&net).verified;
+            host_send(&net, &service(OLD).reply(&req).unwrap(), sent + 20);
+            assert_eq!(counters(&net).verified, verified);
+            let (t, req) = first_request(&net, sent + 20);
+            host_send(&net, &host_reply(&req), t + 10);
+            assert_eq!(net.status(true).secondary, SecondaryOutcome::Ready);
+        }
+
+        /// Section 9.4b A.4 for a responder: the new epoch's port is
+        /// reserved at the commit, before any request; an unsolicited ACK to
+        /// it is consumed as `late`; an update that cannot draw its epoch
+        /// changes nothing.
+        #[test]
+        fn task7_r_update_reserves_new_epoch_before_any_request() {
+            let net = Net::new(Some(Policy::Preferred), Some(Policy::Preferred));
+            let t = net.establish(&ipv4(200, true));
+            let t = super::super::drive_complete(&net, t);
+            apply(&net, &enable(OLD, TARGET), t + 10).unwrap();
+            let s = net.status(true);
+            let (epochs, filter) = epochs_and_filter(&net);
+            assert_eq!(epochs.len(), 1);
+            assert_eq!(epochs[0].0, s.binding.evidence);
+            let r = filter.unwrap().acks[0].unwrap();
+            assert_eq!((r.client_port, r.expires), (epochs[0].1, None));
+            assert!(r.client_port >= 49152);
+            let mut ack = vec![0u8; 144];
+            ack[..8].copy_from_slice(b"BTPMTUR1");
+            ack[8..12].copy_from_slice(&[1, 2, 80, 0]);
+            let mut like = ipv4(20, true);
+            like[12..16].copy_from_slice(&TARGET.octets());
+            like[16..20].copy_from_slice(&[10, 9, 0, 1]);
+            let delivered = net.a.sink.v4.borrow().len();
+            let forged = udp_packet(&like, false, PORT, r.client_port, &ack);
+            host_send(&net, &forged, t + 20);
+            let c = counters(&net);
+            assert_eq!((c.claimed, c.verified, c.requests), (1, 0, 0));
+            assert_eq!(c.unmatched(Unmatched::Late), 1);
+            assert_eq!(net.a.sink.v4.borrow().len(), delivered);
+            // Any other UDP packet from the service host is the user's.
+            let user = udp_packet(&like, false, PORT, r.client_port, b"hello");
+            host_send(&net, &user, t + 25);
+            assert_eq!(net.a.sink.v4.borrow().len(), delivered + 1);
+            assert_eq!(counters(&net).claimed, 1);
+            let status = net.status(true);
+            // No nonce; no port; a port and no client epoch.
+            for budget in [0usize, 1, 2] {
+                net.owner(true, |o| o.test_entropy().set_budget(Some(budget)));
+                assert_eq!(
+                    apply(&net, &update(Some(NEW), &[]), t + 30),
+                    Err(ConfigRefusal::Entropy)
+                );
+                assert_eq!(epochs_and_filter(&net), (epochs.clone(), filter));
+                assert_eq!(net.status(true), status);
+            }
+            net.owner(true, |o| o.test_entropy().set_budget(None));
+        }
+
+        /// Matching at the Device: a repeated ACK is `duplicate`, one at the
+        /// deadline is `late`, one for an earlier attempt is `late`, a
+        /// wrongly tagged one is `ack_tag`. The status line names only the
+        /// reasons of its tier.
+        #[test]
+        fn responder_duplicate_ack() {
+            let net = responder_net(Some(1200));
+            let t = net.establish(&ipv4(200, true));
+            let (sent, req) = first_probe(&net, t);
+            let ack = service(OLD).reply(&req).unwrap();
+            let mut bad = ack[28..].to_vec();
+            bad[143] ^= 1;
+            let bad = udp_packet(&ack, false, PORT, client_port(&req), &bad);
+            host_send(&net, &bad, sent + 5);
+            assert_eq!(counters(&net).unmatched(Unmatched::AckTag), 1);
+            assert_eq!(counters(&net).verified, 0);
+            host_send(&net, &ack, sent + 10);
+            host_send(&net, &ack, sent + 20);
+            let c = counters(&net);
+            assert_eq!((c.claimed, c.verified), (3, 1));
+            assert_eq!(c.unmatched(Unmatched::Duplicate), 1);
+            assert_eq!(net.status(true).secondary, SecondaryOutcome::Ready);
+            assert!(net
+                .a
+                .sink
+                .v4
+                .borrow()
+                .iter()
+                .all(|p| p[20..22] != [0x12, 0xbd]));
+            let line = net.lines(true, sent + 20)["pmtu_claimed_unmatched"].clone();
+            assert!(line.contains("ack_tag:1") && line.contains("duplicate:1"));
+            assert!(
+                !line.contains("filler") && !line.contains("icmp"),
+                "{}",
+                line
+            );
+            drop(net);
+
+            for (offset, evidence) in [(16_000u64, false), (15_999, true)] {
+                let net = responder_net(Some(1200));
+                let t = net.establish(&ipv4(200, true));
+                let (sent, req) = first_probe(&net, t);
+                host_send(&net, &service(OLD).reply(&req).unwrap(), sent + offset);
+                let c = counters(&net);
+                assert_eq!(c.verified, u64::from(evidence));
+                assert_eq!(c.unmatched(Unmatched::Late), u64::from(!evidence));
+            }
+
+            let net = responder_net(Some(1200));
+            let t = net.establish(&ipv4(200, true));
+            let (sent, first) = first_probe(&net, t);
+            let (now, second) = first_probe(&net, sent);
+            assert!(sequence(&second) > sequence(&first));
+            assert_ne!(first[60..76], second[60..76], "a fresh nonce");
+            host_send(&net, &service(OLD).reply(&first).unwrap(), now + 10);
+            assert_eq!(counters(&net).unmatched(Unmatched::Late), 1);
+            assert_eq!(counters(&net).verified, 0);
+            host_send(&net, &service(OLD).reply(&second).unwrap(), now + 20);
+            assert_eq!(counters(&net).verified, 1);
+        }
+
+        /// A UDP packet too short for the ACK discriminator reaches the TUN,
+        /// whatever its IP packet holds behind it, and so does every part of
+        /// a fragmented one: nothing is claimed and no sink appears. With the
+        /// discriminator declared both are consumed, a sink follows the first
+        /// fragment, and the request keeps waiting for its real ACK.
+        #[test]
+        fn responder_short_udp_reaches_the_tun() {
+            let net = responder_net(Some(1200));
+            let t = net.establish(&ipv4(200, true));
+            let (sent, req) = first_probe(&net, t);
+            let ack = service(OLD).reply(&req).unwrap();
+            let sink = || state(&net).1;
+            let delivered = || net.a.sink.v4.borrow().len();
+            let declaring = |len: u16| {
+                let mut x = ack.clone();
+                x[24..26].copy_from_slice(&len.to_be_bytes());
+                x[26..28].copy_from_slice(&[0, 0]);
+                x
+            };
+            let part = |len: u16, from: usize, to: usize, id: u16| {
+                let x = declaring(len);
+                let mut f = x[..20].to_vec();
+                f.extend_from_slice(&x[20 + from..20 + to]);
+                let more = if to < 152 { 0x2000 } else { 0 };
+                let at = (from / 8) as u16 | more;
+                f[2..4].copy_from_slice(&((20 + to - from) as u16).to_be_bytes());
+                f[4..6].copy_from_slice(&id.to_be_bytes());
+                f[6..8].copy_from_slice(&at.to_be_bytes());
+                f[10..12].copy_from_slice(&[0, 0]);
+                let c = checksum(&f[..20]);
+                f[10..12].copy_from_slice(&c.to_be_bytes());
+                f
+            };
+            let n = delivered();
+            for (i, len) in [8u16, 16, 17].iter().copied().enumerate() {
+                let x = declaring(len);
+                host_send(&net, &x, sent + 1);
+                assert_eq!(net.a.sink.v4.borrow().last(), Some(&x), "declared {}", len);
+                let id = 0x100 + i as u16;
+                for f in [part(len, 0, 24, id), part(len, 24, 152, id)] {
+                    host_send(&net, &f, sent + 2);
+                    assert_eq!(net.a.sink.v4.borrow().last(), Some(&f), "part of {}", len);
+                    assert!(!sink(), "no sink for {}", len);
+                }
+            }
+            assert_eq!(delivered(), n + 9);
+            assert_eq!((counters(&net).claimed, counters(&net).verified), (0, 0));
+
+            host_send(&net, &declaring(18), sent + 3);
+            assert_eq!(counters(&net).unmatched(Unmatched::Udp), 1);
+            assert!(!sink());
+            host_send(&net, &part(152, 0, 24, 0x200), sent + 4);
+            assert!(sink(), "a complete discriminator of a longer datagram");
+            host_send(&net, &part(152, 24, 152, 0x200), sent + 5);
+            let c = counters(&net);
+            assert_eq!((c.claimed, c.verified), (3, 0));
+            assert_eq!(c.unmatched(Unmatched::Fragment), 2);
+            assert_eq!(delivered(), n + 9);
+
+            host_send(&net, &ack, sent + 6);
+            let c = counters(&net);
+            assert_eq!((c.claimed, c.verified), (4, 1));
+            assert_eq!(delivered(), n + 9);
+        }
+
+        /// A claimed ACK from an address the peer no longer owns stops the
+        /// adapter (`target_not_routed`); naming the responder again once
+        /// it is routed restarts it, with the credential it already has.
+        #[test]
+        fn task7_r_drift_stops_and_reentry() {
+            let net = responder_net(Some(1200));
+            let t = net.establish(&ipv4(200, true));
+            let (sent, req) = first_probe(&net, t);
+            let before = net.status(true).operational;
+            net.disowned.set(Some(TARGET.into()));
+            host_send(&net, &service(OLD).reply(&req).unwrap(), sent + 20);
+            let (_, _, _, stopped, c) = state(&net);
+            assert_eq!((c.claimed, c.unowned, c.verified), (1, 1, 0));
+            assert_eq!(stopped, Some("target_not_routed"));
+            assert_eq!(net.status(true).reason, Reason::TargetNotRouted);
+            assert!(net.status(true).operational.unwrap() <= before.unwrap());
+            assert!(net.owner(true, |o| o.claim_filter()).is_none());
+            let lines = net.lines(true, sent + 20);
+            assert_eq!(lines["pmtu_secondary_state"], "stopped");
+            assert_eq!(lines["pmtu_secondary"], "responder");
+            let mut now = sent + 20;
+            while now < sent + 120_000 {
+                now += 250;
+                net.write(true, &ipv4(208, true), now);
+                net.tick(now);
+                assert!(probes(&net).is_empty(), "a stopped adapter is silent");
+            }
+            net.disowned.set(None);
+            apply(
+                &net,
+                &echo_update(&[("pmtu_secondary", "responder")]),
+                now + 10,
+            )
+            .unwrap();
+            let (sent, req) = first_probe(&net, now + 10);
+            host_send(&net, &service(OLD).reply(&req).unwrap(), sent + 10);
+            assert_eq!(net.status(true).secondary, SecondaryOutcome::Ready);
+        }
+
+        // ------------------------- a stopped secondary on a running owner
+
+        /// Why a configured secondary has stopped while its owner goes on.
+        /// (A stopped *owner* is another thing: it refuses every section but
+        /// a disable.)
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Stop {
+            /// AllowedIPs drift (section 7.1).
+            Route,
+            /// A live device-wide profile its readiness does not fit
+            /// (section 4.4).
+            Profile,
+        }
+
+        impl Stop {
+            fn name(self) -> &'static str {
+                match self {
+                    Stop::Route => "target_not_routed",
+                    Stop::Profile => "secondary_unsupported_profile",
+                }
+            }
+        }
+
+        /// AWG framing E still runs with (bootstrap 1200) and no secondary's
+        /// readiness fits.
+        fn wide() -> AmneziaConfig {
+            AmneziaConfig::new(0, 0, 0, 500)
+        }
+
+        fn kind(is_r: bool) -> &'static str {
+            if is_r {
+                "responder"
+            } else {
+                "echo"
+            }
+        }
+
+        /// Both kinds of secondary, stopped in both ways.
+        fn every_stop() -> impl Iterator<Item = (bool, Stop)> {
+            [false, true]
+                .iter()
+                .flat_map(|&r| [Stop::Route, Stop::Profile].iter().map(move |&s| (r, s)))
+        }
+
+        fn first_of(net: &Net, is_r: bool, from: u64) -> (u64, Vec<u8>) {
+            if is_r {
+                first_probe(net, from)
+            } else {
+                first_request(net, from)
+            }
+        }
+
+        fn answer(is_r: bool, request: &[u8]) -> Vec<u8> {
+            if is_r {
+                service(OLD).reply(request).unwrap()
+            } else {
+                host_reply(request)
+            }
+        }
+
+        /// A, whose secondary has stopped, and what stopped it is over: the
+        /// route is back, the framing restored. Neither restarts it. Toward a
+        /// legacy B it had asked its first question, returned here; toward an
+        /// E-capable one it was never selected.
+        fn stopped_net(is_r: bool, stop: Stop, b: Option<Policy>) -> (Net, u64, Option<Vec<u8>>) {
+            let net = Net::new(Some(Policy::Preferred), b);
+            let settings = if is_r {
+                responder_settings(TARGET, "tunnel_host", Some(1200))
+            } else {
+                echo_settings(Some(1200))
+            };
+            let settings = PmtuSettings {
+                bootstrap_u: Some(1200),
+                ..settings
+            };
+            net.hint_owner(true, settings, false, None);
+            let t = net.establish(&ipv4(200, true));
+            let (t, request) = match b {
+                None => {
+                    let (t, r) = first_of(&net, is_r, t);
+                    (t, Some(r))
+                }
+                Some(_) => (t, None),
+            };
+            match stop {
+                Stop::Route => net.owner(true, |o| o.echo_not_routed(t + 10)),
+                Stop::Profile => {
+                    let live = |a: &AmneziaConfig, now| {
+                        live_profile(&mut net.a.peer.lock(), a, MonotonicMillis(now))
+                    };
+                    live(&wide(), t + 10);
+                    live(&net.amnezia, t + 15);
+                }
+            }
+            is_stopped(&net, stop, t + 20);
+            assert_eq!(net.counters(true).controller_errors, 0);
+            (net, t + 20, request)
+        }
+
+        fn is_stopped(net: &Net, stop: Stop, now: u64) {
+            let lines = net.lines(true, now);
+            assert_eq!(lines["pmtu_secondary_state"], "stopped");
+            assert_eq!(lines["pmtu_secondary_stop"], stop.name());
+            assert_eq!(lines["pmtu_stopped"], "none", "the owner goes on");
+            assert!(net.owner(true, |o| o.claim_filter()).is_none());
+        }
+
+        /// Everything a refused section must leave as it was: settings,
+        /// state, generations, deadlines, counters, the adapter, and the
+        /// work each output class holds.
+        fn frozen(net: &Net, now: u64) -> Vec<String> {
+            let mut lines: Vec<String> = net
+                .lines(true, now)
+                .into_iter()
+                .map(|(k, v)| format!("{}={}", k, v))
+                .collect();
+            lines.sort();
+            lines.push(format!("{:?} {:?}", net.status(true), net.counters(true)));
+            net.owner(true, |o| {
+                lines.push(format!(
+                    "{:?} {:?} {:?} {:?} {:?} {} {:?}",
+                    o.echo_state(),
+                    o.echo_epochs(),
+                    o.output_ids(),
+                    o.codec().initiated_handle(),
+                    o.initiated_network_deadline(),
+                    o.test_recovery_cap(),
+                    o.last_cancel().map(|c| c.reason),
+                ))
+            });
+            lines
+        }
+
+        /// Section 9.4a, UAPI row "required | I or R": a section that leaves
+        /// a secondary configured under `endpoint_required` is refused, also
+        /// while that secondary has stopped, and nothing of it is applied.
+        /// Its removal in the same section makes it valid.
+        #[test]
+        fn task7_r_stopped_secondary_refuses_required() {
+            const REQUIRED: (&str, &str) = ("pmtu_policy", "endpoint_required");
+            for (is_r, stop) in every_stop() {
+                let (net, t, _) = stopped_net(is_r, stop, None);
+                let again = ("pmtu_secondary", kind(is_r));
+                let before = frozen(&net, t + 10);
+                for more in [
+                    vec![],
+                    vec![("pmtu_fallback_u", "none")],
+                    vec![("pmtu_max_outer", "1400")],
+                    vec![again],
+                    vec![again, ("pmtu_fallback_u", "none")],
+                ] {
+                    let mut keys = vec![REQUIRED];
+                    keys.extend(more);
+                    assert_eq!(
+                        apply(&net, &echo_update(&keys), t + 10),
+                        Err(ConfigRefusal::Invalid),
+                        "{} {:?} {:?}",
+                        kind(is_r),
+                        stop,
+                        keys
+                    );
+                    assert_eq!(frozen(&net, t + 10), before, "{:?}", keys);
+                }
+                let s = net.status(true);
+                apply(
+                    &net,
+                    &echo_update(&[REQUIRED, ("pmtu_secondary", "none")]),
+                    t + 10,
+                )
+                .unwrap();
+                let lines = net.lines(true, t + 10);
+                assert_eq!(lines["pmtu_policy"], "endpoint_required");
+                assert_eq!(lines["pmtu_secondary"], "none");
+                removed_once(&net, &s, Reason::ProfileChanged, 1);
+            }
+        }
+
+        /// One committed removal (section 9.4b A and row SU-E): one new
+        /// secondary and one new evidence generation, E restarted at no
+        /// higher size, nothing of the secondary left, no controller error.
+        fn removed_once(net: &Net, before: &Status, reason: Reason, profiles: u64) {
+            let s = net.status(true);
+            assert_eq!(net.counters(true).controller_errors, 0);
+            assert_eq!(s.secondary_generation, before.secondary_generation + 1);
+            assert_eq!(s.binding.evidence, before.binding.evidence + 1);
+            assert_eq!(s.binding.profile, before.binding.profile + profiles);
+            assert_eq!((s.state, s.tier), (State::Capability, Tier::E));
+            assert_eq!((s.reason, s.confirmed), (reason, None));
+            assert!(s.operational.unwrap() <= before.operational.unwrap());
+            assert_eq!(s.secondary, SecondaryOutcome::None);
+            net.owner(true, |o| {
+                assert!(o.echo_state().is_none(), "no adapter, epoch, sink or slot");
+                assert!(o.claim_filter().is_none());
+            });
+        }
+
+        /// Row SU-E for a secondary that had already stopped. E's request is
+        /// outstanding -- accepted, or held on EAGAIN -- when it is removed:
+        /// the one transition retires it, its answer or its bytes count for
+        /// nothing afterwards, and E goes on to its own result.
+        #[test]
+        fn task7_r_stopped_secondary_removed_once() {
+            let none = echo_update(&[("pmtu_secondary", "none")]);
+            for (is_r, stop) in every_stop() {
+                // An E-capable B, whose CAP_ACK is delayed past the removal.
+                let (net, t, _) = stopped_net(is_r, stop, Some(Policy::Preferred));
+                let mut now = t;
+                let mut late = None;
+                while late.is_none() {
+                    now += 250;
+                    assert!(now < t + 60_000, "{:?}", net.status(true));
+                    step_with(&net, now, &mut |to_a, d, _| {
+                        let ack = to_a && d.len() == ACK_U;
+                        if ack {
+                            late = Some(d.clone());
+                        }
+                        !ack
+                    });
+                }
+                let before = net.status(true);
+                assert_eq!(before.state, State::Capability);
+                assert_eq!(before.pending_count, 1, "outstanding");
+                apply(&net, &none, now + 10).unwrap();
+                removed_once(&net, &before, Reason::Config, 0);
+                let lines = net.lines(true, now + 10);
+                assert_eq!(lines["pmtu_secondary"], "none");
+                assert_eq!(lines["pmtu_reason"], "config");
+                net.ingress(true, &late.unwrap(), net.b.addr, false, now + 20);
+                let s = net.status(true);
+                assert_ne!(s.capability, crate::pmtu::CapabilityOutcome::Confirmed);
+                assert_eq!((s.state, s.confirmed), (State::Capability, None));
+                // Removing what is absent is no change at all.
+                let gone = frozen(&net, now + 30);
+                apply(&net, &none, now + 30).unwrap();
+                assert_eq!(frozen(&net, now + 30), gone);
+                let end = super::super::drive_complete(&net, now + 30);
+                assert_eq!(net.status(true).tier, Tier::E);
+                assert!(requests(&net).is_empty() && probes(&net).is_empty());
+                assert_eq!(net.lines(true, end)["pmtu_secondary"], "none");
+                assert_eq!(net.counters(true).controller_errors, 0);
+                drop(net);
+
+                // A legacy B, and E's next request held unsent.
+                let (net, t, _) = stopped_net(is_r, stop, None);
+                let (now, held) = hold(&net, t, Kind::CapReq);
+                let (before, sent) = (net.status(true), net.counters(true));
+                apply(&net, &none, now + 1).unwrap();
+                removed_once(&net, &before, Reason::Config, 0);
+                assert_eq!(net.counters(true).canceled, sent.canceled + 1);
+                net.writable(true, now + 2);
+                assert!(net.take(false).iter().all(|(d, _, _)| *d != held));
+                // E's own terminal failure then ends at the configured L.
+                let mut now = now + 2;
+                let mut caps = 0;
+                while net.status(true).state != State::LocalFallback {
+                    now += 250;
+                    assert!(now < t + 300_000, "{:?}", net.status(true));
+                    net.write(true, &ipv4(208, true), now);
+                    step_with(&net, now, &mut |to_a, d, _| {
+                        caps += usize::from(!to_a && d.len() == CAP_REQ_U);
+                        true
+                    });
+                    assert!(requests(&net).is_empty() && probes(&net).is_empty());
+                }
+                assert!(caps >= 3, "E's demand went on: {} CAP_REQs", caps);
+                assert_eq!(net.counters(true).controller_errors, 0);
+            }
+        }
+
+        /// Naming a stopped secondary again restarts it, alone or together
+        /// with a profile change: one transition, both applied, E first. The
+        /// other change alone leaves it stopped, and a section that names it
+        /// while its route or profile is still unfit changes nothing.
+        #[test]
+        fn task7_r_stopped_secondary_restarts_with_profile() {
+            for (is_r, stop) in every_stop() {
+                for profile in [false, true] {
+                    let (mut net, t, old) = stopped_net(is_r, stop, None);
+                    let old = answer(is_r, &old.unwrap());
+                    let mut keys = vec![("pmtu_secondary", kind(is_r))];
+                    if profile {
+                        keys.push(("pmtu_fallback_u", "none"));
+                    }
+                    let section = echo_update(&keys);
+
+                    // An unrelated change alone: applied, still stopped.
+                    let before = net.status(true);
+                    apply(&net, &echo_update(&[("pmtu_max_outer", "1400")]), t + 1).unwrap();
+                    assert_eq!(net.lines(true, t + 1)["pmtu_max_outer"], "1400");
+                    is_stopped(&net, stop, t + 1);
+                    let s = net.status(true);
+                    assert_eq!(s.secondary_generation, before.secondary_generation);
+                    assert_eq!(s.binding.profile, before.binding.profile + 1);
+
+                    // Still unrouted, then a profile it still does not fit.
+                    let before = frozen(&net, t + 2);
+                    assert_eq!(
+                        apply_routed(&net, &section, t + 2, false),
+                        Err(ConfigRefusal::Invalid)
+                    );
+                    assert_eq!(frozen(&net, t + 2), before);
+                    let narrow = std::mem::replace(&mut net.amnezia, wide());
+                    assert_eq!(apply(&net, &section, t + 2), Err(ConfigRefusal::Invalid));
+                    net.amnezia = narrow;
+                    assert_eq!(frozen(&net, t + 2), before);
+
+                    let before = net.status(true);
+                    apply(&net, &section, t + 3).unwrap();
+                    let s = net.status(true);
+                    let lines = net.lines(true, t + 3);
+                    assert_eq!(lines["pmtu_secondary_state"], "configured", "{:?}", lines);
+                    assert_eq!(lines["pmtu_secondary_stop"], "none");
+                    assert_eq!(lines["pmtu_max_outer"], "1400");
+                    let (fallback, reason) = match profile {
+                        true => ("none", Reason::ProfileChanged),
+                        false => ("1200", Reason::TargetChanged),
+                    };
+                    assert_eq!(lines["pmtu_fallback_u"], fallback);
+                    assert_eq!(s.reason, reason);
+                    assert_eq!(net.counters(true).controller_errors, 0);
+                    assert_eq!(s.secondary_generation, before.secondary_generation + 1);
+                    assert_eq!(s.binding.evidence, before.binding.evidence + 1);
+                    let profiles = before.binding.profile + u64::from(profile);
+                    assert_eq!(s.binding.profile, profiles);
+                    assert_eq!((s.state, s.tier), (State::Capability, Tier::E));
+                    assert_eq!((s.secondary, s.confirmed), (SecondaryOutcome::None, None));
+                    assert!(s.operational.unwrap() <= before.operational.unwrap());
+                    // The restarted adapter's own epoch, reserved at once.
+                    let (epochs, filter) = epochs_and_filter(&net);
+                    assert_eq!(epochs.last().unwrap().0, s.binding.evidence);
+                    assert!(filter.is_some());
+                    // The answer from before the stop earns nothing now.
+                    host_send(&net, &old, t + 4);
+                    assert_eq!(counters(&net).verified, 0);
+                    assert_ne!(net.status(true).secondary, SecondaryOutcome::Ready);
+
+                    // E first, then a readiness that counts.
+                    let mut now = t + 4;
+                    let mut caps = 0;
+                    let request = loop {
+                        now += 250;
+                        assert!(now < t + 300_000, "{:?}", net.status(true));
+                        net.write(true, &ipv4(208, true), now);
+                        step_with(&net, now, &mut |to_a, d, _| {
+                            caps += usize::from(!to_a && d.len() == CAP_REQ_U);
+                            true
+                        });
+                        let asked = if is_r { probes(&net) } else { requests(&net) };
+                        if let Some(r) = asked.into_iter().next() {
+                            break r;
+                        }
+                    };
+                    assert!(caps >= 3, "E failed first: {} CAP_REQs", caps);
+                    host_send(&net, &answer(is_r, &request), now + 10);
+                    assert_eq!(counters(&net).verified, 1);
+                    assert_eq!(net.status(true).secondary, SecondaryOutcome::Ready);
+                    assert_eq!(net.counters(true).controller_errors, 0);
+                }
+            }
+        }
+
+        /// A sealed request held on EAGAIN leaves only while its flow still
+        /// holds (contract section 7.1, PR #129's rule for the echo).
+        #[test]
+        fn task7_r_held_request_follows_the_facts() {
+            for kind in [Kind::EchoReadiness, Kind::EchoProbe] {
+                for c in [
+                    Change::Valid,
+                    Change::Unknown,
+                    Change::Broadcast,
+                    Change::Local,
+                    Change::Source,
+                ] {
+                    let mut net = responder_net(Some(1200));
+                    let mut t = net.establish(&ipv4(200, true));
+                    if kind == Kind::EchoProbe {
+                        let (sent, req) = first_probe(&net, t);
+                        host_send(&net, &service(OLD).reply(&req).unwrap(), sent + 40);
+                        assert_eq!(net.status(true).secondary, SecondaryOutcome::Ready);
+                        t = sent + 50;
+                    }
+                    let (now, held) = hold(&net, t, kind);
+                    let before = (net.counters(true), net.status(true));
+                    change(&mut net, c);
+                    net.writable(true, now + 1);
+                    let wire = net.take(false);
+                    let resent = wire.iter().filter(|(d, _, _)| *d == held).count();
+                    let after = net.counters(true);
+                    if c == Change::Valid {
+                        assert_eq!(resent, 1);
+                        assert_eq!(after.sent, before.0.sent + 1);
+                        continue;
+                    }
+                    assert_eq!(resent, 0, "{:?} {:?}", kind, c);
+                    assert_eq!(after.sent, before.0.sent);
+                    assert_eq!(after.canceled, before.0.canceled + 1);
+                    let cancel = net.owner(true, |o| o.last_cancel()).unwrap();
+                    assert_eq!(cancel.reason, Cause::EchoFlowChanged);
+                    let s = net.status(true);
+                    assert_eq!(s.network_timeouts, before.1.network_timeouts);
+                    assert_eq!(s.confirmed, before.1.confirmed);
+                }
+            }
+        }
+
+        /// Branch R: a rekey while R is selected restarts E, raises nothing,
+        /// draws a new port and client epoch, and R returns with readiness.
+        #[test]
+        #[cfg(feature = "mock-instant")]
+        fn task7_r_rekey_branch_r() {
+            use mock_instant::thread_local::MockClock;
+            let net = responder_net(Some(1200));
+            let t = net.establish(&ipv4(200, true));
+            let mut host = Host::new(TARGET, vec![service(OLD)]);
+            let t = run(&net, t, 600_000, 1472, 1472, &mut host, |n| {
+                n.status(true).secondary == SecondaryOutcome::Ready
+            });
+            let before = net.status(true);
+            assert_eq!(before.tier, Tier::R);
+            let (old, _) = epochs_and_filter(&net);
+            let readiness = |h: &Host| h.answered.iter().filter(|a| a.0 == 176).count();
+            let had = readiness(&host);
+            MockClock::advance(std::time::Duration::from_secs(125));
+            let mut now = t;
+            let mut restarted = false;
+            while !restarted || readiness(&host) == had {
+                now += 250;
+                assert!(now < t + 300_000, "{:?}", net.status(true));
+                step(&net, now, 1472, 1472, &mut host);
+                let s = net.status(true);
+                if s.binding.session > before.binding.session && !restarted {
+                    restarted = true;
+                    assert_eq!(s.tier, Tier::E);
+                    assert!(s.operational <= before.operational);
+                    let (epochs, filter) = epochs_and_filter(&net);
+                    let (g, port) = *epochs.last().unwrap();
+                    assert_eq!(g, s.binding.evidence);
+                    assert_ne!(Some(&(g, port)), old.last());
+                    let f = filter.unwrap();
+                    assert_eq!(f.acks[0].unwrap().client_port, port);
+                    assert!(f.acks[1].map_or(true, |r| r.expires.is_some()));
+                }
+            }
+        }
+
+        /// AWG 3.1 receive-window growth: the service's ACK is always 144
+        /// bytes, and B's tunnel pads its carrier up to the largest datagram
+        /// it has seen, so the reverse datagrams grow with the probes.
+        ///
+        /// - Large ones that arrive are ordinary receipts of the *request*
+        ///   size, also below a forward limit, whose silence sets `rr_upper`
+        ///   only.
+        /// - Ones the reverse path drops are silence. The window never
+        ///   shrinks, so the lower-size reconfirmation is silent too: R ends
+        ///   unconfirmed, and no forward ceiling is ever claimed for sizes
+        ///   the service did receive.
+        #[test]
+        fn small_service_ack_can_have_large_awg_envelope() {
+            let amnezia = AmneziaConfig::new(0, 0, 0, 64)
+                .with_random_trailers(true)
+                .with_content_padding_addition(1400, 1400, 1420);
+            let start = |fwd: usize, rev: usize, done: fn(&Net) -> bool| {
+                let net = Net::with(Some(Policy::Preferred), None, amnezia.clone(), false);
+                let set = responder_settings(TARGET, "tunnel_host", None);
+                net.hint_owner(true, set, false, None);
+                let t = net.establish(&ipv4(200, true));
+                let mut host = Host::new(TARGET, vec![service(OLD)]);
+                let t = run(&net, t, 3_600_000, fwd, rev, &mut host, done);
+                (net, t, host)
+            };
+            for fwd in [1472usize, 1352] {
+                let (net, _, host) = start(fwd, 1472, complete);
+                let s = net.status(true);
+                let c = s.confirmed.unwrap().get() as usize;
+                assert!(c <= fwd && fwd - c <= 8, "C {}", c);
+                assert_eq!((s.tier, s.upper), (Tier::R, None));
+                assert_eq!(s.rr_upper.is_some(), fwd < 1472, "{:?}", s.rr_upper);
+                let largest = *host.reverse.iter().max().unwrap();
+                assert!(largest > 1300, "reverse envelope {}", largest);
+                let line = net.lines(true, 0)["pmtu_reverse_envelope_u"].clone();
+                assert!(line.parse::<usize>().unwrap() > 1000, "{}", line);
+            }
+
+            // The reverse path drops more than 1250.
+            let confirmed = |n: &Net| n.status(true).confirmed.is_some();
+            let (net, t, mut host) = start(1472, 1250, confirmed);
+            let s = net.status(true);
+            assert_eq!(s.confirmed.map(|u| u.get()), Some(1200));
+            assert!(host.reverse.iter().all(|l| *l <= 1250));
+            run(&net, t, 3_600_000, 1472, 1250, &mut host, |n| {
+                let s = n.status(true);
+                assert_eq!((s.upper, s.rr_upper), (None, None));
+                assert!(s.confirmed.map_or(true, |c| c.get() == 1200));
+                assert!(s.operational.map_or(true, |o| o.get() <= 1200));
+                s.confirmed.is_none()
+            });
+            assert!(host.reverse.iter().any(|l| *l > 1250), "ACKs dropped");
+            assert!(
+                host.answered.iter().any(|(l, _)| l + 32 + 64 > 1250),
+                "the service accepted a size the client never confirms"
+            );
+        }
+
+        /// The status lines of a responder: its key identifier, never its
+        /// secret or a derived key, in any formatting the Device has.
+        #[test]
+        fn task7_r_status_and_debug_never_show_the_secret() {
+            let net = responder_net(None);
+            let mut out = Vec::new();
+            write_status(&mut net.a.peer.lock(), MonotonicMillis(1), &mut out);
+            let set = net.owner(true, |o| o.settings());
+            let _ = writeln!(out, "{:?} {:?}", set, update(Some(OLD), &[]));
+            let text = String::from_utf8(out).unwrap().to_lowercase();
+            for l in [
+                "pmtu_secondary=responder",
+                "pmtu_secondary_target=10.9.0.2",
+                "pmtu_secondary_port=4797",
+                "pmtu_secondary_key_id=7",
+                "pmtu_secondary_scope=tunnel_host",
+            ] {
+                assert!(text.lines().any(|x| x == l), "{}: {}", l, text);
+            }
+            assert!(!text.contains("pmtu_secondary_secret"));
+            assert!(!text.contains("212121") && !text.contains("33, 33, 33"));
+        }
+
+        /// Section 9.4a for an owner whose E has stopped: a disable validates
+        /// the secondary it names as for a running owner, and stores the
+        /// resulting one inert. A plain disable, the way out of the stop,
+        /// never fails, even where the profile no longer carries the kept
+        /// secondary.
+        #[test]
+        fn uapi_responder_stopped_owner_disables_inert() {
+            let off = |c, more: &[(&str, &str)]| {
+                let mut lines = vec![("pmtu_policy", "disabled")];
+                lines.extend_from_slice(more);
+                update(c, &lines)
+            };
+            let full = |target: &'static str| {
+                [
+                    ("pmtu_secondary", "responder"),
+                    ("pmtu_secondary_target", target),
+                    ("pmtu_secondary_port", "4797"),
+                ]
+            };
+            for stopped in [false, true] {
+                let net = responder_net(Some(1200));
+                let t = net.establish(&ipv4(200, true));
+                if stopped {
+                    net.owner(true, |o| o.fail_closed(MonotonicMillis(t), "test_stop"));
+                }
+                let tun = net.tun.clone();
+                let routed = |a: IpAddr| a == IpAddr::V4(TARGET) || a == IpAddr::V4(TARGET2);
+                let check = EchoCheck {
+                    tun: &tun,
+                    routed: &routed,
+                };
+                let plan = |u: &PmtuUpdate, amnezia: &AmneziaConfig| {
+                    let p = net.a.peer.lock();
+                    prepare_with(
+                        &net.process,
+                        p.pmtu.as_deref(),
+                        None,
+                        &check,
+                        u,
+                        amnezia,
+                        None,
+                        false,
+                        &mut || Ok(()),
+                    )
+                };
+                let inert = |u: &PmtuUpdate| match plan(u, &net.amnezia) {
+                    Ok(Plan::DisableInert(e)) => e,
+                    Ok(p) => panic!("stopped {}: {}", stopped, plan_name(&p)),
+                    Err(e) => panic!("stopped {}: {:?}", stopped, e),
+                };
+                let held = net.owner(true, |o| o.settings().secondary).unwrap();
+                // Kept, and moved to another valid target under a new key.
+                assert_eq!(inert(&off(None, &[])), held);
+                assert_eq!(
+                    inert(&off(Some(NEW), &full("10.9.0.3"))).target,
+                    IpAddr::V4(TARGET2)
+                );
+                assert!(matches!(
+                    plan(&off(None, &[("pmtu_secondary", "none")]), &net.amnezia),
+                    Ok(Plan::Disable)
+                ));
+                // Loopback, and a target routed to no peer.
+                for bad in ["127.0.0.1", "10.9.0.77"] {
+                    assert!(
+                        matches!(
+                            plan(&off(Some(NEW), &full(bad)), &net.amnezia),
+                            Err(ConfigRefusal::Invalid)
+                        ),
+                        "stopped {}: {}",
+                        stopped,
+                        bad
+                    );
+                }
+                // S4 1064 no longer carries the readiness request.
+                let wide = AmneziaConfig::new(0, 0, 0, 1064);
+                let named = off(Some(NEW), &full("10.9.0.3"));
+                assert!(plan(&named, &wide).is_err(), "stopped {}", stopped);
+                if stopped {
+                    let kept = plan(&off(None, &[]), &wide);
+                    assert!(matches!(kept, Ok(Plan::DisableInert(e)) if e == held));
+                }
+            }
+        }
+
+        /// The section rules of the responder keys, over every base.
+        #[test]
+        fn uapi_responder_section_rules() {
+            let base = |b: &PmtuSettings, u: &PmtuUpdate| u.apply(b.clone()).map(|s| s.secondary);
+            let none = PmtuSettings::default();
+            let echo = echo_settings(None);
+            let resp = responder_settings(TARGET, "tunnel_host", None);
+            let id = |v: &str| echo_update(&[("pmtu_secondary_key_id", v)]);
+            let full = enable(OLD, TARGET);
+            assert_eq!(base(&none, &full), Ok(resp.secondary.clone()));
+            assert_eq!(base(&echo, &full), Ok(resp.secondary.clone()));
+            // Each missing part of a first responder.
+            for missing in 0..4 {
+                let mut u = full.clone();
+                match missing {
+                    0 => u.secondary_target = None,
+                    1 => u.secondary_port = None,
+                    2 => u.secondary_key_id = None,
+                    _ => u.secondary_secret = None,
+                }
+                assert_eq!(base(&none, &u), Err(()), "missing {}", missing);
+                assert_eq!(base(&echo, &u), Err(()), "echo, missing {}", missing);
+            }
+            // A responder key without a responder, or with an echo or none.
+            for b in [&none, &echo] {
+                assert_eq!(base(b, &id("7")), Err(()));
+                assert_eq!(base(b, &update(Some(OLD), &[])), Err(()));
+            }
+            for kind in ["echo", "none"] {
+                for u in [
+                    update(Some(NEW), &[("pmtu_secondary", kind)]),
+                    update(
+                        None,
+                        &[("pmtu_secondary", kind), ("pmtu_secondary_port", "4797")],
+                    ),
+                ] {
+                    assert_eq!(base(&resp, &u), Err(()));
+                }
+            }
+            // Over the same responder: half a credential, a moved port.
+            assert_eq!(base(&resp, &id("7")), Err(()));
+            let port = |c| update(c, &[("pmtu_secondary_port", "4798")]);
+            assert_eq!(base(&resp, &port(None)), Err(()));
+            assert_eq!(base(&resp, &port(Some(OLD))), Err(()));
+            assert!(base(&resp, &port(Some(NEW))).is_ok());
+            // Unchanged values are no change, and keep the credential object.
+            let same = base(&resp, &full).unwrap().unwrap();
+            let held = resp.secondary.as_ref().unwrap();
+            assert_eq!(&same, held);
+            assert!(Arc::ptr_eq(
+                &same.responder.unwrap().credential,
+                &held.responder.as_ref().unwrap().credential
+            ));
+            // A scope alone moves without a credential.
+            let u = echo_update(&[("pmtu_secondary_scope", "beyond_peer")]);
+            assert!(base(&resp, &u).is_ok());
+            // Values that never parse.
+            let mut u = PmtuUpdate::default();
+            for (k, v) in [
+                ("pmtu_secondary_port", "0"),
+                ("pmtu_secondary_port", "65536"),
+                ("pmtu_secondary_port", "-1"),
+                ("pmtu_secondary_port", ""),
+                ("pmtu_secondary_key_id", "0"),
+                ("pmtu_secondary_key_id", "4294967296"),
+                ("pmtu_secondary_key_id", "x"),
+                ("pmtu_secondary_secret", ""),
+                ("pmtu_secondary_secret", "00"),
+                (
+                    "pmtu_secondary_secret",
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                ),
+                ("pmtu_secondary", "Responder"),
+                ("pmtu_secondary_target", "10.9.0.2:4797"),
+            ] {
+                assert_eq!(u.parse(k, v), Some(Err(())), "{}", k);
+            }
+            assert_eq!(u, PmtuUpdate::default());
+        }
     }
 }

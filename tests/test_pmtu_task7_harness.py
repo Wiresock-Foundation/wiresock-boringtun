@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -3517,3 +3518,2286 @@ class EchoWitnessTests(unittest.TestCase):
             {n: "passed" for n in echo_section()["named_tests"]["names"]})
         self.assertEqual(res["cells"]["t7-i-beyond-peer-segment"]["status"], "INCOMPLETE")
         self.assertEqual(res["exit"], 3)
+
+
+# ---------------------------------------------------------------- stage 7.R
+#
+# The same engine with the stage's own record: synthetic witnesses of the six
+# responder cells, their derivation, and the evaluator through its real CLI.
+
+import task7_responder_lab as rlab  # noqa: E402
+import task7_responder_stage as rstage  # noqa: E402
+import task7_vectors as codec  # noqa: E402
+
+R_STAGE = rstage.RESPONDER
+R_PEERS = {k: SYNTH_PEERS[k] for k in ("awg_go", "awg31_go")}
+_R_CANDIDATE = []
+
+
+def responder_candidate_repo():
+    """A disposable candidate holding every 7.R identity file."""
+    if not _R_CANDIDATE:
+        d = tempfile.mkdtemp(prefix="t7r-repo-")
+        atexit.register(shutil.rmtree, d, True)
+        pm = os.path.join(d, "tests", "pmtu")
+        os.makedirs(pm)
+        for n in R_STAGE.identity_files:
+            shutil.copyfile(os.path.join(PMTU, n), os.path.join(pm, n))
+        shutil.copyfile(MANIFEST, os.path.join(d, *matrix.CANDIDATE_MANIFEST.split("/")))
+        subprocess.run(GIT + ["init", "-q", d], check=True)
+        subprocess.run(GIT + ["-C", d, "add", "-A"], check=True)
+        subprocess.run(GIT + ["-C", d, "commit", "-q", "-m", "candidate"], check=True)
+        _R_CANDIDATE.append((d, git_out(d, "rev-parse", "HEAD"),
+                             git_out(d, "rev-parse", "HEAD^{tree}")))
+    return _R_CANDIDATE[0]
+
+
+def responder_section():
+    return echo_stage.section(manifest(), R_STAGE)
+
+
+def r_status(state, tier, confirmed=None, operational=1200, secondary="configured",
+             claims=(0, 0, 0, 0), generation=1, key=7, scope=None, rr=None):
+    st = raw_status(state, tier, scope if confirmed else None, confirmed, operational, secondary,
+                    claims, generation)
+    st.update({"pmtu_secondary": "responder", "pmtu_secondary_key_id": str(key),
+               "pmtu_rr_upper_u": "none" if rr is None else str(rr),
+               "pmtu_claimed_unmatched": ",".join("%s:0" % n for n in rlab.UNMATCHED)})
+    return st
+
+
+def bound(samples):
+    """`samples` with the generations the controller would show, where a
+    sample does not say: one path and profile, and an evidence generation
+    raised by every new session or key and by every start or end of tier R.
+    A field given as None is left out."""
+    out, last, evidence = [], None, 4
+    for t, st in samples:
+        now = (st.get("pmtu_session_generation"), st.get("pmtu_secondary_key_id"),
+               st.get("pmtu_tier") == "r"
+               or st.get("pmtu_secondary_state", "configured") != "configured")
+        evidence += last not in (None, now)
+        last = now
+        st = dict({"pmtu_path_generation": "3", "pmtu_profile_generation": "1",
+                   "pmtu_evidence_generation": str(evidence)}, **st)
+        out.append([t, {k: v for k, v in st.items() if v is not None}])
+    return out
+
+
+def r_up(sizes, scope="responder_tunnel_host", start=10, key=7, generation=1, verified=0, rr=None):
+    """Samples of one run: E, readiness, then each confirmed size, one a
+    second from `start` on (each half a second after its exchange)."""
+    out = [(start - 5, r_status("capability", "e", generation=generation, key=key,
+                                claims=(verified,) * 3 + (0,)))]
+    n = verified + 1
+    out.append((start + 0.5, r_status("base", "r", None, 1200, "ready", (n, n, n, 0),
+                                      generation, key)))
+    for i, u in enumerate(sizes, 1):
+        n = verified + 1 + i
+        out.append((start + i + 0.5, r_status("search", "r", u, u, "ready", (n, n, n, 0),
+                                              generation, key, scope, rr)))
+    return out
+
+
+def r_down(start, requests, generation=1, verified=0):
+    return [(start, r_status("local_fallback", "l", None, 1200, "unreachable",
+                             (requests, verified, verified, 0), generation))]
+
+
+def q(t, length, key=7, **kw):
+    """One request `t` seconds into the cell; `ack` False: none on B's
+    tunnel; `back` False: R drops the returning datagram; `back_u` its U;
+    `epoch` the request's epoch (else one for each key)."""
+    return dict({"t": t, "L": length, "key": key, "ack": True, "back": True}, **kw)
+
+
+R_STORIES = {
+    "t7-r-tunnel-host": dict(
+        reqs=[q(10, 176), q(11, 1168), q(12, 1440)] + [q(t, 176, back=False, epoch=17) for t in (40, 41, 42)],
+        samples=r_up((1200, 1472)) + [(30, r_status("complete", "r", 1472, 1472, "ready",
+                                                    (3, 3, 3, 0), 1, 7, "responder_tunnel_host"))]
+        + r_down(50, 6, 2, 3), then=(20, 20, 60), garbage=15),
+    "t7-r-beyond-peer": dict(
+        reqs=[q(10, 176), q(11, 1168, ack=False), q(12, 516), q(13, 968)],
+        samples=r_up((), "responder_tunnel_plus_path")
+        + [(12.5, r_status("search", "r", 548, 548, "ready", (3, 2, 2, 0), 1, 7,
+                           "responder_tunnel_plus_path")),
+           (13.5, r_status("search", "r", 1000, 1000, "ready", (4, 3, 3, 0), 1, 7,
+                           "responder_tunnel_plus_path"))]),
+    "t7-r-no-service": dict(reqs=[q(t, 176, ack=False) for t in (10, 11, 12)],
+                            samples=r_down(20, 3)),
+    "t7-r-wrong-credential": dict(reqs=[q(t, 176, ack=False) for t in (10, 11, 12)],
+                                  samples=r_down(20, 3)),
+    "t7-r-rotation": dict(
+        reqs=[q(10, 176), q(11, 1168), q(40, 176, 8), q(41, 1168, 8)],
+        samples=r_up((1200,)) + r_up((1200,), start=40, key=8, verified=2),
+        then=(20, 20.1, 60)),
+    "t7-r-awg31-envelope": dict(
+        reqs=[q(10, 176, back_u=300), q(11, 1104, back_u=777), q(12, 1232, back_u=640),
+              q(13, 1264, back_u=1100)],
+        samples=r_up((1200, 1328, 1360), rr=1391)),
+}
+
+
+def synth_r_cell(ev, cid, k, story):
+    """Write responder cell `cid`'s witness files as a run leaves them.
+    `story` edits: `captures` {file: fn(rows)}, `log` fn(events) -> events,
+    `cell` and `sender` {field: value}, `status` fn(samples) -> samples,
+    `files` {name: bytes to append}."""
+    spec = rlab.spec_of(cid)
+    d = os.path.join(ev, "lab", cid)
+    os.makedirs(d, exist_ok=True)
+    s4 = 64 if "s4=64" in spec["awg"] else 0
+    t0 = 1000.0 * k
+    a4, b4 = echo_lab.lab_endpoints(k)
+    source, beyond = "10.77.0.2", spec["target"] == "beyond"
+    target = "10.78.0.10" if beyond else "10.77.0.1"
+    pack = lambda x: socket.inet_aton(x)  # noqa: E731
+
+    def dump(name, obj):
+        with open(os.path.join(d, name), "w") as f:
+            json.dump(obj, f, indent=1, sort_keys=True)
+
+    dump("cell.json", dict({
+        "cell": cid, "spec": spec, "k": k, "source": source, "target": target, "port": 4797,
+        "family": 4, "s4": s4, "app": rlab.app_of(spec), "app_source": source,
+        "app_dest": "10.77.0.1", "outer_a": a4, "outer_b": b4,
+        "a_routed": ["10.77.0.2", "fd00:77::2"], "b_routed": ["10.77.0.1", "fd00:77::1"],
+        "service_sha256": rlab.service_digest() if spec["service"] else None},
+        **story.get("cell", {})))
+    ifname = "t7r%db" % k
+    label, kind = PEER_LABEL[spec["peer"]]
+    dump("sender.json", dict({
+        "peer": spec["peer"], "label": label, "kind": kind,
+        "binary_sha256": SYNTH_PEERS[label]["sha256"], "device_keys": spec["awg"],
+        "ifname": ifname, "link_before": ip_link_json(100 + k, ifname, 1420),
+        "link_after": ip_link_json(100 + k, ifname, 1420)}, **story.get("sender", {})))
+    then = story.get("then")
+    dump("phases.json", {
+        "t_send": t0 + 0.4, "t_app": t0 + 0.45, "t_observe_end": t0 + (then[0] if then else 90),
+        "t_then": then and t0 + then[0], "t_switched": then and t0 + then[1],
+        "t_then_end": then and t0 + then[2], "t_stop": t0 + 100})
+    tun_a = [(t0 + t, _udp(4, "10.77.0.1", source, 40003, 9000,
+                           task6_lab.payload(3, n, rlab.REVERSE["len"])))
+             for n, t in enumerate(range(21, 60, 2) if spec["then"] == "ack_block" else ())]
+    samples = story.get("status", list)(bound(story["samples"]))
+    dump("status-trace.json", {"samples": [[t0 + t, st] for t, st in samples]})
+    blocked = spec["then"] == "ack_block"
+    ra, rb, tun_b, at_s, log = [], [], [], [], []
+
+    def offloaded(ip):
+        """`ip` as its own host's capture shows it: the UDP checksum left to
+        the device, so the field holds the pseudo-header's sum alone."""
+        part = _csum(ip[12:20] + struct.pack("!HH", 17, len(ip) - 20)) ^ 0xFFFF
+        return ip[:26] + struct.pack("!H", part) + ip[28:]
+
+    def outer(ts, src, dst, sport, dport, payload, both=True):
+        pkt = _udp(4, src, dst, sport, dport, payload)
+        first, second = (ra, rb) if src == a4 else (rb, ra)
+        first.append((ts, pkt))
+        if both:
+            second.append((ts + 0.002, pkt))
+
+    def event(ts, payload, sport, verdict, ack):
+        f = codec.r_fields(payload)
+        log.append(dict({
+            "event": "datagram", "t_in": round(ts, 6), "t": round(ts + 0.0005, 6), "src": source,
+            "sport": sport, "len": len(payload), "verdict": verdict,
+            "sha256": hashlib.sha256(payload).hexdigest(), "ack_len": len(ack) if ack else None,
+            "ack_sha256": hashlib.sha256(ack).hexdigest() if ack else None},
+            **({"kind": f["kind"], "key_id": f["key_id"], "epoch": f["epoch"].hex(),
+                "seq": f["seq"]} if f else {})))
+
+    app = rlab.app_of(spec)
+    with open(os.path.join(d, "recv-b.jsonl"), "w") as f:
+        # The last one outlives the blocked phase, as every capture does.
+        for seq, at in enumerate((3, 4, 5) + ((61,) if blocked else ())):
+            ts, data = t0 + at, task6_lab.payload(app["tag"], seq, app["len"])
+            ip = _udp(4, source, "10.77.0.1", 40000, app["port"], data)
+            if blocked:
+                tun_a.append((ts - 0.005, ip))
+            outer(ts - 0.004, a4, b4, task6_lab.WG_A, task6_lab.WG_B,
+                  _outer(s4, 8, seq + 1, 160 + s4))
+            tun_b.append((ts, ip))
+            f.write(json.dumps({"t": ts + 0.002, "len": len(data), "tag": app["tag"], "seq": seq,
+                                "sha": hashlib.sha256(data).hexdigest()}) + "\n")
+    if "garbage" in story:
+        ts, data = t0 + story["garbage"], task6_lab.payload(9, 0, 200)
+        tun_b.append((ts, _udp(4, source, target, 40002, 4797, data)))
+        event(ts + 0.0002, data, 40002, "header", None)
+    sides = at_s if beyond else tun_b
+    for i, r in enumerate(story["reqs"], 1):
+        t, length, key = t0 + r["t"], r["L"], r["key"]
+        k_req, k_ack = codec.r_keys(rlab.credential(cid, key), key)
+        named = r.get("epoch", key)
+        epoch, sport = bytes([named]) * 16, 50000 + named
+        req = codec.r_request(length - 28, length + 32 + s4, length, k_req, key, epoch,
+                              bytes([i]) * 16, i)
+        outer(t - 0.004, a4, b4, task6_lab.WG_A, task6_lab.WG_B,
+              _outer(s4, 7, i, length + 32 + s4))
+        tun_b.append((t, codec.udp_packet(pack(source), pack(target), sport, 4797, req)))
+        if beyond:
+            if length > echo_lab.SEGMENT_MTU:
+                continue
+            at_s.append((t + 0.001, codec.udp_packet(pack(source), pack(target), sport, 4797, req,
+                                                     ttl=62)))
+        if spec["service"] is None:
+            continue
+        if spec["service"] == "wrong":
+            event(t + 0.0012, req, sport, "tag", None)
+            continue
+        if spec["then"] == "rotate" and (r["t"] > then[1] if key == 7 else r["t"] < then[0]):
+            # The service no longer, or not yet, holds this key.
+            event(t + 0.0012, req, sport, "key_id", None)
+            continue
+        ack = codec.r_ack(req, k_ack)
+        event(t + 0.0012, req, sport, "accepted", ack)
+        reply = codec.udp_packet(pack(target), pack(source), 4797, sport, ack, ident=i)
+        sides.append((t + 0.0015, offloaded(reply)))
+        if beyond:
+            tun_b.append((t + 0.002, offloaded(codec.udp_packet(
+                pack(target), pack(source), 4797, sport, ack, ident=i, ttl=62))))
+        outer(t + 0.003, b4, a4, task6_lab.WG_B, task6_lab.WG_A,
+              _outer(s4, 9, i, r.get("back_u", sealed_u(172, 1420, s4))), r["back"])
+    if spec["service"]:
+        keys = [[7]] + ([[7, 8], [8]] if spec["then"] == "rotate" else [])
+        head = {"event": "start", "t": t0, "bind": target, "port": 4797, "keys": [7], "pid": 1}
+        # The new key before the client's switch, the old one's removal after.
+        extra = [{"event": "reload", "t": t0 + t, "keys": x}
+                 for t, x in zip((then or (0, 0))[:2], keys[1:])]
+        counts = {}
+        for e in log:
+            counts[e["verdict"]] = counts.get(e["verdict"], 0) + 1
+        log = sorted([head] + extra + log, key=lambda e: e["t"])
+        log.append({"event": "stop", "t": t0 + 100, "counts": counts})
+        log = story.get("log", list)(log)
+        with open(os.path.join(d, "service.jsonl"), "w") as f:
+            f.write("".join(json.dumps(e, sort_keys=True) + "\n" for e in log))
+        open(os.path.join(d, "service.err"), "w").close()
+    with open(os.path.join(d, "a-candidate.log"), "w") as f:
+        f.write("candidate log\n")
+    for n, (ts, ip) in enumerate(tun_a[:-4] if blocked else ()):
+        tun_b.append((ts - 0.006, offloaded(ip)))
+        outer(ts - 0.005, b4, a4, task6_lab.WG_B, task6_lab.WG_A,
+              _outer(s4, 14, n + 1, sealed_u(len(ip), 1420, s4)))
+    edit = story.get("captures", {})
+    for name, packets, iface in (("ra", ra, "ra"), ("rb", rb, "rb"), ("tun-a", tun_a, "t7r%da" % k),
+                                 ("tun-b", tun_b, ifname)) + ((("s", at_s, "eth0"),) if beyond
+                                                              else ()):
+        write_capture(os.path.join(d, name + ".pcap"), edit.get(name, list)(packets), iface=iface)
+    for name, data in story.get("files", {}).items():
+        with open(os.path.join(d, name), "ab") as f:
+            f.write(data)
+
+
+class ResponderRecorded(EchoRecorded):
+    """A complete synthetic 7.R run, recorded by the engine's own `finish`
+    and sealed as the wrapper seals it; `stories` edits cells' stories."""
+
+    def __init__(self, test, stories=None):
+        self.repo, self.candidate, self.tree = responder_candidate_repo()
+        self.dir = tempfile.mkdtemp(prefix="t7r-")
+        test.addCleanup(shutil.rmtree, self.dir, True)
+        sec, cells, wit = responder_section(), {}, {}
+        for k, c in enumerate(sec["cells"], 1):
+            cid = c["id"]
+            synth_r_cell(self.dir, cid, k, dict(R_STORIES[cid], **(stories or {}).get(cid, {})))
+            try:
+                cells[cid] = rlab.derive(self.dir, cid, R_PEERS)
+                wit[cid] = rlab.inventory(self.dir, cid)
+            except echo_stage.WITNESS_FAILURES as e:
+                cells[cid] = {"cell": cid, "incomplete": "setup: %s: %s" % (type(e).__name__, e)}
+        self.dump("lab-observations.json", cells)
+        self.dump(echo_stage.WITNESSES, {
+            "schema": 1, "harness": R_STAGE.harness, "stage": R_STAGE.name,
+            "candidate": self.candidate, "cells": wit})
+        names = sec["named_tests"]["names"]
+        write_named(self.dir, named_log(names), "")
+        for n in ("host-state-before.txt", "host-state-after.txt"):
+            write_text(self.path(n), "same host\n")
+        ident, bad = echo_stage.verify_identity(MANIFEST, self.repo, self.candidate, R_STAGE)
+        test.assertEqual(bad, [])
+        self.finish({"harness": R_STAGE.harness, "stage": R_STAGE.name,
+                     "candidate": self.candidate, "base": "b" * 40, "candidate_tree": self.tree,
+                     "identity": ident, "identity_candidate": self.candidate,
+                     "identity_verified": True, "manifest_sha256": sha(MANIFEST),
+                     "named_tests": named_info(len(names)),
+                     "lab": {"tag": "t7r", "peers": R_PEERS}})
+
+    def dump(self, name, obj):
+        with open(self.path(name), "w") as f:
+            json.dump(obj, f, indent=1, sort_keys=True)
+
+    def finish(self, meta):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.code = echo_stage.finish(self.dir, responder_section(), meta, st=R_STAGE)
+        self.report = out.getvalue()
+        self.seal(self.code, self.code)
+
+    def cli(self, candidate=None, stage="responder", ev=None):
+        return super().cli(candidate, stage, ev)
+
+    def rederive(self, cid):
+        """Judge the run again on cell `cid`'s present files, re-bound and
+        re-sealed as a run of its own."""
+        load = lambda n: json.loads(read_bytes(self.path(n)))  # noqa: E731
+        cells, wit = load("lab-observations.json"), load(echo_stage.WITNESSES)
+        cells[cid] = rlab.derive(self.dir, cid, R_PEERS)
+        wit["cells"][cid] = rlab.inventory(self.dir, cid)
+        self.dump("lab-observations.json", cells)
+        self.dump(echo_stage.WITNESSES, wit)
+        self.finish(load("results.json")["meta"])
+
+
+def r_verdict(test, cid, **edit):
+    """One synthetic cell with `edit`, derived and judged by its checks."""
+    ev = tempfile.mkdtemp(prefix="t7r-one-")
+    test.addCleanup(shutil.rmtree, ev, True)
+    synth_r_cell(ev, cid, rlab.MANDATORY.index(cid) + 1, dict(R_STORIES[cid], **edit))
+    cell = {c["id"]: c for c in responder_section()["cells"]}[cid]
+    try:
+        obs = rlab.derive(ev, cid, R_PEERS)
+    except echo_stage.WITNESS_FAILURES as e:
+        obs = {"incomplete": str(e)}
+    return (obs,) + matrix.evaluate_cell(cell, obs)
+
+
+NEGATIVE = ("t7-r-no-service", "t7-r-wrong-credential")
+# E, then readiness asked for in vain, then the fallback.
+R_WAITING = [(5, r_status("capability", "e"))] + [
+    (t, r_status("readiness", "r", None, 1200, "pending", (n, 0, 0, 0)))
+    for n, t in enumerate((10.5, 11.5, 12.5), 1)] + r_down(20, 3)
+
+
+def _once(field, value):
+    """An edit of the second waiting sample alone: `field` becomes `value`
+    of it, and the next sample shows what it showed before."""
+    def edit(samples):
+        st = samples[2][1]
+        assert st["pmtu_secondary_state"] == "pending"
+        assert value(st[field]) != st[field]
+        st[field] = value(st[field])
+    return edit
+
+
+# What only one sample of a cell that must claim nothing shows: the exit, and
+# the reasons the evaluator gives.
+R_TRANSIENT = {
+    "ready": (_once("pmtu_secondary_state", lambda v: "ready"), 1, (
+        "observed.secondary_ready_seen = True",
+        "missing metric verification.supported",
+        "unsupported: readiness shown at")),
+    "a verified count, taken back": (
+        _once("pmtu_secondary_claims", lambda v: v.replace("verified:0", "verified:1")), 3, (
+            "missing metric confirmations.supported",
+            "missing metric verification.supported",
+            "unsupported: verified ran back at")),
+    "an evidence generation, taken back": (
+        _once("pmtu_evidence_generation", lambda v: str(int(v) + 1)), 3, (
+            "missing metric verification.supported",
+            "unsupported: the evidence generation ran back at")),
+}
+
+
+class ReverseEvidence:
+    """Edits of the tunnel-host cell's captures in its blocked phase. The
+    story there: ACKs at 40, 41 and 42 s, each sealed as U 208 that R's B
+    side shows 1.5 ms later and R drops, and B's stream every 2 s from 21 s
+    to 59 s, each packet on B's tunnel, then 1 ms later as U 128 on R's B
+    side, 2 ms later on its A side and 3 ms later on A's tunnel."""
+
+    CID, T0 = "t7-r-tunnel-host", 1020
+    A, B = "10.240.1.1", "10.241.1.2"
+    ACK, STREAM = 208, 128
+    # The one field of the tunnel's flow each wrong flow changes.
+    WRONG = {"source address": {"src": "10.241.1.9"}, "destination address": {"dst": "10.240.1.9"},
+             "source port": {"sport": task6_lab.WG_B + 1},
+             "destination port": {"dport": task6_lab.WG_A + 1}}
+
+    @classmethod
+    def outer(cls, payload, **flow):
+        f = dict({"src": cls.B, "dst": cls.A, "sport": task6_lab.WG_B, "dport": task6_lab.WG_A},
+                 **flow)
+        return _udp(4, f["src"], f["dst"], f["sport"], f["dport"], payload)
+
+    @classmethod
+    def edit(cls, u, fn, only=None):
+        """rows -> rows with `fn(ts, payload, first payload)` (a list of
+        rows) for the blocked phase's B -> A datagrams of `u`, or just for
+        those whose place in the capture is in `only`."""
+        def run(rows):
+            rows = sorted(rows, key=lambda r: r[0])
+            mine = [r for r in rows if r[0] > cls.T0 and len(r[1]) == 28 + u
+                    and r[1][12:16] == socket.inet_aton(cls.B)]
+            at = {id(r): n for n, r in enumerate(mine)}
+            return [x for r in rows for x in
+                    (fn(r[0], r[1][28:], mine[0][1][28:])
+                     if id(r) in at and (only is None or at[id(r)] in only) else [r])]
+        return run
+
+    @classmethod
+    def moved(cls, u, only=None, dt=0.0, **flow):
+        return cls.edit(u, lambda t, data, _: [(t + dt, cls.outer(data, **flow))], only)
+
+    @classmethod
+    def one_identity(cls, u):
+        """Every datagram of `u` with the bytes of the phase's first."""
+        return cls.edit(u, lambda t, _, first: [(t, cls.outer(first))])
+
+    @staticmethod
+    def plus(*extra):
+        return lambda rows: rows + list(extra)
+
+    @staticmethod
+    def between(low, high):
+        return lambda rows: [r for r in rows if not low <= r[0] <= high]
+
+    def unproven(self, why, metric=None, both=False, **captures):
+        """The cell loses PASS as INCOMPLETE, for the stated reason, with
+        this half's counts withheld and the other half's intact."""
+        obs, status, details = r_verdict(self, self.CID, captures={
+            k.replace("_", "-"): v for k, v in captures.items()})
+        self.assertEqual(status, "INCOMPLETE", details)
+        block = obs["ack_block"]
+        self.assertIn("missing metric ack_block." + (metric or self.METRIC), details)
+        self.assertIn(why, json.dumps(block["unproven_why"]))
+        self.assertNotIn(metric or self.METRIC, block)
+        if not both:
+            self.assertIn(self.OTHER, block)
+        return block
+
+    def verdict(self, want, captures=None, **edit):
+        obs, status, details = r_verdict(self, self.CID, captures=captures or {}, **edit)
+        self.assertEqual(status, want, details)
+        return obs["ack_block"], details
+
+    def copies(self, u, dt, **flow):
+        """The phase's carriers of `u` at R's B side, `dt` later."""
+        found = []
+
+        def note(rows):
+            self.moved(u)(rows)
+            found.extend((r[0] + dt, self.outer(r[1][28:], **flow)) for r in rows
+                         if r[0] > self.T0 and len(r[1]) == 28 + u
+                         and r[1][12:16] == socket.inet_aton(self.B))
+            return rows
+        r_verdict(self, self.CID, captures={"rb": note})
+        self.assertTrue(found)
+        return found
+
+
+# The coordinator's four contradictions of the 43220d6 package: the captures
+# each edits, and the count it must withhold.
+R_CONTRADICTIONS = {
+    "wrong-ack-port": ({"rb": ReverseEvidence.moved(208, sport=task6_lab.WG_B + 1)}, "dropped"),
+    "duplicate-ack-carrier": ({"rb": ReverseEvidence.one_identity(208)}, "dropped"),
+    "wrong-stream-port": ({n: ReverseEvidence.moved(128, sport=task6_lab.WG_B + 1)
+                           for n in ("ra", "rb")}, "reverse_delivered"),
+    "duplicate-stream-carrier": ({n: ReverseEvidence.one_identity(128)
+                                  for n in ("ra", "rb")}, "reverse_delivered"),
+}
+
+
+def on_wire(fn, forward, us, before=None, only=None):
+    """Router capture edit: `fn(ip)` for the tunnel's datagrams A -> B
+    (`forward`) or B -> A of a U in `us`, before the tunnel-host cell's block
+    or after it (None: either, in any cell), or just for those whose place
+    among them is in `only`. The edited packets keep a valid UDP checksum, so
+    nothing but the edited field is wrong with them."""
+    sport = struct.pack("!H", task6_lab.WG_A if forward else task6_lab.WG_B)
+
+    def edit(rows):
+        rows, n, out = sorted(rows, key=lambda r: r[0]), -1, []
+        for t, ip in rows:
+            if ip[20:22] == sport and len(ip) - 28 in us \
+                    and before in (None, t < ReverseEvidence.T0):
+                n += 1
+                if only is None or n in only:
+                    ip = checksummed(fn(ip))
+            out.append((t, ip))
+        return out
+    return edit
+
+
+def checksummed(ip):
+    """An IPv4 UDP packet with the checksum of the datagram it declares."""
+    start = (ip[0] & 0x0F) * 4
+    size = struct.unpack("!H", ip[start + 4:start + 6])[0]
+    udp = ip[start:start + 6] + b"\0\0" + ip[start + 8:start + size]
+    value = _csum(ip[12:20] + struct.pack("!HH", 17, size) + udp) or 0xFFFF
+    return ip[:start + 6] + struct.pack("!H", value) + ip[start + 8:]
+
+
+def typed(value, at=0):
+    """A packet's outer message type replaced by `value`, 32 bits, `at`
+    bytes into the UDP payload."""
+    return lambda ip: ip[:28 + at] + struct.pack("<I", value) + ip[32 + at:]
+
+
+def declared(size):
+    """A packet whose UDP header declares `size` bytes, none removed."""
+    return lambda ip: ip[:24] + struct.pack("!H", size) + ip[26:]
+
+
+REQUEST_US = (208, 1200, 1472)
+# The coordinator's seven contradictions of the 4224062 package: message type
+# 260 (04 01 00 00) for 4, and a UDP length of 40 before the same bytes.
+R_INVALID = {
+    "type260-ack": {"rb": on_wire(typed(260), False, (208,), False)},
+    "type260-stream": {n: on_wire(typed(260), False, (128,)) for n in ("ra", "rb")},
+    "type260-returns": {n: on_wire(typed(260), False, (208,), True) for n in ("ra", "rb")},
+    "type260-requests-before": {n: on_wire(typed(260), True, REQUEST_US, True)
+                                for n in ("ra", "rb")},
+    "type260-requests-after": {n: on_wire(typed(260), True, REQUEST_US, False)
+                               for n in ("ra", "rb")},
+    "short-ack": {"rb": on_wire(declared(40), False, (208,), False)},
+    "short-stream": {n: on_wire(declared(40), False, (128,)) for n in ("ra", "rb")},
+}
+R_INVALID_WHY = {"type260": "is no WireGuard message (type 260 at offset 0)",
+                 "short": "declares 40 bytes, its IP packet carries"}
+
+
+class ResponderWireTests(ReverseEvidence, unittest.TestCase):
+    """R-TYPE and R-ULEN: a carrier is transport data by its whole 32-bit
+    type behind the S4 bytes, inside the UDP datagram its header declares.
+    Anything else on the tunnel's flow is invalid evidence, not a drop, a
+    missing carrier or a delivery."""
+
+    ENVELOPE = "t7-r-awg31-envelope"
+    # Every kind of carrier: direction, sizes, before the block or after it.
+    CARRIERS = {"request before": (True, REQUEST_US, True),
+                "request after": (True, REQUEST_US, False),
+                "returned ACK": (False, (208,), True), "blocked ACK": (False, (208,), False),
+                "stream": (False, (128,), False)}
+
+    def refused(self, why, cid=None, **captures):
+        obs, status, details = r_verdict(self, cid or self.CID, captures={
+            k.replace("_", "-"): v for k, v in captures.items()})
+        self.assertEqual(status, "INCOMPLETE", details)
+        self.assertIn(why, obs.get("incomplete", ""), details)
+
+    def accepted(self, cid=None, **captures):
+        obs, status, details = r_verdict(self, cid or self.CID, captures={
+            k.replace("_", "-"): v for k, v in captures.items()})
+        self.assertEqual(status, "PASS", details)
+        return obs
+
+    def each_carrier(self, fn, why):
+        for name, (forward, us, before) in self.CARRIERS.items():
+            sides = (("ra",), ("rb",), ("ra", "rb"))
+            for at in sides if name != "blocked ACK" else (("rb",),):
+                for only in (None, (1,)):
+                    with self.subTest(name, sides=at, only=only):
+                        self.refused(why, **{n: on_wire(fn, forward, us, before, only)
+                                             for n in at})
+
+    def contradictions(self, kind):
+        for name, captures in R_INVALID.items():
+            if name.startswith(kind):
+                with self.subTest(name):
+                    self.refused(R_INVALID_WHY[kind], **captures)
+
+    def test_type_contradictions(self):
+        self.contradictions("type260")
+
+    def test_length_contradictions(self):
+        self.contradictions("short")
+
+    def test_type_of_each_carrier(self):
+        self.each_carrier(typed(260), "no WireGuard message (type 260")
+
+    def test_every_byte_of_the_type(self):
+        for value in (4 | 1 << 8, 4 | 1 << 16, 4 | 1 << 24, 4 | 0xFF << 24, 5, 0, 1, 1 << 24):
+            with self.subTest(hex(value)):
+                self.refused("(type %d at offset 0)" % value, rb=on_wire(
+                    typed(value), False, (208,), False, (0,)))
+        # The unchanged type through the same edit is the genuine capture.
+        self.assertEqual(self.accepted(rb=on_wire(typed(4), False, (208,)))["ack_block"][
+            "dropped"], 3)
+
+    def test_type_behind_the_s4_bytes(self):
+        ours = (272, 1200, 1328, 1360)
+        edit = lambda fn: {n: on_wire(fn, True, ours) for n in ("ra", "rb")}  # noqa: E731
+        for value in (260, 4 | 1 << 16, 4 | 1 << 24):
+            with self.subTest(value):
+                self.refused("(type %d at offset 64)" % value, self.ENVELOPE,
+                             **edit(typed(value, 64)))
+        # The type where a message without junk has it is no type here.
+        self.refused("at offset 64)", self.ENVELOPE, **edit(
+            lambda ip: typed(0, 64)(typed(4)(ip))))
+        # The junk itself may hold anything.
+        for junk in (260, 1, 0xFFFFFFFF):
+            with self.subTest(junk=junk):
+                self.accepted(self.ENVELOPE, **edit(typed(junk)))
+
+    def test_short_datagrams_have_no_type(self):
+        for size in (0, 3, 4, 31):
+            with self.subTest(size):
+                self.refused("no WireGuard message", rb=self.plus((1035, self.outer(
+                    _outer(0, 5, 1, 32)[:size]))))
+        # A keepalive is the shortest message.
+        self.accepted(rb=self.plus((1035, self.outer(_outer(0, 5, 1, 32)))))
+
+    def test_control_messages(self):
+        def message(kind, size, reverse):
+            data = struct.pack("<I", kind) + bytes(size - 4)
+            ends = (self.B, self.A, task6_lab.WG_B, task6_lab.WG_A)
+            if not reverse:
+                ends = (self.A, self.B, task6_lab.WG_A, task6_lab.WG_B)
+            return _udp(4, *ends, data)
+        for kind, size in ((1, 148), (2, 92), (3, 64)):
+            for reverse in (True, False):
+                with self.subTest(kind, reverse=reverse):
+                    row = self.plus((1035, message(kind, size, reverse)))
+                    self.accepted(ra=row, rb=row)
+                    for bad in (message(kind, size - 1, reverse), message(kind, size + 1, reverse),
+                                message(kind | 256, size, reverse)):
+                        self.refused("no WireGuard message", rb=self.plus((1035, bad)))
+
+    def test_a_long_handshake_is_no_request(self):
+        """With random trailers a handshake message may have a request's
+        size, and any byte at the S4 offset: only the whole type counts."""
+        a, b = echo_lab.lab_endpoints(rlab.MANDATORY.index(self.ENVELOPE) + 1)
+        t0 = 1000 * (rlab.MANDATORY.index(self.ENVELOPE) + 1)
+        for low in (4, 0):
+            data = struct.pack("<I", 1) + bytes(60) + struct.pack("<I", 0x0100 | low)
+            row = self.plus((t0 + 11 - 0.003, _udp(4, a, b, task6_lab.WG_A, task6_lab.WG_B,
+                                                   data + bytes(1200 - len(data)))))
+            with self.subTest(low):
+                self.accepted(self.ENVELOPE, ra=row, rb=row)
+
+    def test_unrelated_traffic(self):
+        for value in (260, 5, 4):
+            noise = [(t, _udp(4, src, dst, 7777, 8888, struct.pack("<I", value) + bytes(204)))
+                     for t in (1011, 1035, 1040.0031)
+                     for src, dst in ((self.B, self.A), (self.A, self.B), ("10.9.9.1", "10.9.9.2"))]
+            with self.subTest(value):
+                self.assertEqual(self.accepted(ra=self.plus(*noise), rb=self.plus(*noise))[
+                    "ack_block"]["dropped"], 3)
+
+    def test_length_of_each_carrier(self):
+        self.each_carrier(declared(40), "declares 40 bytes, its IP packet carries")
+
+    def test_length_by_one_byte(self):
+        for size in (8, 215):
+            with self.subTest(size):
+                self.refused("declares %d bytes, its IP packet carries 216" % size, rb=on_wire(
+                    declared(size), False, (208,), False, (2,)))
+        self.accepted(rb=on_wire(declared(216), False, (208,)))
+
+    def test_length_on_other_flows_and_tunnels(self):
+        short = lambda src, dst, sport, dport: checksummed(declared(40)(  # noqa: E731
+            _udp(4, src, dst, sport, dport, bytes(100))))
+        for n in ("ra", "rb"):
+            with self.subTest(n):
+                self.refused("declares 40 bytes", **{n: self.plus((1035, short(
+                    self.B, self.A, 7777, 8888)))})
+        for n in ("tun_a", "tun_b"):
+            with self.subTest(n):
+                self.refused("declares 40 bytes", **{n: self.plus((1035, short(
+                    "10.77.0.2", "10.77.0.1", 40000, 9000)))})
+
+    def test_bounds_of_the_ip_packet(self):
+        """The IP header's own lengths bound the datagram: options are not
+        payload, link padding is not data."""
+        good = checksummed(_udp(4, self.B, self.A, 7777, 8888, b"abc"))
+
+        def options(size):
+            ip = bytearray(good[:20] + bytes(4) + good[20:])
+            ip[0], ip[2:4], ip[10:12] = 0x46, struct.pack("!H", len(ip)), b"\0\0"
+            ip[28:30] = struct.pack("!H", size)
+            ip[10:12] = struct.pack("!H", _csum(bytes(ip[:24])))
+            return bytes(ip)
+        self.accepted(rb=self.plus((1035, options(11))))
+        self.refused("declares 10 bytes, its IP packet carries 11",
+                     rb=self.plus((1035, options(10))))
+        six = _udp(6, "fd00::1", "fd00::2", 7777, 8888, b"abc")
+        self.accepted(rb=self.plus((1035, six)))
+        self.refused("declares 10 bytes, its IP packet carries 11", rb=self.plus((
+            1035, six[:44] + struct.pack("!H", 10) + six[46:])))
+        d = tempfile.mkdtemp(prefix="t7r-eth-")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "rb.pcap")
+        for ip, fine in ((good, True), (good[:24] + b"\0\x0a" + good[26:], False)):
+            frame = bytes(12) + b"\x08\x00" + ip + bytes(60 - 14 - len(ip))
+            with open(path, "wb") as f:
+                f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+                        + struct.pack("<IIII", 1, 0, len(frame), len(frame)) + frame)
+            write_text(path + ".txt", "tcpdump: listening on rb, link-type EN10MB\n1 packet "
+                       "captured\n1 packet received by filter\n0 packets dropped by kernel\n")
+            try:
+                rlab.udp_bounds(path)
+                said = ""
+            except rlab.SetupError as e:
+                said = str(e)
+            self.assertEqual("declares 10 bytes" in said, not fine, said)
+            self.assertEqual(said == "", fine, said)
+
+    def test_cutoff(self):
+        # Every capture goes on past the phase: its last second is left out.
+        self.assertEqual(self.accepted()["ack_block"]["cutoff_s"], 1.0)
+        early = {n: lambda rows: [r for r in rows if r[0] < 1059.5] for n in rlab.CAPTURES}
+        block = self.accepted(**{k.replace("-", "_"): v for k, v in early.items()})["ack_block"]
+        self.assertEqual((block["cutoff_s"], block["at_edge"]), (2.006, 1))
+
+
+class ResponderBlockedAckTests(ReverseEvidence, unittest.TestCase):
+    """R-ACK: a dropped ACK is one accepted exchange's own datagram, seen at
+    R's B side on the tunnel's flow and nowhere after it."""
+
+    METRIC, OTHER = "dropped", "reverse_delivered"
+
+    def test_genuine_drops(self):
+        block, _ = self.verdict("PASS")
+        self.assertEqual((block["dropped"], block["dropped_us"]), (3, [208]))
+        self.assertEqual([(f["fate"], f["u"], f["to_rb_ms"]) for f in block["fates"]],
+                         [("dropped", 208, 1.5)] * 3)
+        self.assertEqual(len({f["outer_sha256_prefix"] for f in block["fates"]}), 3)
+
+    def test_contradictions(self):
+        for name in ("wrong-ack-port", "duplicate-ack-carrier"):
+            captures, metric = R_CONTRADICTIONS[name]
+            with self.subTest(name):
+                self.unproven("", metric, **captures)
+
+    def test_wrong_flow_at_rb(self):
+        for name, flow in self.WRONG.items():
+            for only in (None, (1,)):
+                with self.subTest(name, only=only):
+                    block = self.unproven("no datagram of its size on the tunnel's flow",
+                                          rb=self.moved(self.ACK, only, **flow))
+                    self.assertEqual(block["unproven"]["ack"], 1 if only else 3)
+
+    def test_bytes_at_ra_on_another_flow_are_no_drop(self):
+        self.unproven("on another flow", ra=self.plus(
+            *self.copies(self.ACK, dt=0.002, **self.WRONG["source port"])))
+        # From B's own port they are a leak of an ACK's size as well: measured.
+        for name in ("destination port", "source address", "destination address"):
+            with self.subTest(name):
+                _, why = self.verdict("FAIL", {"ra": self.plus(
+                    *self.copies(self.ACK, dt=0.002, **self.WRONG[name]))})
+                self.assertIn("ack_block.ack_sized_at_ra", why[0])
+
+    def test_repeats_of_one_datagram_are_one_drop(self):
+        # Two more rows of the first ACK's datagram instead of the others' own.
+        block = self.unproven("repeats an outer payload", rb=self.one_identity(self.ACK))
+        self.assertEqual([f["fate"] for f in block["fates"]], ["dropped", None, None])
+        # A duplicate row of each drop beside it changes nothing.
+        twice = self.edit(self.ACK, lambda t, data, _: [(t, self.outer(data)),
+                                                       (t + 0.0001, self.outer(data))])
+        self.assertEqual(self.verdict("PASS", {"rb": twice})[0]["dropped"], 3)
+
+    def test_earlier_observations_are_no_carrier(self):
+        # The same bytes before the ACK: in this phase, before it, on the
+        # other side of R, and on another flow.
+        for name, side, t, flow in (
+                ("this phase", "rb", 1035, {}), ("before the phase", "rb", 1005, {}),
+                ("at RA before the phase", "ra", 1005, {}),
+                ("another flow", "rb", 1005, {"sport": 7777, "dport": 8888})):
+            with self.subTest(name):
+                early = (t, self.copies(self.ACK, 0, **flow)[0][1])
+                self.unproven("repeats an outer payload", **{side: self.plus(early)})
+
+    def test_carrier_time(self):
+        for dt in (-0.002, 0.6):
+            with self.subTest(dt):
+                self.unproven("no datagram of its size", rb=self.moved(self.ACK, (0,), dt))
+
+    def test_size(self):
+        for more in (-16, 16):
+            with self.subTest(more):
+                self.unproven("no datagram of its size", rb=self.edit(
+                    self.ACK, lambda t, data, _: [(t, self.outer((data + bytes(16))[
+                        :len(data) + more]))], (0,)), both=True)
+
+    def test_missing_carrier(self):
+        self.unproven("no datagram of its size", rb=self.edit(
+            self.ACK, lambda t, data, _: [], (2,)))
+
+    def test_competitors(self):
+        # Another datagram of an ACK's size: near one, or explained by nothing.
+        rival = self.outer(_outer(0, 77, 1, self.ACK))
+        self.unproven("several candidates", rb=self.plus((1040.3, rival)))
+        self.unproven("no packet of B's tunnel explains", rb=self.plus((1035, rival)))
+        # Another packet that datagram could carry.
+        other = _udp(4, "10.77.0.1", "10.77.0.2", 1, 2, bytes(144))
+        self.unproven("competing inner traffic", tun_b=self.plus((1040.0010, other)))
+        # The same ACK twice on B's tunnel: no service sends that.
+        self.assertEqual(r_verdict(self, self.CID, captures={"tun-b": lambda rows: rows + [
+            (t + 0.0001, ip) for t, ip in rows if 1040 < t < 1041 and len(ip) == 172]})[1],
+            "INCOMPLETE")
+
+    def test_unrelated_traffic_between_exchanges(self):
+        noise = [(t, _udp(4, src, dst, 7777, 8888, _outer(0, 78, n, self.ACK)))
+                 for n, t in enumerate((1040.001, 1040.0031, 1041.0031, 1041.5))
+                 for src, dst in ((self.B, self.A), (self.A, self.B))]
+        inner = (1040.001, _udp(4, "10.77.0.1", "10.77.0.2", 1, 2, bytes(600)))
+        carrier = self.outer(_outer(0, 79, 1, sealed_u(628, 1420, 0)))
+        block, _ = self.verdict("PASS", {"rb": self.plus(*noise)})
+        self.assertEqual(block["dropped"], 3)
+        # A larger packet of B's is dropped too, and is no ACK.
+        block, _ = self.verdict("PASS", {"tun-b": self.plus(inner),
+                                         "rb": self.plus((1040.002, carrier))})
+        self.assertEqual((block["dropped"], block["dropped_us"]), (3, [208]))
+
+    def test_an_ack_of_no_accepted_exchange(self):
+        # Its request's forward carrier has a rival.
+        obs, status, _ = r_verdict(self, self.CID, captures={
+            n: lambda rows, d=d: rows + [(1040 - d, _udp(
+                4, self.A, self.B, task6_lab.WG_A, task6_lab.WG_B, _outer(0, 80, 1, 208)))]
+            for n, d in (("ra", 0.004), ("rb", 0.002))})
+        self.assertEqual(status, "INCOMPLETE")
+        self.assertIn("forward carrier is not proven",
+                      json.dumps(obs["ack_block"]["unproven_why"]))
+        self.assertNotIn("dropped", obs["ack_block"])
+
+    def test_a_crossing_ack_is_a_measured_leak(self):
+        reqs = [dict(r) for r in R_STORIES[self.CID]["reqs"]]
+        reqs[-1]["back"] = True
+        block, why = self.verdict("FAIL", reqs=reqs)
+        self.assertEqual(([f["fate"] for f in block["fates"]], block["dropped"]),
+                         (["dropped", "dropped", "crossed"], 2))
+        self.assertIn("ack_block.acks_credited", why[0])
+
+
+class ResponderReverseStreamTests(ReverseEvidence, unittest.TestCase):
+    """R-STREAM: a delivered datagram of B's stream is one B's tunnel sent,
+    that crossed R in its own datagram on the tunnel's flow, and that A's
+    tunnel then showed."""
+
+    METRIC, OTHER = "reverse_delivered", "dropped"
+
+    def both(self, fn):
+        return {"ra": fn, "rb": fn}
+
+    def test_genuine_stream(self):
+        block, _ = self.verdict("PASS")
+        self.assertEqual((block["reverse_delivered"], block["stream_sent"], block["at_edge"]),
+                         (20, 20, 0))
+        self.assertEqual((block["crossed_us"], block["reverse_gap_max_s"]), ([128], 2.0))
+        self.assertEqual(block["reverse_hops_max_ms"], [1.0, 2.0, 3.0])
+
+    def test_stream_contradictions(self):
+        for name in ("wrong-stream-port", "duplicate-stream-carrier"):
+            captures, metric = R_CONTRADICTIONS[name]
+            with self.subTest(name):
+                self.unproven("", metric, **captures)
+
+    def test_stream_on_a_wrong_flow(self):
+        for name, flow in self.WRONG.items():
+            for sides in (("rb",), ("ra",), ("ra", "rb")):
+                for only in (None, (4,)):
+                    with self.subTest(name, sides=sides, only=only):
+                        self.unproven("another flow" if sides == ("ra",) else "no datagram of its",
+                                      **{n: self.moved(self.STREAM, only, **flow) for n in sides})
+
+    def test_stream_carrier_used_once(self):
+        block = self.unproven("repeats an outer payload", **self.both(
+            self.one_identity(self.STREAM)))
+        self.assertEqual(block["unproven"]["ack"], 0)
+        # Repeated rows beside every crossing change nothing.
+        twice = self.edit(self.STREAM, lambda t, data, _: [(t, self.outer(data)),
+                                                          (t + 0.0001, self.outer(data))])
+        self.assertEqual(self.verdict("PASS", self.both(twice))[0]["reverse_delivered"], 20)
+
+    def test_stream_carrier_seen_before_the_phase(self):
+        for side in ("rb", "ra"):
+            with self.subTest(side):
+                early = (1005, self.copies(self.STREAM, 0)[3][1])
+                self.unproven("repeats an outer payload", **{side: self.plus(early)})
+
+    def test_stream_order(self):
+        for name, side, dt, why in (
+                ("RB before B's tunnel", "rb", -0.002, "no datagram of its size"),
+                ("RB too late", "rb", 0.6, "no datagram of its size"),
+                ("RA before RB", "ra", -0.0025, "out of order"),
+                ("RA before B's tunnel", "ra", -0.1, "repeats an outer payload"),
+                ("RA too late", "ra", 0.6, "out of order")):
+            with self.subTest(name):
+                self.unproven(why, **{side: self.moved(self.STREAM, (3,), dt)})
+        for name, dt in (("A's tunnel before RA", -0.004), ("A's tunnel too late", 0.6)):
+            with self.subTest(name):
+                self.unproven("no crossing explains", tun_a=lambda rows, dt=dt: [
+                    (t + dt if 1026 < t < 1028 else t, ip) for t, ip in rows])
+
+    def test_stream_competitors(self):
+        rival = self.outer(_outer(0, 81, 1, self.STREAM))
+        self.unproven("several candidates", rb=self.plus((1031.1, rival)))
+        self.unproven("no packet of B's tunnel explains", rb=self.plus((1032, rival)))
+        self.unproven("no packet of B's tunnel explains", ra=self.plus((1032, rival)))
+        other = _udp(4, "10.77.0.1", "10.77.0.2", 1, 2, bytes(64))
+        self.unproven("competing inner traffic", tun_b=self.plus((1030.9942, other)))
+
+    def test_stream_identity(self):
+        """Each packet is the stream's by its tag, sequence, bytes and port,
+        and A's tunnel delivers exactly it."""
+        def rebuild(fn, at=1031):
+            return lambda rows: [(t, fn(ip) if at - 0.01 <= t <= at else ip) for t, ip in rows]
+        udp = lambda data, sport=40003: lambda ip: _udp(  # noqa: E731
+            4, "10.77.0.1", "10.77.0.2", sport, 9000, data)
+        good = task6_lab.payload(3, 5, 64)
+        for name, fn in (
+                ("tag", udp(task6_lab.payload(4, 5, 64))),
+                ("sequence", udp(task6_lab.payload(3, 4, 64))),
+                ("a byte", udp(good[:-1] + b"\0")),
+                ("length", udp(good + b"\0")),
+                ("source port", udp(good, 40004))):
+            with self.subTest(name):
+                self.unproven("no crossing explains", tun_a=rebuild(fn))
+                self.unproven("no crossing explains", tun_b=rebuild(fn))
+        self.assertEqual(self.verdict("PASS", {"tun-a": rebuild(udp(good))})[0][
+            "reverse_delivered"], 20)
+
+    def test_stream_missing_on_b_tunnel(self):
+        self.unproven("no crossing explains", tun_b=self.between(1030.99, 1031))
+
+    def test_one_crossing_is_one_delivery(self):
+        self.unproven("no crossing explains", tun_a=lambda rows: rows + [
+            (t + 0.0001, ip) for t, ip in rows if 1030 < t < 1032])
+
+    def test_a_lost_stream_is_a_measured_failure(self):
+        # Every capture agrees that B sent and R dropped, or that A lost it.
+        some = tuple(range(8, 20))
+        block, why = self.verdict("FAIL", {"tun-a": self.between(1036, 1060), "ra": self.edit(
+            self.STREAM, lambda t, data, _: [], some)})
+        self.assertEqual((block["dropped_us"], block["reverse_delivered"]), ([128, 208], 8))
+        self.assertIn("reverse_gap_max_s", json.dumps(why))
+        block, why = self.verdict("FAIL", {"tun-a": self.between(1036, 1060)})
+        self.assertEqual((block["dropped_us"], block["reverse_delivered"]), ([208], 8))
+        self.assertIn("reverse_gap_max_s", json.dumps(why))
+
+    def test_capture_edge(self):
+        # Captures that stop just before the phase does: the last packets,
+        # whatever is missing of them, are reported apart.
+        cut = {"tun-b": 1059, "rb": 1059, "ra": 1058.9965, "tun-a": 1058.5}
+        captures = {n: lambda rows, t=t: [r for r in rows if r[0] < t] + (
+            [(1058.4, _udp(4, "10.77.0.2", "10.77.0.1", 40000, 9999, b"x"))]
+            if n == "tun-a" else []) for n, t in cut.items()}
+        block, _ = self.verdict("PASS", captures)
+        self.assertEqual((block["reverse_delivered"], block["at_edge"]), (19, 1))
+
+
+def reverse_gap(gap):
+    """The tunnel-host cell's captures with `gap` s between two deliveries of
+    the reverse stream, those at 29 and 39 s: B sends nothing between them."""
+    def edit(rows):
+        moved = lambda ts: ts + gap - 10 if 1038.9 < ts < 1039.1 else ts  # noqa: E731
+        return [(moved(ts), ip) for ts, ip in rows if not 1030.5 < ts < 1037.5]
+    return {"captures": dict.fromkeys(("tun-b", "rb", "ra", "tun-a"), edit)}
+
+
+class ResponderReverseGapTests(unittest.TestCase):
+    """The longest silence of the reverse stream against its limit, 10 s."""
+
+    def test_the_limit_is_not_rounded(self):
+        for gap, want in ((9.9996, "PASS"), (10.0, "PASS"), (10.000001, "FAIL"),
+                          (10.0004, "FAIL"), (10.001, "FAIL")):
+            with self.subTest(gap=gap):
+                obs, status, why = r_verdict(self, "t7-r-tunnel-host", **reverse_gap(gap))
+                block = obs["ack_block"]
+                self.assertEqual((block["reverse_gap_max_s"], block["reverse_delivered"]),
+                                 (gap, 16))
+                self.assertEqual((status, why), (want, [] if want == "PASS" else [
+                    "ack_block.reverse_gap_max_s = %s, not <= 10" % gap]))
+
+
+class ResponderManifestTests(unittest.TestCase):
+    def test_section_valid_and_complete(self):
+        self.assertEqual(echo_stage.validate(manifest(), R_STAGE), [])
+        self.assertEqual([c["id"] for c in responder_section()["cells"]], list(rlab.MANDATORY))
+        self.assertTrue(all(c["mandatory"] for c in responder_section()["cells"]))
+        self.assertEqual(set(rlab.CELLS), set(rlab.MANDATORY))
+        # The other stages' sections are judged by their own records only.
+        self.assertEqual(echo_stage.validate(manifest()), [])
+        self.assertEqual(matrix.validate(manifest()), [])
+
+    def test_invalid_sections(self):
+        for edit, why in (
+                (lambda s: s["cells"].pop(0), "missing"),
+                (lambda s: s["cells"][0].update(mandatory=False), "mandatory"),
+                (lambda s: s["cells"][0].update(id="t7-r-other"), "unknown cell"),
+                (lambda s: s["named_tests"]["names"].remove(rstage.REQUIRED_NAMED[0]),
+                 "required named"),
+                (lambda s: s["cells"][0].update(expected_status="PASS"), "outcome key"),
+                (lambda s: s.update(stage="7.I"), "7.R"),
+                (lambda s: s.update(harness="task7-echo/13"), "harness")):
+            m = manifest()
+            edit(m["responder"])
+            errors = echo_stage.validate(m, R_STAGE)
+            self.assertTrue(any(why in e for e in errors), (why, errors))
+        m = manifest()
+        del m["responder"]
+        self.assertTrue(echo_stage.validate(m, R_STAGE))
+
+    def test_every_cell_requires_supported_evidence(self):
+        for c in responder_section()["cells"]:
+            checks = {ch["metric"]: (ch["op"], ch["value"]) for ch in c["checks"]}
+            with self.subTest(c["id"]):
+                self.assertEqual(checks.get("confirmations.supported"), ("==", True))
+                self.assertEqual(checks.get("verification.supported"), ("==", True))
+                self.assertEqual(checks.get("observed.secondary_ready_seen"),
+                                 ("==", c["id"] not in NEGATIVE))
+
+    def test_responder_option_must_name_the_candidates_service(self):
+        class A:
+            responder = os.path.join(PMTU, "task7_responder.py")
+        self.assertIsNone(rstage.prepare(A))
+        for other in (None, os.path.join(PMTU, "task7_echo.py"), "/nonexistent"):
+            A.responder = other
+            self.assertIn("not the candidate's test service", rstage.prepare(A))
+
+
+class ResponderCellTests(unittest.TestCase):
+    """Each cell's own rules, on synthetic witnesses derived from the files."""
+
+    def check(self, cid, want, text=None, **edit):
+        obs, status, why = r_verdict(self, cid, **edit)
+        self.assertEqual(status, want, why)
+        if text:
+            self.assertIn(text, json.dumps([why, obs.get("confirmations"), obs.get("incomplete")]))
+        return obs
+
+    def test_every_story_passes(self):
+        for cid in rlab.MANDATORY:
+            with self.subTest(cid):
+                self.check(cid, "PASS")
+
+    def test_service_acceptance_is_not_client_evidence(self):
+        # The status claims a size whose request the service accepted and
+        # answered, but R dropped the returning datagram.
+        reqs = [dict(r) for r in R_STORIES["t7-r-tunnel-host"]["reqs"]]
+        reqs[2]["back"] = False
+        obs = self.check("t7-r-tunnel-host", "INCOMPLETE", "no returning datagram", reqs=reqs)
+        self.assertEqual(obs["service"]["accepted"], 6, "the service did accept it")
+        # And one confirmed only after the block, on a new session.
+        late = R_STORIES["t7-r-tunnel-host"]["samples"] + [
+            (55, r_status("search", "r", 1200, 1200, "ready", (7, 4, 4, 0), 3, 7,
+                          "responder_tunnel_host"))]
+        self.check("t7-r-tunnel-host", "FAIL", "ack_block", samples=late)
+
+    def test_confirmation_needs_its_own_exact_exchange(self):
+        cid = "t7-r-tunnel-host"
+        base = R_STORIES[cid]["reqs"]
+        self.check(cid, "INCOMPLETE", "no request of L 1440",
+                   reqs=base[:2] + [q(12, 1200)] + base[3:])
+        # The right request, carried by a datagram of another size.
+        def other_carrier(rows):
+            out = []
+            for ts, ip in rows:
+                if len(ip) == 1500:
+                    ip = _udp(4, "10.240.1.1", "10.241.1.2", task6_lab.WG_A, task6_lab.WG_B,
+                              ip[28:-16])
+                out.append((ts, ip))
+            return out
+        self.check(cid, "FAIL", "without_carrier", captures={"ra": other_carrier,
+                                                             "rb": other_carrier})
+
+    def test_forged_and_altered_protocol_bytes(self):
+        cid = "t7-r-tunnel-host"
+
+        def flip(index, at):
+            """The `index`-th packet from/to the service with one payload
+            byte changed and its UDP checksum absent."""
+            def edit(rows):
+                rows, n = sorted(rows, key=lambda r: r[0]), 0
+                for j, (ts, ip) in enumerate(rows):
+                    if 4797 in struct.unpack("!HH", ip[20:24]) and ip[28:36] == codec.R_MAGIC:
+                        if n == index:
+                            ip = bytearray(ip)
+                            ip[28 + at] ^= 1
+                            ip[26:28] = b"\0\0"
+                            rows[j] = (ts, bytes(ip))
+                            return rows
+                        n += 1
+                raise AssertionError("no such packet")
+            return edit
+        # An ACK that is not the logged one; a request the log did not see.
+        self.check(cid, "INCOMPLETE", "ACKs on the wire", captures={"tun-b": flip(1, 140)})
+        self.check(cid, "INCOMPLETE", "different datagrams", captures={"tun-b": flip(0, 100)})
+        # Protocol bytes on A's own tunnel: a leak, whatever else holds.
+        leaked = codec.udp_packet(socket.inet_aton("10.77.0.1"), socket.inet_aton("10.77.0.2"),
+                                  4797, 50007, codec.r_vectors() and codec.r_ack(
+                                      codec.r_request(144, 204, 172, bytes(32)), bytes(32)))
+        self.check(cid, "FAIL", "protocol_on_a_tun",
+                   captures={"tun-a": lambda rows: rows + [(1010.0, leaked)]})
+
+    def test_service_log_must_join_its_capture(self):
+        cid = "t7-r-tunnel-host"
+
+        def drop(events):
+            i = next(i for i, e in enumerate(events) if e.get("verdict") == "accepted")
+            events[-1]["counts"]["accepted"] -= 1
+            return events[:i] + events[i + 1:]
+
+        def relabel(old, new):
+            def edit(events):
+                e = next(e for e in events if e.get("verdict") == old)
+                e["verdict"] = new
+                c = events[-1]["counts"]
+                c[old] -= 1
+                c[new] = c.get(new, 0) + 1
+                events[-1]["counts"] = {k: v for k, v in c.items() if v}
+                return events
+            return edit
+        for log, why in ((drop, "different datagrams"),
+                         (relabel("accepted", "tag"), "bytes give (authentic)"),
+                         (relabel("accepted", "rate"), "rate that was not used"),
+                         (relabel("accepted", "replay"), "new sequence number a replay"),
+                         (relabel("accepted", "header"), "bytes give (authentic)"),
+                         (relabel("accepted", "key_id"), "bytes give (authentic)"),
+                         (relabel("header", "accepted"), "bytes give (header)"),
+                         (relabel("header", "rate"), "bytes give (header)"),
+                         (relabel("header", "length"), "bytes give (header)"),
+                         (lambda e: e[:-1], "no final stop"),
+                         (lambda e: e[1:], "one start"),
+                         (lambda e: [dict(e[0], bind="10.77.0.9")] + e[1:], "is of 10.77.0.9"),
+                         (lambda e: e[:-1] + [dict(e[-1], counts={})], "stop record counts")):
+            self.check(cid, "INCOMPLETE", why, log=log)
+        self.check(cid, "INCOMPLETE", "test service", cell={"service_sha256": "0" * 64})
+        self.check(cid, "INCOMPLETE", "error stream", files={"service.err": b"Traceback\n"})
+
+    def test_unanswered_request_is_no_header_reject(self):
+        """The blocked-ACK cell needs one datagram refused for its header. An
+        authentic request the service left unanswered is not one, whatever
+        its log calls it."""
+        cid = "t7-r-tunnel-host"
+        reqs = [dict(r) for r in R_STORIES[cid]["reqs"]]
+        self.check(cid, "PASS", reqs=reqs)
+
+        def silent(rows):
+            return [r for r in rows if not (r[1][20:22] == b"\x12\xbd" and 1041.5 < r[0])]
+        for verdict in ("header", "length", "fields", "tag", "rate", "replay"):
+            def relog(events, verdict=verdict):
+                e = [e for e in events if e.get("verdict") == "accepted"][-1]
+                e.update(verdict=verdict, ack_sha256=None, ack_len=None)
+                c = events[-1]["counts"]
+                c["accepted"] -= 1
+                c[verdict] = c.get(verdict, 0) + 1
+                return events
+            self.check(cid, "INCOMPLETE", "the service", reqs=reqs, log=relog,
+                       captures={"tun-b": silent})
+
+    def test_service_verdicts_follow_the_contracts_order(self):
+        """Section 8.5's steps from the bytes alone: each defect by its own
+        name, two at once by the earlier step's."""
+        k_req = bytes([5]) * 32
+        keys = {7: (k_req, bytes(32))}
+        good = codec.r_request(148, 208, 176, k_req, 7, b"e" * 16, b"n" * 16, 3)
+
+        def put(at, value, data=good):
+            return data[:at] + value + data[at + len(value):]
+        cases = [(good, None), (good[:143], "length"), (put(0, b"X"), "header"),
+                 (put(8, b"\2"), "header"), (put(9, b"\2"), "header"), (put(10, b"\x51"), "header"),
+                 (put(12, b"\x08"), "key_id"), (put(64, b"\0"), "payload_len"),
+                 (put(60, b"\0"), "inner_len"), (put(68, b"\1"), "fields"),
+                 (put(72, b"\1"), "fields"), (put(80, b"\1"), "fields"),
+                 (put(16, bytes(16)), "fields"), (put(32, bytes(16)), "fields"),
+                 (put(48, bytes(8)), "fields"), (put(56, b"\1"), "tag"), (put(147, b"\0"), "tag")]
+        import task7_responder
+        service = task7_responder.Responder({7: bytes([9]) * 32}, 0.0)
+        service.keys[7].k_req = k_req
+        for data, want in cases:
+            self.assertEqual(rlab.request_verdict(data, keys), want)
+            self.assertEqual(service.answer(data, 0.0)[1], want or "accepted")
+        self.assertEqual(rlab.request_verdict(put(64, b"\0", put(12, b"\x08")), keys), "key_id")
+        self.assertEqual(rlab.request_verdict(good, {}), "key_id")
+
+    def test_service_log_times_and_held_keys(self):
+        cid = "t7-r-rotation"
+        self.check(cid, "PASS")
+
+        def at(event, n, t):
+            def edit(events):
+                [e for e in events if e["event"] == event][n]["t"] = t
+                return sorted(events, key=lambda e: (e["event"] == "stop", e["t"]))
+            return edit
+        k = 1000.0 * (rlab.MANDATORY.index(cid) + 1)
+
+        def field(name, value, verdict="accepted"):
+            def edit(events):
+                next(e for e in events if e.get("verdict") == verdict)[name] = value
+                return events
+            return edit
+        for log in [field(*x) for x in (
+                ("seq", 999), ("sport", 1), ("len", 1), ("src", "10.77.0.9"), ("kind", 2),
+                ("key_id", 8), ("epoch", "00" * 16), ("ack_len", 145), ("ack_sha256", None))]:
+            self.check(cid, "INCOMPLETE", "contradicts its datagram", log=log)
+        for name, value in (("ack_len", 144), ("ack_sha256", "0" * 64), ("seq", 1)):
+            self.check("t7-r-tunnel-host", "INCOMPLETE", "contradicts its datagram",
+                       log=field(name, value, "header"))
+
+        def swap(events):
+            i = [i for i, e in enumerate(events) if e["event"] == "datagram"][:2]
+            events[i[0]], events[i[1]] = events[i[1]], events[i[0]]
+            return events
+        for log, why in (
+                # The new key loaded only after its first acceptance.
+                (lambda e: at("reload", 0, k + 40.5)(at("reload", 1, k + 40.6)(e)),
+                 "bytes give (key_id)"),
+                # The old key removed while its requests are still accepted.
+                (lambda e: at("reload", 1, k + 10.6)(at("reload", 0, k + 10.5)(e)),
+                 "bytes give (key_id)"),
+                (at("reload", 0, k + 20.05), "this run's times"),
+                (at("reload", 1, k + 20.05), "this run's times"),
+                (at("start", 0, k + 5), "this run's times"),
+                (at("stop", 0, k + 99), "this run's times"),
+                (at("stop", 0, k + 1), "time order"),
+                (swap, "time order")):
+            self.check(cid, "INCOMPLETE", why, log=log)
+        self.check("t7-r-no-service", "PASS")
+        self.check("t7-r-tunnel-host", "INCOMPLETE", "reloaded 1 times", log=lambda e: e[:-1] + [
+            {"event": "reload", "t": e[-1]["t"], "keys": [7]}] + e[-1:])
+
+    def test_offloaded_checksums_pass_only_for_the_services_own_packets(self):
+        cid, seen = "t7-r-tunnel-host", []
+
+        def rewrite(port_at, value):
+            """The first packet whose port at `port_at` is the service's,
+            its UDP checksum field set by `value`."""
+            def edit(rows):
+                rows = sorted(rows, key=lambda r: r[0])
+                for j, (ts, ip) in enumerate(rows):
+                    if ip[port_at:port_at + 2] == struct.pack("!H", 4797) \
+                            and ip[28:36] == codec.R_MAGIC:
+                        seen.append(ip[26:28])
+                        rows[j] = (ts, ip[:26] + value(ip) + ip[28:])
+                        return rows
+                raise AssertionError("no such packet")
+            return edit
+
+        def partial(ip):
+            return struct.pack("!H", _csum(ip[12:20] + struct.pack("!HH", 17, len(ip) - 20))
+                               ^ 0xFFFF)
+
+        def wrong(ip):
+            return bytes([ip[26] ^ 1, ip[27]])
+        # The ACK's field is the offloaded form already; a request never is.
+        self.check(cid, "PASS", captures={"tun-b": rewrite(20, partial)})
+        self.assertEqual(len(seen), 1)
+        self.check(cid, "INCOMPLETE", "undecodable", captures={"tun-b": rewrite(20, wrong)})
+        self.check(cid, "INCOMPLETE", "undecodable", captures={"tun-b": rewrite(22, partial)})
+
+    def test_ack_block_needs_a_live_reverse_direction(self):
+        # The stream's deliveries stop while the capture goes on: measured.
+        self.check("t7-r-tunnel-host", "FAIL", "reverse_gap_max_s", captures={
+            "tun-a": lambda rows: [r for r in rows if not 1040 < r[0] < 1060]})
+        # The capture itself stops: nothing is known of the rest.
+        for name in rlab.CAPTURES:
+            self.check("t7-r-tunnel-host", "INCOMPLETE", "a capture ends", captures={
+                name: lambda rows: [r for r in rows if r[0] < 1050]})
+
+    def test_blocked_acks_stay_distinct_from_the_reverse_stream(self):
+        cid = "t7-r-tunnel-host"
+        block = self.check(cid, "PASS")["ack_block"]
+        self.assertEqual((block["acks_on_b_tunnel"], block["acks_credited"], block["dropped"]),
+                         (3, 0, 3))
+        self.assertEqual((block["dropped_us"], block["crossed_us"]), ([208], [128]))
+        # One ACK that crossed R is a leak in the block, whatever the client says.
+        reqs = [dict(r) for r in R_STORIES[cid]["reqs"]]
+        reqs[-1]["back"] = True
+        obs = self.check(cid, "FAIL", "ack_block.acks_credited", reqs=reqs)
+        self.assertEqual(obs["ack_block"]["crossed_us"], [128, 208])
+
+        # A stream of an ACK's size could not be told from one.
+        def widen(rows):
+            return [(ts, _udp(4, "10.241.1.2", "10.240.1.1", task6_lab.WG_B, task6_lab.WG_A,
+                              ip[28:] + bytes(80)) if len(ip) == 28 + 128 else ip)
+                    for ts, ip in rows]
+        self.check(cid, "FAIL", "ack_block.crossed_us", captures={"ra": widen, "rb": widen})
+
+    def test_negative_cells_accept_nothing(self):
+        up = r_up((1200,))
+        for cid in ("t7-r-no-service", "t7-r-wrong-credential"):
+            self.check(cid, "FAIL", "r_confirmed_max", samples=up + R_STORIES[cid]["samples"])
+        # A wrong-credential run whose requests really were under that key.
+        self.check("t7-r-wrong-credential", "INCOMPLETE", "bytes give (authentic)",
+                   **self.right_key_story())
+
+    def test_negative_cells_show_supported_silence(self):
+        cells = {c["id"]: c for c in responder_section()["cells"]}
+        for cid in NEGATIVE:
+            obs, status, why = r_verdict(self, cid, samples=R_WAITING)
+            self.assertEqual((status, why), ("PASS", []))
+            for judged in ("confirmations", "verification"):
+                with self.subTest(cid, without=judged):
+                    less = dict(obs, **{judged: {k: v for k, v in obs[judged].items()
+                                                 if k != "supported"}})
+                    self.assertEqual(matrix.evaluate_cell(cells[cid], less),
+                                     ("INCOMPLETE", ["missing metric %s.supported" % judged]))
+            for name, (edit, want, reasons) in R_TRANSIENT.items():
+                with self.subTest(cid, name=name):
+                    samples = bound(R_WAITING)
+                    edit(samples)
+                    _, status, why = r_verdict(self, cid, samples=samples)
+                    self.assertEqual(status, {1: "FAIL", 3: "INCOMPLETE"}[want], why)
+                    self.assertIn(reasons[0], " ".join(why))
+
+    @staticmethod
+    def right_key_story():
+        """Captures in which every request is signed with the key the
+        service holds, against a log that calls them badly tagged."""
+        k_req = codec.r_keys(rlab.credential("t7-r-wrong-credential", 7, True), 7)[0]
+
+        def resign(rows):
+            out = []
+            for ts, ip in rows:
+                if ip[28:36] == codec.R_MAGIC:
+                    body = ip[28:-32]
+                    ip = ip[:26] + b"\0\0" + body + codec.r_mac(k_req, b"request", body)
+                out.append((ts, ip))
+            return out
+
+        def relog(events):
+            import task7_responder
+            for n, e in enumerate(x for x in events if x["event"] == "datagram"):
+                body = codec.r_request(148, 208, 176, k_req, 7, bytes([7]) * 16,
+                                       bytes([n + 1]) * 16, n + 1)
+                assert task7_responder.request_tag(k_req, body[:-32]) == body[-32:]
+                e["sha256"] = hashlib.sha256(body).hexdigest()
+            return events
+        return {"captures": {"tun-b": resign}, "log": relog}
+
+    def test_beyond_peer_needs_s(self):
+        cid = "t7-r-beyond-peer"
+        # A size above the segment that S never saw cannot be confirmed.
+        samples = R_STORIES[cid]["samples"] + [
+            (14.5, r_status("search", "r", 1200, 1200, "ready", (4, 3, 3, 0), 1, 7,
+                            "responder_tunnel_plus_path"))]
+        self.check(cid, "FAIL", "r_confirmed_max", samples=samples)
+
+        def early(rows):
+            return [(ts - 0.5 if i == 0 else ts, ip) for i, (ts, ip) in enumerate(rows)]
+        self.check(cid, "INCOMPLETE", "precedes B's request", captures={"s": early})
+
+    def test_rotation_rules(self):
+        cid = "t7-r-rotation"
+        base, samples = R_STORIES[cid]["reqs"], R_STORIES[cid]["samples"]
+        self.check(cid, "FAIL", "old_key_requests_after", reqs=base + [q(45, 176, 7)])
+        self.check(cid, "FAIL", "new_key_requests_before", reqs=base + [q(15, 176, 8)])
+        # A raise before new evidence, and a claim kept across the change.
+        raised = [(t, dict(s, pmtu_operational_u="1300") if t == 35 else s) for t, s in samples]
+        self.check(cid, "FAIL", "operational_raised", samples=raised)
+        kept = [(t, r_status("search", "r", 1200, 1200, "ready", (2, 2, 2, 0), 1, 8,
+                             "responder_tunnel_host") if t == 35 else s) for t, s in samples]
+        self.check(cid, "FAIL", "first_after", samples=kept)
+
+    def test_envelope_rules(self):
+        cid = "t7-r-awg31-envelope"
+        obs = self.check(cid, "PASS")
+        self.assertEqual(obs["envelope"]["requests_and_acks"],
+                         [[272, 300], [1200, 777], [1328, 640], [1360, 1100]])
+        self.assertEqual(obs["envelope"]["smallest_possible"], 272)
+        # A keepalive beside a return: which datagram held the ACK is open.
+        t = 1000.0 * (rlab.MANDATORY.index(cid) + 1) + 12
+        k = rlab.MANDATORY.index(cid) + 1
+        a4, b4 = echo_lab.lab_endpoints(k)
+        other = _udp(4, b4, a4, task6_lab.WG_B, task6_lab.WG_A, _outer(64, 12, 1, 500))
+        self.check(cid, "INCOMPLETE", "not attributable", captures={
+            "rb": lambda rows: rows + [(t + 0.010, other)],
+            "ra": lambda rows: rows + [(t + 0.012, other)]})
+        # A return of ordinary size only: no envelope was exercised.
+        self.check(cid, "FAIL", "envelope", reqs=[
+            dict(r, back_u=272) for r in R_STORIES[cid]["reqs"]])
+
+    def test_a_secret_in_any_witness_fails(self):
+        cid = "t7-r-rotation"
+        secret = rlab.credential(cid, 8)
+        for name, data in (("a-candidate.log", secret.hex().upper().encode() + b"\n"),
+                           ("a-candidate.log", codec.r_keys(secret, 8)[1])):
+            obs = self.check(cid, "FAIL", "exposed", files={name: data})
+            self.assertEqual(obs["exposed"], ["a-log"])
+
+
+def recount(samples, counts):
+    """`samples` with the verified (and claimed) count at the given times."""
+    out = []
+    for t, st in samples:
+        if t in counts:
+            st = dict(st, pmtu_secondary_claims=re.sub(
+                "claimed:[0-9]+,verified:[0-9]+", "claimed:%d,verified:%d" % ((counts[t],) * 2),
+                st["pmtu_secondary_claims"]))
+        out.append((t, st))
+    return out
+
+
+ROTATION = R_STORIES["t7-r-rotation"]["samples"]
+R_READINESS = r_status("readiness", "r", None, 1200, "pending", (2, 2, 2, 0), 1, 8)
+R_PRIMARY = r_status("capability", "e", None, 1200, "configured", (2, 2, 2, 0), 1, 8)
+# The rotation cell's samples: E at 5, readiness at 10.5 and U1200 at 11.5
+# under the old key; switched at 20.1; E at 35, readiness at 40.5 and U1200 at
+# 41.5 under the new one, whose requests go out at 40 and 41.
+BEFORE_35, FROM_40 = [x for x in ROTATION if x[0] < 35], [x for x in ROTATION if x[0] > 35]
+# What replaces the sample at 35 when E is not seen first, and the exit: a
+# sign of tier R sooner than E can fail is a measured violation, a later one
+# leaves the order unknown.
+R_UNORDERED = {
+    "R at once": ([(20.2, R_READINESS), (35, R_READINESS)], 1),
+    "R at once, E later": ([(20.2, R_READINESS), (35, R_PRIMARY)], 1),
+    "R at 14.9 s": ([(35, R_READINESS)], 3),
+    "R at 11.9 s, E later": ([(32, R_READINESS), (35, R_PRIMARY)], 3),
+    "nothing": ([], 3),
+    "E only after the request": ([(40.2, R_PRIMARY)], 3),
+}
+# Verified counts at 40.5 and 41.5 that do not carry the new key's claims
+# (3 and 4 do), and what the evaluator says.
+R_UNCOUNTED = {
+    "frozen": ({40.5: 2, 41.5: 2}, "readiness shown at"),
+    "one short": ({40.5: 3, 41.5: 3}, "U1200 shown at"),
+    "one short, then the final count": ({40.5: 2, 41.5: 4}, "readiness shown at"),
+    "one behind": ({40.5: 2, 41.5: 3}, "readiness shown at"),
+    "back below the old count": ({40.5: 1, 41.5: 2}, "ran back"),
+    "back by one": ({40.5: 3, 41.5: 2}, "ran back"),
+    "one too many": ({40.5: 3, 41.5: 5}, "witnessed"),
+}
+
+
+class ResponderRotationOrderTests(unittest.TestCase):
+    """E first after a rotation is seen in the samples, before tier R."""
+
+    cid = "t7-r-rotation"
+
+    def judged(self, samples, **edit):
+        return r_verdict(self, self.cid, samples=samples, **edit)
+
+    def test_primary_seen_first(self):
+        obs, status, why = self.judged(ROTATION)
+        self.assertEqual((status, why), ("PASS", []))
+        rot = obs["rotation"]
+        self.assertEqual((rot["primary_first"], rot["primary_after_s"], rot["first_r_after_s"]),
+                         (True, 14.9, 19.9))
+
+    def test_no_primary_first(self):
+        for name, (samples, want) in R_UNORDERED.items():
+            with self.subTest(name):
+                obs, status, why = self.judged(BEFORE_35 + samples + [
+                    x for x in FROM_40 if x[0] > (samples or [(0,)])[-1][0]])
+                self.assertEqual(status, {1: "FAIL", 3: "INCOMPLETE"}[want], why)
+                self.assertNotIn("primary_first", obs["rotation"])
+                self.assertIn("primary_missing", obs["rotation"])
+                self.assertIn("first_r_after_s" if want == 1 else "primary_first", " ".join(why))
+
+    def test_what_is_no_primary(self):
+        # Another state, tier or key, a responder already selected, a size
+        # still confirmed, or a field that is not there.
+        good = R_PRIMARY
+        for name, st in {
+                "state": dict(good, pmtu_state="recovery"), "tier": dict(good, pmtu_tier="l"),
+                "old key": dict(good, pmtu_secondary_key_id="7"),
+                "selected": dict(good, pmtu_secondary_state="ready"),
+                "confirmed": dict(good, pmtu_confirmed_u="1200"),
+                "no state": {k: v for k, v in good.items() if k != "pmtu_state"},
+                "no tier": {k: v for k, v in good.items() if k != "pmtu_tier"},
+                "no key": {k: v for k, v in good.items() if k != "pmtu_secondary_key_id"},
+                "no secondary state": {k: v for k, v in good.items()
+                                       if k != "pmtu_secondary_state"}}.items():
+            with self.subTest(name):
+                obs, status, why = self.judged(BEFORE_35 + [(35, st)] + FROM_40)
+                self.assertNotEqual(status, "PASS")
+                self.assertNotIn("primary_first", obs.get("rotation", {}))
+
+    def test_polling(self):
+        # Any one sample of E is enough, many are one observation, and E's
+        # recovery or tier R's own wait may follow it.
+        wait = dict(R_PRIMARY, pmtu_state="recovery")
+        for name, samples in {
+                "early": [(20.1, R_PRIMARY)], "late": [(39.9, R_PRIMARY)],
+                "many": [(t, R_PRIMARY) for t in range(21, 40)],
+                "then recovery": [(21, R_PRIMARY), (36, wait)],
+                "then the wait": [(21, R_PRIMARY), (39.9, R_READINESS)]}.items():
+            with self.subTest(name):
+                _, status, why = self.judged(BEFORE_35 + samples + FROM_40)
+                self.assertEqual((status, why), ("PASS", []))
+
+    def early(self, source, delay):
+        """The rotation with its first sign of tier R `delay` s after the
+        switch at 20.1 s, in the samples or as the new key's request."""
+        at, seen = 20.1 + delay, BEFORE_35 + [(25, R_PRIMARY)]
+        if source == "sample":
+            return dict(samples=seen + [(at, R_READINESS)] + FROM_40)
+        reqs = R_STORIES[self.cid]["reqs"]
+        return dict(samples=seen + FROM_40, reqs=reqs[:2] + [q(at, 176, 8)] + reqs[3:])
+
+    def test_the_minimum_is_not_rounded(self):
+        for source, name in (("sample", "first_r_shown_after_s"),
+                             ("request", "first_new_request_after_s")):
+            for delay, want in ((9.999, "FAIL"), (9.9996, "FAIL"), (9.999999, "FAIL"),
+                                (10.0, "PASS"), (10.000001, "PASS"), (11, "PASS")):
+                with self.subTest(source, delay=delay):
+                    obs, status, why = self.judged(**self.early(source, delay))
+                    rot = obs["rotation"]
+                    self.assertEqual((rot["first_r_after_s"], rot.get(name),
+                                      rot["primary_first"]),
+                                     (delay, delay, True))
+                    self.assertEqual(status, want, why)
+                    if want == "FAIL":
+                        self.assertIn("rotation.first_r_after_s = %s" % delay, " ".join(why))
+
+    def test_the_earlier_sign_counts(self):
+        both = self.early("request", 12)
+        both["samples"] = self.early("sample", 9.9996)["samples"]
+        self.assertEqual(self.judged(**both)[1], "FAIL")
+        both = self.early("request", 9.9996)
+        both["samples"] = self.early("sample", 12)["samples"]
+        self.assertEqual(self.judged(**both)[1], "FAIL")
+        # No sign at all is no measurement.
+        obs, status, why = self.judged(BEFORE_35 + [(35, R_PRIMARY)],
+                                       reqs=R_STORIES[self.cid]["reqs"][:2])
+        self.assertIsNone(obs["rotation"]["first_r_after_s"])
+        self.assertNotEqual(status, "PASS")
+
+    def test_a_new_session_too(self):
+        up = r_up((1200,), start=40, key=8, verified=2, generation=2)
+        self.assertEqual(self.judged(BEFORE_35 + up)[1:], ("PASS", []))
+
+
+class ResponderVerificationTests(unittest.TestCase):
+    """What tier R shows needs ACKs the client itself counted as verified."""
+
+    def judged(self, samples, cid="t7-r-rotation", **edit):
+        return r_verdict(self, cid, samples=samples, **edit)
+
+    def passes(self, samples, claims, cid="t7-r-rotation", **edit):
+        obs, status, why = self.judged(samples, cid, **edit)
+        self.assertEqual((status, why), ("PASS", []), obs.get("verification"))
+        self.assertEqual([c["claim"] for c in obs["verification"]["claims"]], claims)
+
+    def test_uncounted_claims_of_the_new_key(self):
+        for name, (counts, text) in R_UNCOUNTED.items():
+            with self.subTest(name):
+                obs, status, why = self.judged(recount(ROTATION, counts))
+                self.assertEqual(status, "INCOMPLETE", why)
+                said = json.dumps([obs.get(k, {}).get("unsupported")
+                                   for k in ("verification", "confirmations")])
+                self.assertIn(text, said)
+
+    def test_a_late_increment_does_not_help(self):
+        # The count is complete one sample later, and in the end.
+        end = r_status("complete", "r", 1200, 1200, "ready", (4, 4, 4, 0), 1, 8,
+                       "responder_tunnel_host")
+        samples = recount(ROTATION, {41.5: 3}) + [(42.5, end), (55, end)]
+        obs, status, why = self.judged(samples)
+        self.assertEqual(status, "INCOMPLETE", why)
+        self.assertEqual(obs["final"]["claims"]["verified"], 4)
+        self.assertEqual(len(obs["verification"]["unsupported"]), 1)
+        self.assertIn("U1200 shown at", obs["verification"]["unsupported"][0])
+
+    def test_missing_counts(self):
+        for name, edit in {
+                "no line": lambda s: s.pop("pmtu_secondary_claims"),
+                "no verified": lambda s: s.update(
+                    pmtu_secondary_claims="requests:4,claimed:4,unowned:0"),
+                "no number": lambda s: s.update(
+                    pmtu_secondary_claims="requests:4,claimed:4,verified:x,unowned:0"),
+                "no key": lambda s: s.pop("pmtu_secondary_key_id")}.items():
+            with self.subTest(name):
+                st = dict(ROTATION[-1][1])
+                edit(st)
+                _, status, why = self.judged(ROTATION[:-1] + [(41.5, st)])
+                self.assertNotEqual(status, "PASS", why)
+
+    def test_polls_may_repeat_or_aggregate(self):
+        both = ["readiness", "U1200"] * 2
+        self.passes(ROTATION, both)
+        self.passes(sorted(ROTATION + [(t + 0.2, st) for t, st in ROTATION],
+                           key=lambda x: x[0]), both)
+        # One sample shows readiness and the size at once, with both counts.
+        merged = [x for x in ROTATION if x[0] != 40.5]
+        self.passes(merged, both)
+        for n in (2, 3):
+            obs, status, why = self.judged(recount(merged, {41.5: n}))
+            self.assertEqual(status, "INCOMPLETE", why)
+            self.assertEqual(len(obs["verification"]["unsupported"]), 4 - n)
+
+    def test_the_other_positive_cells(self):
+        for cid in ("t7-r-tunnel-host", "t7-r-beyond-peer", "t7-r-awg31-envelope"):
+            samples = R_STORIES[cid]["samples"]
+            self.assertEqual(self.judged(samples, cid)[1], "PASS")
+            sized = [t for t, st in samples if st["pmtu_confirmed_u"] not in ("none", "")]
+            for t in sized[:2]:
+                with self.subTest(cid, t=t):
+                    n = [rlab.summarize(st, rlab.UNMATCHED)["claims"]["verified"]
+                         for x, st in samples if x < t][-1]
+                    obs, status, why = self.judged(recount(samples, {t: n}), cid)
+                    self.assertEqual(status, "INCOMPLETE", why)
+                    self.assertIn("no increment of its own",
+                                  " ".join(obs["verification"]["unsupported"]))
+
+    def test_the_negative_cells_claim_nothing(self):
+        for cid in ("t7-r-no-service", "t7-r-wrong-credential"):
+            self.passes(R_STORIES[cid]["samples"], [], cid)
+
+    # The rule itself, on exchanges and counts alone.
+
+    def rule(self, exch, samples):
+        """`exch`: (key, L, request, returned) and perhaps its epoch, else a
+        new one with each readiness; `samples`: (t, generation, key, verified,
+        secondary state, confirmed U) and perhaps fields of their own."""
+        epochs = [sum(1 for e in exch[:i + 1] if e[1] == 176) for i in range(len(exch))]
+        exch = [{"key_id": e[0], "len": e[1], "t_request": e[2], "t_returned": e[3], "seq": i,
+                 "epoch": (tuple(e[4:]) or (n,))[0]}
+                for i, (e, n) in enumerate(zip(exch, epochs), 1)]
+        raw = [(t, dict(r_status("search", "r" if state == "ready" else "e", u, u or 1200, state,
+                            (n, n, n, 0), g, k, "responder_tunnel_host"), **dict(*own)))
+               for t, g, k, n, state, u, *own in samples]
+        got = rlab.verification(bound(raw), exch, 0, 0.0)
+        self.assertEqual("supported" in got, not got["unsupported"])
+        return got["unsupported"]
+
+    def test_one_increment_carries_one_claim(self):
+        # The ACK of a repeated size was counted before; the next size's own
+        # was not, although the total covers every claim.
+        exch = [(7, 176, 1, 1.1), (7, 1168, 2, 2.1), (7, 1168, 5, 5.1), (7, 1440, 6, 6.1)]
+        head = [(0, 1, 7, 0, "configured", None), (1.5, 1, 7, 1, "ready", None),
+                (2.5, 1, 7, 2, "ready", 1200), (5.5, 1, 7, 3, "ready", 1200)]
+        self.assertEqual(self.rule(exch, head + [(6.5, 1, 7, 4, "ready", 1472)]), [])
+        self.assertIn("U1472", " ".join(self.rule(exch, head + [(6.5, 1, 7, 3, "ready", 1472)])))
+
+    def test_no_credit_of_an_earlier_run(self):
+        # The old key's last ACK is counted together with the new key's: of
+        # three increments one is the old one's.
+        exch = [(7, 176, 1, 1.1), (7, 1168, 2, 2.1),
+                (8, 176, 60, 60.1), (8, 1168, 61, 61.1)]
+        old = [(0, 1, 7, 0, "configured", None), (1.5, 1, 7, 1, "ready", None)]
+        self.assertEqual(self.rule(exch, old + [(62, 1, 8, 4, "ready", 1200)]), [])
+        self.assertEqual(len(self.rule(exch, old + [(62, 1, 8, 3, "ready", 1200)])), 1)
+        # The same between two sessions of one key.
+        exch = [(7,) + e[1:] for e in exch]
+        old = old + [(3, 1, 7, 2, "ready", 1200)]
+        self.assertEqual(self.rule(exch, old + [(62, 2, 7, 4, "ready", 1200)]), [])
+        for n in (2, 3):
+            self.assertEqual(len(self.rule(exch, old + [(62, 2, 7, n, "ready", 1200)])), 4 - n)
+        # An ACK asked for in the old session and returned in the new one may
+        # explain an increment too.
+        exch = [(7, 176, 1, 1.1), (7, 1168, 2.9, 3.2), (7, 176, 60, 60.1)]
+        old = old[:2] + [(3, 1, 7, 1, "ready", None)]
+        self.assertEqual(self.rule(exch, old + [(62, 2, 7, 3, "ready", None)]), [])
+        self.assertEqual(len(self.rule(exch, old + [(62, 2, 7, 2, "ready", None)])), 1)
+
+    def test_the_ack_of_another_key_size_or_time(self):
+        samples = [(0, 1, 7, 0, "configured", None), (19.5, 1, 7, 0, "configured", None),
+                   (20, 1, 8, 0, "configured", None), (62, 1, 8, 1, "ready", None)]
+        self.assertEqual(self.rule([(8, 176, 60, 60.1)], samples), [])
+        for wrong in ((7, 176, 60, 60.1), (8, 1168, 60, 60.1), (8, 176, 19, 60.1),
+                      (8, 176, 60, 62.1)):
+            with self.subTest(wrong):
+                self.assertIn("no ACK of its own", " ".join(self.rule([wrong], samples)))
+
+    def test_a_run_counts_no_more_than_returned_in_it(self):
+        # The total fits what returned since the start, the run's does not.
+        exch = [(7, 176, 1, 1.1), (7, 1168, 2, 2.1), (8, 176, 60, 60.1)]
+        samples = [(0, 1, 7, 0, "configured", None), (1.5, 1, 7, 1, "ready", None),
+                   (30, 1, 7, 1, "ready", None), (62, 1, 8, 3, "ready", None)]
+        self.assertIn("only 1 witnessed", " ".join(self.rule(exch, samples)))
+        # Said once, however long it lasts.
+        more = samples + [(t, 1, 8, 3, "ready", None) for t in (63, 64)]
+        self.assertEqual(self.rule(exch, more), self.rule(exch, samples))
+        samples[-1] = (62, 1, 8, 2, "ready", None)
+        self.assertEqual(self.rule(exch, samples), [])
+
+    def test_a_second_readiness_needs_a_second_ack(self):
+        samples = [(0, 1, 7, 0, "configured", None), (1.5, 1, 7, 1, "ready", None),
+                   (3, 1, 7, 1, "configured", None), (62, 1, 7, 2, "ready", None)]
+        self.assertEqual(self.rule([(7, 176, 1, 1.1), (7, 176, 60, 60.1)], samples), [])
+        self.assertEqual(len(self.rule([(7, 176, 1, 1.1)], samples)), 2)
+        # In one binding too, where the epoch stays.
+        same = {"pmtu_evidence_generation": "5"}
+        samples = [samples[0], samples[1] + (same,), (3, 1, 7, 1, "pending", None, same),
+                   samples[3] + (same,)]
+        self.assertEqual(self.rule([(7, 176, 1, 1.1, "a"), (7, 176, 60, 60.1, "a")], samples), [])
+        self.assertEqual(len(self.rule([(7, 176, 1, 1.1)], samples)), 2)
+
+
+def later(samples, t, **fields):
+    """`samples` from `t` on with other generations: `path`, `profile`,
+    `evidence` or `session` as the number to show, or None to leave out."""
+    names = {"session": "pmtu_session_generation", "key": "pmtu_secondary_key_id"}
+    fields = {names.get(k, "pmtu_%s_generation" % k): v if v is None else str(v)
+              for k, v in fields.items()}
+    return [(at, dict(st, **(fields if at >= t else {}))) for at, st in bound(samples)]
+
+
+# The rotation's samples and two repeats of its last one. Generations by then:
+# session 1, path 3, profile 1, evidence 7.
+R_LASTING = ROTATION + [(t, ROTATION[-1][1]) for t in (45, 50)]
+# A binding that changes under what tier R shows, and what the evaluator says.
+# The first four are what the controller resets on; without fresh ACKs none of
+# them keeps a claim. The rest no controller shows at all.
+R_REBOUND = {
+    "path": (dict(path=4, evidence=9), "no ACK of its own"),
+    "profile": (dict(profile=2, evidence=8), "no ACK of its own"),
+    "session": (dict(session=2, evidence=8), "no ACK of its own"),
+    "evidence alone": (dict(evidence=9), "no ACK of its own"),
+    "path, evidence kept": (dict(path=4), "path changed"),
+    "profile, evidence kept": (dict(profile=2), "profile changed"),
+    "session, evidence kept": (dict(session=2), "session changed"),
+    "path back": (dict(path=2, evidence=9), "path generation ran back"),
+    "no live path": (dict(path=0, evidence=9), "without a live binding"),
+}
+
+
+class ResponderBindingTests(unittest.TestCase):
+    """What tier R shows ends with its path, profile, session, credential and
+    evidence generation; nothing of one binding serves another."""
+
+    judged = ResponderVerificationTests.judged
+    passes = ResponderVerificationTests.passes
+    rule = ResponderVerificationTests.rule
+
+    def refused(self, samples, text, cid="t7-r-rotation", **edit):
+        obs, status, why = self.judged(samples, cid, **edit)
+        self.assertEqual(status, "INCOMPLETE", why)
+        self.assertIn(text, json.dumps(obs.get("verification", obs)))
+        return obs
+
+    def test_an_unchanged_binding_may_be_shown_again(self):
+        self.passes(R_LASTING, ["readiness", "U1200"] * 2)
+
+    def test_a_change_after_the_last_size(self):
+        for name, (fields, text) in R_REBOUND.items():
+            with self.subTest(name):
+                obs = self.refused(later(R_LASTING, 45, **fields), text)
+                self.assertIn("no ACK of its own", json.dumps(obs["verification"]))
+
+    def test_a_change_between_readiness_and_the_next_size(self):
+        # U1200's own ACK is counted, but its binding never became ready.
+        for name in ("path", "profile", "session", "evidence alone"):
+            fields, text = R_REBOUND[name]
+            with self.subTest(name):
+                obs = self.refused(later(R_LASTING, 41.5, **fields), text)
+                self.assertIn("readiness shown at", json.dumps(obs["verification"]["unsupported"]))
+
+    def test_a_generation_of_another_credential(self):
+        # The new key's fresh ACKs under the old key's evidence generation, or
+        # E's own first sample under it: neither is a later one than E's.
+        for evidence in (4, 5):
+            self.refused(later(R_LASTING, 40.5, evidence=evidence),
+                         "tier R in evidence generation %d, but E was seen in 6" % evidence)
+        self.refused(later(later(R_LASTING, 35, evidence=5), 40.5, evidence=7), "key changed")
+        back = BEFORE_35 + [(35, R_PRIMARY), (36, dict(R_PRIMARY, pmtu_evidence_generation="5"))]
+        self.refused(back + FROM_40, "evidence generation ran back")
+
+    def test_a_change_under_readiness_alone(self):
+        ready = [x for x in R_LASTING if x[0] <= 40.5]
+        ready += [(41, ready[-1][1]), (42, ready[-1][1])]
+        reqs = R_STORIES["t7-r-rotation"]["reqs"][:3]
+        self.assertEqual(self.judged(ready, reqs=reqs)[0]["verification"]["unsupported"], [])
+        obs = self.judged(later(ready, 42, evidence=9), reqs=reqs)[0]
+        self.assertIn("readiness shown at", " ".join(obs["verification"]["unsupported"]))
+
+    def test_every_field_is_required(self):
+        # Left out, or no number, for one sample, for the run or throughout.
+        for field in ("session", "key", "path", "profile", "evidence"):
+            for since in (0, 40.5, 50):
+                with self.subTest(field, since=since):
+                    self.refused(later(R_LASTING, since, **{field: None}), "is absent")
+            for value in ("none", "", "-1", "07", "1.0"):
+                with self.subTest(field, value=value):
+                    self.refused(later(R_LASTING, 40.5, **{field: value}), "is no number")
+
+    def test_the_blocked_rekey(self):
+        # The story rekeys while its ACKs are lost; a size kept across the
+        # rekey, or across a new evidence generation, has no ACK behind it.
+        cid = "t7-r-tunnel-host"
+        samples = R_STORIES[cid]["samples"]
+        self.passes(samples, ["readiness", "U1200", "U1472"], cid)
+        kept = samples[-2][1]
+        moved = lambda **fields: later(samples[:-1] + [(35, kept)], 35, **fields) + later(  # noqa: E731
+            samples, 50, evidence=8)[-1:]
+        for fields in (dict(evidence=6), dict(path=4, evidence=6), dict(profile=2, evidence=6)):
+            with self.subTest(**fields):
+                self.refused(moved(**fields), "no ACK of its own", cid)
+        # In a new session that is also a confirmation while no ACK returned.
+        obs, status, why = self.judged(moved(session=2, evidence=6), cid)
+        self.assertEqual((status, obs["ack_block"]["new_confirmations"]), ("FAIL", 1), why)
+        self.assertNotIn("supported", obs["verification"])
+
+    def test_a_new_binding_with_acks_of_its_own(self):
+        # A path change that starts over from E and asks again is supported,
+        # under its own epoch only.
+        fresh = dict(pmtu_path_generation="4", pmtu_evidence_generation="8")
+        again = dict(fresh, pmtu_evidence_generation="9")
+        samples = [(0, 1, 7, 0, "configured", None), (1.5, 1, 7, 1, "ready", None),
+                   (2.5, 1, 7, 2, "ready", 1200), (3.5, 1, 7, 2, "configured", None, fresh),
+                   (4.5, 1, 7, 2, "configured", None, fresh), (62, 1, 7, 3, "ready", None, again),
+                   (63, 1, 7, 4, "ready", 1200, again)]
+        exch = [(7, 176, 1, 1.1, "a"), (7, 1168, 2, 2.1, "a"),
+                (7, 176, 61, 61.1, "b"), (7, 1168, 62.5, 62.6, "b")]
+        self.assertEqual(self.rule(exch, samples), [])
+        old = [e[:4] + ("a",) for e in exch]
+        self.assertIn("readiness shown at", " ".join(self.rule(old, samples)))
+        # One binding asks under one epoch.
+        self.assertIn("U1200 shown at", " ".join(self.rule(
+            exch[:3] + [exch[3][:4] + ("c",)], samples)))
+
+    def test_an_epoch_of_an_earlier_binding(self):
+        # Asked and returned after the change, but under the old epoch.
+        samples = [(0, 1, 7, 0, "configured", None), (1.5, 1, 7, 1, "ready", None),
+                   (3, 2, 7, 1, "configured", None), (4, 2, 7, 1, "configured", None),
+                   (62, 2, 7, 2, "ready", None)]
+        ask = [(7, 176, 1, 1.1, "a"), (7, 176, 60, 60.1, "b")]
+        self.assertEqual(self.rule(ask, samples), [])
+        self.assertEqual(len(self.rule([ask[0], ask[1][:4] + ("a",)], samples)), 1)
+        # Even when the old binding claimed nothing with it.
+        waiting = [samples[0], (1.5, 1, 7, 1, "pending", None)] + samples[2:]
+        self.assertEqual(self.rule(ask, waiting), [])
+        self.assertEqual(len(self.rule([ask[0], ask[1][:4] + ("a",)], waiting)), 1)
+
+    def test_a_poll_is_no_packet_time(self):
+        # A sample is recorded after its status was read: the first request of
+        # tier R may precede the last sample of E, never the one before it.
+        samples = [(8, 1, 7, 0, "configured", None), (9, 1, 7, 0, "configured", None),
+                   (10, 1, 7, 1, "ready", None)]
+        for at in (8.001, 8.998, 9.0, 9.5):
+            self.assertEqual(self.rule([(7, 176, at, 9.6)], samples), [], at)
+        for at in (7.5, 8.0):
+            self.assertEqual(len(self.rule([(7, 176, at, 9.6)], samples)), 1, at)
+        # Only there: not after a new session or key, nor out of tier R.
+        for before in ((9, 1, 8, 0, "configured", None), (9, 2, 7, 0, "configured", None),
+                       (9, 1, 7, 0, "pending", None, {"pmtu_evidence_generation": "4"})):
+            with self.subTest(before):
+                after = (10, 2, 7, 1, "ready", None, {"pmtu_evidence_generation": "9"})
+                if before[4] == "pending":
+                    after = (10, 1) + after[2:]
+                elif before[1] == 2:
+                    after = (10, 3) + after[2:]
+                self.assertEqual(self.rule([(7, 176, 9.5, 9.6)],
+                                           [samples[0], before, after]), [])
+                self.assertEqual(len(self.rule([(7, 176, 8.998, 9.6)],
+                                               [samples[0], before, after])), 1)
+
+    def test_what_no_controller_shows(self):
+        ok = {"session": 1, "key": 7, "path": 3, "profile": 1, "evidence": 5}
+        quiet = {"tier": "e", "secondary_state": "configured"}
+        said = lambda *bs: rlab.unbound([(  # noqa: E731
+            "%d s" % i, dict(ok, **b), quiet) for i, b in enumerate(bs)])
+        for good in (({}, {}), ({}, {"evidence": 6}), ({}, {"path": 4, "evidence": 6}),
+                     ({}, {"key": 6, "evidence": 6}), ({"session": 0}, {}),
+                     ({}, {"session": 0, "evidence": 6}, {"session": 2, "evidence": 7})):
+            self.assertEqual(said(*good), [], good)
+        for bad in (({}, {"evidence": 4}), ({}, {"path": 2, "evidence": 6}),
+                    ({}, {"profile": 0, "evidence": 6}), ({}, {"key": 8}), ({}, {"path": 4}),
+                    ({"session": 2}, {"evidence": 6}), ({}, {"session": 0}),
+                    ({"session": 2}, {"session": 0, "evidence": 6}, {"evidence": 7})):
+            self.assertEqual(len(said(*bad)), 1, bad)
+        for field in ("session", "path", "profile", "evidence"):
+            for s in (dict(quiet, tier="r"), dict(quiet, secondary_state="ready")):
+                self.assertEqual(len(rlab.unbound([("0 s", dict(ok, **{field: 0}), s)])), 1)
+            self.assertEqual(rlab.unbound([("0 s", dict(ok, **{field: 0}), quiet)]), [])
+
+
+def selection(polls, first=40.5, **fields):
+    """The rotation with E polled at 35 s and at `polls`, then its samples of
+    tier R from `first` on with other `fields` (`later`'s). E is generation 6
+    there, and the first request of the new key goes out at 40 s."""
+    return later(BEFORE_35 + [(t, R_PRIMARY) for t in (35,) + tuple(polls)]
+                 + [x for x in FROM_40 if x[0] >= first], first, **fields)
+
+
+# What the samples say of R's selection, and the exit. A poll recorded after
+# the first request may overlap it once; two bound it.
+R_SELECTIONS = {
+    "a new generation": (selection(()), 0),
+    "a new generation, some later": (selection((), evidence=9), 0),
+    "a new generation, one delayed poll of E": (selection((40.2,)), 0),
+    "a new generation, two polls of E after the ACK": (selection((40.1, 40.2)), 3),
+    "E's generation": (selection((), evidence=6), 3),
+    "E's generation, one delayed poll of E": (selection((40.2,), evidence=6), 3),
+    "E's generation, two polls of E after the ACK": (selection((40.1, 40.2), evidence=6), 3),
+    "E's generation, U1200 sampled at once": (selection((), 41.5, evidence=6), 3),
+    "an earlier generation": (selection((), evidence=5), 3),
+}
+
+
+def clocked(*order):
+    """The rotation with pending samples 9.059917 s (a) and 10.060917 s (b)
+    after the switch at 20.1 s, listed in `order`."""
+    at = {"a": 20.1 + 9.059917, "b": 20.1 + 10.060917}
+    return BEFORE_35 + [(28, R_PRIMARY)] + [(at[n], R_READINESS) for n in order] + FROM_40
+
+
+def swapped(samples, i):
+    """`samples` with rows `i` and `i + 1` in each other's place, unchanged."""
+    out = bound(samples)
+    out[i], out[i + 1] = out[i + 1], out[i]
+    return out
+
+
+class ResponderTraceTests(unittest.TestCase):
+    """The recorded status trace is admitted before anything is read from it:
+    its clock never runs back, and tier R is never at work in a generation E
+    was seen in."""
+
+    cid = "t7-r-rotation"
+
+    def judged(self, samples, cid=None, **edit):
+        return r_verdict(self, cid or self.cid, samples=samples, **edit)
+
+    def refused(self, text, samples, cid=None, **edit):
+        obs, status, why = self.judged(samples, cid, **edit)
+        self.assertEqual(status, "INCOMPLETE", why)
+        self.assertIn(text, obs.get("incomplete", ""))
+
+    def admission(self, trace):
+        """Why `admitted` refuses `trace`, or None if it takes it unchanged."""
+        try:
+            self.assertIs(rlab.admitted(trace), trace)
+        except (task6_lab.SetupError, OverflowError) as e:
+            return "%s: %s" % (type(e).__name__, e)
+
+    def test_an_early_sign_behind_a_later_one(self):
+        for order, want in (("ab", "FAIL"), ("ba", "INCOMPLETE"), ("b", "PASS")):
+            with self.subTest(order):
+                obs, status, why = self.judged(clocked(*order))
+                self.assertEqual(status, want, why)
+                if want == "FAIL":
+                    self.assertEqual(obs["rotation"]["first_r_after_s"], 9.059917)
+        self.refused("the status clock runs back", clocked("b", "a"))
+
+    def test_the_clock_never_runs_back(self):
+        # Wherever it happens, in every cell, and by however little.
+        for i in range(len(ROTATION) - 1):
+            with self.subTest(at=i):
+                self.refused("the status clock runs back", swapped(ROTATION, i))
+        for cid in rlab.MANDATORY:
+            samples = R_STORIES[cid]["samples"]
+            again = [(samples[-1][0] - 1e-6, samples[-1][1])]
+            with self.subTest(cid):
+                self.refused("the status clock runs back", samples + again, cid)
+
+    def test_close_and_equal_times(self):
+        t, last = ROTATION[-1]
+        for step in (0, 1e-6, 0.001):
+            with self.subTest(step=step):
+                self.assertEqual(self.judged(ROTATION + [(t + step, last)] * 2)[1:], ("PASS", []))
+        # E's last sample and R's first at one recorded instant.
+        self.assertEqual(self.judged(selection((40.5,)))[1:], ("PASS", []))
+
+    def test_every_time_is_a_finite_number(self):
+        rows = bound(ROTATION)
+        self.assertIsNone(self.admission(rows))
+        for i in (0, 3, len(rows) - 1):
+            for bad in (None, True, False, "35", "", [], {}, float("nan"), float("inf"),
+                        float("-inf"), 10 ** 400):
+                with self.subTest(at=i, time=str(bad)[:9]):
+                    trace = rows[:i] + [[bad, rows[i][1]]] + rows[i + 1:]
+                    self.assertEqual(self.admission(json.loads(json.dumps(trace))),
+                                     "SetupError: status sample %d has no finite time" % i)
+        for bad in (None, 5, {}, [], [1.0], [1.0, rows[0][1], 2], [1.0, None], [1.0, "status"]):
+            with self.subTest(row=str(bad)[:20]):
+                self.assertEqual(self.admission([bad] + rows),
+                                 "SetupError: status sample 0 is no time and status")
+
+    def test_selection_raises_the_evidence_generation(self):
+        for name, (samples, want) in R_SELECTIONS.items():
+            with self.subTest(name):
+                obs, status, why = self.judged(samples)
+                self.assertEqual(status, {0: "PASS", 3: "INCOMPLETE"}[want], why)
+                if name.startswith(("E's", "an earlier")):
+                    self.assertIn("but E was seen in 6", obs.get("incomplete", ""))
+        # What the late polls refuse is the readiness alone: its ACK is E's.
+        obs = self.judged(R_SELECTIONS["a new generation, two polls of E after the ACK"][0])[0]
+        self.assertIn("readiness shown at", obs["verification"]["unsupported"][0])
+
+    def test_every_first_sample_of_tier_r(self):
+        # Waiting, ready or confirmed, and with polls between that show
+        # neither tier; by any one of the fields that say tier R is at work.
+        for name, st in {
+                "pending": R_READINESS, "ready": FROM_40[0][1], "confirmed": FROM_40[1][1],
+                "the tier alone": dict(R_PRIMARY, pmtu_tier="r"),
+                "the state alone": dict(R_PRIMARY, pmtu_state="readiness"),
+                "the responder alone": dict(R_PRIMARY, pmtu_secondary_state="ready")}.items():
+            for between in ([], [(36, dict(R_PRIMARY, pmtu_tier="none", pmtu_state="recovery"))]):
+                with self.subTest(name, between=len(between)):
+                    trace = bound(BEFORE_35 + [(35, R_PRIMARY)] + between) + [
+                        [37, dict(st, pmtu_path_generation="3", pmtu_profile_generation="1",
+                                  pmtu_evidence_generation="6")]]
+                    self.assertIn("shows tier R in evidence generation 6, but E was seen in 6",
+                                  self.admission(trace) or "")
+                    trace[-1][1]["pmtu_evidence_generation"] = "7"
+                    self.assertIsNone(self.admission(trace))
+
+    def test_an_early_sign_in_e_s_generation(self):
+        # Inconsistent evidence measures nothing, however soon R is shown.
+        early = ResponderRotationOrderTests("early").early
+        for delay in (5, 9.9996, 12):
+            samples = early("sample", delay)["samples"]
+            with self.subTest(delay=delay):
+                self.assertEqual(self.judged(samples)[1], "PASS" if delay == 12 else "FAIL")
+                self.refused("but E was seen in 6", later(samples, 20.1 + delay, evidence=6))
+
+    def test_no_transition_is_invented(self):
+        # A trace that starts in tier R, or leaves it for the fallback in the
+        # same generation, shows no selection; nor does E's own failure.
+        st = lambda *a, **kw: dict(bound([(0, r_status(*a, **kw))])[0][1],  # noqa: E731
+                                   pmtu_evidence_generation="5")
+        up = st("base", "r", None, 1200, "ready")
+        down = st("local_fallback", "l", None, 1200, "unreachable")
+        for trace in ([[1, up]], [[1, up], [2, up]], [[1, up], [2, down]],
+                      [[1, st("capability", "e")], [2, down]],
+                      [[1, st("capability", "e")], [2, st("local_fallback", "l")]]):
+            self.assertIsNone(self.admission(trace))
+        self.assertEqual(self.judged(ROTATION[1:])[1:], ("PASS", []))
+
+    def test_in_the_cells_that_confirm_nothing(self):
+        for cid in ("t7-r-no-service", "t7-r-wrong-credential"):
+            story = R_STORIES[cid]["samples"]
+            end = story[-1][0]
+            wait = [(end - 8, r_status("capability", "e")),
+                    (end - 6, r_status("readiness", "r", None, 1200, "pending"))]
+            with self.subTest(cid):
+                self.assertEqual(self.judged(wait + story[-1:], cid)[1:], ("PASS", []))
+                self.refused("but E was seen in 4", later(wait + story[-1:], end - 6, evidence=4),
+                             cid)
+
+
+class ResponderOmissionRestorationTests(EchoOmissionRestorationTests):
+    """Omissions and contradictions of 7.R evidence through the real CLI:
+    each loses PASS with the stated exit, and exact restoration returns 0."""
+
+    def run_case(self, damage, want=3):
+        rec = ResponderRecorded(self)
+        self.assertEqual(rec.code, 0, rec.report)
+        self.assertEqual(rec.cli()[0], 0, "the untouched run passes")
+        restore = damage(rec)
+        code, out = rec.cli()
+        self.assertEqual(code, want, out)
+        self.assertNotIn("offline evaluation exit 0", out)
+        restore()
+        code, out = rec.cli()
+        self.assertEqual(code, 0, out)
+
+    def removed(self, name):
+        def damage(r):
+            data = read_bytes(r.path(name))
+            os.remove(r.path(name))
+
+            def restore():
+                with open(r.path(name), "wb") as f:
+                    f.write(data)
+            return restore
+        return damage
+
+    def meta(self, fn):
+        return lambda r: self.json_edit(r, "results.json", lambda o: fn(o["meta"]))
+
+    def test_omit_mandatory_cell(self):
+        self.run_case(lambda r: self.json_edit(
+            r, "lab-observations.json", lambda o: o.pop("t7-r-awg31-envelope")))
+
+    def test_omit_capture_mapping(self):
+        self.run_case(self.removed("lab/t7-r-beyond-peer/s.pcap"))
+
+    def test_omit_oracle_identity(self):
+        self.run_case(self.meta(lambda m: m["identity"].pop("task7_vectors.py")))
+
+    def test_omit_named_test_row(self):
+        name = rstage.REQUIRED_NAMED[3]
+        self.run_case(lambda r: self.file_edit(r, matrix.NAMED_STDOUT, lambda p: write_text(
+            p, named_log([n for n in responder_section()["named_tests"]["names"] if n != name]))))
+
+    def test_omit_named_stderr(self):
+        self.run_case(self.removed(matrix.NAMED_STDERR))
+
+    def test_omit_cleanup_record(self):
+        self.run_case(self.removed(matrix.CLEANUP_RECORD))
+
+    def test_host_inventory_changed(self):
+        self.run_case(lambda r: self.file_edit(
+            r, "host-state-after.txt", lambda p: append_text(p, "t7r1-a\n")))
+
+    def test_omit_host_inventory(self):
+        self.run_case(self.removed("host-state-before.txt"))
+
+    def test_executable_identity_stage_mismatch(self):
+        self.run_case(self.meta(lambda m: m.update(stage="7.I")))
+
+    def test_candidate_identity_entry(self):
+        self.run_case(self.meta(lambda m: m["identity"]["task7_responder.py"].update(
+            candidate_sha256="0" * 64)))
+
+    def test_peer_executable_identity(self):
+        self.run_case(self.meta(lambda m: m["lab"]["peers"]["awg_go"].update(sha256="0" * 64)))
+
+    def test_recorded_verdict_tampered(self):
+        self.run_case(lambda r: self.json_edit(r, "results.json", lambda o: o.update(exit=1)))
+
+    def test_terminal_exit_disagrees(self):
+        self.run_case(lambda r: self.json_edit(
+            r, matrix.CLEANUP_RECORD, lambda o: o.update(harness_exit=3)))
+
+    def test_omit_service_log(self):
+        self.run_case(self.removed("lab/t7-r-rotation/service.jsonl"))
+
+    def test_altered_service_log(self):
+        self.run_case(lambda r: self.file_edit(
+            r, "lab/t7-r-wrong-credential/service.jsonl",
+            lambda p: write_text(p, read_bytes(p).decode().replace('"tag"', '"rate"'))))
+
+    def test_omit_status_trace(self):
+        self.run_case(self.removed("lab/t7-r-no-service/status-trace.json"))
+
+    def test_omit_application_record(self):
+        self.run_case(self.removed("lab/t7-r-tunnel-host/recv-b.jsonl"))
+
+    def test_other_candidate_and_stage(self):
+        rec = ResponderRecorded(self)
+        self.assertEqual(rec.cli(candidate="a" * 40)[0], 3)
+        self.assertEqual(rec.cli(stage="echo")[0], 3)
+        self.assertEqual(rec.cli(stage="hints")[0], 3)
+        self.assertEqual(rec.cli()[0], 0)
+
+    def resealed(self, want, text, **stories):
+        """A run re-derived, re-bound and re-sealed on contradictory
+        witnesses: consistent with itself, and never a PASS."""
+        rec = ResponderRecorded(self, {k.replace("_", "-"): v for k, v in stories.items()})
+        self.assertEqual(rec.code, want, rec.report)
+        code, out = rec.cli()
+        self.assertEqual(code, want, out)
+        self.assertIn(text, out)
+
+    def test_resealed_reverse_contradictions(self):
+        """The four contradictions of the blocked phase, each re-derived,
+        re-bound and re-sealed; the untouched run beside them passes."""
+        for name, (captures, metric) in R_CONTRADICTIONS.items():
+            with self.subTest(name):
+                self.resealed(3, "missing metric ack_block." + metric,
+                              t7_r_tunnel_host={"captures": captures})
+        self.resealed(0, "offline evaluation exit 0")
+
+    def invalid_datagrams(self, kind):
+        for name, captures in R_INVALID.items():
+            if name.startswith(kind):
+                with self.subTest(name):
+                    self.resealed(3, R_INVALID_WHY[kind], t7_r_tunnel_host={"captures": captures})
+
+    def test_resealed_message_types(self):
+        """The five contradictions of a carrier's type, each re-derived,
+        re-bound and re-sealed."""
+        self.invalid_datagrams("type260")
+
+    def test_resealed_udp_lengths(self):
+        """The two contradictions of a carrier's UDP length."""
+        self.invalid_datagrams("short")
+
+    def test_resealed_rotation_without_primary(self):
+        """A rotation that never shows E first, re-derived, re-bound and
+        re-sealed; the untouched run beside them passes."""
+        for name in ("R at once", "R at 14.9 s", "R at 11.9 s, E later", "nothing"):
+            samples, want = R_UNORDERED[name]
+            with self.subTest(name):
+                self.resealed(want, "rotation.first_r_after_s" if want == 1 else
+                              "missing metric rotation.primary_first",
+                              t7_r_rotation={"samples": BEFORE_35 + samples + FROM_40})
+        self.resealed(0, "offline evaluation exit 0")
+
+    def test_resealed_uncounted_claims(self):
+        """New claims without fresh verified ACKs, the same way."""
+        for name in ("frozen", "one short, then the final count", "back by one"):
+            with self.subTest(name):
+                self.resealed(3, "missing metric verification.supported", t7_r_rotation={
+                    "samples": recount(ROTATION, R_UNCOUNTED[name][0])})
+        self.resealed(3, "missing metric verification.supported", t7_r_tunnel_host={
+            "samples": recount(R_STORIES["t7-r-tunnel-host"]["samples"], {12.5: 2})})
+        self.resealed(0, "offline evaluation exit 0")
+
+    def test_resealed_changes_of_binding(self):
+        """A claim carried into another binding, the same way; the unchanged
+        binding shown again passes."""
+        for name, (fields, _) in R_REBOUND.items():
+            with self.subTest(name):
+                self.resealed(3, "missing metric verification.supported", t7_r_rotation={
+                    "samples": later(R_LASTING, 45, **fields)})
+        for name in ("path", "profile", "evidence alone"):
+            with self.subTest(name + ", before the size"):
+                self.resealed(3, "missing metric verification.supported", t7_r_rotation={
+                    "samples": later(R_LASTING, 41.5, **R_REBOUND[name][0])})
+        for field in ("session", "path", "profile", "evidence"):
+            with self.subTest("no " + field):
+                self.resealed(3, "pmtu_%s_generation is absent" % field, t7_r_rotation={
+                    "samples": later(R_LASTING, 40.5, **{field: None})})
+        self.resealed(0, "offline evaluation exit 0", t7_r_rotation={"samples": R_LASTING})
+
+    def test_resealed_minimum_delay(self):
+        early = ResponderRotationOrderTests("early").early
+        for source in ("sample", "request"):
+            for delay, want in ((9.999, 1), (9.9996, 1), (10.0, 0)):
+                with self.subTest(source, delay=delay):
+                    self.resealed(want, "rotation.first_r_after_s = %s" % delay if want else
+                                  "offline evaluation exit 0", t7_r_rotation=early(source, delay))
+
+    def test_resealed_status_clock(self):
+        """An early sign of tier R in its place, listed behind a later one, and
+        left out; then a clock that runs back somewhere else."""
+        back = "the status clock runs back at sample"
+        for samples, want, text in (
+                (clocked("a", "b"), 1, "rotation.first_r_after_s = 9.059917"),
+                (clocked("b", "a"), 3, back),
+                (clocked("b"), 0, "offline evaluation exit 0"),
+                (swapped(ROTATION, 1), 3, back),
+                (swapped(ROTATION, len(ROTATION) - 2), 3, back)):
+            with self.subTest([t for t, _ in samples]):
+                self.resealed(want, text, t7_r_rotation={"samples": samples})
+        self.resealed(3, back, t7_r_no_service={"samples": R_STORIES[
+            "t7-r-no-service"]["samples"] + [(1, r_status("capability", "e"))]})
+
+    def test_resealed_selection(self):
+        for name, (samples, want) in R_SELECTIONS.items():
+            text = "offline evaluation exit 0" if not want else "but E was seen in 6" \
+                if not name.startswith("a new") else "missing metric verification.supported"
+            with self.subTest(name):
+                self.resealed(want, text, t7_r_rotation={"samples": samples})
+
+    def test_resealed_reverse_gap(self):
+        for gap, want in ((10.0, 0), (10.0004, 1), (10.001, 1)):
+            with self.subTest(gap=gap):
+                self.resealed(want, "ack_block.reverse_gap_max_s = %s" % gap if want else
+                              "offline evaluation exit 0", t7_r_tunnel_host=reverse_gap(gap))
+
+    def test_resealed_acceptance_without_return(self):
+        reqs = [dict(r) for r in R_STORIES["t7-r-rotation"]["reqs"]]
+        reqs[3]["back"] = False
+        self.resealed(3, "no returning datagram", t7_r_rotation={"reqs": reqs})
+
+    def test_resealed_confirmation_without_service(self):
+        self.resealed(1, "r_confirmed_max", t7_r_no_service={"samples": r_up((1200,)) + r_down(
+            20, 3)})
+
+    def test_resealed_transients_of_the_negative_cells(self):
+        """One contradictory sample in a cell that must claim nothing, the
+        run re-derived, re-bound and re-sealed on it: never a PASS, for the
+        reason named, and the exact files put back pass again."""
+        rec = ResponderRecorded(self, {cid: {"samples": R_WAITING} for cid in NEGATIVE})
+        self.assertEqual((rec.code, rec.cli()[0]), (0, 0), rec.report)
+        for cid in NEGATIVE:
+            trace = "lab/%s/status-trace.json" % cid
+            kept = {n: read_bytes(rec.path(n)) for n in (
+                trace, "lab-observations.json", echo_stage.WITNESSES, "results.json",
+                matrix.CLEANUP_RECORD)}
+            for name, (edit, want, reasons) in R_TRANSIENT.items():
+                with self.subTest(cid, name=name):
+                    o = json.loads(kept[trace])
+                    edit(o["samples"])
+                    rec.dump(trace, o)
+                    rec.rederive(cid)
+                    code, out = rec.cli()
+                    self.assertEqual((rec.code, code), (want, want), out)
+                    for reason in reasons:
+                        self.assertIn(reason, out)
+                    for n, data in kept.items():
+                        with open(rec.path(n), "wb") as f:
+                            f.write(data)
+                    code, out = rec.cli()
+                    self.assertEqual(code, 0, out)
+
+    def test_resealed_measured_failure_of_the_negative_cells(self):
+        """Fully supported evidence of the wrong outcome is a FAIL."""
+        for cid in NEGATIVE:
+            samples = R_WAITING[:-1] + [(20, r_status(
+                "local_fallback", "l", None, 1300, "unreachable", (3, 0, 0, 0)))]
+            with self.subTest(cid):
+                self.resealed(1, "final.operational_u = 1300",
+                              **{cid.replace("-", "_"): {"samples": samples}})
+
+    def test_proven_cell_failure_is_one(self):
+        self.resealed(1, "old_key_requests_after", t7_r_rotation={
+            "reqs": R_STORIES["t7-r-rotation"]["reqs"] + [q(45, 176, 7)]})

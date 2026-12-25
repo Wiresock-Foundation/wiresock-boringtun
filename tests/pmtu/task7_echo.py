@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """DPLPMTUD stage 7.I (configured inner echo) matrix: validation,
 orchestration, verdicts. Dispatched by task7_matrix.py for `--stage echo`;
-the 7.L `--stage hints` path is unchanged.
+the 7.L `--stage hints` path is unchanged. Stage 7.R (`--stage responder`,
+task7_responder_stage.py) runs the same engine with its own `Stage` record:
+its section, cells, named tests, identity files and lab module.
 
     sudo -E bash tests/pmtu/task7_matrix.sh --stage echo --candidate FULL_SHA \\
         --base BASE_SHA --repo REPO --scenarios tests/pmtu/task7_scenarios.json \\
@@ -35,6 +37,7 @@ import os
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -94,46 +97,58 @@ REQUIRED_NAMED = tuple("device::pmtu_tests::echo_device::" + n for n in (
 ))
 
 
-def section(manifest):
-    return manifest.get("echo") if isinstance(manifest, dict) else None
+# What the engine below runs: a stage's manifest section and recorded name,
+# its harness version, cells, observation kinds, identity files, required
+# named tests, lab module and that module's runner class. `prepare(args)`
+# returns a problem with the stage's own inputs, or None.
+Stage = SimpleNamespace
+ECHO = Stage(feature="echo", name=STAGE, harness=HARNESS_VERSION, mandatory=MANDATORY_CELLS,
+             diagnostic=DIAGNOSTIC_CELLS, observations=OBSERVATIONS,
+             identity_files=IDENTITY_FILES, required_named=REQUIRED_NAMED, lab=lab,
+             runner="Lab7I", prepare=lambda args: None)
 
 
-def validate(manifest):
-    """The problems with the manifest's `echo` section (empty when valid)."""
-    sec = section(manifest)
+def section(manifest, st=ECHO):
+    return manifest.get(st.feature) if isinstance(manifest, dict) else None
+
+
+def validate(manifest, st=ECHO):
+    """The problems with the manifest's section for stage `st` (empty when
+    valid)."""
+    sec, f = section(manifest, st), st.feature
     if not isinstance(sec, dict):
-        return ["the manifest has no echo section"]
+        return ["the manifest has no %s section" % f]
     errors = []
-    m._forbidden(sec, "echo", errors)
+    m._forbidden(sec, f, errors)
     if sec.get("schema") != SCHEMA_VERSION:
-        errors.append("echo.schema must be %d" % SCHEMA_VERSION)
-    if sec.get("harness") != HARNESS_VERSION:
-        errors.append("echo.harness must be %r" % HARNESS_VERSION)
-    if sec.get("stage") != STAGE or sec.get("stage_feature") != "echo":
-        errors.append("echo.stage must be 7.I / echo")
+        errors.append("%s.schema must be %d" % (f, SCHEMA_VERSION))
+    if sec.get("harness") != st.harness:
+        errors.append("%s.harness must be %r" % (f, st.harness))
+    if sec.get("stage") != st.name or sec.get("stage_feature") != f:
+        errors.append("%s.stage must be %s / %s" % (f, st.name, f))
     named = sec.get("named_tests") or {}
     names = named.get("names")
     if not isinstance(names, list) or not names or len(set(names)) != len(names):
-        errors.append("echo.named_tests.names must be a non-empty list of unique names")
+        errors.append("%s.named_tests.names must be a non-empty list of unique names" % f)
     elif any(not isinstance(n, str) or "::" not in n for n in names):
-        errors.append("echo.named_tests.names must be full harness names")
+        errors.append("%s.named_tests.names must be full harness names" % f)
     else:
-        for n in REQUIRED_NAMED:
+        for n in st.required_named:
             if n not in names:
                 errors.append("required named test %s is missing" % n)
     if not isinstance(named.get("features"), str):
-        errors.append("echo.named_tests.features must be a feature list")
+        errors.append("%s.named_tests.features must be a feature list" % f)
     cells = sec.get("cells")
     if not isinstance(cells, list):
-        return errors + ["echo.cells must be a list"]
+        return errors + ["%s.cells must be a list" % f]
     seen = set()
     for i, c in enumerate(cells):
-        where = "echo.cells[%d]" % i
+        where = "%s.cells[%d]" % (f, i)
         if not isinstance(c, dict):
             errors.append("%s is not an object" % where)
             continue
         cid = c.get("id")
-        if cid not in MANDATORY_CELLS + DIAGNOSTIC_CELLS:
+        if cid not in st.mandatory + st.diagnostic:
             errors.append("%s: unknown cell %r" % (where, cid))
             continue
         if cid in seen:
@@ -142,9 +157,9 @@ def validate(manifest):
         if c.get("method") != "real_kernel":
             errors.append("%s: method must be real_kernel" % cid)
         obs = c.get("observations")
-        if not isinstance(obs, list) or set(obs) != OBSERVATIONS:
-            errors.append("%s: observations must be %s" % (cid, sorted(OBSERVATIONS)))
-        want = cid in MANDATORY_CELLS
+        if not isinstance(obs, list) or set(obs) != st.observations:
+            errors.append("%s: observations must be %s" % (cid, sorted(st.observations)))
+        want = cid in st.mandatory
         if c.get("mandatory") is not want:
             errors.append("%s: mandatory must be %s" % (cid, want))
         checks = c.get("checks")
@@ -160,7 +175,7 @@ def validate(manifest):
                 errors.append("%s: unknown op %r" % (w, ch.get("op")))
             if ("value" in ch) == ("ref" in ch):
                 errors.append("%s: exactly one of value or ref" % w)
-    for cid in MANDATORY_CELLS + DIAGNOSTIC_CELLS:
+    for cid in st.mandatory + st.diagnostic:
         if cid not in seen:
             errors.append("cell %s is missing" % cid)
     return errors
@@ -179,10 +194,11 @@ def evaluate(sec, observations, named, incomplete=None):
         if obs is not None and not isinstance(obs, dict):
             obs = {"incomplete": "the recorded observation is not a record"}
         st, why = m.evaluate_cell(c, obs)
-        conf = obs.get("confirmations") if isinstance(obs, dict) else None
-        if st != "PASS" and isinstance(conf, dict) and "supported" not in conf:
-            # Name each confirmation (or count) its witnesses do not support.
-            why = why + ["unsupported: %s" % u for u in conf.get("unsupported") or []]
+        for judged in ("confirmations", "verification"):
+            conf = obs.get(judged) if isinstance(obs, dict) else None
+            if st != "PASS" and isinstance(conf, dict) and "supported" not in conf:
+                # Name each claim (or count) its witnesses do not support.
+                why = why + ["unsupported: %s" % u for u in conf.get("unsupported") or []]
         cells[c["id"]] = {"status": st, "details": why, "method": c["method"],
                           "mandatory": c["mandatory"]}
     tests = {}
@@ -200,9 +216,9 @@ def evaluate(sec, observations, named, incomplete=None):
     return {"cells": cells, "named_tests": tests, "exit": code}
 
 
-def verify_identity(scenarios, repo, candidate):
+def verify_identity(scenarios, repo, candidate, st=ECHO):
     ident, errors = {}, []
-    pairs = [(n, os.path.join(HERE, n), "tests/pmtu/" + n) for n in IDENTITY_FILES]
+    pairs = [(n, os.path.join(HERE, n), "tests/pmtu/" + n) for n in st.identity_files]
     pairs.append(("manifest", os.path.abspath(scenarios), m.CANDIDATE_MANIFEST))
     for name, running, rel in pairs:
         try:
@@ -223,8 +239,8 @@ def verify_identity(scenarios, repo, candidate):
     return ident, errors
 
 
-def recorded_identity_errors(meta, live, candidate):
-    errors = []
+def recorded_identity_errors(meta, live, candidate, st=ECHO):
+    errors, entries = [], st.identity_files + ("manifest",)
     if meta.get("identity_verified") is not True:
         errors.append("the run recorded no verified identity")
     if meta.get("identity_candidate") != candidate:
@@ -233,9 +249,9 @@ def recorded_identity_errors(meta, live, candidate):
     rec = meta.get("identity")
     if not isinstance(rec, dict):
         return errors + ["the run recorded no identity mapping"]
-    for name in sorted(set(rec) - set(IDENTITY_ENTRIES)):
+    for name in sorted(set(rec) - set(entries)):
         errors.append("%s: not an identity entry of this stage" % name)
-    for name in IDENTITY_ENTRIES:
+    for name in entries:
         want = live[name]["candidate_sha256"]
         got = rec.get(name)
         if not isinstance(got, dict):
@@ -268,7 +284,7 @@ def run_peers(meta):
     return lab_meta.get("peers") if isinstance(lab_meta, dict) else None
 
 
-def witnessed(ev, sec, recorded, doc, candidate, peers):
+def witnessed(ev, sec, recorded, doc, candidate, peers, st=ECHO):
     """Every cell's observation as its bound witness files give it.
     `recorded` is the run's summary (lab-observations.json), `doc` the
     witness inventory (witnesses.json). A cell the run recorded as
@@ -283,7 +299,7 @@ def witnessed(ev, sec, recorded, doc, candidate, peers):
     if not isinstance(doc, dict):
         why = "no readable witness inventory (%s)" % WITNESSES
     else:
-        for key, want in (("schema", 1), ("harness", HARNESS_VERSION), ("stage", STAGE),
+        for key, want in (("schema", 1), ("harness", st.harness), ("stage", st.name),
                           ("candidate", candidate)):
             if doc.get(key) != want:
                 why = "%s records %s %s, not %s" % (WITNESSES, key, m._kind(doc.get(key)), want)
@@ -300,10 +316,10 @@ def witnessed(ev, sec, recorded, doc, candidate, peers):
         if why:
             out[cid] = {"incomplete": "witnesses: " + why}
             continue
-        bad = lab.witness_errors(ev, cid, doc["cells"].get(cid))
+        bad = st.lab.witness_errors(ev, cid, doc["cells"].get(cid))
         if bad is None:
             try:
-                derived = lab.derive(ev, cid, peers)
+                derived = st.lab.derive(ev, cid, peers)
             except WITNESS_FAILURES as e:
                 bad = "%s: %s" % (type(e).__name__, e)
         if bad is not None:
@@ -320,7 +336,7 @@ def witnessed(ev, sec, recorded, doc, candidate, peers):
     return out
 
 
-def read_inputs(ev, names, candidate, peers):
+def read_inputs(ev, names, candidate, peers, st=ECHO):
     try:
         recorded = m.load(m.input_path(ev, "lab-observations.json"))
     except (OSError, ValueError):
@@ -331,8 +347,8 @@ def read_inputs(ev, names, candidate, peers):
         doc = None
     cells = None
     if isinstance(recorded, dict):
-        sec = {"cells": [{"id": cid} for cid in MANDATORY_CELLS + DIAGNOSTIC_CELLS]}
-        cells = witnessed(ev, sec, recorded, doc, candidate, peers)
+        sec = {"cells": [{"id": cid} for cid in st.mandatory + st.diagnostic]}
+        cells = witnessed(ev, sec, recorded, doc, candidate, peers, st)
     try:
         with open(m.input_path(ev, NAMED_STDOUT)) as f:
             text = f.read()
@@ -353,11 +369,11 @@ def completion_errors(meta, sec, text):
     return out
 
 
-def finish(ev, sec, meta, forced=None):
+def finish(ev, sec, meta, forced=None, st=ECHO):
     meta["inputs"] = input_digests(ev)
     if forced is None:
         cells, named, text = read_inputs(ev, sec["named_tests"]["names"], meta.get("candidate"),
-                                         run_peers(meta))
+                                         run_peers(meta), st)
         incomplete = completion_errors(meta, sec, text)
         meta["completion"] = incomplete
         result = evaluate(sec, cells, named, incomplete)
@@ -379,17 +395,17 @@ def finish(ev, sec, meta, forced=None):
     return result["exit"]
 
 
-def run(args):
+def run(args, st=ECHO):
     manifest = m.load(args.scenarios)
-    errors = validate(manifest)
-    sec = section(manifest) or {"named_tests": {"names": []}, "cells": []}
+    errors = validate(manifest, st)
+    sec = section(manifest, st) or {"named_tests": {"names": []}, "cells": []}
     ev, work = args.evidence_dir, args.work_dir
     os.makedirs(ev, exist_ok=True)
-    meta = {"harness": HARNESS_VERSION, "stage": STAGE, "candidate": args.candidate,
+    meta = {"harness": st.harness, "stage": st.name, "candidate": args.candidate,
             "base": args.base, "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     if errors:
         meta["manifest_errors"] = errors
-        return finish(ev, sec, meta, forced=3)
+        return finish(ev, sec, meta, forced=3, st=st)
     tree, why = m.resolve_candidate(args.repo, args.candidate)
     if why is None:
         try:
@@ -398,31 +414,33 @@ def run(args):
             why = "the base %s is not an ancestor of the candidate: %s" % (args.base, e)
     if why:
         meta["input_error"] = why
-        return finish(ev, sec, meta, forced=3)
+        return finish(ev, sec, meta, forced=3, st=st)
     meta["candidate_tree"] = tree
-    ident, bad = verify_identity(args.scenarios, args.repo, args.candidate)
+    ident, bad = verify_identity(args.scenarios, args.repo, args.candidate, st)
+    why = st.prepare(args)
+    bad += [why] if why else []
     meta["identity"] = ident
     meta["identity_candidate"] = args.candidate
     meta["identity_verified"] = not bad
     meta["manifest_sha256"] = m.sha256_file(args.scenarios)
     if bad:
         meta["identity_errors"] = bad
-        return finish(ev, sec, meta, forced=3)
+        return finish(ev, sec, meta, forced=3, st=st)
     src = os.path.join(work, "src")
     m.export_candidate(args.repo, args.candidate, src)
     meta["named_tests"] = m.run_named(src, os.path.join(work, "target-tests"),
                                       sec["named_tests"]["features"], sec["named_tests"]["names"],
                                       os.path.join(ev, NAMED_STDOUT), os.path.join(ev, NAMED_STDERR))
     sys.path.insert(0, os.path.join(src, "tests/pmtu"))
-    import task7_echo_lab  # the candidate's own copy, identity checked above
+    stage_lab = st.lab  # the candidate's own copy, identity checked above
 
     class A:
         pass
     a = A()
-    a.tag, a.work_dir, a.repo = task7_echo_lab.LAB_TAG, work, args.repo
+    a.tag, a.work_dir, a.repo = stage_lab.LAB_TAG, work, args.repo
     a.old_boringtun, a.awg_go, a.awg31_go = args.old_boringtun, args.awg_go, args.awg31_go
     a.old_revision = args.old_revision
-    runner = task7_echo_lab.Lab7I(ev, src, a)
+    runner = getattr(stage_lab, st.runner)(ev, src, a)
     runner.ns_file = os.path.join(ev, "namespaces.txt")
     try:
         cells = runner.run_cells([c["id"] for c in sec["cells"]])
@@ -430,19 +448,19 @@ def run(args):
         runner.cleanup()
     meta["lab"] = runner.meta
     with open(os.path.join(ev, "lab-observations.json"), "w") as f:
-        json.dump(cells, f, indent=1, sort_keys=True, default=task7_echo_lab.default)
+        json.dump(cells, f, indent=1, sort_keys=True, default=lab.default)
     with open(os.path.join(ev, WITNESSES), "w") as f:
-        json.dump({"schema": 1, "harness": HARNESS_VERSION, "stage": STAGE,
+        json.dump({"schema": 1, "harness": st.harness, "stage": st.name,
                    "candidate": args.candidate, "cells": runner.witnesses}, f, indent=1,
                   sort_keys=True)
-    return finish(ev, sec, meta)
+    return finish(ev, sec, meta, st=st)
 
 
-def replay_errors(args, sec, old):
+def replay_errors(args, sec, old, st=ECHO):
     meta = old["meta"]
     if meta.get("candidate") != args.candidate:
         return ["the record is of candidate %s" % m._kind(meta.get("candidate"))], None
-    if meta.get("stage") != STAGE or meta.get("harness") != HARNESS_VERSION:
+    if meta.get("stage") != st.name or meta.get("harness") != st.harness:
         return ["the record is of stage %s / %s" % (m._kind(meta.get("stage")),
                                                    m._kind(meta.get("harness")))], None
     tree, why = m.resolve_candidate(args.repo, args.candidate)
@@ -451,9 +469,9 @@ def replay_errors(args, sec, old):
     errors = []
     if meta.get("candidate_tree") != tree:
         errors.append("identity: the run's candidate tree is not the candidate's %s" % tree)
-    live, bad = verify_identity(args.scenarios, args.repo, args.candidate)
+    live, bad = verify_identity(args.scenarios, args.repo, args.candidate, st)
     errors += ["identity: " + e for e in bad]
-    errors += ["identity: " + e for e in recorded_identity_errors(meta, live, args.candidate)]
+    errors += ["identity: " + e for e in recorded_identity_errors(meta, live, args.candidate, st)]
     if meta.get("manifest_sha256") != live["manifest"]["running_sha256"]:
         errors.append("identity: the run's manifest digest is not the selected manifest's")
     inputs = meta.get("inputs")
@@ -472,7 +490,7 @@ def replay_errors(args, sec, old):
     if errors:
         return errors, None
     cells, named, text = read_inputs(args.evidence_dir, sec["named_tests"]["names"],
-                                     args.candidate, run_peers(meta))
+                                     args.candidate, run_peers(meta), st)
     incomplete = completion_errors(meta, sec, text)
     res = evaluate(sec, cells, named, incomplete)
     for key in ("cells", "named_tests", "exit"):
@@ -481,18 +499,18 @@ def replay_errors(args, sec, old):
     return errors, res
 
 
-def evaluate_only(args):
+def evaluate_only(args, st=ECHO):
     try:
         manifest = m.load(args.scenarios)
     except (OSError, ValueError) as e:
         print("INCOMPLETE: the selected manifest cannot be read: %s" % e)
         return 3
-    errors = validate(manifest)
+    errors = validate(manifest, st)
     if errors:
         for e in errors:
             print("INVALID: " + e)
         return 3
-    sec = section(manifest)
+    sec = section(manifest, st)
     try:
         old = m.load(os.path.join(args.evidence_dir, "results.json"))
     except (OSError, ValueError):
@@ -501,7 +519,7 @@ def evaluate_only(args):
     if not isinstance(old, dict) or not isinstance(old.get("meta"), dict):
         print("INCOMPLETE: results.json is not a record with meta")
         return 3
-    errors, res = replay_errors(args, sec, old)
+    errors, res = replay_errors(args, sec, old, st)
     if errors:
         for e in errors:
             print("INCOMPLETE: " + e)

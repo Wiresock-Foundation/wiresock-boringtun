@@ -4697,21 +4697,9 @@ fn secondary_profile(tier: Tier) -> Config {
     }
 }
 
-/// The construction route of a tier test (contract section 14.1): I and
-/// non-secondary configurations through the public constructor from stage
-/// 7.I, R still through the test-only bypass.
-fn tier_new(config: Config, nonce: [u8; 16]) -> Result<Controller, ConfigError> {
-    match config.secondary.map(|s| s.tier) {
-        Some(Tier::R) => {
-            Controller::new_for_tier_tests(config, nonce, super::controller::TEST_ONLY_TIERS)
-        }
-        _ => Controller::new(config, nonce),
-    }
-}
-
 fn tier_controller(config: Config, jitter: u64) -> Controller {
     let nonce = first_jitter_nonce(jitter);
-    tier_new(config, nonce).unwrap()
+    Controller::new(config, nonce).unwrap()
 }
 
 fn first_jitter_nonce(jitter: u64) -> [u8; 16] {
@@ -4955,7 +4943,7 @@ fn secondary_size_domain_table() {
                 secondary: Some(cfg),
                 ..secondary_profile(tier)
             };
-            let result = tier_new(config, [1; 16]);
+            let result = Controller::new(config, [1; 16]);
             assert_eq!(
                 result.err(),
                 if accepted {
@@ -4986,10 +4974,10 @@ fn public_refuses(tier: Tier, policy: Policy) {
     ));
 }
 
-#[test]
-fn public_constructor_accepts_i() {
+/// The section 9.4a create rows of an enabled tier.
+fn public_accepts(tier: Tier) {
     // Preferred: accepted, E first (section 9.4).
-    let c = Controller::new(secondary_profile(Tier::I), [1; 16]).unwrap();
+    let c = Controller::new(secondary_profile(tier), [1; 16]).unwrap();
     assert_eq!(c.status().tier, Tier::E);
     assert_eq!(c.status().state, State::Capability);
     assert_eq!(c.status().secondary, SecondaryOutcome::None);
@@ -4997,7 +4985,7 @@ fn public_constructor_accepts_i() {
     let mut inert = Controller::new(
         Config {
             policy: Policy::Disabled,
-            ..secondary_profile(Tier::I)
+            ..secondary_profile(tier)
         },
         [1; 16],
     )
@@ -5007,26 +4995,59 @@ fn public_constructor_accepts_i() {
     assert!(inert
         .on_event(MonotonicMillis(1), Event::RealTraffic { accepted: true })
         .is_empty());
-    // Invalid I settings are refused under disabled too.
+    // Invalid settings are refused under disabled too.
     let bad = Config {
         policy: Policy::Disabled,
         bootstrap: u(90),
-        ..secondary_profile(Tier::I)
+        ..secondary_profile(tier)
     };
     assert!(Controller::new(bad, [1; 16]).is_err());
     // Required stays E-only.
-    public_refuses(Tier::I, Policy::Required);
+    public_refuses(tier, Policy::Required);
 }
 
 #[test]
-fn public_constructor_refuses_r() {
-    public_refuses(Tier::R, Policy::Preferred);
+fn public_constructor_accepts_i() {
+    public_accepts(Tier::I);
 }
 
+/// Stage 7.R: R through the same public constructor, with its own identity
+/// rules: a nonzero target and credential, both needed under every policy.
 #[test]
-fn public_constructor_refuses_disabled_secondary_before_stage() {
-    // Stage gating (section 9.4a): R is refused under every policy until 7.R.
-    public_refuses(Tier::R, Policy::Disabled);
+fn public_constructor_accepts_r() {
+    public_accepts(Tier::R);
+    for policy in [Policy::Preferred, Policy::Disabled] {
+        for (target, credential) in [(11, None), (11, Some(0)), (0, Some(7))] {
+            let config = Config {
+                policy,
+                secondary: Some(SecondaryConfig {
+                    target,
+                    credential,
+                    ..secondary_config(Tier::R, 11)
+                }),
+                ..Config::default()
+            };
+            assert_eq!(
+                Controller::new(config, [1; 16]).err(),
+                Some(ConfigError::InvalidIdentity),
+                "{:?} {} {:?}",
+                policy,
+                target,
+                credential
+            );
+        }
+    }
+}
+
+/// Only I and R are secondary tiers: any other is refused under every
+/// policy, disabled included.
+#[test]
+fn public_constructor_refuses_non_secondary_tiers() {
+    for tier in [Tier::None, Tier::L, Tier::E] {
+        for policy in [Policy::Preferred, Policy::Disabled, Policy::Required] {
+            public_refuses(tier, policy);
+        }
+    }
 }
 
 #[test]
@@ -5034,11 +5055,6 @@ fn required_mode_rejects_secondary() {
     for tier in [Tier::I, Tier::R] {
         public_refuses(tier, Policy::Required);
     }
-}
-
-#[test]
-fn test_only_tiers_is_r() {
-    assert_eq!(super::controller::TEST_ONLY_TIERS.0, &[Tier::R]);
 }
 
 fn hint_endpoint() -> std::net::SocketAddr {
@@ -6019,7 +6035,7 @@ fn secondary_tr7_rekey_during_confirmation_branch_r() {
             ..secondary_profile(tier)
         };
         let nonce = jitter_nonce_at(0, 2);
-        let mut c = tier_new(config, nonce).unwrap();
+        let mut c = Controller::new(config, nonce).unwrap();
         let e = start_with_nonce(&mut c, 52000, nonce);
         let readiness = silent_attempts(&mut c, e, 52000).probe.unwrap();
         full_sent(&mut c, readiness, 100010);
@@ -6077,7 +6093,7 @@ fn secondary_config_refused_when_ready_above_floor() {
         ..secondary_profile(Tier::I)
     };
     assert!(matches!(
-        tier_new(cfg, [1; 16]),
+        Controller::new(cfg, [1; 16]),
         Err(ConfigError::UnsupportedAdapter)
     ));
     let small_bootstrap = Config {
@@ -6085,7 +6101,7 @@ fn secondary_config_refused_when_ready_above_floor() {
         ..secondary_profile(Tier::R)
     };
     assert!(matches!(
-        tier_new(small_bootstrap, [1; 16]),
+        Controller::new(small_bootstrap, [1; 16]),
         Err(ConfigError::UnsupportedAdapter)
     ));
 }
@@ -6397,6 +6413,101 @@ fn secondary_update_su2_e_active_inactive_credential_change_no_readiness() {
     }
 }
 
+/// Row SU-E for a secondary whose adapter had stopped: the configuration in
+/// force carries none, so `on_event` refuses none to none as ever (row SU-F,
+/// nothing changed), and the owner's own entry makes the one update of it.
+#[test]
+fn stopped_secondary_removal_is_one_update() {
+    for tier in [Tier::I, Tier::R] {
+        for profile in [false, true] {
+            let (mut c, old) = e_base_for_updates(secondary_profile(tier), 54000, 1400);
+            full_sent(&mut c, old, 56000);
+            let stop = c.secondary_not_routed(MonotonicMillis(56010), [3; 16]);
+            assert_eq!(stop.error, None);
+            let pending = event(&mut c, 57000, Event::Tick).probe.unwrap();
+            assert_eq!(pending.kind, RequestKind::Capability);
+            full_sent(&mut c, pending, 57000);
+            let before = c.status();
+            let demand = before.activation_deadline;
+            let waiting = c.test_pending();
+            assert_eq!(waiting.unwrap().0, pending);
+            assert_eq!(c.test_config().secondary, None);
+
+            let refused = update_secondary(&mut c, 57010, None, [4; 16]);
+            assert_eq!(
+                refused.error,
+                Some(EventError::InvalidConfig(ConfigError::InvalidProfile))
+            );
+            let config = c.test_config();
+            let change = |config: Config, epoch_nonce: [u8; 16]| match profile {
+                false => Event::SecondaryChanged {
+                    config,
+                    epoch_nonce,
+                },
+                true => Event::ProfileChanged {
+                    profile: before.binding.profile + 1,
+                    config,
+                    epoch_nonce,
+                },
+            };
+            // The entry relaxes that one rule: time, nonce and a foreign
+            // field are still refused.
+            let foreign = Config {
+                peer: config.peer + 1,
+                ..config
+            };
+            for (at, event) in [
+                (56999, change(config, [4; 16])),
+                (57010, change(config, [0; 16])),
+                (57010, change(config, [3; 16])),
+                (57010, change(foreign, [4; 16])),
+            ] {
+                let a = c.stopped_secondary_removed(MonotonicMillis(at), event);
+                assert!(a.error.is_some());
+            }
+            assert_eq!(c.status(), before);
+            assert_eq!(c.test_pending(), waiting);
+
+            // At the earliest admissible time: no refusal moved the clock.
+            let a = c.stopped_secondary_removed(MonotonicMillis(57000), change(config, [4; 16]));
+            assert_eq!(a.error, None);
+            let s = c.status();
+            let reason = match profile {
+                false => Reason::Config,
+                true => Reason::ProfileChanged,
+            };
+            assert_eq!(
+                a.cancellation,
+                Some(Cancellation {
+                    handle: pending.handle,
+                    reason
+                })
+            );
+            assert_eq!((s.tier, s.state), (Tier::E, State::Capability));
+            assert_eq!((s.reason, s.secondary), (reason, SecondaryOutcome::None));
+            assert_eq!(s.secondary_generation, before.secondary_generation + 1);
+            assert_eq!(s.binding.evidence, before.binding.evidence + 1);
+            assert!(s.operational <= before.operational);
+            assert_eq!(s.activation_deadline, demand, "the demand goes on");
+            assert!(c.retained_secondary_epoch().is_none());
+            // The retired request's own late answer changes nothing.
+            event(
+                &mut c,
+                57020,
+                Event::Capability(CapabilityConfirmed::new(
+                    rec(pending, 57020),
+                    [2; 16],
+                    1,
+                    u(1472),
+                )),
+            );
+            assert_eq!(c.status().capability, CapabilityOutcome::Pending);
+            let next = event(&mut c, 58000, Event::Tick).probe.unwrap();
+            assert_eq!(next.kind, RequestKind::Capability);
+        }
+    }
+}
+
 fn su3_update(tier: Tier) -> (Controller, ProbeRequest) {
     let (mut c, old) = secondary_base(tier);
     full_sent(&mut c, old, 101015);
@@ -6679,7 +6790,7 @@ fn policy_disabled_secondary_inert_after_stage() {
 fn policy_required_secondary_refused() {
     for tier in [Tier::I, Tier::R] {
         assert!(matches!(
-            tier_new(
+            Controller::new(
                 Config {
                     policy: Policy::Required,
                     ..secondary_profile(tier)

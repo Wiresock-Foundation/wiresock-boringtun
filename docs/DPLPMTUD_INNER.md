@@ -2,6 +2,8 @@
 
 Status: crate-private implementation of DPLPMTUD plan Task 3 under the approved R3 contract. The helpers run only for opted-in peers and contexts: the Linux Device owner (Task 4, [DPLPMTUD_DEVICE.md](DPLPMTUD_DEVICE.md)) and the owning C API (Task 5, [DPLPMTUD_FFI.md](DPLPMTUD_FFI.md)) call them. Paths that are not opted in behave as before. The measured scope is in [DPLPMTUD_QUALIFICATION.md](DPLPMTUD_QUALIFICATION.md); no other platform qualification is claimed.
 
+The Task 7 secondaries (the configured echo and the configured responder, [DPLPMTUD_DEVICE.md](DPLPMTUD_DEVICE.md)) do not use these helpers. They build their own inner packets (`pmtu::echo`, `pmtu::responder`), which are never classified, fragmented or answered with feedback, and take from this module's owner only the feedback source address as the inner source.
+
 ## Components
 
 | Item | Location | Role |
