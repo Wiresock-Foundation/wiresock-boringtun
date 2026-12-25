@@ -1245,7 +1245,6 @@ def check_provenance(j, inst, p, rows):
                     % (token, by, inst["subject"]))
             j.check(c.get("case") == "setup" or key_of(c) in {key_of(x) for x in rows},
                     "%s was created by another clause" % token)
-            mark_of(j, c)
             verify_creation(j, c)
         j.check(r["seq"] <= ended.get(token, r["seq"]), "%s used after its end" % token)
         if j.need(_text(r.get("subject_created_by")), "record %s names no constructor" % r["seq"]) \

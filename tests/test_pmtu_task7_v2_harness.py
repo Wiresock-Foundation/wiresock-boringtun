@@ -2144,6 +2144,10 @@ class EvaluatorTest(unittest.TestCase):
             x = read(h)["inputs"][0]
             x["after"] = x["after"][:-2] + "77"
 
+        def configuration_changed(h):
+            x = creation(h)["inputs"][0]
+            x["after"] = x["after"][:-2] + "77"
+
         def input_of_another_size(h):
             read(h)["inputs"][0]["declared"] += 8
 
@@ -2179,6 +2183,7 @@ class EvaluatorTest(unittest.TestCase):
                 (bad, "accepted no limits", null_accepted),
                 (no, "no bytes of input rx", no_input_bytes),
                 (bad, "input rx changed", input_changed),
+                (bad, "input config changed", configuration_changed),
                 (bad, "input rx declares another size", input_of_another_size),
                 (no, "the credential argument is not shown", without(creation, "credential")),
                 (bad, "the credential changed", credential_changed),
@@ -2207,6 +2212,12 @@ class EvaluatorTest(unittest.TestCase):
         self.expect(bad, instance("V2-11", "S1", "I"), created_elsewhere,
                     text="was created by another clause")
 
+        def shared_setup(h):
+            r = next(r for r in h.records if r["case"] == "setup" and r.get("inputs")
+                     and r["record"] == "call")
+            r["inputs"][0]["after"] = r["inputs"][0]["after"][:-2] + "77"
+        self.expect(bad, instance("V2-13", "S1"), shared_setup, text="changed")
+
         def borrowed(h):
             """An attempt's name serves two clauses of one program."""
             a, b = [of(h, "V2-08", s, "R") for s in ("S4", "S3")]
@@ -2217,6 +2228,9 @@ class EvaluatorTest(unittest.TestCase):
     def test_an_argument_not_shown_is_missing_and_never_wrong(self):
         """One clause of each kind; any one argument its program's calls do
         not show. Nothing passes without it, and nothing is disproved."""
+        held = {"write": ("inputs", "out", "src", "dst"), "read": ("inputs", "out", "src", "dst"),
+                "poll": ("inputs", "out", "dst"), "status": ("inputs", "out"),
+                "create": ("inputs", "out", "live")}
         clauses, run = {}, conf.Run(self.tmp, MANIFEST)
         for i in MANIFEST["instances"]:
             clauses.setdefault((i["case"], i["subcase"].split(".")[0], i["tier"]), i)
@@ -2225,8 +2239,11 @@ class EvaluatorTest(unittest.TestCase):
             for n, r in enumerate(h.records):
                 own = conf.key_of(r) == conf.key_of(i)
                 if own or r["case"] == "setup" and i["program"] != "fixtures":
-                    for name in conf.unshown({k: r.get(k) for k in (
-                            "record", "api", "return")}):
+                    if r["record"] not in ("call", "create"):
+                        continue
+                    made = r["record"] == "create" and r["return"] == 0
+                    for name in held.get(conf.op_of(r) or r["record"], ("inputs",)) \
+                            + ("probe",) * made:
                         found.setdefault((own, r["api"], name), n)
             for (_, api, name), n in found.items():
                 with self.subTest((conf.name_of(conf.key_of(i)), n, api, name)):
@@ -2262,8 +2279,11 @@ class EvaluatorTest(unittest.TestCase):
             raise KeyError("x")
         i = instance("V2-07", "S1", "R", "tunnel_host")
         with unittest.mock.patch.dict(conf.CLAUSES, {("V2-07", "S1"): broken}):
-            res = conf.evaluate(dict(MANIFEST, instances=[i]), conf.Run(self.tmp, MANIFEST),
-                                conf.FEATURES)
+            try:
+                res = conf.evaluate(dict(MANIFEST, instances=[i]), conf.Run(self.tmp, MANIFEST),
+                                    conf.FEATURES)
+            except KeyError:
+                self.fail("the evaluator stopped at evidence it could not read")
         got_ = res["instances"][conf.name_of(conf.key_of(i))]
         self.assertEqual((res["exit"], got_["status"]), (3, conf.INCOMPLETE))
         self.assertIn("unreadable evidence", got_["why"][0])
@@ -2720,6 +2740,10 @@ class EvaluatorTest(unittest.TestCase):
         def larger(h):
             poke(probe(h, 1)["out"], "result2", output_len=1400)
 
+        def never_on_the_link(h):
+            raw = bytes.fromhex(after(h, probe(h, 1), "send")["bytes"])
+            h.wire["ra"] = [(t, x) for t, x in h.wire["ra"] if not x.endswith(raw)]
+
         def replaced_in_the_future(h):
             r = probe(h, 1)
             r["now"] = r["t"] + 1
@@ -2732,6 +2756,7 @@ class EvaluatorTest(unittest.TestCase):
                 (conf.INCOMPLETE, "no second Sent of the retired handle", no_second_sent),
                 (conf.INCOMPLETE, "the second Sent was not after the answer", second_sent_first),
                 (conf.FAIL, "the replacement is of U 1400", larger),
+                (conf.INCOMPLETE, "the replacement is not in capture ra", never_on_the_link),
                 (conf.FAIL, "the replacement's time is not the driver's", replaced_in_the_future)):
             with self.subTest(edit.__name__):
                 self.expect(want, i, edit, text=text)
