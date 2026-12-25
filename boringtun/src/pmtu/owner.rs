@@ -80,6 +80,7 @@ use crate::noise::pmtu_control::{
     Disposition as Control, EncodeInput, Ingress, Limits, MandatoryRefusal, MandatorySizes,
     OsEntropy, PathCodec, PmtuControl, Refusal, SecondaryRx, SharedAdmission, MAX_U, SUPPORTED_V1,
 };
+use crate::noise::timers::PmtuTick;
 use crate::noise::{Tunn, TunnResult};
 
 /// Profile 1 refuses a configured outer cap above this (R3 section 8).
@@ -1857,22 +1858,6 @@ impl Owner {
         Ok(())
     }
 
-    /// How many evidence generations an entry at `now` may spend before an
-    /// update commits (contract section 13.4, U7), from the same locked
-    /// inputs and changing nothing: one if the session the codec knows is
-    /// not the tunnel's or a due Noise timer may end it, one if a due
-    /// controller deadline may select the secondary.
-    fn entry_generations(&self, tunnel: &Tunn, now: u64) -> (bool, bool) {
-        let s = self.controller.status();
-        let known = s.binding.session;
-        let session = known != tunnel.pmtu_current_session().unwrap_or(0)
-            || (known != 0 && tunnel.pmtu_timer_wakeup() == Some(Duration::ZERO));
-        let select = s.tier == Tier::E
-            && self.controller.config().secondary.is_some()
-            && self.controller.next_deadline().is_some_and(|d| d.0 <= now);
-        (session, select)
-    }
-
     fn secondary_call(
         &mut self,
         tunnel: &mut Tunn,
@@ -1927,23 +1912,28 @@ impl Owner {
         }
         // U6
         self.check_entry(tunnel, now)?;
-        // U7: nothing below may fail once the call is admitted.
+        // U7: nothing below may fail once the call is admitted. The entry is
+        // previewed and then made at one reading of Noise's clock, so it
+        // relays exactly the session change and makes exactly the selection
+        // counted here (contract section 13.4).
         if self.stopped.is_some() {
             return Err(OwnerError::Unavailable);
         }
-        let (session, select) = self.entry_generations(tunnel, now.0);
-        let s = self.controller.status();
-        let spent = 1 + u64::from(session) + u64::from(select);
+        let tick = tunnel.pmtu_tick();
+        let change = tunnel.pmtu_sync_preview(&self.ctx, tick);
+        let entered = self
+            .controller
+            .evidence_after_entry(now, change.map(|c| c.session));
         let token = self
             .extras
             .and_then(|e| e.last_target.checked_add(1))
             .ok_or(OwnerError::Busy)?;
-        if s.secondary_generation == u64::MAX || s.binding.evidence.checked_add(spent).is_none() {
+        if self.controller.status().secondary_generation == u64::MAX || entered == u64::MAX {
             return Err(OwnerError::Busy);
         }
-        let entry_nonce = match session {
-            true => Some(self.nonce().ok_or(OwnerError::Entropy)?),
-            false => None,
+        let entry_nonce = match change {
+            Some(_) => Some(self.nonce().ok_or(OwnerError::Entropy)?),
+            None => None,
         };
         let nonce = self.nonce().ok_or(OwnerError::Entropy)?;
         let epoch = match result {
@@ -1966,7 +1956,7 @@ impl Owner {
         };
         // Admitted.
         self.prepared_nonces.extend(entry_nonce);
-        let entered = self.enter(tunnel, now);
+        let entered = self.enter_at(tunnel, now, Some(tick));
         self.prepared_nonces.clear();
         let now = entered?;
         if self.stopped.is_some() {
@@ -2494,6 +2484,12 @@ impl Owner {
                 )
             }),
         )
+    }
+
+    /// The binding the controller is on, and the session the codec knows.
+    #[cfg(all(test, feature = "mock-instant"))]
+    pub(crate) fn coherence(&self) -> (Binding, Option<u64>) {
+        (self.controller.status().binding, self.ctx.known_session())
     }
 
     /// The key identifier of the credential held now.
@@ -3190,6 +3186,17 @@ impl Owner {
     /// controller's time and owned deadlines, all at `now`, before any cap,
     /// evidence or output is used.
     fn enter(&mut self, tunnel: &mut Tunn, now: MonotonicMillis) -> Result<u64, OwnerError> {
+        self.enter_at(tunnel, now, None)
+    }
+
+    /// [`Self::enter`], with Noise refreshed at `tick` if the call previewed
+    /// that refresh, else at its own reading of the clock.
+    fn enter_at(
+        &mut self,
+        tunnel: &mut Tunn,
+        now: MonotonicMillis,
+        tick: Option<PmtuTick>,
+    ) -> Result<u64, OwnerError> {
         self.check_entry(tunnel, now)?;
         self.last_now = now.0;
         self.entered = true;
@@ -3198,7 +3205,7 @@ impl Owner {
             self.counters.legacy_refused += 1;
             self.legacy_pending = true;
         }
-        self.refresh_noise(tunnel);
+        self.refresh_noise(tunnel, tick);
         self.sync_session(tunnel, now);
         self.event(now, Event::Tick);
         self.expire_outputs(tunnel, now);
@@ -3227,10 +3234,15 @@ impl Owner {
     /// and handshake expiry -- through the finite-budget timer path with no
     /// output storage: a demand it selects is given back on that capacity
     /// refusal, so nothing is produced that nobody owns.
-    fn refresh_noise(&mut self, tunnel: &mut Tunn) {
+    fn refresh_noise(&mut self, tunnel: &mut Tunn, tick: Option<PmtuTick>) {
         let full = Limits::new(MAX_U, MAX_U, MAX_U).expect("finite limits");
         let budget = self.limits(full, false, None).ordinary_budget();
-        let _ = tunnel.update_timers_with_budget(&mut [], budget);
+        match tick {
+            Some(tick) => tunnel.pmtu_refresh_at(tick, budget),
+            None => {
+                let _ = tunnel.update_timers_with_budget(&mut [], budget);
+            }
+        }
     }
 
     /// The earliest future instant this owner moves without input.

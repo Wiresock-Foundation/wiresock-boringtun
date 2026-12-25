@@ -7826,6 +7826,7 @@ mod v2 {
     use super::*;
     use crate::pmtu::responder::tests::Service;
     use std::mem::size_of_val;
+    use std::time::Duration;
 
     pub(super) const KEY: (u32, [u8; 32]) = (7, [0x21; 32]);
     const KEY2: (u32, [u8; 32]) = (8, [0x43; 32]);
@@ -9956,21 +9957,277 @@ mod v2 {
             let held = unsafe { seams::owner(n.a.ctx, |o| o.held_key()) };
             assert_eq!(held, Some(7));
         }
-        // Evidence MAX-1 with a session change due in the entry needs two.
-        let mut n = Net::v2(&routed(I));
-        let pkt = n.app(A, 100);
-        let (_, r, init) = n.write(A, &pkt);
-        assert_eq!(n.sent(A, &r, init.len()), 0);
-        unsafe {
-            seams::owner(n.a.ctx, |o| {
-                o.set_controller_counter("evidence", u64::MAX - 1)
-            })
+    }
+
+    /// Entropy with `left` draws; the first one takes `late` of Noise's time.
+    struct Draws {
+        left: usize,
+        late: Duration,
+    }
+    impl crate::noise::pmtu_control::ControlEntropy for Draws {
+        fn fill(&mut self, b: &mut [u8]) -> Result<(), crate::noise::pmtu_control::EntropyFailure> {
+            #[cfg(feature = "mock-instant")]
+            mock_instant::thread_local::MockClock::advance(std::mem::take(&mut self.late));
+            self.left = self
+                .left
+                .checked_sub(1)
+                .ok_or(crate::noise::pmtu_control::EntropyFailure)?;
+            crate::noise::pmtu_control::OsEntropy.fill(b)?;
+            b[0] |= 1; // never the identifier 0, which is drawn again
+            Ok(())
+        }
+    }
+
+    /// A's tunnel itself, for what no owner call may do.
+    fn noise<R>(n: &Net, f: impl FnOnce(&mut crate::noise::Tunn) -> R) -> R {
+        f(&mut unsafe { &*n.a.tunnel }.lock())
+    }
+
+    /// Everything a refusal must leave alone, read without a public call:
+    /// the owner, and Noise's session, wakeup, counters and armed demands.
+    fn untouched(n: &mut Net) -> String {
+        let owner = n.fingerprint(A);
+        noise(n, |t| {
+            #[cfg(feature = "mock-instant")]
+            let armed = format!("{:?} {:?}", t.timer_demand_state(), t.pmtu_timer_wakeup());
+            #[cfg(not(feature = "mock-instant"))]
+            let armed = "";
+            format!(
+                "{} {:?} {:?} {}",
+                owner,
+                t.pmtu_current_session(),
+                (t.stats().1, t.stats().2),
+                armed
+            )
+        })
+    }
+
+    fn arm(n: &Net, f: impl FnOnce(&mut crate::pmtu::owner::Owner)) {
+        unsafe { seams::owner(n.a.ctx, f) }
+    }
+
+    /// An entry `delay` ms after A's last call: the bumps it makes itself,
+    /// and whether it relays a session change.
+    struct Entry {
+        what: &'static str,
+        delay: u64,
+        bumps: u64,
+        session: bool,
+        make: fn(u32) -> Net,
+    }
+
+    /// A's session confirmed by E's own evidence, so that nothing selects.
+    #[cfg(feature = "mock-instant")]
+    fn on_e(tier: u32) -> Net {
+        let mut n = Net::v2(&routed(tier));
+        let pkt = n.app(A, 200);
+        n.send_app(A, &pkt);
+        assert!(n.run_until(60_000, 50, |n| n.status2().confirmed_u > 0));
+        n
+    }
+
+    fn silent_e_now(tier: u32) -> Net {
+        Net::silent(&routed(tier))
+    }
+
+    fn entries() -> Vec<Entry> {
+        let e = |what, delay, bumps, session, make| Entry {
+            what,
+            delay,
+            bumps,
+            session,
+            make,
         };
-        assert_eq!(
-            n.update2(&secondary(1, I, OTHER), &None),
-            0,
-            "one bump fits"
-        );
+        vec![
+            e("nothing due", 0, 0, false, silent_e_now as fn(u32) -> Net),
+            e("a request's deadline", 16_000, 0, false, silent_e_now),
+            e("a selection", 170_000, 1, false, silent_e_now),
+            #[cfg(feature = "mock-instant")]
+            e("a session's end", 200_000, 1, true, on_e),
+            #[cfg(feature = "mock-instant")]
+            e(
+                "a session's end and a selection",
+                200_000,
+                2,
+                true,
+                silent_e_now,
+            ),
+        ]
+    }
+
+    #[test]
+    fn pmtu_ffi_secondary_v2_reserves_exactly_what_its_entry_spends() {
+        for entry in entries() {
+            for (tier, mask) in [(I, 1), (I, 4), (R, 2), (R, 3), (R, 4)] {
+                let what = format!("{}, tier {} mask {}", entry.what, tier, mask);
+                let new = if mask & 1 != 0 { tier } else { 0 };
+                let (u, c) = (
+                    secondary(mask, new, OTHER),
+                    (mask & 2 != 0).then(|| credential(KEY2)),
+                );
+                let start = || {
+                    let mut n = (entry.make)(tier);
+                    n.advance(entry.delay);
+                    n
+                };
+                let spent = entry.bumps + 1;
+                // With room to spare: what this update really spends.
+                let mut n = start();
+                arm(&n, |o| o.set_controller_counter("evidence", 1_000));
+                let session = noise(&n, |t| t.pmtu_current_session());
+                assert!(session.is_some(), "{}", what);
+                assert_eq!(n.update2(&u, &c), 0, "{}", what);
+                assert_eq!(
+                    n.status2().evidence_generation.get(),
+                    1_000 + spent,
+                    "{}",
+                    what
+                );
+                let after = noise(&n, |t| t.pmtu_current_session());
+                assert_eq!(after != session, entry.session, "{}", what);
+                // Exactly that much room is enough.
+                for spare in [0, 1] {
+                    let mut n = start();
+                    arm(&n, |o| {
+                        o.set_controller_counter("evidence", u64::MAX - spent - spare)
+                    });
+                    assert_eq!(n.update2(&u, &c), 0, "{}, {} to spare", what, spare);
+                    let s = n.status2();
+                    assert_eq!(s.evidence_generation.get(), u64::MAX - spare, "{}", what);
+                    assert_eq!(noise(&n, |t| t.pmtu_current_session()), after, "{}", what);
+                }
+                // One less is refused before anything moved, and the same
+                // call then spends the same with room again.
+                for short in 1..=spent {
+                    let mut n = start();
+                    arm(&n, |o| {
+                        o.set_controller_counter("evidence", u64::MAX - spent + short)
+                    });
+                    let was = untouched(&mut n);
+                    assert_eq!(n.update2(&u, &c), -4, "{}, {} short", what, short);
+                    assert_eq!(untouched(&mut n), was, "{}, {} short", what, short);
+                    arm(&n, |o| o.set_controller_counter("evidence", 1_000));
+                    assert_eq!(n.update2(&u, &c), 0, "{}", what);
+                    assert_eq!(
+                        n.status2().evidence_generation.get(),
+                        1_000 + spent,
+                        "{}",
+                        what
+                    );
+                }
+                // One draw for the update, one for a relayed session, two for
+                // the epoch of the target it leaves; one draw less is refused.
+                let epoch = if mask == 4 { 0 } else { 2 };
+                let need = 1 + usize::from(entry.session) + epoch;
+                for left in 0..=need {
+                    let mut n = start();
+                    let late = Duration::ZERO;
+                    arm(&n, |o| o.set_entropy(Box::new(Draws { left, late })));
+                    let was = untouched(&mut n);
+                    let want = if left == need { 0 } else { -9 };
+                    assert_eq!(n.update2(&u, &c), want, "{}, {} draws", what, left);
+                    if want != 0 {
+                        assert_eq!(untouched(&mut n), was, "{}, {} draws", what, left);
+                    }
+                    assert!(
+                        !unsafe { seams::owner(n.a.ctx, |o| o.stopped()) },
+                        "{}",
+                        what
+                    );
+                }
+            }
+        }
+    }
+
+    /// Noise's clock moves on between the admission and the entry: what
+    /// happens at the later instant belongs to the next call, for the codec
+    /// and the controller alike.
+    #[cfg(feature = "mock-instant")]
+    #[test]
+    fn pmtu_ffi_secondary_v2_admits_and_enters_at_one_instant() {
+        let ms = Duration::from_millis;
+        // A session at the last instant of its life.
+        let expiring = || {
+            let mut n = on_e(I);
+            let age = noise(&n, |t| t.time_since_last_handshake()).expect("a session");
+            n.advance(180_000 - age.as_millis() as u64);
+            n
+        };
+        // A rekey no answer comes to, beside the live session.
+        let all = crate::noise::budget::OutputBudget::UNBOUNDED;
+        let rekey = move |n: &Net| {
+            let mut dst = vec![0; 2048];
+            noise(n, |t| {
+                t.format_handshake_initiation_with_budget(&mut dst, true, all);
+                assert!(t.pmtu_handshake_underway());
+            });
+        };
+        // One instant before its retries, two for one configured attempt,
+        // are given up.
+        let giving_up = || {
+            let mut p = s4_params(0);
+            p.max_handshake_attempts = crate::ffi::wireguard_awg_range { lo: 1, hi: 1 };
+            p.rekey_timeout = crate::ffi::wireguard_awg_range { lo: 5, hi: 5 };
+            let mut n = Net::v2_awg(&routed(I), 1_000, Some(p));
+            let pkt = n.app(A, 200);
+            n.send_app(A, &pkt);
+            assert!(n.run_until(60_000, 50, |n| n.status2().confirmed_u > 0));
+            rekey(&n);
+            loop {
+                if let Some(left) = noise(&n, |t| t.pmtu_gives_up_in()) {
+                    n.advance(left.as_millis() as u64 - 1);
+                    break n;
+                }
+                let due = noise(&n, |t| t.pmtu_timer_wakeup()).expect("a retransmission");
+                n.advance(due.as_millis() as u64);
+                noise(&n, |t| {
+                    t.update_timers_with_budget(&mut vec![0; 2048], all);
+                });
+            }
+        };
+        // Untuned: one instant before the whole attempt window.
+        let out_of_time = || {
+            let mut n = on_e(I);
+            rekey(&n);
+            n.advance(crate::noise::timers::untuned_attempt_window().as_millis() as u64 - 1);
+            n
+        };
+        for (what, make) in [
+            ("expiry", &expiring as &dyn Fn() -> Net),
+            ("the last retry", &giving_up),
+            ("the attempt window", &out_of_time),
+        ] {
+            for (evidence, code) in [(1_000, 0), (u64::MAX - 1, 0), (u64::MAX, -4)] {
+                let mut n = make();
+                let session = noise(&n, |t| t.pmtu_current_session());
+                assert!(session.is_some());
+                arm(&n, |o| {
+                    o.set_controller_counter("evidence", evidence);
+                    o.set_entropy(Box::new(Draws {
+                        left: 9,
+                        late: ms(1),
+                    }));
+                });
+                assert_eq!(n.update2(&secondary(1, I, OTHER), &None), code, "{}", what);
+                if code != 0 {
+                    continue;
+                }
+                let (at, codec) = unsafe { seams::owner(n.a.ctx, |o| o.coherence()) };
+                assert_eq!(at.evidence, evidence + 1, "{}: only the update", what);
+                assert_eq!((Some(at.session), codec), (session, session), "{}", what);
+                assert_eq!(noise(&n, |t| t.pmtu_current_session()), session, "{}", what);
+                if evidence == 1_000 {
+                    // The next call finds the session gone and relays it.
+                    let s = n.status2();
+                    assert_eq!(
+                        (s.evidence_generation.get(), s.session_generation.get()),
+                        (evidence + 2, 0),
+                        "{}",
+                        what
+                    );
+                }
+            }
+        }
     }
 
     #[test]

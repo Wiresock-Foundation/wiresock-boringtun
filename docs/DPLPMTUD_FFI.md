@@ -161,6 +161,7 @@ Approved contract: `docs/superpowers/specs/2026-11-12-dplpmtud-secondary-contrac
 - The target's smallest request must fit both the configured floor and the bootstrap cap, S4 included, or the call is -10.
 - A request is an ordinary kind-1 output with event flag 512: send its bytes once and report it, like any other. Its reply is consumed inside `read_v2` (flag 1024, never delivered to the TUN), and `secondary_disposition` says what became of it.
 - After `secondary_v2` returns 0, poll: outputs not yet sent were canceled. A request already sent ends silently, and its late reply is consumed as stale (4).
+- `secondary_v2` settles what is due first, like every call: a session that has ended, a tier selection. It returns -4 if the generations left do not cover both that and the update, and -9 if their random numbers cannot be drawn; the count is exact, so work that falls due without using a generation never causes a refusal. Everything is decided at one reading of the clock: what falls due during the call is left for the next one.
 
 **The credential.** `create_v2` and `secondary_v2` read the caller's record during the call. The library keeps one copy, wiped when it is replaced, disabled or destroyed; the caller wipes its own. No status, log line or error shows a secret; the key identifier is not secret.
 

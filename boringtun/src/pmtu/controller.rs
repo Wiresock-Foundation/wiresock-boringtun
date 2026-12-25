@@ -374,6 +374,147 @@ impl Controller {
         self.transition(now, event, false)
     }
 
+    /// A by-value copy without the hint state, for a transition whose only
+    /// use is its result. Names every field, so that a new one is decided on.
+    #[cfg(feature = "ffi-bindings")]
+    fn scratch(&self) -> Controller {
+        let Controller {
+            secondary_generation,
+            secondary,
+            evidence_wrong_tier,
+            rr_upper,
+            hints: _,
+            search_bound,
+            l_hint_cap,
+            hint_contradicted,
+            secondary_epoch_deadline,
+            retired_secondary_epoch,
+            config,
+            epoch_nonce,
+            binding,
+            last_session,
+            ref rng,
+            now,
+            sequence,
+            handle,
+            pending,
+            last_initiation,
+            state,
+            tier,
+            capability,
+            reason,
+            operational,
+            recovery_cap,
+            confirmed,
+            historical,
+            retained_bound,
+            hard_max,
+            peer_max,
+            local_bound,
+            receiver_nonce,
+            failures,
+            base_failure,
+            failed_base,
+            network_timeouts,
+            srtt,
+            lease,
+            candidate,
+            upper,
+            raise,
+            active,
+            demand,
+            readiness,
+            idle,
+            failed_cycle,
+            retry,
+            outage,
+            comparator,
+            contradictions,
+            suspended,
+        } = *self;
+        Controller {
+            secondary_generation,
+            secondary,
+            evidence_wrong_tier,
+            rr_upper,
+            hints: None,
+            search_bound,
+            l_hint_cap,
+            hint_contradicted,
+            secondary_epoch_deadline,
+            retired_secondary_epoch,
+            config,
+            epoch_nonce,
+            binding,
+            last_session,
+            rng: rng.clone(),
+            now,
+            sequence,
+            handle,
+            pending,
+            last_initiation,
+            state,
+            tier,
+            capability,
+            reason,
+            operational,
+            recovery_cap,
+            confirmed,
+            historical,
+            retained_bound,
+            hard_max,
+            peer_max,
+            local_bound,
+            receiver_nonce,
+            failures,
+            base_failure,
+            failed_base,
+            network_timeouts,
+            srtt,
+            lease,
+            candidate,
+            upper,
+            raise,
+            active,
+            demand,
+            readiness,
+            idle,
+            failed_cycle,
+            retry,
+            outage,
+            comparator,
+            contradictions,
+            suspended,
+        }
+    }
+
+    /// The evidence generation after an entry at `now` that relays `session`
+    /// (if any) and then ticks: this controller's own transitions, made on a
+    /// separate copy that is dropped. The hint state, which no generation
+    /// depends on, is left out.
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn evidence_after_entry(
+        &self,
+        now: MonotonicMillis,
+        session: Option<Option<u64>>,
+    ) -> u64 {
+        let mut c = self.scratch();
+        if let Some(session) = session {
+            // Any nonzero epoch other than the one in force.
+            let mut epoch_nonce = [1; 16];
+            epoch_nonce[0] = if self.epoch_nonce[0] == 1 { 2 } else { 1 };
+            c.on_event(
+                now,
+                Event::SessionChanged {
+                    session,
+                    epoch_nonce,
+                },
+            );
+        }
+        c.on_event(now, Event::Tick);
+        c.binding.evidence
+    }
+
     /// `event`, a secondary or profile change that also removes a configured
     /// secondary whose adapter had stopped. The stop took it out of the
     /// configuration in force, so `event` cannot show the removal; it is

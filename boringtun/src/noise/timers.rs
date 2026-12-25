@@ -65,6 +65,12 @@ pub(crate) fn untuned_attempt_window() -> Duration {
     REKEY_ATTEMPT_TIME + Duration::from_millis(u64::from(REKEY_TIMEOUT_JITTER_MAX_MS)) * intervals
 }
 
+/// One reading of Noise's clock. The DPLPMTUD owner previews a refresh and
+/// then makes it at the same instant, so that both see the same facts.
+#[cfg(feature = "ffi-bindings")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PmtuTick(Instant);
+
 #[derive(Debug)]
 pub struct Timers {
     /// Is the owner of the timer the initiator or the responder for the last handshake?
@@ -517,6 +523,32 @@ impl Tunn {
         dst: &'a mut [u8],
         budget: OutputBudget,
     ) -> TunnResult<'a> {
+        self.refresh_timers(None, dst, budget)
+    }
+
+    /// The clock reading of one refresh, for [`Self::pmtu_sync_preview`] and
+    /// [`Self::pmtu_refresh_at`].
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn pmtu_tick(&self) -> PmtuTick {
+        PmtuTick(Instant::now())
+    }
+
+    /// [`Self::update_timers_with_budget`] at `tick` instead of now, with no
+    /// output storage: every demand it selects is given back.
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn pmtu_refresh_at(&mut self, tick: PmtuTick, budget: OutputBudget) {
+        let _ = self.refresh_timers(Some(tick.0), &mut [], budget);
+    }
+
+    /// The timer body. `tick` is the instant every bound that can end a
+    /// session is measured at; without one the clock is read where it always
+    /// was: once on entry, once for the retransmission deadline.
+    fn refresh_timers<'a>(
+        &mut self,
+        tick: Option<Instant>,
+        dst: &'a mut [u8],
+        budget: OutputBudget,
+    ) -> TunnResult<'a> {
         let mut handshake_initiation_required = false;
         let mut consumed_handshake_latch = None;
         let mut keepalive_required = false;
@@ -531,7 +563,7 @@ impl Tunn {
             self.timers.persistent_keepalive_current,
         );
 
-        let time = Instant::now();
+        let time = tick.unwrap_or_else(Instant::now);
 
         if self.timers.should_reset_rr {
             self.rate_limiter.reset_count();
@@ -607,7 +639,11 @@ impl Tunn {
                 // REKEY_TIMEOUT (or a draw from the configured rekey_timeout
                 // range, made at the previous send) if a response has not been
                 // received.
-                if time_init_sent.elapsed() >= self.timers.retransmit_current {
+                let waited = match tick {
+                    Some(tick) => self.waited_at(tick, time_init_sent),
+                    None => time_init_sent.elapsed(),
+                };
+                if waited >= self.timers.retransmit_current {
                     // Giving up is counted, not timed, and the count is checked
                     // here rather than beside the wall clock: a separate
                     // give-up deadline races the retransmission one, and with a
@@ -743,6 +779,57 @@ impl Tunn {
         }
 
         TunnResult::Done
+    }
+
+    /// How long `sent` was ago at `tick`, zero if it is later: both counted
+    /// from the tunnel's start, which precedes either.
+    fn waited_at(&self, tick: Instant, sent: Instant) -> Duration {
+        let since = |t: Instant| t.duration_since(self.timers.time_started);
+        since(tick).saturating_sub(since(sent))
+    }
+
+    /// The time left to a cycle whose every retry was made, for the tests
+    /// that cross that instant.
+    #[cfg(all(test, feature = "ffi-bindings", feature = "mock-instant"))]
+    pub(crate) fn pmtu_gives_up_in(&self) -> Option<Duration> {
+        let sent = self.handshake.timer()?;
+        let spent = self.timers.handshake_attempts >= self.timers.max_retransmissions_current;
+        spent.then(|| self.timers.retransmit_current - sent.elapsed())
+    }
+
+    /// The session [`Self::pmtu_refresh_at`] would leave current at `tick`,
+    /// changing nothing: none if the refresh ends the current one by age or
+    /// ends the whole cycle, in the order the timer body checks.
+    #[cfg(feature = "ffi-bindings")]
+    pub(super) fn pmtu_session_after_refresh(&self, tick: PmtuTick) -> Option<u64> {
+        let now = self.monotonic_now(tick.0);
+        let timers = &self.amnezia.timers;
+        let since = |at: TimerName| now.saturating_sub(self.timers[at]);
+        // `expire_past_absolute_bounds`
+        let absolute = || {
+            since(TimeSessionEstablished) >= timers.keychain_expire() * 3
+                || (self.handshake.timer().is_some()
+                    && timers.max_handshake_attempts == (0, 0)
+                    && timers.rekey_timeout == (0, 0)
+                    && since(TimeLastHandshakeStarted) >= untuned_attempt_window())
+        };
+        let attempts_spent = || {
+            self.handshake.timer().is_some_and(|sent| {
+                self.waited_at(tick.0, sent) >= self.timers.retransmit_current
+                    && self.timers.handshake_attempts >= self.timers.max_retransmissions_current
+            })
+        };
+        let ends = if self.burst_owes_expired_reset() {
+            false
+        } else if self.pending_amnezia_junk.is_some() {
+            absolute()
+        } else {
+            !self.handshake.is_expired() && (absolute() || attempts_spent())
+        };
+        match ends {
+            true => None,
+            false => self.pmtu_current_session_at(now),
+        }
     }
 
     /// Send the keepalive a tick selected. If `dst` or `budget` cannot hold
