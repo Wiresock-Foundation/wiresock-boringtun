@@ -9670,7 +9670,10 @@ mod v2 {
         for tier in [I, R] {
             let mut n = Net::silent(&routed(tier));
             let (r, request) = n.hold(true, |r, b| is_secondary(r, b) && b.len() == 1200);
-            let (print, before) = (n.fingerprint(A), raw(&n.status2()));
+            // In this order: a status call may move the owner's wakeup, which
+            // follows WireGuard's own clock.
+            let before = raw(&n.status2());
+            let print = n.fingerprint(A);
             let good = match tier {
                 R => (secondary(3, R, OTHER), Some(credential(KEY2))),
                 _ => (secondary(1, I, OTHER), None),
