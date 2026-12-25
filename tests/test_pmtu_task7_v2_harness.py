@@ -2233,7 +2233,8 @@ class EvaluatorTest(unittest.TestCase):
                 "create": ("inputs", "out", "live")}
         clauses, run = {}, conf.Run(self.tmp, MANIFEST)
         for i in MANIFEST["instances"]:
-            clauses.setdefault((i["case"], i["subcase"].split(".")[0], i["tier"]), i)
+            clauses.setdefault((i["case"], i["subcase"].split(".")[0], i["tier"],
+                                i["fixture"] if i["case"] == "V2-02" else ""), i)
         for i in clauses.values():
             h, found = self.ev.hosts[i["program"]], {}
             for n, r in enumerate(h.records):
@@ -2242,12 +2243,15 @@ class EvaluatorTest(unittest.TestCase):
                     if r["record"] not in ("call", "create"):
                         continue
                     made = r["record"] == "create" and r["return"] == 0
-                    for name in held.get(conf.op_of(r) or r["record"], ("inputs",)) \
-                            + ("probe",) * made:
-                        found.setdefault((own, r["api"], name), n)
-            for (_, api, name), n in found.items():
-                with self.subTest((conf.name_of(conf.key_of(i)), n, api, name)):
-                    self.assertEqual(self.damaged(run, i, n, name, "absent"), conf.INCOMPLETE)
+                    names = held.get(conf.op_of(r) or r["record"], ("inputs",))
+                    for name in names + ("probe",) * made \
+                            + ("credential",) * (r.get("credential") is not None):
+                        found.setdefault((own, r["api"], name), []).append(n)
+            for (own, api, name), at in found.items():
+                for n in sorted({at[0], at[-1]} if own else {at[0]}):
+                    with self.subTest((conf.name_of(conf.key_of(i)), n, api, name)):
+                        self.assertEqual(self.damaged(run, i, n, name, "absent"),
+                                         conf.INCOMPLETE)
             self.ev.restore(i["program"])
             run.programs[i["program"]] = run.program(i["program"])
 
