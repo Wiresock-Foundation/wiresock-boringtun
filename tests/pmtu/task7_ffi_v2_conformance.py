@@ -1819,8 +1819,10 @@ def candidate(j, inst, p, rows):
         j.check(not any(x == o["raw"] for _, x in rb), "the request crossed the bottleneck")
     branch = p.view.rows("branch") or []
     sha = hashlib.sha256(o["raw"] or b"").hexdigest()
-    j.need([b for b in branch if b.get("event") == "forwarded" and b.get("sha256") == sha],
-           "the exact request was not handed to the peer")
+    alt = p.view.datagrams("alt", True)
+    j.need([b for b in branch if b.get("event") == "forwarded" and b.get("sha256") == sha]
+           and alt is not None and [x for _, x in alt] == [o["raw"]],
+           "the exact request was not handed to the peer once")
     return o, accepted
 
 
@@ -1835,6 +1837,10 @@ def released(j, p, rows, o, accepted):
     if not j.need(freed and got, "the peer's held answer did not reach the subject"):
         return None
     r = got[0]
+    for side in ("rb", "ra"):
+        seen = p.view.datagrams(side, False)
+        j.need(seen is not None and sum(x == _bytes(r["src"], "bytes") for _, x in seen) == 1,
+               "the answer did not cross %s once" % side)
     if not j.need(accepted <= r["now"] < accepted + T_START, "the answer came after its deadline"):
         return None
     j.need(not [x for x in p.view.outputs() if o["seq"] < x["seq"] < r["seq"]

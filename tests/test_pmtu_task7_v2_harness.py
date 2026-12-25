@@ -1800,6 +1800,21 @@ class EvaluatorTest(unittest.TestCase):
         def not_forwarded(h):
             h.files["branch"] = [b for b in h.files["branch"] if b["event"] != "forwarded"]
 
+        def other_datagram(h):
+            next(b for b in h.files["branch"] if b["event"] == "forwarded")["sha256"] = "0" * 64
+
+        def not_on_the_link(h):
+            """The hand-over is only what the branch says."""
+            del h.wire["alt"][:]
+
+        def answer_not_from_peer(h):
+            sha = next(b for b in h.files["branch"] if b["event"] == "released")["sha256"]
+            h.wire["rb"] = [(t, x) for t, x in h.wire["rb"]
+                            if hashlib.sha256(x[28:]).hexdigest() != sha]
+
+        def twice(h):
+            h.wire["alt"].append(h.wire["alt"][0])
+
         def crossed_bottleneck(h):
             raw = bytes.fromhex(of(h, *key, api="poll")[0]["dst"]["output"])
             h.cross(raw, only=("rb",))
@@ -1808,6 +1823,9 @@ class EvaluatorTest(unittest.TestCase):
                            (conf.INCOMPLETE, no_ack), (conf.INCOMPLETE, late_ack),
                            (conf.FAIL, not_ours), (conf.INCOMPLETE, no_report),
                            (conf.FAIL, grade), (conf.INCOMPLETE, not_forwarded),
+                           (conf.INCOMPLETE, other_datagram), (conf.INCOMPLETE, twice),
+                           (conf.INCOMPLETE, not_on_the_link),
+                           (conf.INCOMPLETE, answer_not_from_peer),
                            (conf.FAIL, crossed_bottleneck)):
             with self.subTest(edit.__name__):
                 self.expect(want, i, edit)
