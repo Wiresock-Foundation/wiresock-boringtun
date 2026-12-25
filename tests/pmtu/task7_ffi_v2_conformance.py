@@ -387,6 +387,19 @@ def shape_faults(r):
     return out
 
 
+def unshown(r):
+    """The arguments of a call or a creation its record does not hold at
+    all. An argument that was NULL is held, as an absent view."""
+    api = r.get("api")
+    if r.get("record") not in ("call", "create") or api not in INPUTS:
+        return []
+    op, made = op_of(r), r["record"] == "create"
+    want = {"inputs": (list, INPUTS[api]), "out": (dict, made or api in OUT_RECORD),
+            "dst": (dict, op in ("write", "read", "poll")), "src": (dict, op in ("write", "read")),
+            "live": (list, made), "probe": (dict, made and r.get("return") == 0)}
+    return [n for n, (kind, due) in want.items() if due and not isinstance(r.get(n), kind)]
+
+
 CREDENTIAL = dict(_fields(_int, "declared", "backing", "version", "align", "key_id"),
                   **_fields(_flag, "secret_zero", "clean", "unchanged"))
 
@@ -464,6 +477,9 @@ class Program:
             bad = shape_faults(r)
             if bad:
                 self.broken.append("line %d has no valid %s" % (n + 1, ", ".join(bad)))
+                self.whole = False
+            for arg in unshown(r) if set(bad) <= LABELS else ():
+                self.broken.append("%s at %s shows no %s" % (r["api"], r.get("seq"), arg))
                 self.whole = False
             if set(bad) <= LABELS:
                 self.records.append(dict({k: x for k, x in r.items() if k not in bad},
@@ -1181,7 +1197,8 @@ def verify_creation(j, c):
                 and int(out["after"], 16) and out["after"] not in c["live"],
                 "%s: no new pointer was published" % where)
     if j.need(isinstance(probe, dict), "%s: attachment was not verified" % where):
-        j.check(probe.get("return") == 0 and probe.get("pointer") == out.get("after")
+        shown = out.get("after", probe.get("pointer"))
+        j.check(probe.get("return") == 0 and probe.get("pointer") == shown
                 and str(probe.get("api")).endswith("_status_v%s" % c.get("api_version"))
                 and probe.get("now") == c["now"],
                 "%s: the attachment probe is not of this context" % where)
@@ -1254,7 +1271,11 @@ def judge_instance(j, inst, run):
     if own is not p.records:
         j.need(len({str(r.get("attempt_id")) for r in own}) == 1, "more than one attempt")
     rows = own
-    if inst["span"] == "program" and own is not p.records:
+    # The setup's actions are the clause's too, where its context is theirs.
+    made = {r.get("subject") for r in p.records
+            if r.get("record") == "create" and r.get("case") == "setup"}
+    if own is not p.records and (inst["span"] == "program" or made & {
+            r.get("subject") for r in own if r.get("record") == "call"}):
         rows = [r for r in p.records if r.get("case") == "setup" or key_of(r) == key]
     lib = (run.meta.get("binaries") or {}).get("library") or {}
     j.need(lib.get("path") and p.records[0].get("library") == lib["path"],
@@ -1358,8 +1379,9 @@ def judge_lifecycle(j, inst, p, rows, run):
     j.need(setup, "no network output")
     for o in setup:
         ends = [x for x in o["events"] if x["kind"] in (SENT, REFUSED, UNKNOWN)]
-        j.check(len(ends) == 1 or (not ends and o["handle"] in canceled),
-                "handle %d has %d terminal reports" % (o["handle"], len(ends)))
+        j.check(len(ends) < 2, "handle %d has %d terminal reports" % (o["handle"], len(ends)))
+        j.count(p, ends or o["handle"] in canceled, "handle %d has no terminal report"
+                % o["handle"])
         j.check(all(s["accepted"] < o["deadline"] for s in o["sends"]),
                 "handle %d was sent after its deadline" % o["handle"])
     done = [s for _, s in statuses(p.records) if s["confirmed_u"] and s["value_flags"] & 4]
@@ -1386,7 +1408,7 @@ def judge_lifecycle(j, inst, p, rows, run):
                "no application packet crossed from B to A")
 
 
-def ledger(j, rows):
+def ledger(j, p, rows):
     """`outstanding` and `pending` of every status against the outputs the
     host itself holds, from the calls alone."""
     held = {}
@@ -1404,7 +1426,7 @@ def ledger(j, rows):
             if e and e["kind"] in (SENT, REFUSED, UNKNOWN) and r["return"] in (0, -14):
                 held.pop(e["handle"], None)
         elif op_of(r) == "status" and b and r["return"] == 0:
-            j.check((b["outstanding"], b["pending"]) == (len(held), 0),
+            j.count(p, (b["outstanding"], b["pending"]) == (len(held), 0),
                     "status at %d: %d outstanding, %d pending; the host holds %d" % (
                         r["seq"], b["outstanding"], b["pending"], len(held)))
 
@@ -1430,7 +1452,7 @@ def judge_blocked(j, inst, p, rows, run):
                     "it was not sent between Writable and Sent")
             j.check(_bytes(s, "bytes") == o["raw"], "the bytes sent are not the bytes returned")
     j.need(len(statuses(rows)) >= 5, "no status around every step")
-    ledger(j, rows)
+    ledger(j, p, rows)
 
 
 def judge_wakes(j, inst, p, rows, run):
@@ -1456,7 +1478,7 @@ def judge_wakes(j, inst, p, rows, run):
                 "a sleep outside the holding clauses has the driver's own limit")
         due = min([x for x in [advertised, r.get("limit")] + list(held.values()) if x],
                   default=None)
-        j.check(r["until"] == due, "slept until %s, the library's next deadline is %s" % (
+        j.count(p, r["until"] == due, "slept until %s, the library's next deadline is %s" % (
             r["until"], due))
         j.check(r["at"] <= r["until"] + slack, "woke %d ms after a deadline" % (
             r["at"] - r["until"]))
@@ -1477,9 +1499,10 @@ def judge_region(j, inst, p, rows, run):
         return
     j.check(r["return"] == e["return"], "returned %s, not %d" % (r["return"], e["return"]))
     a, b = unchanged(j, rows, r)
-    out = r.get("out") or {}
-    if not j.check(out.get("view") == e.get("view", "slot"), "the record's view is %r" %
-                   out.get("view")):
+    out = r.get("out")
+    if not j.need(isinstance(out, dict), "the record is not shown") or not j.check(
+            out.get("view") == e.get("view", "slot"), "the record's view is %r"
+            % out.get("view")):
         return
     size = RECORDS[record]["size"]
     if out["view"] != "absent":
@@ -1497,10 +1520,12 @@ def judge_region(j, inst, p, rows, run):
                 and out.get("declared") == declared, "the record is not this control's")
         j.need(set(got[16:size]) == {0xA5}, "the body was not marked before the call")
         j.check(bool(out.get("align", 0) % 4) == f.endswith("misaligned"), "wrong alignment")
-        dst = r.get("dst") or {}
-        over = dst.get("of") == record and 0 <= dst.get("offset", -1) < declared
-        j.check(over == ("overlap" in f), "the destination %s the record"
-                % ("overlaps" if over else "does not overlap"))
+        dst = r.get("dst")
+        if op == "status" or j.need(isinstance(dst, dict), "the destination is not shown"):
+            dst = dst or {}
+            over = dst.get("of") == record and 0 <= dst.get("offset", -1) < declared
+            j.check(over == ("overlap" in f), "the destination %s the record"
+                    % ("overlaps" if over else "does not overlap"))
     if not a or "publish" not in e:
         return
     v = body_of(r)
@@ -1543,16 +1568,19 @@ def judge_old_calls(j, inst, p, rows, run):
     a, b = a[1], b[1]
     if inst["fixture"] == "path":
         x = input_of(r, "path", "path1")
-        j.check(x and a["path"] != x["path"] == b["path"], "the new path is not in effect")
+        if j.need(x, "the new path is not shown"):
+            j.check(a["path"] != x["path"] == b["path"], "the new path is not in effect")
     elif inst["fixture"] == "update":
         x = input_of(r, "update", "update1")
-        j.check(x and a["profile"] != x["new_profile"] == b["profile"],
-                "the new profile is not in effect")
+        if j.need(x, "the new profile is not shown"):
+            j.check(a["profile"] != x["new_profile"] == b["profile"],
+                    "the new profile is not in effect")
     else:
         o = first_output(j, p, rows)
         x = input_of(r, "event", "event1")
-        j.check(o and x and (x["kind"], x["handle"]) == (SENT, o["handle"])
-                and b["outstanding"] == a["outstanding"] - 1, "Sent did not end the output")
+        if o and j.need(x, "the event is not shown"):
+            j.check((x["kind"], x["handle"]) == (SENT, o["handle"])
+                    and b["outstanding"] == a["outstanding"] - 1, "Sent did not end the output")
 
 
 def judge_cross(j, inst, p, rows, run):
@@ -1582,9 +1610,10 @@ def judge_cross(j, inst, p, rows, run):
                     "%s outputs differ" % op)
     for r in ops(rows, "write", "read", "poll", version=2):
         b = body_of(r)
-        j.check(b and b["reason"] <= e["reason_max"] and b["disposition"] == 0
-                and not b["event_flags"] & (EV_SECONDARY | EV_CONSUMED),
-                "%s shows a version 2 value" % r["api"])
+        if j.need(b, "no published record of %s" % r["api"]):
+            j.check(b["reason"] <= e["reason_max"] and b["disposition"] == 0
+                    and not b["event_flags"] & (EV_SECONDARY | EV_CONSUMED),
+                    "%s shows a version 2 value" % r["api"])
 
 
 # ---------------------------------------------------------------- V2-04, V2-05.S1
@@ -1605,7 +1634,9 @@ def judge_create(j, inst, p, rows, run):
         j.check(cfg["policy"] == e.get("policy", cfg["policy"]), "policy %d" % cfg["policy"])
     check_inputs(j, c)
     token = (c.get("subject"), c.get("subject_created_by"))
-    out = c.get("out") or {}
+    out = c.get("out")
+    if not j.need(isinstance(out, dict), "the out argument is not shown"):
+        return
     j.check(out.get("view") == e["view"], "the out argument's view is %r" % out.get("view"))
     if e["after"] == "new":
         j.check(token[0] != "none", "an attached context has no token")
@@ -1718,16 +1749,18 @@ def judge_expiry(j, inst, p, rows):
     j.check(all(s["now"] == d - 1 for s in snaps), "the status calls are not at %d" % (d - 1))
     check_trigger(j, update_faults(r, creation(p, r), snaps[0]["now"]), e)
     v = input_of(r, "update", "secondary2")
-    j.check(v and v["mask"] == e["mask"], "not mask %d" % e["mask"])
+    if j.need(v, "the update is not shown"):
+        j.check(v["mask"] == e["mask"], "not mask %d" % e["mask"])
     before = body_of(snaps[0])
     j.need(before and before["outstanding"] >= 1, "the output was not live before the call")
     w = [x for x in ops(rows, "write") if x["seq"] > snaps[1]["seq"]]
     w = only(j, w, "short write after the refusal")
     if w:
         b = body_of(w)
-        j.check(w["return"] == -8 and w["now"] == d and b and b["required_len"] == 116
-                and (w.get("dst") or {}).get("len") == 32
-                and (w.get("src") or {}).get("len") == 84, "the short write is not the trace's")
+        if j.need(b and w.get("dst") and w.get("src"), "the short write is not shown whole"):
+            j.check(w["return"] == -8 and w["now"] == d and b["required_len"] == 116
+                    and w["dst"].get("len") == 32 and w["src"].get("len") == 84,
+                    "the short write is not the trace's")
         j.check(w["seq"] < snaps[2]["seq"], "the last status is not after the short write")
     late = [x for x in o["events"] if w and x["seq"] > w["seq"]]
     late = only(j, late, "Sent of the expired handle")
@@ -1748,15 +1781,17 @@ def judge_short(j, inst, p, rows, run):
     if not j.need(w, "no write"):
         return
     b = body_of(w[0])
-    j.check(w[0]["return"] == e["return"] and b and b["required_len"] == e["required_len"]
-            and b["consumed"] == 0 and (w[0].get("dst") or {}).get("len") == e["dst_len"],
-            "the short write is not refused as it must be")
+    if j.need(b and w[0].get("dst"), "the short write is not shown whole"):
+        j.check(w[0]["return"] == e["return"] and b["required_len"] == e["required_len"]
+                and b["consumed"] == 0 and w[0]["dst"].get("len") == e["dst_len"],
+                "the short write is not refused as it must be")
     if j.need(len(w) == 2, "no second write with room"):
-        o = first_output(j, p, rows)
-        j.check(w[1]["return"] == 0 and o and o["u"] == e["required_len"]
-                and (body_of(w[1]) or {}).get("consumed") == 1, "the retry was refused")
-        if o:
-            j.check([(x["kind"], x["ret"]) for x in o["events"]] == [(SENT, 0)],
+        o, b = first_output(j, p, rows), body_of(w[1])
+        j.check(w[1]["return"] == 0, "the retry was refused")
+        if o and b:
+            j.check(o["u"] == e["required_len"] and b["consumed"] == 1,
+                    "the retry gave U %d, consumed %d" % (o["u"], b["consumed"]))
+            j.count(p, [(x["kind"], x["ret"]) for x in o["events"]] == [(SENT, 0)],
                     "the retry was not sent")
 
 
@@ -1766,8 +1801,9 @@ def judge_retained(j, inst, p, rows, run):
     if s:
         j.need(s["t"] - o["rec"]["t"] >= 200, "the output was not held")
         j.check(_bytes(s, "bytes") == o["raw"], "the bytes sent are not the bytes returned")
-        j.check([(x["kind"], x["ret"]) for x in o["events"]] == [(SENT, 0)], "Sent was refused")
-    ledger(j, rows)
+        j.count(p, [(x["kind"], x["ret"]) for x in o["events"]] == [(SENT, 0)],
+                "Sent was not accepted once")
+    ledger(j, p, rows)
 
 
 def judge_short_sent(j, inst, p, rows, run):
@@ -1808,7 +1844,7 @@ def judge_accounting(j, inst, p, rows, run):
         elif op_of(r) == "status" and after:
             after[last] = True
     j.need(after and all(after.values()), "a call without a status after it")
-    ledger(j, rows)
+    ledger(j, p, rows)
 
 
 # ---------------------------------------------------------------- the secondary tiers
@@ -2098,9 +2134,10 @@ def judge_positive(j, inst, p, rows, run):
         return
     cfg = config_of(p, c)
     target = {"tunnel_host": "10.77.0.1", "beyond_peer": "10.78.0.10"}[inst["fixture"]]
-    j.check(cfg and (cfg["policy"], cfg["tier"], cfg["scope"], text4(cfg["target"])) == (
-        1, TIER_CODE[tier], 1 + (inst["fixture"] == "beyond_peer"), target),
-        "the subject is not configured for this fixture")
+    if j.need(cfg, "the subject's configuration is not shown"):
+        j.check((cfg["policy"], cfg["tier"], cfg["scope"], text4(cfg["target"])) == (
+            1, TIER_CODE[tier], 1 + (inst["fixture"] == "beyond_peer"), target),
+            "the subject is not configured for this fixture")
     secs = [o for o in v.outputs() if o["flags"] & EV_SECONDARY]
     if not j.need(len(secs) >= 2, "%d secondary requests" % len(secs)):
         return
@@ -2134,7 +2171,8 @@ def accepted_update(j, inst, p, rows):
         return None, None, None
     j.check(r["return"] == 0, "the update returned %s" % r["return"])
     v = input_of(r, "update", "secondary2")
-    j.check(v and v["mask"] == e["mask"], "not mask %d" % e["mask"])
+    if j.need(v, "the update is not shown"):
+        j.check(v["mask"] == e["mask"], "not mask %d" % e["mask"])
     a, b = around(j, rows, r, "the update")
     if not a:
         return r, None, None
@@ -2143,9 +2181,10 @@ def accepted_update(j, inst, p, rows):
         j.check(not found, "the update breaks %s" % found)
     cr = r.get("credential")
     if e["mask"] & 2:
-        j.check(cr and cr["key_id"] == p.cell.get("new_key_id"), "not the new credential")
-    if e["mask"] & 1:
-        j.check(v and text4(v["target"]) == p.cell.get("new_target") != text4(
+        if j.need(cr, "the new credential is not shown"):
+            j.check(cr["key_id"] == p.cell.get("new_key_id"), "not the new credential")
+    if v and e["mask"] & 1:
+        j.check(text4(v["target"]) == p.cell.get("new_target") != text4(
             config_of(p, r).get("target", b"\0" * 4)), "not the new target")
     s, t = a[1], b[1]
     j.check((t["tier"], t["state"]) == (1, 1) and t["outcome"] != 2,
@@ -2203,15 +2242,16 @@ def judge_retarget(j, inst, p, rows, run):
     writes = [w for w in writes if w["seq"] < end]
     if j.need(writes, "no write while the cancellation was unread"):
         b = body_of(writes[0])
-        j.check(writes[0]["return"] == 2 and b and not b["handle"] and not b["consumed"]
-                and b["kind"] == 0, "a write passed the unread cancellation")
+        if j.need(b, "that write's result is not shown"):
+            j.check(writes[0]["return"] == 2 and not b["handle"] and not b["consumed"]
+                    and b["kind"] == 0, "a write passed the unread cancellation")
     if j.need(polls, "no poll after the update"):
         b = body_of(polls[0])
-        j.check(polls[0]["return"] == 0 and b
-                and (b["kind"], b["handle"], b["reason"]) == (6, o["handle"],
-                                                              inst["expect"]["reason"]),
-                "the first poll is not the cancellation: %r" % (b and (b["kind"], b["handle"],
-                                                                       b["reason"]),))
+        if j.need(b, "that poll's result is not shown"):
+            j.check(polls[0]["return"] == 0 and (b["kind"], b["handle"], b["reason"]) == (
+                6, o["handle"], inst["expect"]["reason"]),
+                "the first poll is not the cancellation: %r" % ((b["kind"], b["handle"],
+                                                                 b["reason"]),))
         late = [x for x in o["events"] if x["seq"] > polls[0]["seq"]]
         if j.need(late, "no late Sent of the canceled handle"):
             j.check((late[0]["kind"], late[0]["ret"]) == (SENT, -7),
@@ -2269,8 +2309,9 @@ def candidate(j, inst, p, rows, before=None):
     if not o:
         return None, None, []
     what, raw = "the search request", o["raw"]
-    j.need(o["flags"] == EV_REQUEST | EV_PROBE and o["u"] == inst["expect"]["candidate_u"],
-           "the first request is of U %d, flags %d" % (o["u"], o["flags"]))
+    if not j.need(o["flags"] == EV_REQUEST | EV_PROBE and o["u"] == inst["expect"]["candidate_u"],
+                  "the first request is of U %d, flags %d" % (o["u"], o["flags"])):
+        return None, None, []
     accepted = sent_once(j, o, what, before)
     ra = crossing(j, p, "ra", raw, True, what)
     rb = p.view.flows("rb")
@@ -2499,7 +2540,9 @@ def judge_hint(j, inst, p, rows, run):
     made, cfg, found = creation(p, h), config_of(p, h), []
     if made.get("api_version") == 1:
         found.append("kind")
-    elif not cfg.get("hint_features", 0) & 1:
+    elif not j.need(cfg, "the context's configuration is not shown"):
+        return
+    elif not cfg["hint_features"] & 1:
         found.append("hints-off")
     if len(quote) > 1280:
         found.append("quote-length")

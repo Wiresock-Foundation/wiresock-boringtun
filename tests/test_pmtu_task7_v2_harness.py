@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "pmtu"))
@@ -1149,12 +1150,24 @@ def carrier(h, r, raw):
     r["src"] = {"len": len(raw) // 2, "bytes": raw}
 
 
+def given(r, n, record, **values):
+    """Overwrite fields of the call's input `n`."""
+    x = r["inputs"][n]
+    out = {"after": x["before"]}
+    poke(out, record, **values)
+    x["before"] = x["after"] = out["after"]
+
+
 def event_word(r, **values):
     """Overwrite fields of a report's own input."""
-    x = r["inputs"][0]
-    out = {"after": x["before"]}
-    poke(out, "event1", **values)
-    x["before"] = x["after"] = out["after"]
+    given(r, 0, "event1", **values)
+
+
+def behind(h, r, *rows):
+    """Put `rows`, new or already there, right behind `r`."""
+    drop(h, rows)
+    at = h.records.index(r) + 1
+    h.records[at:at] = rows
 
 
 def moved(h, side, raw, ms):
@@ -1177,9 +1190,10 @@ class EvaluatorTest(unittest.TestCase):
         conf.judge_instance(j, inst, conf.Run(self.tmp, MANIFEST))
         return j.status(), j.fails + j.missing
 
-    def expect(self, want, inst, edit, program=None):
+    def expect(self, want, inst, edit, program=None, text=""):
         """`edit` one program's evidence; the instance's verdict is `want`,
-        and PASS again once the evidence is restored."""
+        for a reason that says `text`, and PASS again once the evidence is
+        restored."""
         program = program or inst["program"]
         try:
             self.ev.broken(program, edit)
@@ -1187,6 +1201,7 @@ class EvaluatorTest(unittest.TestCase):
         finally:
             self.ev.restore(program)
         self.assertEqual(got_, want, (conf.name_of(conf.key_of(inst)), why))
+        self.assertTrue(not text or any(text in w for w in why), (text, why))
 
     # ---------------------------------------------------- the whole model
 
@@ -1905,6 +1920,104 @@ class EvaluatorTest(unittest.TestCase):
                 with self.subTest((case, fixture, edit.__name__)):
                     self.expect(want, instance(case, "S1", tier, fixture), edit)
 
+    def reasons(self, tier):
+        """Edits one rule of the join must name, whatever else they break:
+        [(verdict, what it says, edit)]."""
+        u = READY_U[tier]
+
+        def asked(h, n=1):
+            return calls(h, POLL, kind=1, output_len=(u, 1200)[n])[0]
+
+        def reply(h, n=1):
+            return calls(h, READ, disposition=2 - n)[0]
+
+        def sent_twice(h):
+            x = after(h, asked(h), "send")
+            behind(h, x, copy.deepcopy(x))
+
+        def accepted_before_it_was_asked(h):
+            o = asked(h)
+            after(h, o, "send")["accepted"] = o["now"] - 1
+            event_word(after(h, o, api=EVENT), accepted=o["now"] - 1)
+
+        def read_twice(h):
+            behind(h, reply(h), copy.deepcopy(reply(h)))
+
+        def another_datagram_came_last(h):
+            x = copy.deepcopy(received(h, reply(h)))
+            x["bytes"] = "05" + x["bytes"][2:]
+            behind(h, received(h, reply(h)), x)
+
+        def read_in_the_future(h):
+            reply(h)["now"] = reply(h)["t"] + 1
+
+        def asked_too_soon(h):
+            asked(h, 0)["now"] -= 1000
+
+        def readiness_as_a_search(h):
+            poke(asked(h, 0)["out"], "result2", event_flags=32 | conf.EV_SECONDARY | conf.EV_PROBE)
+
+        def at(h, n):
+            """Request (0) or reply (1) of the Base exchange at B's tunnel."""
+            return [i for i, (_, x) in enumerate(h.tun_b) if len(x) >= 1168][-2 + n] \
+                if tier == "I" else len(h.tun_b) - 2 + n
+
+        def left_twice(h):
+            h.tun_b.insert(at(h, 0), h.tun_b[at(h, 0)])
+
+        def answered_twice(h):
+            h.tun_b.append(h.tun_b[-1])
+
+        def answered_to_another(h):
+            t, x = h.tun_b[-1]
+            d = codec.udp_parts(x) if tier == "R" else None
+            h.tun_b[-1] = (t, codec.udp_packet(d["src"], ip4("10.77.0.9"), d["sport"], d["dport"],
+                                               d["payload"])
+                           if d else x[:16] + ip4("10.77.0.9") + x[20:])
+
+        def longer_carrier(h):
+            carrier(h, reply(h), reply(h)["src"]["bytes"] + "00" * 16)
+
+        def never_seen_pending(h):
+            o, r = h.records.index(asked(h)), h.records.index(reply(h))
+            drop(h, [x for x in h.records[o:r] if x.get("api") == STATUS])
+
+        def other_target(h):
+            r = of(h, "setup", h.name, tier, record="create")[0]
+            given(r, 0, "config2", target=addr16("10.77.0.77"))
+        what, no = "the Base request", conf.INCOMPLETE
+        return [(conf.FAIL, *x) for x in (
+            ("the send of %s is not the one reported" % what, sent_twice),
+            (what + " was accepted outside its time", accepted_before_it_was_asked),
+            (what + ": one datagram was read more than once", read_twice),
+            (what + " was answered 2 times", read_twice),
+            (what + ": the read is not of one datagram just received", another_datagram_came_last),
+            ("readiness came before the third request's timeout", asked_too_soon),
+            ("the readiness request has flags", readiness_as_a_search),
+            (what + " left B's tunnel 2 times", left_twice),
+            (what + " has 2 authentic replies", answered_twice),
+            ("the reply to %s is not between its own ends" % what, answered_to_another),
+            ("the reply to %s was carried in U" % what, longer_carrier),
+            ("the subject is not configured for this fixture", other_target))] + [
+            (no, what + ": the read's time is not the driver's", read_in_the_future),
+            (no, "no status while %s was pending" % what, never_seen_pending)]
+
+    def test_each_rule_of_the_join_names_what_it_found(self):
+        for case, tier, fixture in POSITIVES:
+            for want, text, edit in self.reasons(tier):
+                with self.subTest((case, fixture, edit.__name__)):
+                    self.expect(want, instance(case, "S1", tier, fixture), edit, text=text)
+
+    def test_every_reply_at_the_target_answers_a_request(self):
+        def another(h):
+            t, x = h.tun_b[-1]
+            d = codec.udp_parts(x)
+            p = d["payload"][:-1] + bytes([d["payload"][-1] ^ 1])
+            h.tun_b.append((t + 1, codec.udp_packet(d["src"], d["dst"], d["sport"], d["dport"], p)))
+        for fixture in ("tunnel_host", "beyond_peer"):
+            self.expect(conf.FAIL, instance("V2-07", "S1", "R", fixture), another,
+                        text="a reply that answers no request of this run")
+
     def test_the_service_answered_between_request_and_reply(self):
         def later(h):
             r = h.files["service"][-1]
@@ -2011,6 +2124,150 @@ class EvaluatorTest(unittest.TestCase):
             with self.subTest(edit.__name__):
                 self.expect(want, instance(*key), edit)
 
+    def test_each_rule_of_a_record_names_what_it_found(self):
+        def read(h):
+            return calls(h, READ, disposition=1)[0]
+
+        def creation(h):
+            return next(r for r in h.records if r["record"] == "create")
+
+        def put(of_, **kw):
+            return lambda h: of_(h).update(kw)
+
+        def without(of_, name):
+            return lambda h: of_(h).pop(name)
+
+        def no_input_bytes(h):
+            read(h)["inputs"][0].update(before="00" * 4, after="00" * 4)
+
+        def input_changed(h):
+            x = read(h)["inputs"][0]
+            x["after"] = x["after"][:-2] + "77"
+
+        def input_of_another_size(h):
+            read(h)["inputs"][0]["declared"] += 8
+
+        def credential_changed(h):
+            creation(h)["credential"]["unchanged"] = False
+
+        def packet_length(h):
+            read(h)["src"]["len"] += 1
+
+        def another_record(h):
+            read(h)["out"]["name"] = "result1"
+
+        def unmarked(h):
+            x = read(h)["out"]
+            x["before"] = x["before"][:40] + "00" + x["before"][42:]
+
+        def breaks_a_rule(h):
+            given(creation(h), 0, "config2", policy=2)
+
+        def null_accepted(h):
+            read(h)["inputs"][1] = {"name": read(h)["inputs"][1]["name"], "view": "absent"}
+
+        def setup_of_another(h):
+            creation(h)["subcase"] = "retarget-R"
+
+        no, bad = conf.INCOMPLETE, conf.FAIL
+        i = instance("V2-07", "S1", "R", "tunnel_host")
+        for want, text, edit in (
+                (bad, "no entry point of this library", put(read, api=conf.API % ("read", 3))),
+                (no, "no version", without(read, "api_version")),
+                (bad, "said to be version 1", put(read, api_version=1)),
+                (no, "the inputs shown are", put(read, inputs=[])),
+                (bad, "accepted no limits", null_accepted),
+                (no, "no bytes of input rx", no_input_bytes),
+                (bad, "input rx changed", input_changed),
+                (bad, "input rx declares another size", input_of_another_size),
+                (no, "the credential argument is not shown", without(creation, "credential")),
+                (bad, "the credential changed", credential_changed),
+                (no, "no src bytes", without(read, "src")),
+                (bad, "src bytes for", packet_length),
+                (bad, "the record is a result1", another_record),
+                (no, "the body was not marked before", unmarked),
+                (bad, "accepted although it breaks", breaks_a_rule),
+                (no, "its inputs are not shown", put(creation, inputs=[])),
+                (no, "configuration is not shown", put(creation, inputs=[])),
+                (no, "says not whether it is a control", without(read, "control")),
+                (bad, "its control mark is not its clause's", put(read, control=True)),
+                (no, "names no constructor", without(read, "subject_created_by")),
+                (bad, "created by create_v2", put(read, subject_created_by="create_v1")),
+                (no, "a setup record of another program", setup_of_another),
+                (no, "no instance of this program", put(creation, case="V2-04"))):
+            with self.subTest(text):
+                self.expect(want, i, edit, text=text)
+        self.expect(bad, instance("V2-08", "S3", "R"), put(creation, control=True),
+                    text="its control mark is not its clause's")
+
+        def created_elsewhere(h):
+            mine, other = of(h, "V2-11", "S1", "I"), of(h, "V2-11", "S2", "I")
+            next(r for r in mine if r["record"] == "create").update(
+                subcase="S2", attempt_id=other[0]["attempt_id"])
+        self.expect(bad, instance("V2-11", "S1", "I"), created_elsewhere,
+                    text="was created by another clause")
+
+        def borrowed(h):
+            """An attempt's name serves two clauses of one program."""
+            a, b = [of(h, "V2-08", s, "R") for s in ("S4", "S3")]
+            for r in b:
+                r["attempt_id"] = a[0]["attempt_id"]
+        self.expect(no, instance("V2-08", "S3", "R"), borrowed, text="is not one instance's")
+
+    def test_an_argument_not_shown_is_missing_and_never_wrong(self):
+        """One clause of each kind; any one argument its program's calls do
+        not show. Nothing passes without it, and nothing is disproved."""
+        clauses, run = {}, conf.Run(self.tmp, MANIFEST)
+        for i in MANIFEST["instances"]:
+            clauses.setdefault((i["case"], i["subcase"].split(".")[0], i["tier"]), i)
+        for i in clauses.values():
+            h, found = self.ev.hosts[i["program"]], {}
+            for n, r in enumerate(h.records):
+                own = conf.key_of(r) == conf.key_of(i)
+                if own or r["case"] == "setup" and i["program"] != "fixtures":
+                    for name in conf.unshown({k: r.get(k) for k in (
+                            "record", "api", "return")}):
+                        found.setdefault((own, r["api"], name), n)
+            for (_, api, name), n in found.items():
+                with self.subTest((conf.name_of(conf.key_of(i)), n, api, name)):
+                    self.assertEqual(self.damaged(run, i, n, name, "absent"), conf.INCOMPLETE)
+            self.ev.restore(i["program"])
+            run.programs[i["program"]] = run.program(i["program"])
+
+    def test_a_missing_argument_never_hides_a_failure(self):
+        """The other way round: what is wrong elsewhere stays wrong."""
+        for case, tier, fixture in POSITIVES:
+            def edit(h):
+                calls(h, POLL, kind=1, output_len=192)[0].pop("dst")
+                poke(after(h, calls(h, READ, disposition=1)[0], api=STATUS)["out"], "status2",
+                     path=999)
+            with self.subTest((case, fixture)):
+                self.expect(conf.FAIL, instance(case, "S1", tier, fixture), edit)
+
+    def test_a_log_with_holes_proves_no_count_wrong(self):
+        """An unreadable request may be the one that is not counted."""
+        def unreadable(h):
+            calls(h, POLL, kind=1, output_len=192)[1]["now"] = "x"
+
+        def absent(h):
+            o = calls(h, POLL, kind=1, output_len=192)[1]
+            drop(h, [o, after(h, o, "send"), after(h, o, api=EVENT)])
+        i = instance("V2-07", "S1", "R", "tunnel_host")
+        text = "follows 2 endpoint requests, not 3"
+        self.expect(conf.INCOMPLETE, i, unreadable, text=text)
+        self.expect(conf.FAIL, i, absent, text=text)
+
+    def test_evidence_that_cannot_be_read_is_incomplete(self):
+        def broken(*_):
+            raise KeyError("x")
+        i = instance("V2-07", "S1", "R", "tunnel_host")
+        with unittest.mock.patch.dict(conf.CLAUSES, {("V2-07", "S1"): broken}):
+            res = conf.evaluate(dict(MANIFEST, instances=[i]), conf.Run(self.tmp, MANIFEST),
+                                conf.FEATURES)
+        got_ = res["instances"][conf.name_of(conf.key_of(i))]
+        self.assertEqual((res["exit"], got_["status"]), (3, conf.INCOMPLETE))
+        self.assertIn("unreadable evidence", got_["why"][0])
+
     def test_a_refused_null_argument_stays_legitimate(self):
         """An absent view is evidence of a NULL argument, and only a
         pointer refusal may show one."""
@@ -2073,7 +2330,10 @@ class EvaluatorTest(unittest.TestCase):
         except conf.Refused:
             return conf.INCOMPLETE
         j = conf.Judge()
-        conf.judge_instance(j, inst, run)
+        try:
+            conf.judge_instance(j, inst, run)
+        except (KeyError, TypeError, AttributeError) as e:  # as `evaluate` grades it
+            j.lack("unreadable evidence: %r" % e)
         return j.status()
 
     def test_an_exposed_secret_fails(self):
@@ -2398,6 +2658,90 @@ class EvaluatorTest(unittest.TestCase):
                 (conf.FAIL, another_router), (conf.FAIL, released_too_early)):
             with self.subTest(edit.__name__):
                 self.expect(want, i, edit)
+
+        def low_flags(h):
+            poke(probe(h)["out"], "result2", event_flags=32 | 64 | 128)
+
+        def other_quote(h):
+            x = of(h, *key(h.name[5:].replace("control", "no-hint-control")),
+                   record="errqueue")[0]
+            x["quote"] = "05" + x["quote"][2:]
+
+        def released_another(h):
+            h.files["branch"][-1]["sha256"] = "0" * 64
+
+        def peer_received_twice(h):
+            h.files["peer"].insert(2, dict(h.files["peer"][1]))
+
+        def answer_with_a_handle(h):
+            poke(answer_(h)["out"], "result2", handle=5)
+
+        def asked_again(h):
+            x = copy.deepcopy(probe(h))
+            poke(x["out"], "result2", handle=77)
+            behind(h, sent(h), x)
+        fixtures = (("report", "hint-report"), ("no-hint-control", "hint-control"))
+        for fixture, program in fixtures:
+            for want, text, edit in (
+                    (conf.INCOMPLETE, "the first request is of U 1472, flags", low_flags),
+                    (conf.FAIL, "the report quotes another datagram", other_quote),
+                    (conf.INCOMPLETE, "the branch released another datagram", released_another),
+                    (conf.INCOMPLETE, "the peer received 2 datagrams", peer_received_twice),
+                    (conf.FAIL, "the answer gave", answer_with_a_handle),
+                    (conf.INCOMPLETE, "another request was admitted before", asked_again)):
+                with self.subTest((fixture, edit.__name__)):
+                    self.expect(want, instance(*key(fixture)), edit, program, text)
+
+        def hint(h):
+            return of(h, *key("report"), api="hint")[0]
+
+        def second(h):
+            return [r for r in of(h, *key("report"), api="event") if r["return"] == -7][0]
+
+        def other_mtu(h):
+            given(hint(h), 0, "hint2", mtu=1399)
+
+        def still_pending(h):
+            poke(after(h, hint(h), api=STATUS)["out"], "status2", pending=1)
+
+        def other_lease(h):
+            poke(after(h, hint(h), api=STATUS)["out"], "status2", confirmation_due=1)
+
+        def answered_before_the_report(h):
+            r = answer_(h)
+            behind(h, after(h, sent(h), record="errqueue"), received(h, r), r)
+
+        def no_second_sent(h):
+            drop(h, [second(h)])
+
+        def second_sent_first(h):
+            behind(h, after(h, hint(h), api=STATUS), second(h))
+
+        def larger(h):
+            poke(probe(h, 1)["out"], "result2", output_len=1400)
+
+        def replaced_in_the_future(h):
+            r = probe(h, 1)
+            r["now"] = r["t"] + 1
+        for want, text, edit in (
+                (conf.FAIL, "the submitted report is not the socket's", other_mtu),
+                (conf.FAIL, "the report did not retire the request", still_pending),
+                (conf.FAIL, "the report changed the confirmation", other_lease),
+                (conf.INCOMPLETE, "the answer was read before the report",
+                 answered_before_the_report),
+                (conf.INCOMPLETE, "no second Sent of the retired handle", no_second_sent),
+                (conf.INCOMPLETE, "the second Sent was not after the answer", second_sent_first),
+                (conf.FAIL, "the replacement is of U 1400", larger),
+                (conf.FAIL, "the replacement's time is not the driver's", replaced_in_the_future)):
+            with self.subTest(edit.__name__):
+                self.expect(want, i, edit, text=text)
+
+        def control_settled(h):
+            r = [x for x in of(h, *key("no-hint-control"), api="status")
+                 if h.records.index(x) < h.records.index(answer_(h))][-1]
+            poke(r["out"], "status2", pending=0)
+        self.expect(conf.FAIL, instance(*key("no-hint-control")), control_settled, "hint-control",
+                    "the request was not pending before its answer")
 
         def reported_after_all(h):
             """The control's own search never learns of the report."""
@@ -2830,8 +3174,13 @@ class CommandTest(unittest.TestCase):
             return lambda h: h.records[-1].update(exit=value)
         self.refused([(what, 3, dict(change=change), "driver" if what not in (
             "one more", "none", "no table") else "programs") for what, change in cases.items()] + [
-                (("terminal record", value), 3, dict(program=name, edit=ended(value)), "driver")
-                for value in (3, False, None, "0")])
+                (("terminal record", value), 3, dict(program=name, edit=ended(value)),
+                 "the driver did not end normally") for value in (3, False, None, "0")] + [
+                ("the two disagree", 3, dict(program=name, edit=ended(3)),
+                 "the driver exited 0, its log ends with 3"),
+                ("both say failure", 3, dict(program=name, edit=ended(7),
+                                             change=put({"driver_exit": 7})),
+                 "the driver exited 7, its log ends with 7")])
 
     def test_executables_are_the_ones_that_ran(self):
         """A digest of the right shape is no identity: the archived bytes,
@@ -2854,7 +3203,11 @@ class CommandTest(unittest.TestCase):
             ("another driver, twice", 3, dict(change=both), "archived host"),
             ("another path", 3, dict(change=put("binaries", "library", "path",
                                                 "/other/libboringtun.so")), "did not load"),
-            ("another revision", 3, dict(change=put("awg_go_version", "vcs.revision=" + "0" * 40)),
+            ("another revision", 3, dict(change=put(
+                "awg_go_version", "vcs.modified=false vcs.revision=" + "0" * 40)),
+             "approved build"),
+            ("a changed source", 3, dict(change=put(
+                "awg_go_version", "vcs.modified=true vcs.revision=" + conf.AWG_GO_REVISION)),
              "approved build"),
             ("no version", 3, dict(change=lambda m: m.pop("awg_go_version")), "approved build")]
         cases += [(("archive", n, data), 3, dict(files={"binaries/" + n: data}), "archived " + n)
