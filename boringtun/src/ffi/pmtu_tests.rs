@@ -280,6 +280,8 @@ struct Net {
     drop: fn(bool, &wgp_result_v1, &[u8]) -> bool,
     /// Every network output observed: (side, U, event_flags, limits).
     outputs: Vec<(bool, u32, u32, wgp_limits_v1)>,
+    /// What a v2-created context's reads said of claimed secondary replies.
+    dispositions: Vec<u32>,
 }
 
 const A: bool = true;
@@ -360,8 +362,17 @@ impl Net {
         };
         let pa = path(10, 100, hard);
         let pb = path(20, 200, hard);
-        let (ra, ca) = create(ta, &config(policy_a), &pa, start);
-        let (rb, cb) = create(tb, &config(policy_b), &pb, start);
+        // An initiation above the default bootstrap needs a larger one.
+        let bootstrap_u = match params {
+            Some(p) if p.s1_init_junk > 400 => 148 + p.s1_init_junk,
+            _ => 0,
+        };
+        let cfg = |policy| wgp_config_v1 {
+            bootstrap_u,
+            ..config(policy)
+        };
+        let (ra, ca) = create(ta, &cfg(policy_a), &pa, start);
+        let (rb, cb) = create(tb, &cfg(policy_b), &pb, start);
         assert_eq!((ra, rb), (0, 0), "both contexts attach");
         let side = |tunnel, ctx, path, addr: &str, local| Side {
             tunnel,
@@ -384,6 +395,7 @@ impl Net {
             lim: open_limits(),
             drop: |_, _, _| false,
             outputs: Vec::new(),
+            dispositions: Vec::new(),
         }
     }
 
@@ -414,6 +426,13 @@ impl Net {
         let lim = self.lim;
         let s = self.side(which);
         let mut dst = vec![0u8; 65535];
+        if unsafe { seams::created_by(s.ctx) } == 2 {
+            let mut r = v2::result2();
+            let ret = unsafe {
+                wireguard_pmtu_poll_v2(s.ctx, &lim, now, dst.as_mut_ptr(), dst.len() as u32, &mut r)
+            };
+            return self.v2_result(ret, r, dst);
+        }
         let mut r = result();
         let ret = unsafe {
             wireguard_pmtu_poll_v1(s.ctx, &lim, now, dst.as_mut_ptr(), dst.len() as u32, &mut r)
@@ -428,6 +447,23 @@ impl Net {
         let s = self.side(which);
         let i = inner(s.local);
         let mut dst = vec![0u8; 65535];
+        if unsafe { seams::created_by(s.ctx) } == 2 {
+            let mut r = v2::result2();
+            let ret = unsafe {
+                wireguard_pmtu_write_v2(
+                    s.ctx,
+                    packet.as_ptr(),
+                    packet.len() as u32,
+                    &i,
+                    &lim,
+                    now,
+                    dst.as_mut_ptr(),
+                    dst.len() as u32,
+                    &mut r,
+                )
+            };
+            return self.v2_result(ret, r, dst);
+        }
         let mut r = result();
         let ret = unsafe {
             wireguard_pmtu_write_v1(
@@ -463,6 +499,23 @@ impl Net {
         let lim = self.lim;
         let s = self.side(to);
         let mut dst = vec![0u8; 65535];
+        if unsafe { seams::created_by(s.ctx) } == 2 {
+            let mut r = v2::result2();
+            let ret = unsafe {
+                wireguard_pmtu_read_v2(
+                    s.ctx,
+                    datagram.as_ptr(),
+                    datagram.len() as u32,
+                    x,
+                    &lim,
+                    now,
+                    dst.as_mut_ptr(),
+                    dst.len() as u32,
+                    &mut r,
+                )
+            };
+            return self.v2_result(ret, r, dst);
+        }
         let mut r = result();
         let ret = unsafe {
             wireguard_pmtu_read_v1(
@@ -495,6 +548,9 @@ impl Net {
     fn status(&mut self, which: bool) -> wgp_status_v1 {
         let now = self.t();
         let s = self.side(which);
+        if unsafe { seams::created_by(s.ctx) } == 2 {
+            return v2::prefix(&self.status2());
+        }
         let mut st = status_rec();
         assert_eq!(unsafe { wireguard_pmtu_status_v1(s.ctx, now, &mut st) }, 0);
         st
@@ -1675,7 +1731,12 @@ fn attached_pair() -> (Net, Vec<u8>) {
 
 #[test]
 fn pmtu_ffi_legacy_aliases_refuse_before_mutation() {
-    let (mut net, pkt) = attached_pair();
+    let (net, pkt) = attached_pair();
+    legacy_aliases_refuse(net, pkt);
+}
+
+/// Every legacy alias (the JNI ones call these) refuses A's attached tunnel.
+fn legacy_aliases_refuse(mut net: Net, pkt: Vec<u8>) {
     let t = net.a.tunnel;
     net.settle();
     let seq = op_seq(t);
@@ -7751,4 +7812,2827 @@ fn pr126_r4_final_fragment_cancel_reports_one_partial_drop() {
         records
     );
     assert_eq!(net.acct.pool_used(), 0);
+}
+
+// ------------------------------------------------------------------ version 2
+
+mod v2 {
+    //! The seven `wireguard_pmtu_*_v2` entry points. The expected values are
+    //! the secondary contract's (sections 9.4a, 9.4b, 11 and 13), not read
+    //! back from the implementation. The target's kernel echo is a literal
+    //! type-8 to type-0 rewrite here, and the responder is
+    //! `pmtu::responder::tests::Service`, written from section 8 alone.
+
+    use super::*;
+    use crate::pmtu::responder::tests::Service;
+    use std::mem::size_of_val;
+
+    pub(super) const KEY: (u32, [u8; 32]) = (7, [0x21; 32]);
+    const KEY2: (u32, [u8; 32]) = (8, [0x43; 32]);
+    const SOURCE: [u8; 4] = [10, 77, 0, 2];
+    const TARGET: [u8; 4] = [10, 77, 0, 1];
+    const OTHER: [u8; 4] = [10, 77, 0, 9];
+    const PORT: u32 = 4797;
+    const R: u32 = 2;
+    const I: u32 = 3;
+
+    pub(super) fn hdr2(size: usize) -> wgp_hdr {
+        wgp_hdr {
+            abi_version: 2,
+            ..hdr_of(size)
+        }
+    }
+
+    pub(super) fn result2() -> wgp_result_v2 {
+        wgp_result_v2 {
+            hdr: hdr2(112),
+            ..Default::default()
+        }
+    }
+
+    fn status_rec2() -> wgp_status_v2 {
+        wgp_status_v2 {
+            hdr: hdr2(272),
+            ..Default::default()
+        }
+    }
+
+    /// The version 1 prefix of a v2 result or status, byte for byte.
+    pub(super) fn prefix<T: Copy, U: Copy + Default>(v2: &T) -> U {
+        assert!(size_of::<U>() <= size_of::<T>());
+        let mut v1 = U::default();
+        unsafe {
+            ptr::copy_nonoverlapping(ptr_u8(v2), &mut v1 as *mut U as *mut u8, size_of::<U>());
+        }
+        v1
+    }
+
+    fn raw<T>(v: &T) -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(ptr_u8(v), size_of::<T>()) }.to_vec()
+    }
+
+    fn v4(a: [u8; 4]) -> [u8; 16] {
+        let mut b = [0; 16];
+        b[..4].copy_from_slice(&a);
+        b
+    }
+
+    /// Preferred (or `policy`), IPv4, with a secondary of `tier` (0: none).
+    pub(super) fn config2(policy: u32, tier: u32) -> wgp_config_v2 {
+        let base = wgp_config_v2 {
+            hdr: hdr2(120),
+            policy,
+            family: 4,
+            host_features: 7,
+            profile_id: 1,
+            ..Default::default()
+        };
+        if tier == 0 {
+            return base;
+        }
+        wgp_config_v2 {
+            host_features: 15,
+            secondary_tier: tier,
+            secondary_scope: 1,
+            inner_family: 4,
+            target_port: if tier == R { PORT } else { 0 },
+            target_address: v4(TARGET),
+            source_address: v4(SOURCE),
+            ..base
+        }
+    }
+
+    /// `config2` with host size reports enabled.
+    fn hinted(policy: u32, tier: u32) -> wgp_config_v2 {
+        wgp_config_v2 {
+            hint_features: 1,
+            ..config2(policy, tier)
+        }
+    }
+
+    pub(super) fn credential(key: (u32, [u8; 32])) -> wgp_credential_v2 {
+        wgp_credential_v2 {
+            hdr: hdr2(64),
+            key_id: key.0,
+            secret: key.1,
+            ..Default::default()
+        }
+    }
+
+    fn needs(tier: u32) -> Option<wgp_credential_v2> {
+        (tier == R).then(|| credential(KEY))
+    }
+
+    fn secondary(mask: u32, tier: u32, target: [u8; 4]) -> wgp_secondary_v2 {
+        let base = wgp_secondary_v2 {
+            hdr: hdr2(80),
+            update_mask: mask,
+            ..Default::default()
+        };
+        if mask & 1 == 0 {
+            return base;
+        }
+        wgp_secondary_v2 {
+            secondary_tier: tier,
+            secondary_scope: 1,
+            inner_family: 4,
+            target_port: if tier == R { PORT } else { 0 },
+            target_address: v4(target),
+            source_address: v4(SOURCE),
+            ..base
+        }
+    }
+
+    fn opt_ptr<T>(v: &Option<T>) -> *const T {
+        v.as_ref().map_or(ptr::null(), |v| v)
+    }
+
+    /// A slot value no library call produced: only ever compared.
+    fn sentinel() -> *mut wireguard_pmtu_v1 {
+        8usize as *mut wireguard_pmtu_v1
+    }
+
+    pub(super) fn create2(
+        t: Tunnel,
+        cfg: &wgp_config_v2,
+        cred: &Option<wgp_credential_v2>,
+        p: &wgp_path_v1,
+        now: u64,
+    ) -> (i32, *mut wireguard_pmtu_v1) {
+        let mut out = sentinel();
+        let r = unsafe {
+            wireguard_pmtu_create_v2(t, cfg, opt_ptr(cred), p, wgp_u64::new(now), &mut out)
+        };
+        (r, out)
+    }
+
+    /// The echo of an IPv4 request, as a kernel answers it.
+    fn echo_of(request: &[u8]) -> Vec<u8> {
+        let mut x = request.to_vec();
+        x[12..16].copy_from_slice(&request[16..20]);
+        x[16..20].copy_from_slice(&request[12..16]);
+        x[10..12].copy_from_slice(&[0, 0]);
+        let c = checksum(&x[..20]);
+        x[10..12].copy_from_slice(&c.to_be_bytes());
+        x[20] = 0;
+        x[22..24].copy_from_slice(&[0, 0]);
+        let c = checksum(&x[20..]);
+        x[22..24].copy_from_slice(&c.to_be_bytes());
+        x
+    }
+
+    /// The configured target's answer to `request`.
+    fn answer_of(request: &[u8]) -> Vec<u8> {
+        match request[9] {
+            1 => echo_of(request),
+            _ => Service::new(KEY.0, &KEY.1)
+                .reply(request)
+                .expect("a well-formed responder request"),
+        }
+    }
+
+    fn is_request(x: &[u8]) -> bool {
+        x.len() >= 60 && x[12..16] == SOURCE && matches!((x[9], x[20]), (1, 8) | (17, _))
+    }
+
+    /// The wire loses A's E requests (CAP_REQ, PROBE), so E stays silent for
+    /// A; B's own discovery and every secondary request pass.
+    fn silent_e(from: bool, r: &wgp_result_v1, bytes: &[u8]) -> bool {
+        from == A
+            && r.event_flags & (64 | 128) != 0
+            && r.event_flags & 512 == 0
+            && bytes.len() >= 160
+    }
+
+    impl Net {
+        pub(super) fn v2_result(
+            &mut self,
+            ret: i32,
+            r: wgp_result_v2,
+            mut dst: Vec<u8>,
+        ) -> (i32, wgp_result_v1, Vec<u8>) {
+            dst.truncate(r.output_len as usize);
+            assert_eq!(r.reserved, [0; 3]);
+            assert_eq!(
+                r.event_flags & 1024 != 0,
+                r.secondary_disposition != 0,
+                "a disposition exactly with its flag: {:?}",
+                r
+            );
+            if r.secondary_disposition != 0 {
+                self.dispositions.push(r.secondary_disposition);
+                assert_eq!(
+                    (ret, r.kind, r.input_consumed),
+                    (1, 0, 1),
+                    "never delivered"
+                );
+            }
+            (ret, prefix(&r), dst)
+        }
+
+        /// A is v2-created with `cfg`; B is a v1 preferred context.
+        fn v2_at(cfg: &wgp_config_v2, start: u64) -> Net {
+            Net::v2_awg(cfg, start, None)
+        }
+
+        fn v2_awg(cfg: &wgp_config_v2, start: u64, awg: Option<wireguard_awg_params>) -> Net {
+            let mut net = Net::shared_awg_at(
+                1,
+                1,
+                1472,
+                awg,
+                Arc::new(Accounting::with_manual_clock(start)),
+                start,
+            );
+            unsafe { wireguard_pmtu_destroy_v1(net.a.ctx) };
+            let cred = needs(cfg.secondary_tier);
+            let (ret, ctx) = create2(net.a.tunnel, cfg, &cred, &net.a.path, start);
+            assert_eq!(ret, 0);
+            net.a.ctx = ctx;
+            net
+        }
+
+        fn v2(cfg: &wgp_config_v2) -> Net {
+            Net::v2_at(cfg, 1_000)
+        }
+
+        /// [`Net::v2`] toward a peer whose E answers never arrive, after the
+        /// first application packet.
+        fn silent(cfg: &wgp_config_v2) -> Net {
+            let mut net = Net::v2(cfg);
+            net.drop = silent_e;
+            let pkt = net.app(A, 200);
+            net.send_app(A, &pkt);
+            net
+        }
+
+        pub(super) fn status2(&mut self) -> wgp_status_v2 {
+            let mut st = status_rec2();
+            let ret = unsafe { wireguard_pmtu_status_v2(self.a.ctx, self.t(), &mut st) };
+            assert_eq!(ret, 0);
+            assert_eq!((st.reserved0, st.reserved), ([0; 4], [0; 3]));
+            st
+        }
+
+        fn update2(&mut self, u: &wgp_secondary_v2, c: &Option<wgp_credential_v2>) -> i32 {
+            let ret = unsafe { wireguard_pmtu_secondary_v2(self.a.ctx, u, opt_ptr(c), self.t()) };
+            if ret == 0 {
+                self.outputs.clear();
+            }
+            ret
+        }
+
+        /// An ICMP size report (type 3 code 4) of `mtu` from A's socket.
+        fn report(&self, mtu: u32) -> wgp_hint_v2 {
+            let (ip, port) = match self.b.addr {
+                SocketAddr::V4(a) => (a.ip().octets(), a.port()),
+                _ => unreachable!(),
+            };
+            wgp_hint_v2 {
+                hdr: hdr2(96),
+                origin: 2,
+                icmp_type: 3,
+                icmp_code: 4,
+                kind: 1,
+                mtu,
+                path_generation: self.a.path.path_generation,
+                received_at_ms: self.t(),
+                dst_family: 4,
+                dst_port: u32::from(port),
+                dst_address: v4(ip),
+                ..Default::default()
+            }
+        }
+
+        fn hint2(&mut self, h: &wgp_hint_v2, quote: &[u8]) -> i32 {
+            let h = wgp_hint_v2 {
+                quote_flags: u32::from(!quote.is_empty()),
+                ..*h
+            };
+            let q = match quote.is_empty() {
+                true => ptr::null(),
+                false => quote.as_ptr(),
+            };
+            unsafe { wireguard_pmtu_hint_v2(self.a.ctx, &h, q, quote.len() as u32, self.t()) }
+        }
+
+        /// Secondary requests that reached B's stack since the last call.
+        fn requests(&mut self) -> Vec<Vec<u8>> {
+            let (asked, other) = std::mem::take(&mut self.b.delivered)
+                .into_iter()
+                .partition(|x| is_request(x));
+            self.b.delivered = other;
+            asked
+        }
+
+        /// Run as [`Net::run_until`]; `answered`: the target answers.
+        fn run2(
+            &mut self,
+            limit: u64,
+            answered: bool,
+            mut pred: impl FnMut(&mut Net) -> bool,
+        ) -> bool {
+            let end = self.now + limit;
+            loop {
+                self.settle();
+                if answered {
+                    for q in self.requests() {
+                        let reply = answer_of(&q);
+                        self.send_app(B, &reply);
+                    }
+                    self.settle();
+                }
+                if pred(self) {
+                    return true;
+                }
+                if self.now >= end {
+                    return false;
+                }
+                self.advance(100);
+            }
+        }
+
+        /// Step until A returns an output that `want` picks; it is held.
+        fn hold(
+            &mut self,
+            answered: bool,
+            want: impl Fn(&wgp_result_v1, &[u8]) -> bool,
+        ) -> (wgp_result_v1, Vec<u8>) {
+            for _ in 0..1_500 {
+                for _ in 0..8 {
+                    let (ret, r, bytes) = self.poll(A);
+                    if (ret, r.kind) == (0, 1) && want(&r, &bytes) {
+                        return (r, bytes);
+                    }
+                    if ret != 0 {
+                        break;
+                    }
+                    self.act(A, ret, &r, bytes);
+                }
+                let (ret, r, bytes) = self.poll(B);
+                if ret == 0 {
+                    self.act(B, ret, &r, bytes);
+                }
+                if answered {
+                    for q in self.requests() {
+                        let reply = answer_of(&q);
+                        self.send_app(B, &reply);
+                    }
+                }
+                self.advance(100);
+            }
+            panic!("no such output: {:?}", self.status2());
+        }
+
+        /// The secondary request inside `datagram`, as B's stack gets it.
+        fn asked(&mut self, datagram: &[u8]) -> Vec<u8> {
+            let (ret, r, inner) = self.read(B, datagram);
+            assert_eq!((ret, r.kind), (0, 2), "the request reaches B's stack");
+            assert!(is_request(&inner));
+            inner
+        }
+
+        fn sealed(&mut self, inner: &[u8]) -> Vec<u8> {
+            let (ret, r, bytes) = self.write(B, inner);
+            assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1), "{:?}", r);
+            assert_eq!(self.sent(B, &r, bytes.len()), 0);
+            bytes
+        }
+    }
+
+    // -------------------------------------------------------------- ABI
+
+    macro_rules! layout {
+        ($t:ident, $size:expr, { $($f:ident: $o:expr, $w:expr;)+ }) => {{
+            let v = $t::default();
+            assert_eq!(size_of::<$t>(), $size, stringify!($t));
+            assert_eq!(std::mem::align_of::<$t>(), 4, stringify!($t));
+            let mut end = 0;
+            $(
+                let at = ptr_u8(&v.$f) as usize - ptr_u8(&v) as usize;
+                assert_eq!(
+                    (at, size_of_val(&v.$f)),
+                    ($o, $w),
+                    "{}.{}", stringify!($t), stringify!($f)
+                );
+                assert_eq!(at, end, "no padding before {}", stringify!($f));
+                end = at + size_of_val(&v.$f);
+            )+
+            assert_eq!(end, $size, "{} has no tail padding", stringify!($t));
+        }};
+    }
+
+    #[test]
+    fn pmtu_ffi_v2_layout_is_pinned() {
+        // Literals from the contract's section 13.2 tables.
+        layout!(wgp_config_v2, 120, {
+            hdr: 0, 16;
+            policy: 16, 4;
+            family: 20, 4;
+            base_u: 24, 4;
+            floor_u: 28, 4;
+            maximum_u: 32, 4;
+            fallback_u: 36, 4;
+            bootstrap_u: 40, 4;
+            receive_max_u: 44, 4;
+            host_features: 48, 4;
+            profile_id: 52, 4;
+            secondary_tier: 56, 4;
+            secondary_scope: 60, 4;
+            inner_family: 64, 4;
+            target_port: 68, 4;
+            target_address: 72, 16;
+            source_address: 88, 16;
+            hint_features: 104, 4;
+            reserved: 108, 12;
+        });
+        layout!(wgp_credential_v2, 64, {
+            hdr: 0, 16;
+            key_id: 16, 4;
+            reserved0: 20, 4;
+            secret: 24, 32;
+            reserved: 56, 8;
+        });
+        layout!(wgp_secondary_v2, 80, {
+            hdr: 0, 16;
+            update_mask: 16, 4;
+            secondary_tier: 20, 4;
+            secondary_scope: 24, 4;
+            inner_family: 28, 4;
+            target_port: 32, 4;
+            target_address: 36, 16;
+            source_address: 52, 16;
+            reserved: 68, 12;
+        });
+        layout!(wgp_hint_v2, 96, {
+            hdr: 0, 16;
+            origin: 16, 4;
+            icmp_type: 20, 4;
+            icmp_code: 24, 4;
+            kind: 28, 4;
+            mtu: 32, 4;
+            path_generation: 36, 8;
+            received_at_ms: 44, 8;
+            dst_family: 52, 4;
+            dst_port: 56, 4;
+            dst_address: 60, 16;
+            quote_flags: 76, 4;
+            reserved: 80, 16;
+        });
+        layout!(wgp_result_v2, 112, {
+            hdr: 0, 16;
+            kind: 16, 4;
+            code: 20, 4;
+            handle: 24, 8;
+            path_generation: 32, 8;
+            session_generation: 40, 8;
+            profile_generation: 48, 8;
+            evidence_generation: 56, 8;
+            output_len: 64, 4;
+            required_len: 68, 4;
+            allowed_len: 72, 4;
+            input_consumed: 76, 4;
+            next_deadline_ms: 80, 8;
+            event_flags: 88, 4;
+            reason: 92, 4;
+            secondary_disposition: 96, 4;
+            reserved: 100, 12;
+        });
+        layout!(wgp_status_v2, 272, {
+            hdr: 0, 16;
+            state: 16, 4;
+            tier: 20, 4;
+            capability_outcome: 24, 4;
+            reason: 28, 4;
+            path_generation: 32, 8;
+            session_generation: 40, 8;
+            profile_generation: 48, 8;
+            evidence_generation: 56, 8;
+            operational_u: 64, 4;
+            configured_u: 68, 4;
+            hinted_u: 72, 4;
+            confirmed_u: 76, 4;
+            inner_mps: 80, 4;
+            upper_u: 84, 4;
+            confirmation_age_ms: 88, 8;
+            next_deadline_ms: 96, 8;
+            value_flags: 104, 4;
+            attempts: 108, 4;
+            queued_inner_bytes: 112, 4;
+            pending_count: 116, 4;
+            confirmation_due_ms: 120, 8;
+            evidence_expiry_ms: 128, 8;
+            activation_deadline_ms: 136, 8;
+            readiness_deadline_ms: 144, 8;
+            evidence_scope: 152, 4;
+            upper_provenance: 156, 4;
+            operational_provenance: 160, 4;
+            observed_u: 164, 4;
+            outstanding_outputs: 168, 4;
+            inbound_base_seen: 172, 4;
+            reserved0: 176, 16;
+            secondary_outcome: 192, 4;
+            rr_upper_u: 196, 4;
+            local_bound_u: 200, 4;
+            os_hint_u: 204, 4;
+            os_hint_grade: 208, 4;
+            value_flags2: 212, 4;
+            os_hint_age_ms: 216, 8;
+            secondary_generation: 224, 8;
+            reverse_envelope_u: 232, 4;
+            hints_applied: 236, 4;
+            hints_ignored: 240, 4;
+            claimed_unmatched: 244, 4;
+            secondary_scope_asserted: 248, 4;
+            search_bound_u: 252, 4;
+            l_hint_cap_u: 256, 4;
+            reserved: 260, 12;
+        });
+        assert_eq!((WGP_ABI_VERSION, WGP_ABI_VERSION_2), (1, 2));
+        assert_eq!(WGP_HOST_TARGET_ROUTED, 8);
+        assert_eq!((WGP_HINT_HOST_REPORTS, WGP_QUOTE_UDP_PAYLOAD), (1, 1));
+        assert_eq!(
+            (
+                WGP_SEC_UPDATE_TARGET,
+                WGP_SEC_UPDATE_CREDENTIAL,
+                WGP_SEC_DISABLE
+            ),
+            (1, 2, 4)
+        );
+        use crate::pmtu::event_flags;
+        assert_eq!(event_flags::SECONDARY_OUTPUT, 512);
+        assert_eq!(event_flags::SECONDARY_CONSUMED, 1024);
+        // The first 96 and 192 bytes are the version 1 records'.
+        let r = wgp_result_v2::default();
+        assert_eq!(offsets_of(&r, &[ptr_u8(&r.secondary_disposition)]), [96]);
+        assert!(size_of::<wgp_result_v1>() == 96 && size_of::<wgp_status_v1>() == 192);
+        // The secret is never formatted.
+        let shown = format!("{:?}", credential(KEY));
+        assert!(
+            shown.contains("redacted") && !shown.contains("33"),
+            "{}",
+            shown
+        );
+    }
+
+    #[test]
+    fn pmtu_ffi_v1_unchanged_with_v2_present() {
+        // A live v2 context elsewhere in the process.
+        let mut other = Net::silent(&hinted(1, R));
+        assert_eq!(other.status2().tier, 1);
+        // The version 1 records of a v1 context are the captured bytes. The
+        // golden test itself runs unchanged beside this one.
+        pmtu_ffi_v1_records_unchanged_by_7_0();
+        // Version 1 doors still refuse everything version 2 added.
+        let t = plain_tunnel(&keys(), &keys(), 7);
+        let p = path(10, 100, 1472);
+        let routed = wgp_config_v1 {
+            host_features: 15,
+            ..config(1)
+        };
+        assert_eq!(create(t, &routed, &p, 1_000), (-2, ptr::null_mut()));
+        let abi2 = wgp_config_v1 {
+            hdr: hdr2(64),
+            ..config(1)
+        };
+        assert_eq!(create(t, &abi2, &p, 1_000), (-2, ptr::null_mut()));
+        unsafe { tunnel_free(t) };
+        let mut net = Net::new(1, 1);
+        let now = net.t();
+        let mut st = wgp_status_v1 {
+            hdr: hdr2(192),
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { wireguard_pmtu_status_v1(net.a.ctx, now, &mut st) },
+            -2
+        );
+        // And a v1 pair still confirms with no v2 bit anywhere.
+        let pkt = net.app(A, 200);
+        net.send_app(A, &pkt);
+        assert!(net.run_until(60_000, 100, |n| n.confirmed(A)));
+        assert!(net.outputs.iter().all(|o| o.2 & (512 | 1024) == 0));
+        assert!(net.dispositions.is_empty());
+    }
+
+    #[test]
+    fn pmtu_ffi_v1_result_calls_refused_on_v2_context() {
+        for tier in [0, R, I] {
+            let mut net = Net::silent(&hinted(1, tier));
+            let now = net.t();
+            let print = net.fingerprint(A);
+            let ctx = net.a.ctx;
+            let (lim, i) = (open_limits(), inner(net.a.local));
+            let pkt = net.app(A, 100);
+            let from = net.b.addr;
+            let x = rx(&net.a.path, from, 64);
+            let mut dst = vec![0xa5u8; 4096];
+            let mut res = wgp_result_v1 {
+                kind: 0x5a5a_5a5a,
+                reason: 0x5a5a_5a5a,
+                ..result()
+            };
+            let mut st = wgp_status_v1 {
+                state: 0x5a5a_5a5a,
+                ..status_rec()
+            };
+            let before = (raw(&res), raw(&st));
+            let d = dst.as_mut_ptr();
+            unsafe {
+                let w = wireguard_pmtu_write_v1(
+                    ctx,
+                    pkt.as_ptr(),
+                    100,
+                    &i,
+                    &lim,
+                    now,
+                    d,
+                    4096,
+                    &mut res,
+                );
+                let datagram = [0u8; 64];
+                let rd = wireguard_pmtu_read_v1(
+                    ctx,
+                    datagram.as_ptr(),
+                    64,
+                    &x,
+                    &lim,
+                    now,
+                    d,
+                    4096,
+                    &mut res,
+                );
+                let pl = wireguard_pmtu_poll_v1(ctx, &lim, now, d, 4096, &mut res);
+                let s = wireguard_pmtu_status_v1(ctx, now, &mut st);
+                assert_eq!((w, rd, pl, s), (-2, -2, -2, -2), "tier {}", tier);
+            }
+            assert_eq!((raw(&res), raw(&st)), before, "records untouched");
+            assert!(dst.iter().all(|&b| b == 0xa5), "dst untouched");
+            assert_eq!(net.fingerprint(A), print, "owner untouched");
+            // The code-only v1 calls stay valid on it.
+            assert_eq!(net.event_on(A, &event(6, 0, &net.a.path)), 0);
+            let patch = update(1, 1280, 0, 0, 101);
+            assert_eq!(unsafe { wireguard_pmtu_update_v1(ctx, &patch, now) }, 0);
+            let mut p = path(11, 101, 1472);
+            assert_eq!(unsafe { wireguard_pmtu_path_v1(ctx, &p, now) }, 0);
+            p.path_generation = wgp_u64::new(11);
+            net.a.path = p;
+            assert_eq!(net.status2().path_generation.get(), 11);
+        }
+    }
+
+    #[test]
+    fn pmtu_ffi_v2_result_calls_on_v1_context() {
+        let mut net = Net::new(1, 1);
+        let lim = open_limits();
+        let i = inner(net.a.local);
+        let pkt = net.app(A, 200);
+        let mut dst = vec![0u8; 65535];
+        let mut r = result2();
+        // The same write through v1 on an identical twin and v2 here.
+        let (ret, r) = unsafe {
+            let ret = wireguard_pmtu_write_v2(
+                net.a.ctx,
+                pkt.as_ptr(),
+                200,
+                &i,
+                &lim,
+                net.t(),
+                dst.as_mut_ptr(),
+                65535,
+                &mut r,
+            );
+            (ret, r)
+        };
+        let mut twin = Net::new(1, 1);
+        let (ret1, r1, out1) = twin.write(A, &pkt);
+        assert_eq!(
+            (ret, r.kind, r.code, r.output_len, r.event_flags, r.reason),
+            (
+                ret1,
+                r1.kind,
+                r1.code,
+                r1.output_len,
+                r1.event_flags,
+                r1.reason
+            )
+        );
+        dst.truncate(r.output_len as usize);
+        assert_eq!(dst.len(), out1.len());
+        assert_eq!(net.sent(A, &prefix(&r), dst.len()), 0);
+        // Read: B's response completes the handshake through read_v2.
+        let (ret, rb, resp) = net.read(B, &dst);
+        assert_eq!((ret, rb.kind), (0, 1));
+        assert_eq!(net.sent(B, &rb, resp.len()), 0);
+        let from = net.b.addr;
+        let x = rx(&net.a.path, from, resp.len());
+        let mut out = vec![0u8; 65535];
+        let mut r = result2();
+        let ret = unsafe {
+            wireguard_pmtu_read_v2(
+                net.a.ctx,
+                resp.as_ptr(),
+                resp.len() as u32,
+                &x,
+                &lim,
+                net.t(),
+                out.as_mut_ptr(),
+                65535,
+                &mut r,
+            )
+        };
+        assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1), "{:?}", r);
+        assert_eq!(r.secondary_disposition, 0);
+        assert_eq!(net.sent(A, &prefix(&r), r.output_len as usize), 0);
+        assert_eq!(net.read(B, &out[..r.output_len as usize]).0, 1);
+        // The first write only began the handshake: the packet goes now.
+        let mut r = result2();
+        let ret = unsafe {
+            wireguard_pmtu_write_v2(
+                net.a.ctx,
+                pkt.as_ptr(),
+                200,
+                &i,
+                &lim,
+                net.t(),
+                out.as_mut_ptr(),
+                65535,
+                &mut r,
+            )
+        };
+        assert_eq!((ret, r.kind, r.input_consumed), (0, 1, 1), "{:?}", r);
+        let bytes = out[..r.output_len as usize].to_vec();
+        net.act(A, ret, &prefix(&r), bytes);
+        assert_eq!(net.b.delivered, std::slice::from_ref(&pkt));
+        // Every later poll and status through v2, to a confirmation.
+        for _ in 0..400 {
+            let mut r = result2();
+            let ret = unsafe {
+                wireguard_pmtu_poll_v2(net.a.ctx, &lim, net.t(), out.as_mut_ptr(), 65535, &mut r)
+            };
+            assert_eq!((r.secondary_disposition, r.event_flags & 1536), (0, 0));
+            assert!(r.reason <= 21);
+            if ret == 0 {
+                let bytes = out[..r.output_len as usize].to_vec();
+                net.act(A, ret, &prefix(&r), bytes);
+            }
+            net.settle();
+            if net.confirmed(A) {
+                break;
+            }
+            net.advance(100);
+        }
+        assert!(net.confirmed(A), "{:?}", net.status(A));
+        let now = net.t();
+        let mut s2 = status_rec2();
+        assert_eq!(
+            unsafe { wireguard_pmtu_status_v2(net.a.ctx, now, &mut s2) },
+            0
+        );
+        let s1 = net.status(A);
+        assert_eq!(raw(&s2)[16..192], raw(&s1)[16..192], "the same 176 bytes");
+        assert!(
+            raw(&s2)[192..].iter().all(|&b| b == 0),
+            "no extension value"
+        );
+        assert!(s2.reason <= 21 && s2.evidence_scope <= 1);
+        // U2 and the hint gate: this context has neither.
+        let c = Some(credential(KEY));
+        for (u, c) in [
+            (secondary(1, I, TARGET), &None),
+            (secondary(3, R, TARGET), &c),
+            (secondary(2, 0, TARGET), &c),
+            (secondary(4, 0, TARGET), &None),
+        ] {
+            assert_eq!(net.update2(&u, c), -10, "mask {}", u.update_mask);
+        }
+        let h = net.report(1400);
+        assert_eq!(net.hint2(&h, &[]), -10);
+    }
+
+    /// One `create_v2` call, as data.
+    #[derive(Clone)]
+    struct Create {
+        cfg: wgp_config_v2,
+        cred: Option<wgp_credential_v2>,
+        path: wgp_path_v1,
+        s1: u32,
+        s4: u32,
+        busy: bool,
+        no_entropy: bool,
+    }
+
+    impl Create {
+        fn of(policy: u32, tier: u32) -> Self {
+            Self {
+                cfg: config2(policy, tier),
+                cred: needs(tier),
+                path: path(10, 100, 1472),
+                s1: 0,
+                s4: 0,
+                busy: false,
+                no_entropy: false,
+            }
+        }
+
+        /// The return, on a fresh tunnel. Everything but 0 leaves the tunnel
+        /// unattached; the slot is NULL past the memory phase and untouched
+        /// within it (`early`).
+        fn run(&self, label: &str, early: bool) -> i32 {
+            install(&Arc::new(Accounting::with_manual_clock(1_000)));
+            let (ka, kb) = (keys(), keys());
+            let t = match (self.s1, self.s4) {
+                (0, 0) => plain_tunnel(&ka, &kb, 7),
+                (s1, s4) => awg_tunnel(&ka, &kb, 7, &t6_awg(s1, 0, s4)),
+            };
+            let holder = self.busy.then(|| {
+                let p = wgp_path_v1 {
+                    qualification_bits: 31,
+                    ..path(3, 5, 1472)
+                };
+                let roomy = wgp_config_v1 {
+                    bootstrap_u: 1200,
+                    ..config(1)
+                };
+                let (ret, c) = create(t, &roomy, &p, 1_000);
+                assert_eq!(ret, 0);
+                c
+            });
+            FAIL_ENTROPY.with(|f| f.set(self.no_entropy));
+            let (ret, out) = create2(t, &self.cfg, &self.cred, &self.path, 1_000);
+            FAIL_ENTROPY.with(|f| f.set(false));
+            match (ret, early) {
+                (0, _) => assert!(!out.is_null() && out != sentinel(), "{}", label),
+                (_, true) => assert_eq!(out, sentinel(), "{}: slot preserved", label),
+                (_, false) => assert!(out.is_null(), "{}: slot NULL", label),
+            }
+            assert_eq!(attached(t), ret == 0 || self.busy, "{}", label);
+            unsafe {
+                if ret == 0 {
+                    assert_eq!(seams::created_by(out), 2);
+                    wireguard_pmtu_destroy_v1(out);
+                }
+                if let Some(c) = holder {
+                    wireguard_pmtu_destroy_v1(c);
+                }
+                tunnel_free(t);
+            }
+            ret
+        }
+    }
+
+    type Edit<T> = Box<dyn Fn(&mut T)>;
+
+    fn edit(f: impl Fn(&mut Create) + 'static) -> Edit<Create> {
+        Box::new(f)
+    }
+
+    fn edit_u(f: impl Fn(&mut wgp_secondary_v2) + 'static) -> Edit<wgp_secondary_v2> {
+        Box::new(f)
+    }
+
+    /// Section 7.1's refused targets, IPv4 then IPv6.
+    fn refused_addresses() -> Vec<(u32, [u8; 16])> {
+        let mut v: Vec<(u32, [u8; 16])> = [
+            [0, 0, 0, 0],
+            [127, 0, 0, 1],
+            [224, 0, 0, 1],
+            [239, 255, 255, 255],
+            [240, 0, 0, 1],
+            [255, 255, 255, 255],
+            [169, 254, 1, 1],
+        ]
+        .iter()
+        .map(|&a| (4, v4(a)))
+        .collect();
+        for a in [
+            "::",
+            "::1",
+            "ff02::1",
+            "fe80::1",
+            "febf::1",
+            "::ffff:10.0.0.1",
+        ] {
+            let a: std::net::Ipv6Addr = a.parse().unwrap();
+            v.push((6, a.octets()));
+        }
+        v
+    }
+
+    fn v6(a: &str) -> [u8; 16] {
+        a.parse::<std::net::Ipv6Addr>().unwrap().octets()
+    }
+
+    #[test]
+    fn pmtu_ffi_create_v2_validation_table() {
+        // (row, tier, edit, code). Every row holds under preferred and,
+        // through C4, identically under disabled.
+        let mut rows: Vec<(String, u32, Edit<Create>, i32)> = Vec::new();
+        let mut row = |name: &str, tier: u32, code: i32, e: Edit<Create>| {
+            rows.push((name.to_string(), tier, e, code));
+        };
+        // Records: -2.
+        row("config abi 1", I, -2, edit(|c| c.cfg.hdr.abi_version = 1));
+        row("config flags", I, -2, edit(|c| c.cfg.hdr.flags = 1));
+        row(
+            "config hdr reserved",
+            I,
+            -2,
+            edit(|c| c.cfg.hdr.reserved = 1),
+        );
+        for i in 0..3 {
+            row(
+                "config reserved",
+                I,
+                -2,
+                edit(move |c| c.cfg.reserved[i] = 1),
+            );
+        }
+        row("host bit 16", I, -2, edit(|c| c.cfg.host_features |= 16));
+        row("hint bit 2", I, -2, edit(|c| c.cfg.hint_features = 2));
+        row("profile 0", I, -2, edit(|c| c.cfg.profile_id = 0));
+        row("profile 2", I, -2, edit(|c| c.cfg.profile_id = 2));
+        let cred = |f: fn(&mut wgp_credential_v2)| -> Edit<Create> {
+            Box::new(move |c| f(c.cred.as_mut().unwrap()))
+        };
+        row("credential abi", R, -2, cred(|c| c.hdr.abi_version = 1));
+        row("credential flags", R, -2, cred(|c| c.hdr.flags = 1));
+        row("credential reserved0", R, -2, cred(|c| c.reserved0 = 1));
+        row("credential reserved", R, -2, cred(|c| c.reserved[1] = 1));
+        row("path abi 2", I, -2, edit(|c| c.path.hdr.abi_version = 2));
+        row("path reserved", I, -2, edit(|c| c.path.reserved[0] = 1));
+        row(
+            "path bits",
+            I,
+            -2,
+            edit(|c| c.path.qualification_bits |= 32),
+        );
+        // C1: -1.
+        row("R without credential", R, -1, edit(|c| c.cred = None));
+        row(
+            "I with credential",
+            I,
+            -1,
+            edit(|c| c.cred = Some(credential(KEY))),
+        );
+        row(
+            "none with credential",
+            0,
+            -1,
+            edit(|c| c.cred = Some(credential(KEY))),
+        );
+        // C2: -3.
+        row("policy 3", I, -3, edit(|c| c.cfg.policy = 3));
+        row("family 5", I, -3, edit(|c| c.cfg.family = 5));
+        row("families differ", I, -3, edit(|c| c.cfg.family = 6));
+        row(
+            "path generation 0",
+            I,
+            -3,
+            edit(|c| c.path.path_generation = wgp_u64::new(0)),
+        );
+        row(
+            "profile generation 0",
+            I,
+            -3,
+            edit(|c| c.path.profile_generation = wgp_u64::new(0)),
+        );
+        row("ip header 0", I, -3, edit(|c| c.path.ip_header_bytes = 0));
+        row("hard 0", I, -3, edit(|c| c.path.hard_u = 0));
+        row("base above profile", I, -3, edit(|c| c.cfg.base_u = 1208));
+        for tier in [1, 4, 5] {
+            // An unknown tier is a value error, with or without a credential.
+            row(
+                "unknown tier",
+                I,
+                -3,
+                edit(move |c| c.cfg.secondary_tier = tier),
+            );
+            row(
+                "unknown tier + credential",
+                R,
+                -3,
+                edit(move |c| c.cfg.secondary_tier = tier),
+            );
+        }
+        for tier in [I, R] {
+            row("scope 0", tier, -3, edit(|c| c.cfg.secondary_scope = 0));
+            row("scope 3", tier, -3, edit(|c| c.cfg.secondary_scope = 3));
+            row("inner family 0", tier, -3, edit(|c| c.cfg.inner_family = 0));
+            row("inner family 5", tier, -3, edit(|c| c.cfg.inner_family = 5));
+            row(
+                "target tail",
+                tier,
+                -3,
+                edit(|c| c.cfg.target_address[4] = 1),
+            );
+            row(
+                "source tail",
+                tier,
+                -3,
+                edit(|c| c.cfg.source_address[15] = 1),
+            );
+            row(
+                "source is target",
+                tier,
+                -3,
+                edit(|c| c.cfg.source_address = c.cfg.target_address),
+            );
+        }
+        for (family, a) in refused_addresses() {
+            row(
+                "refused target",
+                I,
+                -3,
+                edit(move |c| {
+                    c.cfg.inner_family = family;
+                    c.cfg.target_address = a;
+                    if family == 6 {
+                        c.cfg.source_address = v6("fd00::2");
+                    }
+                }),
+            );
+            row(
+                "refused source",
+                I,
+                -3,
+                edit(move |c| {
+                    c.cfg.inner_family = family;
+                    c.cfg.source_address = a;
+                    if family == 6 {
+                        c.cfg.target_address = v6("fd00::1");
+                    }
+                }),
+            );
+        }
+        row("I with a port", I, -3, edit(|c| c.cfg.target_port = 1));
+        row("R port 0", R, -3, edit(|c| c.cfg.target_port = 0));
+        row("R port 65536", R, -3, edit(|c| c.cfg.target_port = 65536));
+        row("key 0", R, -3, cred(|c| c.key_id = 0));
+        row("zero secret", R, -3, cred(|c| c.secret = [0; 32]));
+        row("tier 0 scope", 0, -3, edit(|c| c.cfg.secondary_scope = 1));
+        row("tier 0 family", 0, -3, edit(|c| c.cfg.inner_family = 4));
+        row("tier 0 port", 0, -3, edit(|c| c.cfg.target_port = 1));
+        row(
+            "tier 0 target",
+            0,
+            -3,
+            edit(|c| c.cfg.target_address[0] = 1),
+        );
+        row(
+            "tier 0 source",
+            0,
+            -3,
+            edit(|c| c.cfg.source_address[15] = 1),
+        );
+        // C3: -10.
+        for bit in [1, 2, 4, 8] {
+            for tier in [I, R] {
+                row(
+                    "host bit missing",
+                    tier,
+                    -10,
+                    edit(move |c| c.cfg.host_features &= !bit),
+                );
+            }
+        }
+        for bit in [1, 2, 4] {
+            row(
+                "hints without a host bit",
+                0,
+                -10,
+                edit(move |c| {
+                    c.cfg.hint_features = 1;
+                    c.cfg.host_features &= !bit;
+                }),
+            );
+        }
+        row(
+            "R over inner IPv6",
+            R,
+            -10,
+            edit(|c| {
+                c.cfg.inner_family = 6;
+                c.cfg.target_address = v6("fd00::1");
+                c.cfg.source_address = v6("fd00::2");
+            }),
+        );
+        // C4: U_ready is 32 + S4 + 172 (R) or 60 + 32 + S4, grid 8: S4=1064.
+        row("SZ-ACCEPT I", I, -10, edit(|c| c.s4 = 1064));
+        row("SZ-ACCEPT R", R, -10, edit(|c| c.s4 = 1064));
+        for (name, tier, e, code) in &rows {
+            for policy in [1, 0] {
+                let mut c = Create::of(policy, *tier);
+                e(&mut c);
+                let label = format!("{} (tier {}, policy {})", name, tier, policy);
+                assert_eq!(c.run(&label, false), *code, "{}", label);
+            }
+        }
+        // C5, and the attachment's own refusals in the accepted owner order.
+        assert_eq!(Create::of(2, I).run("required I", false), -10);
+        assert_eq!(Create::of(2, R).run("required R", false), -10);
+        for tier in [0, I, R] {
+            for (bit, code) in [(1, -10), (2, -5), (4, -5), (8, -5), (16, -5)] {
+                let mut c = Create::of(1, tier);
+                c.path.qualification_bits &= !bit;
+                assert_eq!(c.run("unqualified", false), code, "bit {}", bit);
+            }
+            let mut c = Create::of(1, tier);
+            c.s1 = 500;
+            assert_eq!(c.run("mandatory fit", false), -6);
+            let mut c = Create::of(1, tier);
+            c.busy = true;
+            assert_eq!(c.run("busy", false), -4);
+            let mut c = Create::of(1, tier);
+            c.no_entropy = true;
+            assert_eq!(c.run("entropy", false), -9);
+            assert_eq!(Create::of(1, tier).run("valid", false), 0);
+            assert_eq!(Create::of(0, tier).run("disabled", false), 1);
+        }
+        let mut c = Create::of(1, I);
+        c.cfg.inner_family = 6;
+        c.cfg.target_address = v6("fd00::1");
+        c.cfg.source_address = v6("fd00::2");
+        assert_eq!(c.run("I over inner IPv6", false), 0);
+        // Header sizes: the memory phase, the slot preserved.
+        for size in [0, 15, 119, 1025, u32::MAX] {
+            let mut c = Create::of(1, I);
+            c.cfg.hdr.struct_size = size;
+            assert_eq!(c.run("config size", true), -1, "size {}", size);
+        }
+        for size in [63, 1025] {
+            let mut c = Create::of(1, R);
+            c.cred.as_mut().unwrap().hdr.struct_size = size;
+            assert_eq!(c.run("credential size", true), -1, "size {}", size);
+            // Read and refused even where its presence is an error too.
+            c.cfg = config2(1, I);
+            assert_eq!(c.run("unexpected credential size", true), -1);
+        }
+        let mut c = Create::of(1, I);
+        c.path.hdr.struct_size = 55;
+        assert_eq!(c.run("path size", true), -1);
+    }
+
+    #[test]
+    fn pmtu_ffi_v2_pointers_ranges_and_extensions() {
+        // Memory phase over aligned caller storage: NULL, misaligned and
+        // overlapping arguments. An overlapping slot is compared through the
+        // bytes of the record it lies in.
+        let (ka, kb) = (keys(), keys());
+        install(&Arc::new(Accounting::with_manual_clock(1_000)));
+        let t = plain_tunnel(&ka, &kb, 7);
+        let (cfg, cred, p) = (config2(1, R), credential(KEY), path(10, 100, 1472));
+        let now = wgp_u64::new(1_000);
+        let mut out = sentinel();
+        unsafe {
+            let odd = |p: *const u8| p.add(1);
+            let call = |c: *const wgp_config_v2,
+                        k: *const wgp_credential_v2,
+                        p: *const wgp_path_v1,
+                        o: *mut *mut wireguard_pmtu_v1| {
+                wireguard_pmtu_create_v2(t, c, k, p, now, o)
+            };
+            let o: *mut _ = &mut out;
+            assert_eq!(
+                wireguard_pmtu_create_v2(ptr::null(), &cfg, &cred, &p, now, o),
+                -1
+            );
+            assert_eq!(call(ptr::null(), &cred, &p, o), -1);
+            assert_eq!(call(&cfg, &cred, ptr::null(), o), -1);
+            assert_eq!(call(&cfg, &cred, &p, ptr::null_mut()), -1);
+            assert_eq!(call(odd(ptr_u8(&cfg)) as *const _, &cred, &p, o), -1);
+            assert_eq!(call(&cfg, odd(ptr_u8(&cred)) as *const _, &p, o), -1);
+            assert_eq!(call(&cfg, &cred, odd(ptr_u8(&p)) as *const _, o), -1);
+            // Alignment of an unexpected credential is checked all the same.
+            let echo = config2(1, I);
+            assert_eq!(call(&echo, odd(ptr_u8(&cred)) as *const _, &p, o), -1);
+            assert_eq!(out, sentinel(), "slot preserved");
+            // The slot inside the config, credential and path.
+            let mut shared = (cfg, cred, p);
+            let before = (raw(&shared.0), raw(&shared.1), raw(&shared.2));
+            let (c, k, q): (*mut wgp_config_v2, *mut wgp_credential_v2, *mut wgp_path_v1) =
+                (&mut shared.0, &mut shared.1, &mut shared.2);
+            for base in [c as *mut u8, k as *mut u8, q as *mut u8] {
+                let at = base.add(16 + (8 - (base as usize + 16) % 8) % 8);
+                assert_eq!(call(c, k, q, at as *mut *mut wireguard_pmtu_v1), -1);
+            }
+            // The credential inside the config's declared extension.
+            let mut big = vec![0u64; 64];
+            let b = big.as_mut_ptr() as *mut u8;
+            let mut long = cfg;
+            long.hdr.struct_size = 256;
+            ptr::write(b as *mut wgp_config_v2, long);
+            ptr::write(b.add(160) as *mut wgp_credential_v2, cred);
+            assert_eq!(call(b as *const _, b.add(160) as *const _, &p, o), -1);
+            assert_eq!((raw(&shared.0), raw(&shared.1), raw(&shared.2)), before);
+            assert!(!attached(t));
+            // A record tail past the known size: zero accepted, nonzero -2,
+            // now with the slot NULL.
+            ptr::write_bytes(b.add(120), 0, 136);
+            assert_eq!(call(b as *const _, &cred, &p, o), 0);
+            wireguard_pmtu_destroy_v1(out);
+            *b.add(255) = 1;
+            out = sentinel();
+            assert_eq!(call(b as *const _, &cred, &p, &mut out), -2);
+            assert!(out.is_null());
+            tunnel_free(t);
+        }
+        // Every other v2 record: header and extension variants, version 2.
+        let net = Net::silent(&hinted(1, R));
+        let ctx = net.a.ctx;
+        let now = net.t();
+        let lim = open_limits();
+        check_v2("status_v2", &status_rec2(), &mut |r| unsafe {
+            wireguard_pmtu_status_v2(ctx, now, r as *mut _)
+        });
+        check_v2("result_v2", &result2(), &mut |r| unsafe {
+            wireguard_pmtu_poll_v2(ctx, &lim, now, ptr::null_mut(), 0, r as *mut _)
+        });
+        let h = wgp_hint_v2 {
+            mtu: 1000,
+            ..net.report(1000)
+        };
+        check_v2("hint_v2", &h, &mut |r| unsafe {
+            wireguard_pmtu_hint_v2(ctx, r as *const _, ptr::null(), 0, now)
+        });
+        let c = credential(KEY2);
+        check_v2("secondary_v2", &secondary(2, 0, TARGET), &mut |r| unsafe {
+            wireguard_pmtu_secondary_v2(ctx, r as *const _, &c, now)
+        });
+        let u = secondary(2, 0, TARGET);
+        check_v2("credential_v2", &c, &mut |r| unsafe {
+            wireguard_pmtu_secondary_v2(ctx, &u, r as *const _, now)
+        });
+        // I/O: src and dst over the result and each other; quote rules.
+        let mut res = result2();
+        let i = inner(net.a.local);
+        let base = &mut res as *mut _ as *mut u8;
+        let buf = [0u8; 64];
+        unsafe {
+            let w = |src: *const u8, sl, dst: *mut u8, dl, r| {
+                wireguard_pmtu_write_v2(ctx, src, sl, &i, &lim, now, dst, dl, r)
+            };
+            assert_eq!(w(base.add(100), 4, ptr::null_mut(), 0, base as *mut _), -1);
+            assert_eq!(w(buf.as_ptr(), 64, base.add(108), 8, base as *mut _), -1);
+            assert_eq!(
+                w(
+                    buf.as_ptr(),
+                    64,
+                    buf.as_ptr() as *mut u8,
+                    64,
+                    base as *mut _
+                ),
+                -1
+            );
+            assert_eq!(w(ptr::null(), 4, ptr::null_mut(), 0, base as *mut _), -1);
+            assert_eq!(w(buf.as_ptr(), 64, ptr::null_mut(), 4, base as *mut _), -1);
+            assert_eq!(raw(&res), raw(&result2()), "nothing written");
+            let q = |q: *const u8, n| wireguard_pmtu_hint_v2(ctx, &h, q, n, now);
+            assert_eq!(q(buf.as_ptr(), 0), -1, "non-NULL with length 0");
+            assert_eq!(q(ptr::null(), 64), -1, "NULL with a length");
+            assert_eq!(q(ptr_u8(&h).add(90), 8), -1, "quote over the hint");
+            // The embedded path's size is a memory fact: -1 even with an
+            // unsupported version beside it.
+            let mut x = rx(&net.a.path, net.b.addr, 64);
+            x.candidate_path.hdr.struct_size = 60;
+            x.hdr.abi_version = 9;
+            let rd = |x: &wgp_rx_v1, r| {
+                wireguard_pmtu_read_v2(ctx, buf.as_ptr(), 64, x, &lim, now, ptr::null_mut(), 0, r)
+            };
+            assert_eq!(rd(&x, &mut res), -1);
+            x.candidate_path.hdr.struct_size = 56;
+            assert_eq!(rd(&x, &mut res), -2);
+            x.hdr.abi_version = 1;
+            x.candidate_path.hdr.abi_version = 2;
+            assert_eq!(rd(&x, &mut res), -2);
+        }
+        assert_eq!(raw(&res), raw(&result2()), "nothing written");
+    }
+
+    /// [`check_record`] for a version 2 record.
+    fn check_v2<T: Copy>(name: &str, record: &T, call: &mut dyn FnMut(*mut u8) -> i32) {
+        let known = size_of::<T>();
+        let mut run = |size: usize, edit: &dyn Fn(&mut [u8])| {
+            let mut v = laid(record, size);
+            edit(bytes_of(&mut v));
+            call(v.as_mut_ptr() as *mut u8)
+        };
+        let word =
+            |at: usize, v: u32| move |b: &mut [u8]| b[at..at + 4].copy_from_slice(&v.to_ne_bytes());
+        let none = |_: &mut [u8]| {};
+        for size in [known, known + 8, 1024] {
+            let ret = run(size, &none);
+            assert!(ret != -1 && ret != -2, "{}: size {} -> {}", name, size, ret);
+        }
+        for size in [4, known - 1, 1025] {
+            assert_eq!(run(size, &none), -1, "{}: size {}", name, size);
+        }
+        for v in [0, 1, 3, u32::MAX] {
+            assert_eq!(run(known, &word(4, v)), -2, "{}: abi {}", name, v);
+        }
+        for bit in 0..32 {
+            assert_eq!(run(known, &word(8, 1 << bit)), -2, "{}: flags", name);
+            assert_eq!(run(known, &word(12, 1 << bit)), -2, "{}: reserved", name);
+        }
+        let at = move |i: usize| move |b: &mut [u8]| b[i] = 0x80;
+        assert_eq!(run(known + 8, &at(known)), -2, "{}: tail", name);
+        assert_eq!(run(1024, &at(1023)), -2, "{}: tail end", name);
+    }
+
+    #[test]
+    fn pmtu_ffi_create_v2_error_precedence() {
+        // The ordered faults of one R create; any two together give the
+        // earlier one's code. C3, C4 and C5 share -10, so their order among
+        // themselves has no observable.
+        let faults: Vec<(&str, i32, Edit<Create>)> = vec![
+            ("memory", -1, edit(|c| c.cfg.hdr.struct_size = 119)),
+            ("record", -2, edit(|c| c.path.hdr.abi_version = 9)),
+            ("C1", -1, edit(|c| c.cred = None)),
+            ("C2", -3, edit(|c| c.cfg.secondary_scope = 3)),
+            ("C3", -10, edit(|c| c.cfg.host_features = 7)),
+            ("C4", -10, edit(|c| c.s4 = 380)),
+            ("C5", -10, edit(|c| c.cfg.policy = 2)),
+            ("direct UDP", -10, edit(|c| c.path.qualification_bits &= !1)),
+            (
+                "qualification",
+                -5,
+                edit(|c| c.path.qualification_bits &= !2),
+            ),
+            ("mandatory fit", -6, edit(|c| c.s1 = 500)),
+            ("busy", -4, edit(|c| c.busy = true)),
+            ("entropy", -9, edit(|c| c.no_entropy = true)),
+        ];
+        for (i, (first, code, a)) in faults.iter().enumerate() {
+            let mut c = Create::of(1, R);
+            a(&mut c);
+            assert_eq!(c.run(first, i == 0), *code, "{} alone", first);
+            for (second, _, b) in &faults[i + 1..] {
+                let mut c = Create::of(1, R);
+                b(&mut c);
+                a(&mut c);
+                let label = format!("{} + {}", first, second);
+                assert_eq!(c.run(&label, i == 0), *code, "{}", label);
+            }
+        }
+    }
+
+    #[test]
+    fn pmtu_ffi_create_v2_policy_matrix() {
+        // Contract section 9.4a, the C table. (policy, tier, result).
+        for (policy, tier, want) in [
+            (0, 0, 1),
+            (0, R, 1),
+            (0, I, 1),
+            (1, 0, 0),
+            (1, R, 0),
+            (1, I, 0),
+            (2, 0, 0),
+            (2, R, -10),
+            (2, I, -10),
+        ] {
+            let c = Create::of(policy, tier);
+            assert_eq!(
+                c.run("matrix", false),
+                want,
+                "policy {} tier {}",
+                policy,
+                tier
+            );
+        }
+        // Disabled validates as preferred would: one row per rule.
+        let faults: [(u32, i32, Edit<Create>); 5] = [
+            (R, -1, edit(|c| c.cred = None)),
+            (R, -3, edit(|c| c.cred.as_mut().unwrap().secret = [0; 32])),
+            (I, -3, edit(|c| c.cfg.target_address = v4([224, 0, 0, 1]))),
+            (I, -10, edit(|c| c.cfg.host_features = 7)),
+            (R, -10, edit(|c| c.s4 = 1064)),
+        ];
+        for (tier, code, e) in &faults {
+            let mut c = Create::of(0, *tier);
+            e(&mut c);
+            assert_eq!(c.run("disabled fault", false), *code);
+        }
+        // Nothing is attached or kept: legacy operation, no claim filter.
+        let (ka, kb) = (keys(), keys());
+        let t = plain_tunnel(&ka, &kb, 7);
+        let p = path(10, 100, 1472);
+        let (ret, out) = create2(t, &config2(0, R), &needs(R), &p, 1_000);
+        assert_eq!((ret, out), (1, ptr::null_mut()));
+        assert!(!attached(t));
+        assert_eq!(legacy_write(t).0, 1);
+        // A later preferred create on the same tunnel starts clean.
+        let (ret, out) = create2(t, &config2(1, 0), &None, &p, 1_000);
+        assert_eq!(ret, 0);
+        unsafe {
+            assert_eq!(seams::owner(out, |o| o.held_key()), None);
+            wireguard_pmtu_destroy_v1(out);
+            tunnel_free(t);
+        }
+    }
+
+    #[test]
+    fn pmtu_ffi_target_routed_feature_required() {
+        for tier in [I, R] {
+            let mut c = Create::of(1, tier);
+            c.cfg.host_features = 7;
+            assert_eq!(c.run("unrouted", false), -10);
+        }
+        // Without the assertion at create no later target can be set, and
+        // nothing changes; clearing a credential stays a value error.
+        let mut net = Net::silent(&config2(1, 0));
+        let print = net.fingerprint(A);
+        assert_eq!(net.update2(&secondary(1, I, TARGET), &None), -10);
+        let c = Some(credential(KEY));
+        assert_eq!(net.update2(&secondary(3, R, TARGET), &c), -10);
+        assert_eq!(net.update2(&secondary(4, 0, TARGET), &None), -3);
+        assert_eq!(net.fingerprint(A), print);
+        // With it, a context without a secondary accepts one later.
+        let routed = wgp_config_v2 {
+            host_features: 15,
+            ..config2(1, 0)
+        };
+        let mut net = Net::silent(&routed);
+        assert_eq!(net.update2(&secondary(1, I, TARGET), &None), 0);
+        assert_eq!(net.status2().secondary_scope_asserted, 1);
+        // The assertion is no evidence: nothing is ready or confirmed.
+        let s = net.status2();
+        assert_eq!((s.secondary_outcome, s.confirmed_u, s.tier), (0, 0, 1));
+    }
+
+    // ------------------------------------------------------- updates
+
+    /// A routed preferred context with `tier` configured.
+    fn routed(tier: u32) -> wgp_config_v2 {
+        wgp_config_v2 {
+            host_features: 15,
+            ..config2(1, tier)
+        }
+    }
+
+    #[test]
+    fn pmtu_ffi_secondary_v2_mask_rules() {
+        let k = || Some(credential(KEY2));
+        for tier in [0, I, R] {
+            // (mask, new tier, credential, result)
+            let rows: Vec<(u32, u32, Option<wgp_credential_v2>, i32)> = vec![
+                (0, 0, None, -3),
+                (1, I, None, 0),
+                (1, R, None, -3),
+                (1, I, k(), -1),
+                (2, 0, None, -1),
+                (2, 0, k(), if tier == R { 0 } else { -3 }),
+                (3, R, k(), 0),
+                (3, I, k(), -3),
+                (3, R, None, -1),
+                (4, 0, None, if tier == 0 { -3 } else { 0 }),
+                (4, 0, k(), -1),
+                (5, I, None, -3),
+                (6, 0, k(), -3),
+                (7, R, k(), -3),
+                (8, 0, None, -2),
+                (1 << 31, 0, None, -2),
+            ];
+            for (mask, new, cred, want) in rows {
+                let mut net = Net::silent(&routed(tier));
+                let print = net.fingerprint(A);
+                let ret = net.update2(&secondary(mask, new, OTHER), &cred);
+                let label = format!("configured {} mask {} new {}", tier, mask, new);
+                assert_eq!(ret, want, "{}", label);
+                assert_eq!(net.fingerprint(A) == print, want != 0, "{}", label);
+            }
+        }
+        // Fields outside the mask are zero; fields inside obey C2.
+        let mut net = Net::silent(&routed(R));
+        let print = net.fingerprint(A);
+        let outside: [Edit<wgp_secondary_v2>; 6] = [
+            edit_u(|u| u.secondary_tier = R),
+            edit_u(|u| u.secondary_scope = 1),
+            edit_u(|u| u.inner_family = 4),
+            edit_u(|u| u.target_port = 1),
+            edit_u(|u| u.target_address[3] = 1),
+            edit_u(|u| u.source_address[15] = 1),
+        ];
+        for e in &outside {
+            for (mask, cred) in [(2, k()), (4, None)] {
+                let mut u = secondary(mask, 0, OTHER);
+                e(&mut u);
+                assert_eq!(net.update2(&u, &cred), -3, "mask {}", mask);
+            }
+        }
+        let mut inside: Vec<Edit<wgp_secondary_v2>> = vec![
+            edit_u(|u| u.secondary_tier = 0),
+            edit_u(|u| u.secondary_tier = 1),
+            edit_u(|u| u.secondary_tier = 4),
+            edit_u(|u| u.secondary_scope = 0),
+            edit_u(|u| u.secondary_scope = 3),
+            edit_u(|u| u.inner_family = 0),
+            edit_u(|u| u.target_port = 0),
+            edit_u(|u| u.target_port = 65536),
+            edit_u(|u| u.target_address[4] = 1),
+            edit_u(|u| u.source_address = u.target_address),
+        ];
+        for (family, a) in refused_addresses() {
+            if family == 4 {
+                inside.push(edit_u(move |u| u.target_address = a));
+            }
+        }
+        for e in &inside {
+            let mut u = secondary(3, R, OTHER);
+            e(&mut u);
+            assert_eq!(net.update2(&u, &k()), -3, "{:?}", u);
+        }
+        for bad in [(0, KEY2.1), (8, [0; 32])] {
+            let c = Some(credential(bad));
+            assert_eq!(net.update2(&secondary(3, R, OTHER), &c), -3);
+            assert_eq!(net.update2(&secondary(2, 0, OTHER), &c), -3);
+        }
+        let mut u = secondary(3, R, OTHER);
+        u.reserved[2] = 1;
+        assert_eq!(net.update2(&u, &k()), -2);
+        assert_eq!(net.fingerprint(A), print, "nothing changed");
+    }
+
+    #[test]
+    fn pmtu_ffi_secondary_v2_policy_matrix() {
+        let k = || Some(credential(KEY2));
+        // Required: any mask enabling a tier is -10, the mask-4 row -3.
+        let required = wgp_config_v2 {
+            host_features: 15,
+            ..config2(2, 0)
+        };
+        let mut net = Net::v2(&required);
+        let print = net.fingerprint(A);
+        assert_eq!(net.update2(&secondary(1, I, TARGET), &None), -10);
+        assert_eq!(net.update2(&secondary(3, R, TARGET), &k()), -10);
+        assert_eq!(net.update2(&secondary(2, 0, TARGET), &k()), -10);
+        assert_eq!(net.update2(&secondary(4, 0, TARGET), &None), -3);
+        assert_eq!(net.fingerprint(A), print);
+        // Preferred: each valid update is one committed change of E.
+        for (tier, mask, new, cred) in [
+            (0, 1, I, None),
+            (0, 3, R, k()),
+            (I, 1, I, None),
+            (I, 3, R, k()),
+            (R, 1, I, None),
+            (R, 2, 0, k()),
+            (R, 3, R, k()),
+            (I, 4, 0, None),
+            (R, 4, 0, None),
+        ] {
+            let mut net = Net::silent(&routed(tier));
+            let before = net.status2();
+            assert_eq!(net.update2(&secondary(mask, new, OTHER), &cred), 0);
+            let s = net.status2();
+            let label = format!("tier {} mask {}", tier, mask);
+            assert_eq!((s.tier, s.state), (1, 1), "{}", label);
+            assert_eq!(
+                s.secondary_generation.get(),
+                before.secondary_generation.get() + 1,
+                "{}",
+                label
+            );
+            assert_eq!(
+                s.evidence_generation.get(),
+                before.evidence_generation.get() + 1,
+                "{}",
+                label
+            );
+            assert_eq!(
+                s.secondary_scope_asserted,
+                u32::from(mask != 4),
+                "{}",
+                label
+            );
+        }
+        // Preferred without a secondary: nothing to disable.
+        let mut net = Net::silent(&routed(0));
+        let print = net.fingerprint(A);
+        assert_eq!(net.update2(&secondary(4, 0, TARGET), &None), -3);
+        assert_eq!(net.fingerprint(A), print);
+    }
+
+    const SECONDARY: u32 = 512;
+
+    fn is_secondary(r: &wgp_result_v1, _: &[u8]) -> bool {
+        r.event_flags & SECONDARY != 0
+    }
+
+    /// The state one committed update leaves (section 9.4b).
+    fn assert_updated(n: &mut Net, before: &wgp_status_v2, reason: u32, what: &str) {
+        let s = n.status2();
+        assert_eq!(
+            (s.tier, s.state, s.reason),
+            (1, 1, reason),
+            "{}: {:?}",
+            what,
+            s
+        );
+        let gens = |s: &wgp_status_v2| (s.secondary_generation.get(), s.evidence_generation.get());
+        let (sg, eg) = gens(before);
+        assert_eq!(gens(&s), (sg + 1, eg + 1), "{}: one of each", what);
+        assert_eq!((s.confirmed_u, s.evidence_scope), (0, 0), "{}", what);
+        assert!(s.operational_u != 0, "{}", what);
+        if before.operational_u != 0 {
+            assert!(
+                s.operational_u <= before.operational_u,
+                "{}: never raised",
+                what
+            );
+        }
+        assert_eq!(s.secondary_outcome, 0, "{}: configured, not selected", what);
+        assert!(
+            s.activation_deadline_ms.get() != 0,
+            "{}: a live demand",
+            what
+        );
+    }
+
+    /// From an update on: the time of A's first CAP_REQ. No secondary output
+    /// precedes E's terminal failure, which `then` (tier, state) follows.
+    fn e_first(n: &mut Net, then: (u32, u32), what: &str) -> u64 {
+        n.drop = silent_e;
+        let mut first = None;
+        let ended = n.run2(140_000, false, |n| {
+            let caps = n
+                .outputs
+                .iter()
+                .filter(|o| o.0 == A && o.1 == 160 && o.2 & 512 == 0);
+            if first.is_none() && caps.count() > 0 {
+                first = Some(n.now);
+            }
+            let s = n.status2();
+            let early = s.tier == 1 && n.outputs.iter().any(|o| o.0 == A && o.2 & 512 != 0);
+            assert!(!early, "{}: secondary work before E failed", what);
+            (s.tier, s.state) == then
+        });
+        assert!(ended, "{}: {:?}", what, n.status2());
+        let caps = n
+            .outputs
+            .iter()
+            .filter(|o| o.0 == A && o.1 == 160 && o.2 & 512 == 0);
+        assert!(caps.count() >= 3, "{}: E's three attempts first", what);
+        first.expect("a CAP_REQ")
+    }
+
+    /// An E-confirmed pair with A's candidate 1472 returned and held.
+    fn e_candidate(cfg: &wgp_config_v2) -> (Net, wgp_result_v1, Vec<u8>) {
+        let mut n = Net::v2(cfg);
+        let pkt = n.app(A, 200);
+        n.send_app(A, &pkt);
+        let (r, probe) = n.hold(false, |_, b| b.len() == 1472);
+        let s = n.status2();
+        assert_eq!((s.tier, s.state, s.confirmed_u), (1, 3, 1200), "E Search");
+        (n, r, probe)
+    }
+
+    #[test]
+    fn pmtu_ffi_secondary_v2_update_effects() {
+        su1_e_active_enable();
+        su2_e_active_change();
+        su3_selected_pending_change();
+        su3r_mask3_one_transition();
+        su4_selected_disable();
+        su5_unselected_disable();
+        su6_rejected_atomic();
+        su7_error_retry_anchor();
+        ct2_reduced_cap_carried();
+        ct3_second_update_no_raise();
+        ct7a_local_bound_then_update_1000();
+        ct7b_below_floor_unavailable();
+    }
+
+    fn su1_e_active_enable() {
+        // The candidate is fully Sent and B's answer is still under way.
+        let (mut n, r, probe) = e_candidate(&routed(0));
+        assert_eq!(n.sent(A, &r, probe.len()), 0);
+        assert_eq!(n.read(B, &probe).0, 1);
+        let (ra, ack) = n.take_len(B, 136).expect("B's ACK");
+        assert_eq!(n.sent(B, &ra, ack.len()), 0);
+        let before = n.status2();
+        assert_eq!(n.update2(&secondary(1, I, TARGET), &None), 0);
+        assert_updated(&mut n, &before, 23, "su1");
+        assert_eq!(n.sent(A, &r, probe.len()), -7, "su1: retired");
+        let (ret, x, _) = n.read(A, &ack);
+        assert_eq!((ret, x.input_consumed), (1, 1), "su1: the old ACK");
+        let s = n.status2();
+        assert_eq!((s.confirmed_u, s.state), (0, 1), "su1: no evidence from it");
+        n.settle();
+        assert!(n.a.canceled.is_empty(), "su1: no kind 6 for a Sent request");
+        e_first(&mut n, (I, 1), "su1");
+        // Held unsent instead: one kind 6 with the update's reason, first.
+        let (mut n, r, probe) = e_candidate(&routed(0));
+        let before = n.status2();
+        assert_eq!(n.update2(&secondary(1, I, TARGET), &None), 0);
+        assert_eq!(n.sent(A, &r, probe.len()), -7, "su1: canceled");
+        let (ret, c, _) = n.poll(A);
+        assert_eq!((ret, c.kind, c.reason), (0, 6, 23));
+        assert_eq!(c.handle.get(), r.handle.get());
+        assert_updated(&mut n, &before, 23, "su1 unsent");
+        n.settle();
+        assert!(n.a.canceled.is_empty(), "su1: exactly one");
+    }
+
+    fn su2_e_active_change() {
+        for (mask, reason) in [(2, 24), (3, 23)] {
+            let mut n = Net::v2(&routed(R));
+            let pkt = n.app(A, 200);
+            n.send_app(A, &pkt);
+            assert!(n.run2(60_000, false, |n| n.status2().state == 4));
+            let before = n.status2();
+            assert_eq!((before.tier, before.confirmed_u), (1, 1472));
+            let held = |n: &Net| unsafe { seams::owner(n.a.ctx, |o| o.held_key()) };
+            assert_eq!(held(&n), Some(7));
+            let c = Some(credential(KEY2));
+            n.drop = silent_e;
+            assert_eq!(n.update2(&secondary(mask, R, OTHER), &c), 0);
+            assert_updated(&mut n, &before, reason, "su2");
+            assert_eq!(held(&n), Some(8), "su2: key 7 dropped");
+            n.settle();
+            assert!(n.a.canceled.is_empty(), "su2: nothing was pending");
+            e_first(&mut n, (R, 1), "su2");
+        }
+    }
+
+    /// SU-3 and SU-3R: a selected secondary's Base request is fully Sent
+    /// when its target changes.
+    fn selected_change(tier: u32, mask: u32, cred: Option<wgp_credential_v2>, what: &str) {
+        let mut n = Net::silent(&routed(tier));
+        let (r, request) = n.hold(true, |r, b| is_secondary(r, b) && b.len() == 1200);
+        assert_eq!(n.status2().tier, tier);
+        assert_eq!(n.sent(A, &r, request.len()), 0);
+        let q = n.asked(&request);
+        assert_eq!(q[16..20], TARGET);
+        let (early, late) = (n.sealed(&answer_of(&q)), n.sealed(&answer_of(&q)));
+        n.dispositions.clear();
+        let before = n.status2();
+        assert_eq!(n.update2(&secondary(mask, tier, OTHER), &cred), 0);
+        assert_updated(&mut n, &before, 23, what);
+        assert_eq!(n.sent(A, &r, request.len()), -7, "{}: retired", what);
+        // Its exact reply is claimed as stale and is no evidence.
+        assert_eq!(n.read(A, &early).0, 1);
+        assert_eq!(n.dispositions, [4], "{}", what);
+        let s = n.status2();
+        assert_eq!((s.tier, s.state, s.confirmed_u), (1, 1, 0), "{}", what);
+        assert_eq!(
+            s.evidence_generation.get(),
+            before.evidence_generation.get() + 1
+        );
+        n.settle();
+        assert!(n.a.canceled.is_empty(), "{}: no kind 6", what);
+        e_first(&mut n, (tier, 1), what);
+        // Readiness, at its own size, to the new target.
+        let (r, ready) = n.hold(false, is_secondary);
+        assert_eq!(ready.len(), if tier == I { 96 } else { 208 }, "{}", what);
+        assert_eq!(n.sent(A, &r, ready.len()), 0);
+        let q = n.asked(&ready);
+        assert_eq!(q[16..20], OTHER, "{}: the new target", what);
+        if tier == R {
+            assert!(
+                Service::new(KEY2.0, &KEY2.1).reply(&q).is_some(),
+                "the new key"
+            );
+            assert!(
+                Service::new(KEY.0, &KEY.1).reply(&q).is_none(),
+                "not the old"
+            );
+        }
+        // The replaced epoch's window has passed: its other reply is ordinary.
+        let (ret, x, _) = n.read(A, &late);
+        assert_eq!((ret, x.kind), (0, 2), "{}: ordinary traffic", what);
+    }
+
+    fn su3_selected_pending_change() {
+        selected_change(I, 1, None, "su3");
+    }
+
+    fn su3r_mask3_one_transition() {
+        selected_change(R, 3, Some(credential(KEY2)), "su3r");
+    }
+
+    fn su4_selected_disable() {
+        for tier in [I, R] {
+            let mut n = Net::silent(&routed(tier));
+            // The search upward needs ordinary traffic after the lease.
+            assert!(n.run2(60_000, true, |n| n.status2().confirmed_u == 1200));
+            let pkt = n.app(A, 100);
+            n.send_app(A, &pkt);
+            let (r, request) = n.hold(true, |r, b| is_secondary(r, b) && b.len() == 1472);
+            assert_eq!(n.sent(A, &r, request.len()), 0);
+            let q = n.asked(&request);
+            let before = n.status2();
+            assert_eq!(
+                (before.tier, before.state, before.confirmed_u),
+                (tier, 3, 1200)
+            );
+            // B's own discovery lets it send the full-size reply in time.
+            let now = n.now;
+            while n.status(B).confirmed_u < 1472 {
+                let pkt = n.app(B, 100);
+                n.send_app(B, &pkt);
+                n.settle();
+                n.advance(100);
+                assert!(n.now < now + 10_000);
+            }
+            let reply = n.sealed(&answer_of(&q));
+            n.dispositions.clear();
+            let before = n.status2();
+            assert_eq!(n.update2(&secondary(4, 0, TARGET), &None), 0);
+            assert_updated(&mut n, &before, 1, "su4");
+            assert_eq!(n.status2().secondary_scope_asserted, 0);
+            assert_eq!(n.sent(A, &r, request.len()), -7);
+            let (ret, x, inner) = n.read(A, &reply);
+            assert_eq!((ret, x.kind), (0, 2), "su4: ordinary at once");
+            assert_eq!(inner, answer_of(&q));
+            assert!(n.dispositions.is_empty());
+            assert_eq!(n.status2().confirmed_u, 0);
+            n.settle();
+            assert!(n.a.canceled.is_empty(), "su4: no kind 6");
+            e_first(&mut n, (0, 6), "su4");
+            assert!(n.outputs.iter().all(|o| o.2 & SECONDARY == 0));
+        }
+    }
+
+    fn su5_unselected_disable() {
+        let (mut n, r, probe) = e_candidate(&routed(I));
+        let before = n.status2();
+        assert_eq!(n.update2(&secondary(4, 0, TARGET), &None), 0);
+        assert_eq!(n.sent(A, &r, probe.len()), -7);
+        let (ret, c, _) = n.poll(A);
+        assert_eq!((ret, c.kind, c.reason), (0, 6, 1));
+        assert_eq!(c.handle.get(), r.handle.get());
+        assert_updated(&mut n, &before, 1, "su5");
+        e_first(&mut n, (0, 6), "su5");
+        assert!(n.a.canceled.is_empty(), "su5: exactly one");
+        assert!(n.outputs.iter().all(|o| o.2 & SECONDARY == 0));
+    }
+
+    fn su6_rejected_atomic() {
+        for tier in [I, R] {
+            let mut n = Net::silent(&routed(tier));
+            let (r, request) = n.hold(true, |r, b| is_secondary(r, b) && b.len() == 1200);
+            let (print, before) = (n.fingerprint(A), raw(&n.status2()));
+            let good = match tier {
+                R => (secondary(3, R, OTHER), Some(credential(KEY2))),
+                _ => (secondary(1, I, OTHER), None),
+            };
+            let without = secondary(1, R, OTHER);
+            assert_eq!(n.update2(&without, &None), -3);
+            assert_eq!(n.update2(&secondary(5, I, OTHER), &None), -3);
+            // An otherwise valid update one millisecond in the past.
+            let past = wgp_u64::new(n.now - 1);
+            let ret =
+                unsafe { wireguard_pmtu_secondary_v2(n.a.ctx, &good.0, opt_ptr(&good.1), past) };
+            assert_eq!(ret, -3);
+            assert_eq!(n.fingerprint(A), print, "su6");
+            assert_eq!(raw(&n.status2()), before, "su6: the clock did not move");
+            // The held request is still the live one: Sent, answered, evidence.
+            assert_eq!(n.sent(A, &r, request.len()), 0);
+            let q = n.asked(&request);
+            let reply = n.sealed(&answer_of(&q));
+            n.dispositions.clear();
+            assert_eq!(n.read(A, &reply).0, 1);
+            assert_eq!(n.dispositions, [1]);
+            assert_eq!(n.status2().confirmed_u, 1200);
+        }
+    }
+
+    fn su7_error_retry_anchor() {
+        let mut n = Net::silent(&routed(I));
+        assert!(n.run2(120_000, false, |n| n.status2().state == 6));
+        let before = n.status2();
+        assert_eq!((before.reason, before.secondary_outcome), (22, 3));
+        assert_eq!(before.operational_u, 0);
+        let retry = before.next_deadline_ms.get();
+        assert!(retry > n.now);
+        n.advance(2_000);
+        assert_eq!(n.update2(&secondary(1, I, OTHER), &None), 0);
+        assert_updated(&mut n, &before, 23, "su7");
+        assert!(n.status2().operational_u <= 1200);
+        let first = e_first(&mut n, (I, 1), "su7");
+        assert!(first >= retry, "su7: {} before {}", first, retry);
+    }
+
+    /// CT-1: E failed to L at 1200 (fallback 1300), then a Matched report of
+    /// MTU 1128 lowered L to 1096. Also the retry time.
+    fn ct1() -> (Net, u64) {
+        let cfg = wgp_config_v2 {
+            fallback_u: 1300,
+            host_features: 15,
+            ..hinted(1, 0)
+        };
+        let mut n = Net::silent(&cfg);
+        assert!(n.run2(60_000, false, |n| n.status2().tier == 4));
+        let s = n.status2();
+        assert_eq!((s.state, s.operational_u), (7, 1200), "CT-0");
+        let retry = s.next_deadline_ms.get();
+        let sent = n.data_sent(A, 1168);
+        assert_eq!(sent.len(), 1200);
+        n.advance(500);
+        let h = n.report(1128);
+        assert_eq!(n.hint2(&h, &sent[..64]), 0);
+        let s = n.status2();
+        assert_eq!((s.state, s.tier, s.operational_u), (7, 4, 1096), "CT-1");
+        assert_eq!((s.l_hint_cap_u, s.value_flags2 & 64), (1096, 64));
+        assert_eq!((s.os_hint_u, s.os_hint_grade), (1100, 1));
+        (n, retry)
+    }
+
+    fn ct2_reduced_cap_carried() {
+        let (mut n, retry) = ct1();
+        n.advance(1_000);
+        let before = n.status2();
+        assert_eq!(n.update2(&secondary(1, I, TARGET), &None), 0);
+        assert_updated(&mut n, &before, 23, "ct2");
+        assert_eq!(n.status2().operational_u, 1096, "CT-2: not 1200");
+        let first = e_first(&mut n, (I, 1), "ct2");
+        assert!(first >= retry, "ct2: {} before {}", first, retry);
+    }
+
+    fn ct3_second_update_no_raise() {
+        let (mut n, _) = ct1();
+        for target in [TARGET, OTHER] {
+            n.advance(1_000);
+            let before = n.status2();
+            assert_eq!(n.update2(&secondary(1, I, target), &None), 0);
+            assert_updated(&mut n, &before, 23, "ct3");
+            assert_eq!(n.status2().operational_u, 1096, "CT-3");
+        }
+        // CT-3b: carried across E and I to L again.
+        e_first(&mut n, (I, 1), "ct3");
+        assert_eq!(n.status2().operational_u, 1096);
+        assert!(n.run2(60_000, false, |n| n.status2().tier == 4));
+        let s = n.status2();
+        assert_eq!((s.operational_u, s.l_hint_cap_u), (1096, 1096), "CT-3b");
+    }
+
+    /// A numeric local refusal of A's next ordinary output.
+    fn local_bound(n: &mut Net, limit: u32) {
+        let (r, _) = n.data(A, 900);
+        assert_eq!(n.refuse_numeric(A, &r, limit), 0);
+    }
+
+    fn ct7a_local_bound_then_update_1000() {
+        let (mut n, _) = ct1();
+        local_bound(&mut n, 1000);
+        let before = n.status2();
+        assert_eq!((before.tier, before.operational_u), (4, 1000), "CT-7a");
+        assert_eq!((before.local_bound_u, before.l_hint_cap_u), (1000, 1096));
+        assert_eq!(n.update2(&secondary(1, I, TARGET), &None), 0);
+        n.a.canceled.clear();
+        assert_updated(&mut n, &before, 23, "ct7a");
+        let s = n.status2();
+        assert_eq!((s.operational_u, s.value_flags & 1), (1000, 1), "CT-7a'");
+        assert_eq!((s.l_hint_cap_u, s.value_flags2 & 64), (1096, 64));
+    }
+
+    fn ct7b_below_floor_unavailable() {
+        let (mut n, _) = ct1();
+        local_bound(&mut n, 500);
+        let before = n.status2();
+        assert_eq!((before.state, before.operational_u), (6, 0), "CT-7b");
+        assert_eq!(n.update2(&secondary(1, I, TARGET), &None), 0);
+        let s = n.status2();
+        assert_eq!((s.state, s.tier, s.reason), (6, 1, 9), "CT-7b'");
+        assert_eq!((s.operational_u, s.value_flags & 1), (0, 0));
+        assert_eq!(
+            s.secondary_generation.get(),
+            before.secondary_generation.get() + 1
+        );
+        assert_eq!(
+            s.evidence_generation.get(),
+            before.evidence_generation.get() + 1
+        );
+        assert_eq!(unsafe { seams::owner(n.a.ctx, |o| o.recovery_cap()) }, 500);
+    }
+
+    #[test]
+    fn pmtu_ffi_secondary_v2_time_limit() {
+        // A fresh demand is anchored at now and lasts 9T = 144000: it fits at
+        // MAX-144000 and not one millisecond later.
+        for (n0, want) in [(u64::MAX - 144_000, 0), (u64::MAX - 143_999, -11)] {
+            let mut n = Net::v2_at(&routed(I), n0 - 116_000);
+            n.drop = silent_e;
+            let pkt = n.app(A, 200);
+            n.send_app(A, &pkt);
+            assert!(n.run2(100_000, false, |n| n.status2().state == 6));
+            let before = n.status2();
+            assert!(before.next_deadline_ms.get() <= n0);
+            n.advance(n0 - n.now);
+            assert_eq!(n.update2(&secondary(1, I, OTHER), &None), want, "at {}", n0);
+            let s = n.status2();
+            // The configuration and both generations stay committed.
+            assert_eq!(
+                s.secondary_generation.get(),
+                before.secondary_generation.get() + 1
+            );
+            assert_eq!(
+                s.evidence_generation.get(),
+                before.evidence_generation.get() + 1
+            );
+            match want {
+                0 => assert_eq!((s.state, s.tier), (1, 1)),
+                _ => assert_eq!((s.state, s.operational_u, s.confirmed_u), (6, 0, 0)),
+            }
+            assert_eq!(s.reason, 23);
+        }
+    }
+
+    // --------------------------------------------- update precedence, atomicity
+
+    #[test]
+    fn pmtu_ffi_secondary_v2_error_precedence() {
+        const FAULTS: [(&str, i32); 11] = [
+            ("memory", -1),
+            ("unknown mask bit", -2),
+            ("U1 credential presence", -1),
+            ("U2 feature", -10),
+            ("U3 required", -10),
+            ("U4 fields", -3),
+            ("U5 size", -10),
+            ("U6 clock", -3),
+            ("U7 stopped", -11),
+            ("U7 generation", -4),
+            ("U7 nonce", -9),
+        ];
+        // An otherwise valid mask 3 on a context without a secondary.
+        let run = |faults: &[usize]| {
+            let has = |i: usize| faults.contains(&i);
+            install(&Arc::new(Accounting::with_manual_clock(1_000)));
+            let (ka, kb) = (keys(), keys());
+            let t = match has(6) {
+                true => awg_tunnel(&ka, &kb, 7, &t6_awg(0, 0, 380)),
+                false => plain_tunnel(&ka, &kb, 7),
+            };
+            let cfg = wgp_config_v2 {
+                host_features: if has(3) { 7 } else { 15 },
+                ..config2(if has(4) { 2 } else { 1 }, 0)
+            };
+            let (ret, ctx) = create2(t, &cfg, &None, &path(10, 100, 1472), 1_000);
+            assert_eq!(ret, 0);
+            let mut u = secondary(3, R, TARGET);
+            let mut c = Some(credential(KEY));
+            if has(0) {
+                u.hdr.struct_size = 79;
+            }
+            if has(1) {
+                u.update_mask |= 8;
+            }
+            if has(2) {
+                c = None;
+            }
+            if has(5) {
+                u.target_address = v4([239, 1, 2, 3]);
+            }
+            unsafe {
+                seams::owner(ctx, |o| {
+                    if has(8) {
+                        o.set_entropy(Box::new(FailingEntropy));
+                        o.stop_for_test();
+                    }
+                    if has(9) {
+                        o.set_controller_counter("evidence", u64::MAX);
+                    }
+                    if has(10) {
+                        o.set_entropy(Box::new(FailingEntropy));
+                    }
+                });
+                let print = seams::owner(ctx, |o| o.fingerprint());
+                let now = wgp_u64::new(if has(7) { 999 } else { 1_000 });
+                let ret = wireguard_pmtu_secondary_v2(ctx, &u, opt_ptr(&c), now);
+                let same = seams::owner(ctx, |o| o.fingerprint()) == print;
+                assert_eq!(same, ret != 0, "{:?}", faults);
+                wireguard_pmtu_destroy_v1(ctx);
+                tunnel_free(t);
+                ret
+            }
+        };
+        assert_eq!(run(&[]), 0);
+        for (i, (first, code)) in FAULTS.iter().enumerate() {
+            assert_eq!(run(&[i]), *code, "{} alone", first);
+            for (j, (second, _)) in FAULTS.iter().enumerate().skip(i + 1) {
+                assert_eq!(run(&[i, j]), *code, "{} + {}", first, second);
+            }
+        }
+    }
+
+    #[test]
+    fn pmtu_ffi_secondary_v2_atomic_failure() {
+        // Every refusal after the fields were valid leaves the live secondary,
+        // its credential, its held request and both generations alone.
+        type Arm = fn(&mut crate::pmtu::owner::Owner);
+        let arms: [(i32, Arm); 4] = [
+            (-4, |o| o.set_controller_counter("secondary", u64::MAX)),
+            (-4, |o| o.set_controller_counter("evidence", u64::MAX)),
+            (-9, |o| o.set_entropy(Box::new(FailingEntropy))),
+            (-11, |o| o.stop_for_test()),
+        ];
+        for (code, arm) in arms {
+            let mut n = Net::silent(&routed(R));
+            let (_, _) = n.hold(true, |r, b| is_secondary(r, b) && b.len() == 1200);
+            unsafe { seams::owner(n.a.ctx, arm) };
+            let print = n.fingerprint(A);
+            let c = Some(credential(KEY2));
+            for (u, c) in [
+                (secondary(2, 0, TARGET), &c),
+                (secondary(3, R, OTHER), &c),
+                (secondary(1, I, OTHER), &None),
+            ] {
+                assert_eq!(n.update2(&u, c), code, "mask {}", u.update_mask);
+                assert_eq!(n.fingerprint(A), print, "code {}", code);
+            }
+            let held = unsafe { seams::owner(n.a.ctx, |o| o.held_key()) };
+            assert_eq!(held, Some(7));
+        }
+        // Evidence MAX-1 with a session change due in the entry needs two.
+        let mut n = Net::v2(&routed(I));
+        let pkt = n.app(A, 100);
+        let (_, r, init) = n.write(A, &pkt);
+        assert_eq!(n.sent(A, &r, init.len()), 0);
+        unsafe {
+            seams::owner(n.a.ctx, |o| {
+                o.set_controller_counter("evidence", u64::MAX - 1)
+            })
+        };
+        assert_eq!(
+            n.update2(&secondary(1, I, OTHER), &None),
+            0,
+            "one bump fits"
+        );
+    }
+
+    #[test]
+    fn pmtu_ffi_v2_cancellation_barrier() {
+        for tier in [I, R] {
+            // Two unsent classes: ordinary data and a secondary request.
+            let mut n = Net::silent(&routed(tier));
+            let (rs, request) = n.hold(true, |r, b| is_secondary(r, b) && b.len() == 1200);
+            let (rd, data) = n.data(A, 300);
+            let held = [rs.handle.get(), rd.handle.get()];
+            let c = needs(tier).map(|_| credential(KEY2));
+            let u = secondary(if tier == R { 3 } else { 1 }, tier, OTHER);
+            assert_eq!(n.update2(&u, &c), 0);
+            // Neither can be reported or resumed any more.
+            assert_eq!(n.sent(A, &rs, request.len()), -7);
+            assert_eq!(n.sent(A, &rd, data.len()), -7);
+            // A write waits behind the records; each is returned once.
+            let pkt = n.app(A, 100);
+            let (_, w, _) = n.write(A, &pkt);
+            assert_ne!(w.kind, 1, "no output before the cancellations: {:?}", w);
+            let mut seen = Vec::new();
+            if w.kind == 6 {
+                assert_eq!(w.reason, 23);
+                seen.push(w.handle.get());
+            }
+            loop {
+                let (ret, c, _) = n.poll(A);
+                if (ret, c.kind) != (0, 6) {
+                    n.act(A, ret, &c, Vec::new());
+                    break;
+                }
+                assert_eq!(c.reason, 23);
+                seen.push(c.handle.get());
+            }
+            seen.sort_unstable();
+            let mut held = held.to_vec();
+            held.sort_unstable();
+            assert_eq!(seen, held);
+            // Then ordinary traffic goes.
+            let (_, r) = n.send_app(A, &pkt);
+            assert_eq!(r.kind, 1);
+        }
+    }
+
+    #[test]
+    fn pmtu_ffi_credential_copy_released_on_destroy() {
+        let held = |n: &Net| unsafe { seams::owner(n.a.ctx, |o| o.held_key()) };
+        // The caller's record is read during the call only: wiped right after
+        // create, and the exchange still authenticates.
+        let mut n = Net::shared_awg_at(
+            1,
+            1,
+            1472,
+            None,
+            Arc::new(Accounting::with_manual_clock(1_000)),
+            1_000,
+        );
+        unsafe { wireguard_pmtu_destroy_v1(n.a.ctx) };
+        let mut c = Some(credential(KEY));
+        let (ret, ctx) = create2(n.a.tunnel, &routed(R), &c, &n.a.path, 1_000);
+        assert_eq!(ret, 0);
+        c.as_mut().unwrap().secret = [0; 32];
+        n.a.ctx = ctx;
+        n.drop = silent_e;
+        let pkt = n.app(A, 200);
+        n.send_app(A, &pkt);
+        assert!(n.run2(60_000, true, |n| n.status2().confirmed_u == 1200));
+        assert_eq!(n.status2().evidence_scope, 2, "RESPONDER_TUNNEL_HOST");
+        // One copy, replaced and dropped by each update.
+        for (u, c, want) in [
+            (secondary(2, 0, TARGET), Some(credential(KEY2)), Some(8)),
+            (secondary(1, I, TARGET), None, None),
+            (secondary(3, R, TARGET), Some(credential(KEY)), Some(7)),
+            (secondary(4, 0, TARGET), None, None),
+            (secondary(3, R, TARGET), Some(credential(KEY2)), Some(8)),
+        ] {
+            assert_eq!(n.update2(&u, &c), 0);
+            assert_eq!(held(&n), want);
+        }
+        // No rendering of the owner shows a secret byte.
+        let print = n.fingerprint(A);
+        for secret in [KEY.1, KEY2.1] {
+            assert!(!print.contains(&format!("{:?}", &secret[..4]).replace(['[', ']'], "")));
+        }
+        // Destroy drops the owner, and with it the one wiped copy; the tunnel
+        // is unattached and a new context starts without a credential.
+        unsafe { wireguard_pmtu_destroy_v1(n.a.ctx) };
+        assert!(!attached(n.a.tunnel));
+        let (ret, ctx) = create2(n.a.tunnel, &routed(0), &None, &n.a.path, n.now);
+        assert_eq!(ret, 0);
+        n.a.ctx = ctx;
+        assert_eq!(held(&n), None);
+        // The storage type itself wipes on drop.
+        fn wiped<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+        wiped(crate::pmtu::secret::SecretKey::from_bytes(KEY.1).inner());
+    }
+
+    #[test]
+    fn pmtu_ffi_jni_guard_v2_context() {
+        // The JNI entry points call these aliases; the real-JVM case is
+        // tests/pmtu/task5_jni_guard.sh.
+        for tier in [0, I, R] {
+            let mut n = Net::v2(&routed(tier));
+            let pkt = n.app(A, 120);
+            n.send_app(A, &pkt);
+            legacy_aliases_refuse(n, pkt);
+        }
+    }
+
+    // ---------------------------------------------------------- hints
+
+    /// The parts of a status a rejected or observed-only report leaves.
+    fn discovery(s: &wgp_status_v2) -> Vec<u8> {
+        let mut s = *s;
+        s.os_hint_u = 0;
+        s.os_hint_grade = 0;
+        s.value_flags2 &= !(4 | 8);
+        s.os_hint_age_ms = wgp_u64::default();
+        s.hints_applied = 0;
+        s.hints_ignored = 0;
+        raw(&s)
+    }
+
+    /// E confirmed at 1472 and complete, hints enabled.
+    fn complete() -> Net {
+        let mut n = Net::v2(&hinted(1, 0));
+        let pkt = n.app(A, 200);
+        n.send_app(A, &pkt);
+        assert!(n.run2(60_000, false, |n| n.status2().state == 4));
+        n
+    }
+
+    #[test]
+    fn pmtu_ffi_hint_v2_validation_table() {
+        let mut n = complete();
+        let sent = n.data_sent(A, 1400);
+        n.advance(10);
+        let good = n.report(1300);
+        n.status2();
+        let print = n.fingerprint(A);
+        let rows: Vec<(&str, Edit<wgp_hint_v2>)> = vec![
+            ("origin 0", Box::new(|h| h.origin = 0)),
+            ("origin 4", Box::new(|h| h.origin = 4)),
+            ("kind 0", Box::new(|h| h.kind = 0)),
+            ("kind 3", Box::new(|h| h.kind = 3)),
+            ("icmp type 256", Box::new(|h| h.icmp_type = 256)),
+            ("icmp code 256", Box::new(|h| h.icmp_code = 256)),
+            ("local with a type", Box::new(|h| h.origin = 1)),
+            (
+                "path generation 0",
+                Box::new(|h| h.path_generation = wgp_u64::new(0)),
+            ),
+            ("family 0", Box::new(|h| h.dst_family = 0)),
+            ("family 5", Box::new(|h| h.dst_family = 5)),
+            ("port 0", Box::new(|h| h.dst_port = 0)),
+            ("port 65536", Box::new(|h| h.dst_port = 65536)),
+            ("address tail", Box::new(|h| h.dst_address[4] = 1)),
+            (
+                "received later than now",
+                Box::new(|h| h.received_at_ms = wgp_u64::new(h.received_at_ms.get() + 1)),
+            ),
+        ];
+        for (name, e) in &rows {
+            for quote in [&sent[..64], &[][..]] {
+                let mut h = good;
+                e(&mut h);
+                assert_eq!(n.hint2(&h, quote), -3, "{}", name);
+            }
+        }
+        // Quote length and its flag agree; 1280 is the longest quote.
+        let raw_call = |n: &Net, flag: u32, q: &[u8]| {
+            let h = wgp_hint_v2 {
+                quote_flags: flag,
+                ..good
+            };
+            let p = if q.is_empty() {
+                ptr::null()
+            } else {
+                q.as_ptr()
+            };
+            unsafe { wireguard_pmtu_hint_v2(n.a.ctx, &h, p, q.len() as u32, n.t()) }
+        };
+        assert_eq!(raw_call(&n, 0, &sent[..64]), -3, "a quote without its flag");
+        assert_eq!(raw_call(&n, 1, &[]), -3, "the flag without a quote");
+        assert_eq!(raw_call(&n, 2, &sent[..64]), -2, "unknown quote flag");
+        assert_eq!(raw_call(&n, 1, &sent[..1281]), -3, "too long");
+        for i in 0..2 {
+            let mut h = good;
+            h.reserved[i] = 1;
+            assert_eq!(n.hint2(&h, &sent[..64]), -2);
+        }
+        // The clock comes after the fields.
+        let past = wgp_u64::new(n.now - 1);
+        let h = wgp_hint_v2 {
+            received_at_ms: past,
+            quote_flags: 1,
+            ..good
+        };
+        let ret = unsafe { wireguard_pmtu_hint_v2(n.a.ctx, &h, sent.as_ptr(), 64, past) };
+        assert_eq!(ret, -3);
+        assert_eq!(n.fingerprint(A), print, "nothing changed");
+        assert_eq!(
+            n.hint2(&good, &sent[..1280]),
+            0,
+            "the longest quote matches"
+        );
+        // Not enabled at create: -10 before any field.
+        let mut off = Net::silent(&config2(1, 0));
+        let print = off.fingerprint(A);
+        let h = wgp_hint_v2 {
+            origin: 9,
+            ..off.report(1300)
+        };
+        assert_eq!(off.hint2(&h, &[]), -10);
+        assert_eq!(off.fingerprint(A), print);
+        // A stopped owner: -11 and nothing counted.
+        unsafe { seams::owner(n.a.ctx, |o| o.stop_for_test()) };
+        n.status2();
+        let print = n.fingerprint(A);
+        let h = n.report(1200);
+        assert_eq!(n.hint2(&h, &[]), -11);
+        assert_eq!(n.fingerprint(A), print);
+    }
+
+    #[test]
+    fn pmtu_ffi_hint_v2_matched_requires_ring() {
+        let mut n = complete();
+        let counts = |n: &mut Net| {
+            let s = n.status2();
+            (s.hints_applied, s.hints_ignored)
+        };
+        // Returned and refused, never accepted by the socket: not in the
+        // ring, whose entries this quote covers and none of which equals it.
+        let (r, unsent) = n.data(A, 1400);
+        n.advance(5);
+        let h = n.report(1300);
+        let (kept, ignored) = (discovery(&n.status2()), counts(&mut n).1);
+        assert_eq!(n.hint2(&h, &unsent[..64]), 1);
+        assert_eq!(counts(&mut n), (0, ignored + 1));
+        assert_eq!(discovery(&n.status2()), kept);
+        assert_eq!(n.simple(A, 4, &r), 0);
+        // Fully Sent: the same bytes match, and only then act.
+        let sent = n.data_sent(A, 1400);
+        n.advance(5);
+        let mut other = sent[..64].to_vec();
+        other[20] ^= 1;
+        let h = n.report(1300);
+        let ignored = counts(&mut n).1;
+        let kept = discovery(&n.status2());
+        assert_eq!(n.hint2(&h, &other), 1, "bytes no entry has");
+        assert_eq!(counts(&mut n).1, ignored + 1);
+        assert_eq!(discovery(&n.status2()), kept);
+        assert_eq!(n.hint2(&h, &sent[..64]), 0);
+        let s = n.status2();
+        assert_eq!((s.os_hint_u, s.os_hint_grade), (1272, 1), "matched");
+        assert_eq!((s.search_bound_u, s.value_flags2 & 32), (1272, 32));
+        assert_eq!((s.confirmed_u, s.operational_u), (0, 1200), "row S1");
+        assert_eq!(s.reason, 26);
+    }
+
+    #[test]
+    fn pmtu_ffi_hint_v2_flow_only_requires_endpoint() {
+        let mut n = complete();
+        let good = n.report(1300);
+        let base = discovery(&n.status2());
+        let rows: Vec<(&str, Edit<wgp_hint_v2>)> = vec![
+            ("another address", Box::new(|h| h.dst_address[3] ^= 1)),
+            ("another port", Box::new(|h| h.dst_port ^= 1)),
+            (
+                "a replaced socket",
+                Box::new(|h| h.path_generation = wgp_u64::new(9)),
+            ),
+            ("not a size error", Box::new(|h| h.kind = 2)),
+            ("another ICMP type", Box::new(|h| h.icmp_type = 11)),
+            ("another ICMP code", Box::new(|h| h.icmp_code = 1)),
+            (
+                "local origin",
+                Box::new(|h| {
+                    h.origin = 1;
+                    h.icmp_type = 0;
+                    h.icmp_code = 0;
+                }),
+            ),
+            ("ICMPv6", Box::new(|h| h.origin = 3)),
+            ("no MTU", Box::new(|h| h.mtu = 0)),
+            ("MTU 67", Box::new(|h| h.mtu = 67)),
+            ("not smaller", Box::new(|h| h.mtu = 1500)),
+            (
+                "older than its window",
+                Box::new(|h| h.received_at_ms = wgp_u64::new(h.received_at_ms.get() - 16_001)),
+            ),
+        ];
+        n.advance(20_000 - n.now.min(20_000));
+        let good = wgp_hint_v2 {
+            received_at_ms: n.t(),
+            ..good
+        };
+        let base = match n.status2().state {
+            4 => discovery(&n.status2()),
+            _ => base,
+        };
+        let mut ignored = n.status2().hints_ignored;
+        for (name, e) in &rows {
+            let mut h = good;
+            e(&mut h);
+            assert_eq!(n.hint2(&h, &[]), 1, "{}", name);
+            let s = n.status2();
+            ignored += 1;
+            assert_eq!((s.hints_applied, s.hints_ignored), (0, ignored), "{}", name);
+            assert_eq!(s.value_flags2 & 12, 0, "{}: no observation", name);
+            assert_eq!(discovery(&s), base, "{}", name);
+        }
+        // The adopted endpoint and current socket: an observation only.
+        assert_eq!(n.hint2(&good, &[]), 0);
+        let s = n.status2();
+        assert_eq!((s.hints_applied, s.hints_ignored), (1, ignored));
+        assert_eq!((s.os_hint_u, s.os_hint_grade), (1272, 2));
+        assert_eq!((s.search_bound_u, s.l_hint_cap_u), (0, 0));
+        assert_eq!((s.confirmed_u, s.operational_u), (1472, 1472));
+    }
+
+    #[test]
+    fn pmtu_ffi_hint_v2_cannot_confirm() {
+        // Reports of every grade, before any delivery evidence exists.
+        let mut n = Net::silent(&hinted(1, 0));
+        let sent = n.data_sent(A, 1168);
+        n.advance(5);
+        for (mtu, quote) in [(1128, &sent[..64]), (1100, &[][..]), (1227, &sent[..20])] {
+            let before = n.status2();
+            let h = n.report(mtu);
+            assert_eq!(n.hint2(&h, quote), 0, "{}", mtu);
+            let s = n.status2();
+            assert_eq!((s.confirmed_u, s.value_flags & 4), (0, 0));
+            assert_eq!((s.evidence_scope, s.state, s.tier), (0, 1, 1));
+            assert!(s.operational_u <= before.operational_u);
+            assert_eq!(s.evidence_expiry_ms.get(), 0);
+            assert_eq!(s.inbound_base_seen, before.inbound_base_seen);
+        }
+        // Nor does one keep a confirmation alive or raise it.
+        let mut n = complete();
+        let before = n.status2();
+        n.advance(100);
+        let h = n.report(1400);
+        assert_eq!(n.hint2(&h, &[]), 0);
+        let s = n.status2();
+        assert!(s.evidence_expiry_ms.get() <= before.evidence_expiry_ms.get());
+        assert!(s.confirmed_u <= before.confirmed_u);
+        assert_eq!(n.outputs.iter().filter(|o| o.2 & SECONDARY != 0).count(), 0);
+    }
+
+    #[test]
+    fn pmtu_ffi_hint_v2_duplicate_rejected() {
+        let mut n = complete();
+        let (one, two) = (n.data_sent(A, 1400), n.data_sent(A, 1400));
+        n.advance(10);
+        let h = n.report(1300);
+        assert_eq!(n.hint2(&h, &one[..64]), 0);
+        let kept = raw(&n.status2());
+        for quote in [&one[..64], &one[..256]] {
+            assert_eq!(n.hint2(&h, quote), 1, "the entry was consumed");
+        }
+        let s = n.status2();
+        assert_eq!((s.hints_applied, s.hints_ignored), (1, 2));
+        let mut same = s;
+        same.hints_ignored = 0;
+        assert_eq!(raw(&same), kept, "one observation, one tightening");
+        // Another entry is another report.
+        let h = n.report(1280);
+        assert_eq!(n.hint2(&h, &two[..64]), 0);
+        let s = n.status2();
+        assert_eq!(
+            (s.hints_applied, s.search_bound_u),
+            (2, 1248),
+            "1252 on the grid"
+        );
+    }
+
+    /// HE-28a's Base request, fully Sent at `n - 1000`, reached with the
+    /// owner's clock at `n`; also one ordinary datagram of 1200 from before.
+    fn he28(n: u64) -> (Net, wgp_result_v1, Vec<u8>, Vec<u8>) {
+        let cfg = wgp_config_v2 {
+            bootstrap_u: 600,
+            ..hinted(1, 0)
+        };
+        // The initiation of 600 is the largest mandatory datagram, so the
+        // floor of 548 is no legal successor (row B2).
+        let mut net = Net::v2_awg(&cfg, n - 2_000, Some(t6_awg(452, 0, 0)));
+        net.handshake_by_hand();
+        let ordinary = net.data_sent(A, 1168);
+        assert_eq!(net.read(B, &ordinary).0, 0);
+        let (r, cap) = net.take_len(A, 160).expect("CAP_REQ");
+        assert_eq!(net.sent(A, &r, 160), 0);
+        assert_eq!(net.read(B, &cap).0, 1);
+        let (rb, ack) = net.take_len(B, 136).expect("CAP_ACK");
+        net.advance(40);
+        assert_eq!(net.sent(B, &rb, 136), 0);
+        assert_eq!(net.read(A, &ack).0, 1);
+        net.advance(960);
+        let (r, base) = net.take_len(A, 1200).expect("Base");
+        assert_eq!(net.sent(A, &r, 1200), 0);
+        net.advance(998);
+        (net, r, base, ordinary)
+    }
+
+    #[test]
+    fn pmtu_ffi_hint_v2_bound_time_limit() {
+        // The bound lives 600000 ms: its expiry fits at MAX-600000 only.
+        const M: u64 = u64::MAX;
+        // .MAX
+        let (mut n, r, base, _) = he28(M - 600_000);
+        n.advance(2);
+        assert_eq!(n.now, M - 600_000);
+        let h = n.report(1128);
+        assert_eq!(n.hint2(&h, &base[..64]), 0);
+        let s = n.status2();
+        assert_eq!(
+            (s.state, s.tier, s.operational_u, s.confirmed_u),
+            (2, 1, 1200, 0)
+        );
+        assert_eq!((s.search_bound_u, s.value_flags2), (1096, 44));
+        assert_eq!((s.os_hint_u, s.os_hint_age_ms.get()), (1100, 0));
+        assert_eq!((s.hints_applied, s.hints_ignored), (1, 0));
+        assert_eq!(n.sent(A, &r, 1200), -7, "already Sent once");
+        assert_eq!(n.hint2(&h, &base[..64]), 1, "consumed");
+        // .overflow, one millisecond later
+        let overflow = M - 599_999;
+        let (mut n, r, base, _) = he28(overflow);
+        n.advance(2);
+        let eg = n.status2().evidence_generation.get();
+        let h = n.report(1128);
+        assert_eq!(n.hint2(&h, &base[..64]), -11);
+        let s = n.status2();
+        assert_eq!((s.state, s.tier, s.reason), (6, 1, 1));
+        assert_eq!(
+            (s.operational_u, s.confirmed_u, s.value_flags & 5),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (s.search_bound_u, s.value_flags2),
+            (0, 12),
+            "observed, no bound"
+        );
+        assert_eq!((s.hints_applied, s.hints_ignored), (1, 0));
+        assert_eq!(s.evidence_generation.get(), eg);
+        assert_eq!(n.sent(A, &r, 1200), -7);
+        let (ret, c, _) = n.poll(A);
+        assert_ne!((ret, c.kind), (0, 6), "no kind 6 for a Sent request");
+        let mut back = status_rec2();
+        back.state = 0x5a5a;
+        let kept = raw(&back);
+        let past = wgp_u64::new(overflow - 1);
+        assert_eq!(
+            unsafe { wireguard_pmtu_status_v2(n.a.ctx, past, &mut back) },
+            -3
+        );
+        assert_eq!(raw(&back), kept);
+        // .post-overflow: a short report on that same owner and time.
+        let h = n.report(1100);
+        assert_eq!(n.hint2(&h, &[]), 0);
+        let s = n.status2();
+        assert_eq!(
+            (s.os_hint_u, s.os_hint_grade, s.hints_applied),
+            (1072, 2, 2)
+        );
+        assert_eq!((s.state, s.reason, s.search_bound_u), (6, 1, 0));
+        // .keep and .keep-on-error: a bound from two milliseconds before.
+        for (mtu, want, state) in [(1127, 0, 2), (1129, -11, 6)] {
+            let (mut n, _, base, ordinary) = he28(overflow);
+            let h = n.report(mtu);
+            assert_eq!(n.hint2(&h, &ordinary[..64]), 0);
+            assert_eq!(n.status2().search_bound_u, 1096);
+            n.advance(2);
+            let h = n.report(1128);
+            assert_eq!(n.hint2(&h, &base[..64]), want, "MTU {}", mtu);
+            let s = n.status2();
+            assert_eq!(
+                (s.state, s.search_bound_u, s.value_flags2),
+                (state, 1096, 44)
+            );
+            assert_eq!((s.os_hint_u, s.hints_applied), (1100, 2));
+        }
+    }
+
+    #[test]
+    fn pmtu_ffi_status_v2_counters_saturate() {
+        // Claimed and unmatched replies, through the last two increments.
+        let mut n = Net::silent(&routed(I));
+        let (r, request) = n.hold(true, |r, b| is_secondary(r, b) && b.len() == 1200);
+        assert_eq!(n.sent(A, &r, request.len()), 0);
+        let mut reply = answer_of(&n.asked(&request));
+        // RX-3: one payload byte changed, its checksum right.
+        *reply.last_mut().unwrap() ^= 1;
+        reply[22..24].copy_from_slice(&[0, 0]);
+        let c = checksum(&reply[20..]);
+        reply[22..24].copy_from_slice(&c.to_be_bytes());
+        n.dispositions.clear();
+        unsafe { seams::owner(n.a.ctx, |o| o.set_claimed_unmatched(u32::MAX - 1)) };
+        for _ in 0..3 {
+            let d = n.sealed(&reply);
+            assert_eq!(n.read(A, &d).0, 1);
+            assert_eq!(n.status2().claimed_unmatched, u32::MAX);
+        }
+        assert_eq!(n.dispositions, [3, 3, 3]);
+        // The hint counters count by one; their u32 export saturates in
+        // pmtu::hints::tests::hint_counters_saturate_u32_export.
+        let mut n = complete();
+        for i in 1..=3 {
+            let h = n.report(1300);
+            assert_eq!(n.hint2(&h, &[]), 0);
+            let h = n.report(0);
+            assert_eq!(n.hint2(&h, &[]), 1);
+            let s = n.status2();
+            assert_eq!((s.hints_applied, s.hints_ignored), (i, i));
+        }
+    }
+
+    // ------------------------------------------------------ claimed replies
+
+    /// A's read of `datagram` as the host reports it; the disposition.
+    fn claimed(n: &mut Net, datagram: &[u8], edit: impl Fn(&mut wgp_rx_v1)) -> Vec<u32> {
+        let from = n.b.addr;
+        let mut x = rx(&n.a.path, from, datagram.len());
+        edit(&mut x);
+        n.dispositions.clear();
+        let (ret, r, out) = n.read_as(A, datagram, &x);
+        let d = std::mem::take(&mut n.dispositions);
+        assert_eq!(d.is_empty(), (ret, r.kind) == (0, 2));
+        assert!(!d.is_empty() || is_reply(&out));
+        d
+    }
+
+    fn is_reply(x: &[u8]) -> bool {
+        x.len() >= 60 && x[12..16] == TARGET && x[16..20] == SOURCE
+    }
+
+    fn rechecked(mut x: Vec<u8>) -> Vec<u8> {
+        x[10..12].copy_from_slice(&[0, 0]);
+        let c = checksum(&x[..20]);
+        x[10..12].copy_from_slice(&c.to_be_bytes());
+        x
+    }
+
+    #[test]
+    fn pmtu_ffi_v2_secondary_reply_dispositions() {
+        for tier in [I, R] {
+            let mut n = Net::silent(&routed(tier));
+            // Readiness: 2, and no size confirmation by itself.
+            let (r, ready) = n.hold(false, is_secondary);
+            assert_eq!(n.status2().secondary_outcome, 1);
+            assert_eq!(n.sent(A, &r, ready.len()), 0);
+            let q = n.asked(&ready);
+            let d = n.sealed(&answer_of(&q));
+            assert_eq!(claimed(&mut n, &d, |_| ()), [2]);
+            let s = n.status2();
+            assert_eq!((s.secondary_outcome, s.confirmed_u, s.tier), (2, 0, tier));
+            // Every way a claimed reply to the Base request can fail.
+            let (r, base) = n.hold(false, |r, b| is_secondary(r, b) && b.len() == 1200);
+            assert_eq!(n.sent(A, &r, base.len()), 0);
+            let q = n.asked(&base);
+            let good = answer_of(&q);
+            let unmatched = n.status2().claimed_unmatched;
+            let mut fragment = good[..20 + 160.min(good.len() - 20) / 8 * 8].to_vec();
+            let total = fragment.len() as u16;
+            fragment[2..4].copy_from_slice(&total.to_be_bytes());
+            fragment[6..8].copy_from_slice(&[0x20, 0]);
+            let fragment = rechecked(fragment);
+            let mut rest = good.clone();
+            rest[6..8].copy_from_slice(&[0, 20]);
+            let rest = rechecked(rest);
+            let mut malformed = good.clone();
+            *malformed.last_mut().unwrap() ^= 1;
+            let mut late = answer_of(&q);
+            // Another attempt's sequence (I) or a changed nonce echo (R).
+            match tier {
+                I => {
+                    late[26..28].copy_from_slice(&[0xff, 0xff]);
+                    late[22..24].copy_from_slice(&[0, 0]);
+                    let c = checksum(&late[20..]);
+                    late[22..24].copy_from_slice(&c.to_be_bytes());
+                }
+                _ => late = good.clone(),
+            }
+            let mut count = unmatched;
+            for (what, inner, want) in [
+                ("first fragment", &fragment, 6),
+                ("its other fragment", &rest, 6),
+                ("a bad checksum", &malformed, 5),
+            ] {
+                let d = n.sealed(inner);
+                assert_eq!(claimed(&mut n, &d, |_| ()), [want], "{}", what);
+                count += 1;
+                let s = n.status2();
+                assert_eq!((s.claimed_unmatched, s.confirmed_u), (count, 0), "{}", what);
+            }
+            if tier == I {
+                let d = n.sealed(&late);
+                assert_eq!(claimed(&mut n, &d, |_| ()), [4], "another attempt");
+                count += 1;
+            }
+            let d = n.sealed(&good);
+            assert_eq!(
+                claimed(&mut n, &d, |x| x.receive_flags |= 1),
+                [7],
+                "truncated"
+            );
+            count += 1;
+            let s = n.status2();
+            assert_eq!((s.claimed_unmatched, s.confirmed_u), (count, 0));
+            // The exact reply: 1, once; its copy is stale.
+            let (d, again) = (n.sealed(&good), n.sealed(&good));
+            assert_eq!(claimed(&mut n, &d, |_| ()), [1]);
+            let s = n.status2();
+            assert_eq!((s.confirmed_u, s.operational_u), (1200, 1200));
+            assert_eq!(s.evidence_scope, if tier == R { 2 } else { 4 });
+            assert_eq!(s.claimed_unmatched, count);
+            assert_eq!(claimed(&mut n, &again, |_| ()), [4]);
+            // Traffic outside the discriminator is never claimed.
+            let mut own = answer_of(&q);
+            own[28..36].copy_from_slice(b"not ours");
+            let d = n.sealed(&own);
+            assert_eq!(claimed(&mut n, &d, |_| ()), []);
+        }
+    }
+
+    #[test]
+    fn pmtu_ffi_v2_deadline_beats_receipt() {
+        for tier in [I, R] {
+            for (wait, want) in [(15_999, 1), (16_000, 4)] {
+                let mut n = Net::silent(&routed(tier));
+                let (r, base) = n.hold(true, |r, b| is_secondary(r, b) && b.len() == 1200);
+                assert_eq!(n.sent(A, &r, base.len()), 0);
+                let q = n.asked(&base);
+                n.advance(wait);
+                let d = n.sealed(&answer_of(&q));
+                assert_eq!(claimed(&mut n, &d, |_| ()), [want], "at +{}", wait);
+                assert_eq!(n.status2().confirmed_u, if want == 1 { 1200 } else { 0 });
+            }
+        }
+    }
+
+    #[cfg(feature = "mock-instant")]
+    #[test]
+    fn pmtu_ffi_v2_rekey_restarts_e() {
+        for tier in [I, R] {
+            let mut n = Net::silent(&routed(tier));
+            assert!(n.run2(60_000, true, |n| n.status2().confirmed_u != 0));
+            let before = n.status2();
+            assert_eq!(before.tier, tier);
+            // The session's own rekey, with traffic to require it.
+            let rekeyed = n.run2(140_000, true, |n| {
+                if n.now % 5_000 < 100 {
+                    let pkt = n.app(A, 100);
+                    n.send_app(A, &pkt);
+                }
+                n.status2().session_generation.get() != before.session_generation.get()
+            });
+            assert!(rekeyed);
+            let s = n.status2();
+            assert_eq!((s.tier, s.state, s.confirmed_u), (1, 1, 0), "{:?}", s);
+            assert_eq!(s.secondary_outcome, 0);
+            assert_eq!(s.reason, 3);
+            // The configured secondary is kept, and again follows E only.
+            assert_eq!(s.secondary_scope_asserted, 1);
+            assert_eq!(
+                s.secondary_generation.get(),
+                before.secondary_generation.get()
+            );
+            n.outputs.clear();
+            let ended = n.run2(140_000, true, |n| {
+                let s = n.status2();
+                let early = s.tier == 1 && n.outputs.iter().any(|o| o.0 == A && o.2 & 512 != 0);
+                assert!(!early, "secondary work before E failed again");
+                s.tier == tier
+            });
+            assert!(ended, "{:?}", n.status2());
+        }
+    }
 }

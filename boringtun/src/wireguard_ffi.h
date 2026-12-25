@@ -1350,6 +1350,290 @@ int32_t wireguard_pmtu_status_v1(wireguard_pmtu_v1 *ctx, struct wgp_u64 now_ms,
 /// Destroy a context and restore legacy operation; NULL is a no-op.
 void wireguard_pmtu_destroy_v1(wireguard_pmtu_v1 *ctx);
 
+// ---------------------------------------------------------------------------
+// DPLPMTUD, version 2: one configured secondary target and host size reports.
+//
+// Additive. A context from wireguard_pmtu_create_v2 is the same opaque type,
+// driven and destroyed like any other: the v1 path, update, event and destroy
+// calls work on it, while the v1 write, read, poll and status calls refuse it
+// with WGP_E_UNSUPPORTED (nothing written), because their records cannot say
+// what it may report. The v2 result calls work on both kinds of context.
+//
+// The secondary target is a UDP responder (tier 2, R) or the target's own
+// ICMP echo (tier 3, I) inside the tunnel. The operator configures it; it is
+// never chosen automatically, is probed only after the primary exchange with
+// the peer has failed for good, and needs WGP_HOST_TARGET_ROUTED: the host's
+// assertion that it routes the target into this tunnel's peer. Neither that
+// assertion, nor secondary_scope, nor a size report is evidence of delivery.
+//
+// The six wgp_*_v2 records use abi_version 2; the v1 records passed to a v2
+// call keep abi_version 1. A call is validated in this order: pointers,
+// sizes, ends and overlap (WGP_E_INVALID), then every record's version,
+// reserved fields, unknown bits and tail (WGP_E_UNSUPPORTED), then values.
+// ---------------------------------------------------------------------------
+
+#define WGP_ABI_VERSION_2 2u
+
+// wgp_config_v2.host_features, besides the three v1 bits.
+#define WGP_HOST_TARGET_ROUTED 8u
+// wgp_config_v2.hint_features.
+#define WGP_HINT_HOST_REPORTS 1u
+// secondary_tier (0: none).
+#define WGP_SEC_TIER_R 2u
+#define WGP_SEC_TIER_I 3u
+// secondary_scope (0 with tier 0): where the operator says the target resides.
+#define WGP_SEC_SCOPE_TUNNEL_HOST 1u
+#define WGP_SEC_SCOPE_BEYOND_PEER 2u
+// wgp_secondary_v2.update_mask. DISABLE stands alone.
+#define WGP_SEC_UPDATE_TARGET 1u
+#define WGP_SEC_UPDATE_CREDENTIAL 2u
+#define WGP_SEC_DISABLE 4u
+// wgp_hint_v2.origin, kind and quote_flags.
+#define WGP_HINT_ORIGIN_LOCAL 1u
+#define WGP_HINT_ORIGIN_ICMP 2u
+#define WGP_HINT_ORIGIN_ICMP6 3u
+#define WGP_HINT_SIZE_TOO_BIG 1u
+#define WGP_HINT_OTHER 2u
+#define WGP_QUOTE_UDP_PAYLOAD 1u
+// wgp_result_v2.event_flags, besides the v1 bits.
+#define WGP_EV_SECONDARY_OUTPUT 512u    // a request to the secondary target
+#define WGP_EV_SECONDARY_CONSUMED 1024u // a secondary reply, never delivered
+// wgp_result_v2.secondary_disposition.
+#define WGP_SEC_DISP_NONE 0u
+#define WGP_SEC_DISP_EVIDENCE 1u
+#define WGP_SEC_DISP_READINESS 2u
+#define WGP_SEC_DISP_UNMATCHED 3u
+#define WGP_SEC_DISP_STALE 4u
+#define WGP_SEC_DISP_MALFORMED 5u
+#define WGP_SEC_DISP_FRAGMENT 6u
+#define WGP_SEC_DISP_INEXACT 7u
+// wgp_status_v2.secondary_outcome.
+#define WGP_SEC_NONE 0u
+#define WGP_SEC_PENDING 1u
+#define WGP_SEC_READY 2u
+#define WGP_SEC_UNREACHABLE 3u
+// wgp_status_v2.os_hint_grade.
+#define WGP_HINT_MATCHED 1u
+#define WGP_HINT_FLOW_ONLY 2u
+// wgp_status_v2.value_flags2 (absent values are 0).
+#define WGP_VAL2_RR_UPPER 1u
+#define WGP_VAL2_LOCAL_BOUND 2u
+#define WGP_VAL2_OS_HINT 4u
+#define WGP_VAL2_OS_HINT_AGE 8u
+#define WGP_VAL2_REVERSE_ENVELOPE 16u
+#define WGP_VAL2_SEARCH_BOUND 32u
+#define WGP_VAL2_L_HINT_CAP 64u
+// On a v2-created context, evidence_scope also has 2 responder_tunnel_host,
+// 3 responder_tunnel_plus_path, 4 echo_tunnel_host and 5
+// echo_tunnel_plus_path; the provenance words also have 256 os_hint, 512
+// request_response and 1024 secondary_receipt; and reasons continue with 22
+// secondary_unreachable, 23 target_changed, 24 credential_changed, 25
+// request_response_failure, 26 os_hint, 27 target_not_routed and 28
+// secondary_unsupported_profile.
+
+struct wgp_config_v2
+{
+    struct wgp_hdr hdr;
+    uint32_t policy; // as wgp_config_v1 through profile_id
+    uint32_t family;
+    uint32_t base_u;
+    uint32_t floor_u;
+    uint32_t maximum_u;
+    uint32_t fallback_u;
+    uint32_t bootstrap_u;
+    uint32_t receive_max_u;
+    uint32_t host_features;
+    uint32_t profile_id;
+    uint32_t secondary_tier; // 0: none, and the next five fields are zero
+    uint32_t secondary_scope;
+    uint32_t inner_family;      // 4 or 6
+    uint32_t target_port;       // R: 1..65535; I: 0
+    uint8_t target_address[16]; // network order; IPv4 in the first 4, rest 0
+    uint8_t source_address[16]; // this host's address inside the tunnel
+    uint32_t hint_features;
+    uint32_t reserved[3];
+};
+
+// Read during the call only; the library keeps its own copy, wiped when it
+// is replaced, disabled or destroyed.
+struct wgp_credential_v2
+{
+    struct wgp_hdr hdr;
+    uint32_t key_id; // nonzero
+    uint32_t reserved0;
+    uint8_t secret[32]; // not all zero
+    uint32_t reserved[2];
+};
+
+struct wgp_secondary_v2
+{
+    struct wgp_hdr hdr;
+    uint32_t update_mask;
+    uint32_t secondary_tier; // with WGP_SEC_UPDATE_TARGET, else 0, as all below
+    uint32_t secondary_scope;
+    uint32_t inner_family;
+    uint32_t target_port;
+    uint8_t target_address[16];
+    uint8_t source_address[16];
+    uint32_t reserved[3];
+};
+
+struct wgp_hint_v2
+{
+    struct wgp_hdr hdr;
+    uint32_t origin;
+    uint32_t icmp_type; // 0 for WGP_HINT_ORIGIN_LOCAL
+    uint32_t icmp_code; // 0 for WGP_HINT_ORIGIN_LOCAL
+    uint32_t kind;
+    uint32_t mtu; // the reported next-hop MTU; 0: none
+    struct wgp_u64 path_generation; // the path token of the reporting socket
+    struct wgp_u64 received_at_ms;  // at most now_ms
+    uint32_t dst_family; // the original datagram's destination
+    uint32_t dst_port;
+    uint8_t dst_address[16];
+    uint32_t quote_flags; // WGP_QUOTE_UDP_PAYLOAD iff a quote is given
+    uint32_t reserved[4];
+};
+
+struct wgp_result_v2
+{
+    struct wgp_hdr hdr;
+    uint32_t kind; // as wgp_result_v1 through reason
+    uint32_t code;
+    struct wgp_u64 handle;
+    struct wgp_u64 path_generation;
+    struct wgp_u64 session_generation;
+    struct wgp_u64 profile_generation;
+    struct wgp_u64 evidence_generation;
+    uint32_t output_len;
+    uint32_t required_len;
+    uint32_t allowed_len;
+    uint32_t input_consumed;
+    struct wgp_u64 next_deadline_ms;
+    uint32_t event_flags;
+    uint32_t reason;
+    uint32_t secondary_disposition;
+    uint32_t reserved[3];
+};
+
+struct wgp_status_v2
+{
+    struct wgp_hdr hdr;
+    uint32_t state; // as wgp_status_v1 through reserved0
+    uint32_t tier;
+    uint32_t capability_outcome;
+    uint32_t reason;
+    struct wgp_u64 path_generation;
+    struct wgp_u64 session_generation;
+    struct wgp_u64 profile_generation;
+    struct wgp_u64 evidence_generation;
+    uint32_t operational_u;
+    uint32_t configured_u;
+    uint32_t hinted_u;
+    uint32_t confirmed_u;
+    uint32_t inner_mps;
+    uint32_t upper_u;
+    struct wgp_u64 confirmation_age_ms;
+    struct wgp_u64 next_deadline_ms;
+    uint32_t value_flags;
+    uint32_t attempts;
+    uint32_t queued_inner_bytes;
+    uint32_t pending_count;
+    struct wgp_u64 confirmation_due_ms;
+    struct wgp_u64 evidence_expiry_ms;
+    struct wgp_u64 activation_deadline_ms;
+    struct wgp_u64 readiness_deadline_ms;
+    uint32_t evidence_scope;
+    uint32_t upper_provenance;
+    uint32_t operational_provenance;
+    uint32_t observed_u;
+    uint32_t outstanding_outputs;
+    uint32_t inbound_base_seen;
+    uint32_t reserved0[4];
+    uint32_t secondary_outcome;
+    uint32_t rr_upper_u;    // the secondary search's own upper bound
+    uint32_t local_bound_u; // a local interface bound the host reported
+    uint32_t os_hint_u;     // the latest validated size report, a diagnostic
+    uint32_t os_hint_grade;
+    uint32_t value_flags2;
+    struct wgp_u64 os_hint_age_ms;
+    struct wgp_u64 secondary_generation; // committed secondary changes
+    uint32_t reverse_envelope_u;         // the last reply's size, a diagnostic
+    uint32_t hints_applied;              // these three counters saturate
+    uint32_t hints_ignored;
+    uint32_t claimed_unmatched;
+    uint32_t secondary_scope_asserted; // the configured assertion, or 0
+    uint32_t search_bound_u;
+    uint32_t l_hint_cap_u;
+    uint32_t reserved[3];
+};
+
+/// Attach (policy 1 or 2), or validate only (policy 0: returns
+/// WGP_NO_OUTPUT with *out NULL). credential: non-NULL exactly when
+/// config->secondary_tier is 2. *out is untouched while pointers, sizes or
+/// overlap are refused, NULL after that, and the context only on WGP_OK.
+/// A target whose requests cannot fit the configured floor and bootstrap
+/// cap, and any target under policy 2, is WGP_E_UNSUPPORTED_ADAPTER.
+int32_t wireguard_pmtu_create_v2(const struct wireguard_tunnel *tunnel,
+                                 const struct wgp_config_v2 *config,
+                                 const struct wgp_credential_v2 *credential,
+                                 const struct wgp_path_v1 *path,
+                                 struct wgp_u64 now_ms,
+                                 wireguard_pmtu_v1 **out);
+
+/// As wireguard_pmtu_write_v1, with a v2 result.
+int32_t wireguard_pmtu_write_v2(wireguard_pmtu_v1 *ctx,
+                                const uint8_t *src, uint32_t src_len,
+                                const struct wgp_inner_v1 *inner,
+                                const struct wgp_limits_v1 *limits,
+                                struct wgp_u64 now_ms,
+                                uint8_t *dst, uint32_t dst_len,
+                                struct wgp_result_v2 *result);
+
+/// As wireguard_pmtu_read_v1 (the same dst sizing rule), with a v2 result:
+/// a claimed secondary reply is consumed with WGP_EV_SECONDARY_CONSUMED and
+/// secondary_disposition says what became of it.
+int32_t wireguard_pmtu_read_v2(wireguard_pmtu_v1 *ctx,
+                               const uint8_t *src, uint32_t src_len,
+                               const struct wgp_rx_v1 *rx,
+                               const struct wgp_limits_v1 *limits,
+                               struct wgp_u64 now_ms,
+                               uint8_t *dst, uint32_t dst_len,
+                               struct wgp_result_v2 *result);
+
+/// As wireguard_pmtu_poll_v1, with a v2 result: cancellations first; a
+/// secondary request carries WGP_EV_SECONDARY_OUTPUT.
+int32_t wireguard_pmtu_poll_v2(wireguard_pmtu_v1 *ctx,
+                               const struct wgp_limits_v1 *limits,
+                               struct wgp_u64 now_ms,
+                               uint8_t *dst, uint32_t dst_len,
+                               struct wgp_result_v2 *result);
+
+/// As wireguard_pmtu_status_v1, with a v2 record, written only on WGP_OK.
+int32_t wireguard_pmtu_status_v2(wireguard_pmtu_v1 *ctx, struct wgp_u64 now_ms,
+                                 struct wgp_status_v2 *status);
+
+/// Change the secondary of a v2-created context. credential: non-NULL
+/// exactly with WGP_SEC_UPDATE_CREDENTIAL; a new R target needs one. The
+/// primary exchange starts again and no size is raised. A refusal before
+/// entry changes nothing, time included; WGP_E_UNAVAILABLE may follow it.
+/// Poll afterwards: unsent outputs were canceled; a fully Sent request ends
+/// silently.
+int32_t wireguard_pmtu_secondary_v2(wireguard_pmtu_v1 *ctx,
+                                    const struct wgp_secondary_v2 *update,
+                                    const struct wgp_credential_v2 *credential,
+                                    struct wgp_u64 now_ms);
+
+/// Submit one outer size report to a v2-created context that enabled
+/// WGP_HINT_HOST_REPORTS. quote: the start of the original UDP payload as
+/// the report carried it, at most 1280 bytes, NULL iff quote_len is 0.
+/// WGP_OK: validated (it can only lower or delay, never confirm).
+/// WGP_NO_OUTPUT: processed, but the report did not match this flow.
+int32_t wireguard_pmtu_hint_v2(wireguard_pmtu_v1 *ctx,
+                               const struct wgp_hint_v2 *hint,
+                               const uint8_t *quote, uint32_t quote_len,
+                               struct wgp_u64 now_ms);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

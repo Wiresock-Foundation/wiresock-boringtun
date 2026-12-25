@@ -420,6 +420,130 @@ WG_STATIC_ASSERT(offsetof(struct wgp_update_v1, keepalive_high) == 28 && FIELD_S
 WG_STATIC_ASSERT(offsetof(struct wgp_update_v1, new_profile_generation) == 32 && FIELD_SIZE(struct wgp_update_v1, new_profile_generation) == 8, "wgp_update_v1.new_profile_generation moved");
 WG_STATIC_ASSERT(offsetof(struct wgp_update_v1, reserved) == 40 && FIELD_SIZE(struct wgp_update_v1, reserved) == 8, "wgp_update_v1.reserved moved");
 
+// Version 2: the literals of the secondary contract's section 13.2 tables, which
+// `pmtu_ffi_v2_layout_is_pinned` asserts independently on the Rust side.
+WG_STATIC_ASSERT(WGP_ABI_VERSION == 1 && WGP_ABI_VERSION_2 == 2, "two record ABIs");
+WG_STATIC_ASSERT(WGP_HOST_TARGET_ROUTED == 8 && WGP_HINT_HOST_REPORTS == 1 && WGP_QUOTE_UDP_PAYLOAD == 1, "v2 feature bits");
+WG_STATIC_ASSERT(WGP_SEC_UPDATE_TARGET == 1 && WGP_SEC_UPDATE_CREDENTIAL == 2 && WGP_SEC_DISABLE == 4, "v2 update masks");
+WG_STATIC_ASSERT(WGP_EV_SECONDARY_OUTPUT == 512 && WGP_EV_SECONDARY_CONSUMED == 1024, "v2 event flags");
+WG_STATIC_ASSERT(sizeof(struct wgp_config_v2) == 120 && ALIGNOF(struct wgp_config_v2) == 4, "wgp_config_v2 is 120 bytes, 4-aligned");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, hdr) == 0 && FIELD_SIZE(struct wgp_config_v2, hdr) == 16, "wgp_config_v2.hdr moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, policy) == 16 && FIELD_SIZE(struct wgp_config_v2, policy) == 4, "wgp_config_v2.policy moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, family) == 20 && FIELD_SIZE(struct wgp_config_v2, family) == 4, "wgp_config_v2.family moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, base_u) == 24 && FIELD_SIZE(struct wgp_config_v2, base_u) == 4, "wgp_config_v2.base_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, floor_u) == 28 && FIELD_SIZE(struct wgp_config_v2, floor_u) == 4, "wgp_config_v2.floor_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, maximum_u) == 32 && FIELD_SIZE(struct wgp_config_v2, maximum_u) == 4, "wgp_config_v2.maximum_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, fallback_u) == 36 && FIELD_SIZE(struct wgp_config_v2, fallback_u) == 4, "wgp_config_v2.fallback_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, bootstrap_u) == 40 && FIELD_SIZE(struct wgp_config_v2, bootstrap_u) == 4, "wgp_config_v2.bootstrap_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, receive_max_u) == 44 && FIELD_SIZE(struct wgp_config_v2, receive_max_u) == 4, "wgp_config_v2.receive_max_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, host_features) == 48 && FIELD_SIZE(struct wgp_config_v2, host_features) == 4, "wgp_config_v2.host_features moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, profile_id) == 52 && FIELD_SIZE(struct wgp_config_v2, profile_id) == 4, "wgp_config_v2.profile_id moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, secondary_tier) == 56 && FIELD_SIZE(struct wgp_config_v2, secondary_tier) == 4, "wgp_config_v2.secondary_tier moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, secondary_scope) == 60 && FIELD_SIZE(struct wgp_config_v2, secondary_scope) == 4, "wgp_config_v2.secondary_scope moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, inner_family) == 64 && FIELD_SIZE(struct wgp_config_v2, inner_family) == 4, "wgp_config_v2.inner_family moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, target_port) == 68 && FIELD_SIZE(struct wgp_config_v2, target_port) == 4, "wgp_config_v2.target_port moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, target_address) == 72 && FIELD_SIZE(struct wgp_config_v2, target_address) == 16, "wgp_config_v2.target_address moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, source_address) == 88 && FIELD_SIZE(struct wgp_config_v2, source_address) == 16, "wgp_config_v2.source_address moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, hint_features) == 104 && FIELD_SIZE(struct wgp_config_v2, hint_features) == 4, "wgp_config_v2.hint_features moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_config_v2, reserved) == 108 && FIELD_SIZE(struct wgp_config_v2, reserved) == 12, "wgp_config_v2.reserved moved");
+WG_STATIC_ASSERT(sizeof(struct wgp_credential_v2) == 64 && ALIGNOF(struct wgp_credential_v2) == 4, "wgp_credential_v2 is 64 bytes, 4-aligned");
+WG_STATIC_ASSERT(offsetof(struct wgp_credential_v2, hdr) == 0 && FIELD_SIZE(struct wgp_credential_v2, hdr) == 16, "wgp_credential_v2.hdr moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_credential_v2, key_id) == 16 && FIELD_SIZE(struct wgp_credential_v2, key_id) == 4, "wgp_credential_v2.key_id moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_credential_v2, reserved0) == 20 && FIELD_SIZE(struct wgp_credential_v2, reserved0) == 4, "wgp_credential_v2.reserved0 moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_credential_v2, secret) == 24 && FIELD_SIZE(struct wgp_credential_v2, secret) == 32, "wgp_credential_v2.secret moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_credential_v2, reserved) == 56 && FIELD_SIZE(struct wgp_credential_v2, reserved) == 8, "wgp_credential_v2.reserved moved");
+WG_STATIC_ASSERT(sizeof(struct wgp_secondary_v2) == 80 && ALIGNOF(struct wgp_secondary_v2) == 4, "wgp_secondary_v2 is 80 bytes, 4-aligned");
+WG_STATIC_ASSERT(offsetof(struct wgp_secondary_v2, hdr) == 0 && FIELD_SIZE(struct wgp_secondary_v2, hdr) == 16, "wgp_secondary_v2.hdr moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_secondary_v2, update_mask) == 16 && FIELD_SIZE(struct wgp_secondary_v2, update_mask) == 4, "wgp_secondary_v2.update_mask moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_secondary_v2, secondary_tier) == 20 && FIELD_SIZE(struct wgp_secondary_v2, secondary_tier) == 4, "wgp_secondary_v2.secondary_tier moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_secondary_v2, secondary_scope) == 24 && FIELD_SIZE(struct wgp_secondary_v2, secondary_scope) == 4, "wgp_secondary_v2.secondary_scope moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_secondary_v2, inner_family) == 28 && FIELD_SIZE(struct wgp_secondary_v2, inner_family) == 4, "wgp_secondary_v2.inner_family moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_secondary_v2, target_port) == 32 && FIELD_SIZE(struct wgp_secondary_v2, target_port) == 4, "wgp_secondary_v2.target_port moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_secondary_v2, target_address) == 36 && FIELD_SIZE(struct wgp_secondary_v2, target_address) == 16, "wgp_secondary_v2.target_address moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_secondary_v2, source_address) == 52 && FIELD_SIZE(struct wgp_secondary_v2, source_address) == 16, "wgp_secondary_v2.source_address moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_secondary_v2, reserved) == 68 && FIELD_SIZE(struct wgp_secondary_v2, reserved) == 12, "wgp_secondary_v2.reserved moved");
+WG_STATIC_ASSERT(sizeof(struct wgp_hint_v2) == 96 && ALIGNOF(struct wgp_hint_v2) == 4, "wgp_hint_v2 is 96 bytes, 4-aligned");
+WG_STATIC_ASSERT(offsetof(struct wgp_hint_v2, hdr) == 0 && FIELD_SIZE(struct wgp_hint_v2, hdr) == 16, "wgp_hint_v2.hdr moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_hint_v2, origin) == 16 && FIELD_SIZE(struct wgp_hint_v2, origin) == 4, "wgp_hint_v2.origin moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_hint_v2, icmp_type) == 20 && FIELD_SIZE(struct wgp_hint_v2, icmp_type) == 4, "wgp_hint_v2.icmp_type moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_hint_v2, icmp_code) == 24 && FIELD_SIZE(struct wgp_hint_v2, icmp_code) == 4, "wgp_hint_v2.icmp_code moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_hint_v2, kind) == 28 && FIELD_SIZE(struct wgp_hint_v2, kind) == 4, "wgp_hint_v2.kind moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_hint_v2, mtu) == 32 && FIELD_SIZE(struct wgp_hint_v2, mtu) == 4, "wgp_hint_v2.mtu moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_hint_v2, path_generation) == 36 && FIELD_SIZE(struct wgp_hint_v2, path_generation) == 8, "wgp_hint_v2.path_generation moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_hint_v2, received_at_ms) == 44 && FIELD_SIZE(struct wgp_hint_v2, received_at_ms) == 8, "wgp_hint_v2.received_at_ms moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_hint_v2, dst_family) == 52 && FIELD_SIZE(struct wgp_hint_v2, dst_family) == 4, "wgp_hint_v2.dst_family moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_hint_v2, dst_port) == 56 && FIELD_SIZE(struct wgp_hint_v2, dst_port) == 4, "wgp_hint_v2.dst_port moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_hint_v2, dst_address) == 60 && FIELD_SIZE(struct wgp_hint_v2, dst_address) == 16, "wgp_hint_v2.dst_address moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_hint_v2, quote_flags) == 76 && FIELD_SIZE(struct wgp_hint_v2, quote_flags) == 4, "wgp_hint_v2.quote_flags moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_hint_v2, reserved) == 80 && FIELD_SIZE(struct wgp_hint_v2, reserved) == 16, "wgp_hint_v2.reserved moved");
+WG_STATIC_ASSERT(sizeof(struct wgp_result_v2) == 112 && ALIGNOF(struct wgp_result_v2) == 4, "wgp_result_v2 is 112 bytes, 4-aligned");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, hdr) == 0 && FIELD_SIZE(struct wgp_result_v2, hdr) == 16, "wgp_result_v2.hdr moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, kind) == 16 && FIELD_SIZE(struct wgp_result_v2, kind) == 4, "wgp_result_v2.kind moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, code) == 20 && FIELD_SIZE(struct wgp_result_v2, code) == 4, "wgp_result_v2.code moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, handle) == 24 && FIELD_SIZE(struct wgp_result_v2, handle) == 8, "wgp_result_v2.handle moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, path_generation) == 32 && FIELD_SIZE(struct wgp_result_v2, path_generation) == 8, "wgp_result_v2.path_generation moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, session_generation) == 40 && FIELD_SIZE(struct wgp_result_v2, session_generation) == 8, "wgp_result_v2.session_generation moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, profile_generation) == 48 && FIELD_SIZE(struct wgp_result_v2, profile_generation) == 8, "wgp_result_v2.profile_generation moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, evidence_generation) == 56 && FIELD_SIZE(struct wgp_result_v2, evidence_generation) == 8, "wgp_result_v2.evidence_generation moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, output_len) == 64 && FIELD_SIZE(struct wgp_result_v2, output_len) == 4, "wgp_result_v2.output_len moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, required_len) == 68 && FIELD_SIZE(struct wgp_result_v2, required_len) == 4, "wgp_result_v2.required_len moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, allowed_len) == 72 && FIELD_SIZE(struct wgp_result_v2, allowed_len) == 4, "wgp_result_v2.allowed_len moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, input_consumed) == 76 && FIELD_SIZE(struct wgp_result_v2, input_consumed) == 4, "wgp_result_v2.input_consumed moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, next_deadline_ms) == 80 && FIELD_SIZE(struct wgp_result_v2, next_deadline_ms) == 8, "wgp_result_v2.next_deadline_ms moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, event_flags) == 88 && FIELD_SIZE(struct wgp_result_v2, event_flags) == 4, "wgp_result_v2.event_flags moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, reason) == 92 && FIELD_SIZE(struct wgp_result_v2, reason) == 4, "wgp_result_v2.reason moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, secondary_disposition) == 96 && FIELD_SIZE(struct wgp_result_v2, secondary_disposition) == 4, "wgp_result_v2.secondary_disposition moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_result_v2, reserved) == 100 && FIELD_SIZE(struct wgp_result_v2, reserved) == 12, "wgp_result_v2.reserved moved");
+WG_STATIC_ASSERT(sizeof(struct wgp_status_v2) == 272 && ALIGNOF(struct wgp_status_v2) == 4, "wgp_status_v2 is 272 bytes, 4-aligned");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, hdr) == 0 && FIELD_SIZE(struct wgp_status_v2, hdr) == 16, "wgp_status_v2.hdr moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, state) == 16 && FIELD_SIZE(struct wgp_status_v2, state) == 4, "wgp_status_v2.state moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, tier) == 20 && FIELD_SIZE(struct wgp_status_v2, tier) == 4, "wgp_status_v2.tier moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, capability_outcome) == 24 && FIELD_SIZE(struct wgp_status_v2, capability_outcome) == 4, "wgp_status_v2.capability_outcome moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, reason) == 28 && FIELD_SIZE(struct wgp_status_v2, reason) == 4, "wgp_status_v2.reason moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, path_generation) == 32 && FIELD_SIZE(struct wgp_status_v2, path_generation) == 8, "wgp_status_v2.path_generation moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, session_generation) == 40 && FIELD_SIZE(struct wgp_status_v2, session_generation) == 8, "wgp_status_v2.session_generation moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, profile_generation) == 48 && FIELD_SIZE(struct wgp_status_v2, profile_generation) == 8, "wgp_status_v2.profile_generation moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, evidence_generation) == 56 && FIELD_SIZE(struct wgp_status_v2, evidence_generation) == 8, "wgp_status_v2.evidence_generation moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, operational_u) == 64 && FIELD_SIZE(struct wgp_status_v2, operational_u) == 4, "wgp_status_v2.operational_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, configured_u) == 68 && FIELD_SIZE(struct wgp_status_v2, configured_u) == 4, "wgp_status_v2.configured_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, hinted_u) == 72 && FIELD_SIZE(struct wgp_status_v2, hinted_u) == 4, "wgp_status_v2.hinted_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, confirmed_u) == 76 && FIELD_SIZE(struct wgp_status_v2, confirmed_u) == 4, "wgp_status_v2.confirmed_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, inner_mps) == 80 && FIELD_SIZE(struct wgp_status_v2, inner_mps) == 4, "wgp_status_v2.inner_mps moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, upper_u) == 84 && FIELD_SIZE(struct wgp_status_v2, upper_u) == 4, "wgp_status_v2.upper_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, confirmation_age_ms) == 88 && FIELD_SIZE(struct wgp_status_v2, confirmation_age_ms) == 8, "wgp_status_v2.confirmation_age_ms moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, next_deadline_ms) == 96 && FIELD_SIZE(struct wgp_status_v2, next_deadline_ms) == 8, "wgp_status_v2.next_deadline_ms moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, value_flags) == 104 && FIELD_SIZE(struct wgp_status_v2, value_flags) == 4, "wgp_status_v2.value_flags moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, attempts) == 108 && FIELD_SIZE(struct wgp_status_v2, attempts) == 4, "wgp_status_v2.attempts moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, queued_inner_bytes) == 112 && FIELD_SIZE(struct wgp_status_v2, queued_inner_bytes) == 4, "wgp_status_v2.queued_inner_bytes moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, pending_count) == 116 && FIELD_SIZE(struct wgp_status_v2, pending_count) == 4, "wgp_status_v2.pending_count moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, confirmation_due_ms) == 120 && FIELD_SIZE(struct wgp_status_v2, confirmation_due_ms) == 8, "wgp_status_v2.confirmation_due_ms moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, evidence_expiry_ms) == 128 && FIELD_SIZE(struct wgp_status_v2, evidence_expiry_ms) == 8, "wgp_status_v2.evidence_expiry_ms moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, activation_deadline_ms) == 136 && FIELD_SIZE(struct wgp_status_v2, activation_deadline_ms) == 8, "wgp_status_v2.activation_deadline_ms moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, readiness_deadline_ms) == 144 && FIELD_SIZE(struct wgp_status_v2, readiness_deadline_ms) == 8, "wgp_status_v2.readiness_deadline_ms moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, evidence_scope) == 152 && FIELD_SIZE(struct wgp_status_v2, evidence_scope) == 4, "wgp_status_v2.evidence_scope moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, upper_provenance) == 156 && FIELD_SIZE(struct wgp_status_v2, upper_provenance) == 4, "wgp_status_v2.upper_provenance moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, operational_provenance) == 160 && FIELD_SIZE(struct wgp_status_v2, operational_provenance) == 4, "wgp_status_v2.operational_provenance moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, observed_u) == 164 && FIELD_SIZE(struct wgp_status_v2, observed_u) == 4, "wgp_status_v2.observed_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, outstanding_outputs) == 168 && FIELD_SIZE(struct wgp_status_v2, outstanding_outputs) == 4, "wgp_status_v2.outstanding_outputs moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, inbound_base_seen) == 172 && FIELD_SIZE(struct wgp_status_v2, inbound_base_seen) == 4, "wgp_status_v2.inbound_base_seen moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, reserved0) == 176 && FIELD_SIZE(struct wgp_status_v2, reserved0) == 16, "wgp_status_v2.reserved0 moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, secondary_outcome) == 192 && FIELD_SIZE(struct wgp_status_v2, secondary_outcome) == 4, "wgp_status_v2.secondary_outcome moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, rr_upper_u) == 196 && FIELD_SIZE(struct wgp_status_v2, rr_upper_u) == 4, "wgp_status_v2.rr_upper_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, local_bound_u) == 200 && FIELD_SIZE(struct wgp_status_v2, local_bound_u) == 4, "wgp_status_v2.local_bound_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, os_hint_u) == 204 && FIELD_SIZE(struct wgp_status_v2, os_hint_u) == 4, "wgp_status_v2.os_hint_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, os_hint_grade) == 208 && FIELD_SIZE(struct wgp_status_v2, os_hint_grade) == 4, "wgp_status_v2.os_hint_grade moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, value_flags2) == 212 && FIELD_SIZE(struct wgp_status_v2, value_flags2) == 4, "wgp_status_v2.value_flags2 moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, os_hint_age_ms) == 216 && FIELD_SIZE(struct wgp_status_v2, os_hint_age_ms) == 8, "wgp_status_v2.os_hint_age_ms moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, secondary_generation) == 224 && FIELD_SIZE(struct wgp_status_v2, secondary_generation) == 8, "wgp_status_v2.secondary_generation moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, reverse_envelope_u) == 232 && FIELD_SIZE(struct wgp_status_v2, reverse_envelope_u) == 4, "wgp_status_v2.reverse_envelope_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, hints_applied) == 236 && FIELD_SIZE(struct wgp_status_v2, hints_applied) == 4, "wgp_status_v2.hints_applied moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, hints_ignored) == 240 && FIELD_SIZE(struct wgp_status_v2, hints_ignored) == 4, "wgp_status_v2.hints_ignored moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, claimed_unmatched) == 244 && FIELD_SIZE(struct wgp_status_v2, claimed_unmatched) == 4, "wgp_status_v2.claimed_unmatched moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, secondary_scope_asserted) == 248 && FIELD_SIZE(struct wgp_status_v2, secondary_scope_asserted) == 4, "wgp_status_v2.secondary_scope_asserted moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, search_bound_u) == 252 && FIELD_SIZE(struct wgp_status_v2, search_bound_u) == 4, "wgp_status_v2.search_bound_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, l_hint_cap_u) == 256 && FIELD_SIZE(struct wgp_status_v2, l_hint_cap_u) == 4, "wgp_status_v2.l_hint_cap_u moved");
+WG_STATIC_ASSERT(offsetof(struct wgp_status_v2, reserved) == 260 && FIELD_SIZE(struct wgp_status_v2, reserved) == 12, "wgp_status_v2.reserved moved");
+
 static int32_t (*const check_pmtu_create)(const struct wireguard_tunnel *, const struct wgp_config_v1 *,
                                           const struct wgp_path_v1 *, struct wgp_u64,
                                           wireguard_pmtu_v1 **) = wireguard_pmtu_create_v1;
@@ -444,6 +568,28 @@ static int32_t (*const check_pmtu_status)(wireguard_pmtu_v1 *, struct wgp_u64,
                                           struct wgp_status_v1 *) = wireguard_pmtu_status_v1;
 static void (*const check_pmtu_destroy)(wireguard_pmtu_v1 *) = wireguard_pmtu_destroy_v1;
 
+static int32_t (*const check_pmtu_create_v2)(const struct wireguard_tunnel *, const struct wgp_config_v2 *,
+                                             const struct wgp_credential_v2 *, const struct wgp_path_v1 *,
+                                             struct wgp_u64, wireguard_pmtu_v1 **) = wireguard_pmtu_create_v2;
+static int32_t (*const check_pmtu_write_v2)(wireguard_pmtu_v1 *, const uint8_t *, uint32_t,
+                                            const struct wgp_inner_v1 *, const struct wgp_limits_v1 *,
+                                            struct wgp_u64, uint8_t *, uint32_t,
+                                            struct wgp_result_v2 *) = wireguard_pmtu_write_v2;
+static int32_t (*const check_pmtu_read_v2)(wireguard_pmtu_v1 *, const uint8_t *, uint32_t,
+                                           const struct wgp_rx_v1 *, const struct wgp_limits_v1 *,
+                                           struct wgp_u64, uint8_t *, uint32_t,
+                                           struct wgp_result_v2 *) = wireguard_pmtu_read_v2;
+static int32_t (*const check_pmtu_poll_v2)(wireguard_pmtu_v1 *, const struct wgp_limits_v1 *,
+                                           struct wgp_u64, uint8_t *, uint32_t,
+                                           struct wgp_result_v2 *) = wireguard_pmtu_poll_v2;
+static int32_t (*const check_pmtu_status_v2)(wireguard_pmtu_v1 *, struct wgp_u64,
+                                             struct wgp_status_v2 *) = wireguard_pmtu_status_v2;
+static int32_t (*const check_pmtu_secondary_v2)(wireguard_pmtu_v1 *, const struct wgp_secondary_v2 *,
+                                                const struct wgp_credential_v2 *,
+                                                struct wgp_u64) = wireguard_pmtu_secondary_v2;
+static int32_t (*const check_pmtu_hint_v2)(wireguard_pmtu_v1 *, const struct wgp_hint_v2 *,
+                                           const uint8_t *, uint32_t, struct wgp_u64) = wireguard_pmtu_hint_v2;
+
 // The DPLPMTUD records and entry points, referenced the same way.
 const void *wg_ffi_layout_check_pmtu_anchor(int which);
 const void *wg_ffi_layout_check_pmtu_anchor(int which)
@@ -465,6 +611,20 @@ const void *wg_ffi_layout_check_pmtu_anchor(int which)
         return (const void *)&check_pmtu_event;
     case 7:
         return (const void *)&check_pmtu_status;
+    case 8:
+        return (const void *)&check_pmtu_create_v2;
+    case 9:
+        return (const void *)&check_pmtu_write_v2;
+    case 10:
+        return (const void *)&check_pmtu_read_v2;
+    case 11:
+        return (const void *)&check_pmtu_poll_v2;
+    case 12:
+        return (const void *)&check_pmtu_status_v2;
+    case 13:
+        return (const void *)&check_pmtu_secondary_v2;
+    case 14:
+        return (const void *)&check_pmtu_hint_v2;
     default:
         return (const void *)&check_pmtu_destroy;
     }
