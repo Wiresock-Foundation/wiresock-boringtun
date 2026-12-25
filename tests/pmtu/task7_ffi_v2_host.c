@@ -2029,6 +2029,21 @@ static void library_path(char *to, size_t n)
         fclose(f);
 }
 
+// Waits at a FIFO, the library loaded and nothing of it called, until the lab
+// has seen what this process runs and closes its end.
+static int hold_at(const char *path)
+{
+    char c;
+    ssize_t n;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    while ((n = read(fd, &c, 1)) > 0 || (n < 0 && errno == EINTR))
+        ;
+    close(fd);
+    return n == 0;
+}
+
 static const char *arg(int argc, char **argv, const char *name, const char *dflt)
 {
     for (int i = 1; i + 1 < argc; i++)
@@ -2072,6 +2087,9 @@ int main(int argc, char **argv)
         "\"sentinel\":\"0x%016" PRIxPTR "\"",
         H.program, abi, SLACK_MS, library, (uintptr_t)&sentinel_object);
     finish();
+    const char *hold = arg(argc, argv, "--hold", NULL);
+    if (hold)
+        need(hold_at(hold), "the start could not be held");
     need(parse_addr(arg(argc, argv, "--listen", NULL), &H.bind) &&
              parse_addr(arg(argc, argv, "--peer", NULL), &H.peer),
          "--listen and --peer are required");
