@@ -14,10 +14,11 @@ Operator documentation for each surface: [Linux Device](DPLPMTUD_DEVICE.md), [ow
 | macOS | **Unqualified.** The Device owner is Linux-only (the `pmtu_*` keys are refused elsewhere); no host evidence | none |
 | SOCKS, TCP, relays, UDP GSO/GRO, jumbograms, receiver reassembly | **Unsupported for E.** A transport that fragments, splits or reassembles cannot qualify; the qualified socket factory refuses such settings | T6-09 negative controls |
 | Linux OS size hints (`pmtu_os_hints=on`), IPv4, qualified connected sockets | **Stage 7.L**: measured only by the stage runner's record for one exact candidate (see *Stage 7.L* below); bounded hints, never delivery evidence | `tests/pmtu/task7_matrix.sh --stage hints` |
-| Linux OS size hints over IPv6; shared sockets; C host hint reports | **Rejected / excluded**: IPv6 reports are `unqualified_family` until a 7.0 amendment; shared sockets never carry the option; the C host route is stage 7.F | stage 7.L cells and Device tests |
+| Linux OS size hints over IPv6; shared sockets; C host hint reports | **Rejected / excluded**: IPv6 reports are `unqualified_family` until a 7.0 amendment; shared sockets never carry the option; the C host route is its own row | stage 7.L cells and Device tests |
 | Linux configured inner echo (`pmtu_secondary=echo`), inner IPv4 and IPv6, outer IPv4 | **Stage 7.I**: measured only by the stage runner's record for one exact candidate (see *Stage 7.I* below); request/response evidence at the operator-asserted scope, never a forward ceiling | `tests/pmtu/task7_matrix.sh --stage echo` |
 | Linux configured responder client (`pmtu_secondary=responder`), inner and outer IPv4 | **Stage 7.R**: measured only by the stage runner's record for one exact candidate (see *Stage 7.R* below); a forward lower bound at the operator-asserted scope, never a forward ceiling. The service in the lab is test-only | `tests/pmtu/task7_matrix.sh --stage responder` |
-| C host echo and responder routes; inner IPv6 responder targets | **Deferred** to stage 7.F; **refused** (`EINVAL`) | Task 6 `DEFERRED_TASK7` cells (unchanged); Device tests |
+| Linux C host, version 2 (`wireguard_pmtu_*_v2`): size reports, echo and responder targets, inner and outer IPv4 | **Stage 7.F**: measured only by its runner's record for one exact candidate (see *Stage 7.F* below) | `tests/pmtu/task7_ffi_v2_conformance.sh` |
+| Inner IPv6 responder targets | **Refused** (`EINVAL`; -10 in C) | Device and entry-point tests |
 | JNI | Guards only: attached tunnels refuse JNI driving (error 20); driving an attached tunnel from Java is unsupported | `tests/pmtu/task5_jni_guard.sh` |
 
 The matrix exits 0 only when every mandatory initial-Linux cell passes. Its per-platform table always lists Windows and macOS as unqualified, whatever Linux shows.
@@ -130,6 +131,31 @@ One interaction seen while building the lab and worth knowing: when the lost ACK
 Every outer datagram of a cell is read by its whole message: transport data by all four type bytes behind the S4 junk, and only the bytes its UDP header declares. A capture that shows anything else on the tunnel's flow than transport data or a handshake or cookie message of its size, or a UDP datagram whose length is not its IP packet's payload, is invalid evidence and the cell is INCOMPLETE. The harness does not verify the outer datagrams' final UDP checksums: R's captures can precede their completion and then show the pseudo-header's sum alone, which is an observation, not a verified checksum. The inner ACK's own checksum and tag are verified (section 8.6).
 
 What it establishes: a confirmed responder size is a forward lower bound at the asserted scope. It is not limited by a smaller reverse path as long as the ACK's own datagram fits, which an AWG 3.1 sender does not promise. Not measured: outer IPv6, other kernels, a responder on another operating system, more than one responder client per service, and any production service.
+
+## Stage 7.F: the version 2 C API
+
+`tests/pmtu/task7_ffi_v2_conformance.sh` qualifies the seven version 2 entry points as a C host uses them. `task7_ffi_v2_host.c` is that host: it includes only `wireguard_ffi.h`, runs one fixed script per process and logs every call with the bytes of each record before and after it. It judges nothing. `task7_ffi_v2_conformance.py` holds the rules, reads the 133 instances of `task7_ffi_v2_scenarios.json` and derives each verdict from those bytes, captures on both routed links and on both tunnel devices, and the peer's and the service's own logs.
+
+| Programs | Peer | What they cover |
+| --- | --- | --- |
+| `fixtures` | none | creation, output storage, version, update and report refusals, each with one intended fault or a stated pair |
+| `lifecycle`, `cross` | the unchanged version 1 host | discovery, a blocked output, buffers and output ownership; both versions of each result call on one version 1 context |
+| `expiry-*`, `regress-*` | the same | a refused update that must not move the clock, at an output's deadline and 1 ms back |
+| `echo-*`, `responder-*` | stock amneziawg-go | E fails, then readiness, then a confirmed Base size, for a target on the peer and one behind it |
+| `retarget-*`, `recredential-R`, `rotate-R` | the same | changes of target and key with an unsent request, with a sent one, and with an unread reply |
+| `hint-report`, `hint-control` | the unchanged version 1 host | one real "fragmentation needed" for one exact probe, and the same trace without reporting it |
+
+Rules worth knowing:
+
+- An instance passes on a context the log proves `create_v2` made. Version 1 controls are run and judged but never counted as version 2 coverage.
+- Exits are 0 every instance passed, 1 a proven failure (whatever else is missing), 3 missing or invalid evidence. An offline `--evaluate` derives everything again from the bound files and requires the recorded verdict, the candidate's committed harness, the executables' recorded identity and the completed host check.
+- A sleep ends at the deadline the library advertised, a held output's own deadline or an event. A clause that must hold an output sets a limit of its own, which the record shows; outside those clauses a limit is a failure.
+- In the report programs, the router drops the exact probe at its 1400-byte link and reports it. A process on the router hands that one captured datagram to the peer over a second link and holds the peer's answer until the host has reported. So the late answer is genuine, and only the lab's order of events is arranged.
+- Tunnel keys and credentials are disposable and derived from the program's name; every file of the evidence is searched for them. The driver reads them from a file. The version 1 host takes its tunnel key as an argument, so that disposable key is visible in the lab's process list.
+
+`tests/pmtu/task7_v1_host_compat.sh` compiles the version 1 host against the header of the last commit before version 2 and runs every Task 5 row with it on the candidate's library.
+
+Not measured: outer IPv6, inner IPv6 targets, other kernels and operating systems, 32-bit hosts at run time (their layout is a compile-time gate), a version 2 peer facing a version 2 host, and any production service.
 
 ## Operating guidance
 

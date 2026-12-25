@@ -18,6 +18,8 @@ The API lets an embedder that owns its own sockets and event loop run E discover
 | `wireguard_pmtu_status_v1(ctx, now, status)` | Status after processing deadlines at `now`. |
 | `wireguard_pmtu_destroy_v1(ctx)` | Detach and free; NULL is a no-op. |
 
+Seven further entry points form *Version 2* below: one configured secondary target and host size reports.
+
 `wireguard_ffi.h` declares them with the records and every numeric value below. `scripts/ffi-layout-check.c` (C11) and `scripts/ffi-header-cpp-check.cpp` (C++17) pin every record field's offset and width, each record's size and alignment, and each signature, at 32 and 64 bits; `ffi::pmtu_tests::pmtu_ffi_layout_is_pinned` asserts the same literals in Rust.
 
 ## Preconditions (the host's obligations)
@@ -127,6 +129,43 @@ A tunnel that was never attached, or whose context was destroyed, behaves exactl
 
 **Replacement.** `update_v1` changes only the content-padding MTU and keepalive range, atomically after validation. The whole update -- mask, values, profile token, nonce -- is validated before the context moves: an invalid update changes nothing, not even its clock, so a later call at the previous time is still valid; a valid one processes its `now` first, like every call; it is a same-path profile change (fresh profile token): evidence is invalidated, unsent outputs are canceled and the operational cap never rises. Any broader AWG, S1-S4, H1-H4, imitation or key change needs a deliberate destroy and a new tunnel/context. On a same-peer, same-physical-path replacement the host carries the old operational cap into the new configuration's `base_u` (and `fallback_u`/`maximum_u` as needed) until fresh evidence; an administrative bound change is configuration, never discovery.
 
+## Version 2: a secondary target and host size reports
+
+Approved contract: `docs/superpowers/specs/2026-11-12-dplpmtud-secondary-contract.md`, section 13. Everything above stays as it is: the nine version 1 entry points, their records, their bytes and `WGP_ABI_VERSION` 1.
+
+| Function | Purpose |
+| --- | --- |
+| `wireguard_pmtu_create_v2(tunnel, config, credential, path, now, &out)` | As `create_v1`, with an optional secondary target and size reports enabled or not. |
+| `wireguard_pmtu_write_v2`, `read_v2`, `poll_v2`, `status_v2` | The version 1 calls with a `wgp_result_v2` / `wgp_status_v2`. |
+| `wireguard_pmtu_secondary_v2(ctx, update, credential, now)` | Replace the target, the credential or both, or disable the secondary. |
+| `wireguard_pmtu_hint_v2(ctx, hint, quote, len, now)` | Report one size error the host's socket received. |
+
+**Which call works on which context.** The context type is the same.
+
+| Call | on a `create_v1` context | on a `create_v2` context |
+| --- | --- | --- |
+| `write`, `read`, `poll`, `status` v1 | as before | -2, nothing written |
+| `write`, `read`, `poll`, `status` v2 | works; only version 1 values appear and the added fields are 0 | works |
+| `path`, `update`, `event`, `destroy` v1 | as before | works |
+| `secondary_v2`, `hint_v2` | -10 | works |
+
+**Records.** `wgp_config_v2` (120), `wgp_credential_v2` (64), `wgp_secondary_v2` (80), `wgp_hint_v2` (96), `wgp_result_v2` (112) and `wgp_status_v2` (272 bytes) carry `abi_version` 2; the version 1 records passed beside them (`wgp_path_v1`, `wgp_inner_v1`, `wgp_rx_v1`, `wgp_limits_v1`) keep 1. The first 96 bytes of a version 2 result and the first 192 of a version 2 status are laid out as in version 1.
+
+**Order of refusal.** Pointers and alignment, sizes, then range ends and overlap (-1, nothing written, the create slot untouched); then every record's version, reserved words, unknown bits and tail (-2); then, for `create_v2` and `secondary_v2`, whether the credential is present exactly when it must be (-1), values (-3) and host bits, compiled features and sizes (-10). `secondary_v2` checks whether the kind of context and its host bits allow a secondary at all (-10) before it looks at values. A refused call changes nothing, the clock included.
+
+**The secondary target.** A UDP responder (tier 2, R; inner IPv4 only) or the target's own ICMP echo (tier 3, I). The operator names it; the library never chooses one. It is asked only after the peer's own exchange (E) has failed for good, and every configuration change starts E again.
+
+- `host_features` needs `WGP_HOST_TARGET_ROUTED` (8): the host asserts that it routes the target into this tunnel's peer.
+- `secondary_scope` is the operator's statement of where the target lives. The status repeats it (`secondary_scope_asserted`); a confirmed size carries it as `evidence_scope` 2 to 5. It is never evidence of delivery to anything else.
+- Policy 2 (required) with a secondary is -10: only E can satisfy a required gate.
+- The target's smallest request must fit both the configured floor and the bootstrap cap, S4 included, or the call is -10.
+- A request is an ordinary kind-1 output with event flag 512: send its bytes once and report it, like any other. Its reply is consumed inside `read_v2` (flag 1024, never delivered to the TUN), and `secondary_disposition` says what became of it.
+- After `secondary_v2` returns 0, poll: outputs not yet sent were canceled. A request already sent ends silently, and its late reply is consumed as stale (4).
+
+**The credential.** `create_v2` and `secondary_v2` read the caller's record during the call. The library keeps one copy, wiped when it is replaced, disabled or destroyed; the caller wipes its own. No status, log line or error shows a secret; the key identifier is not secret.
+
+**Size reports.** With `hint_features` 1, the host may pass on what its socket reports (`EMSGSIZE`, an ICMP or ICMPv6 size error), with the quoted bytes when it has them. A report that matches an outstanding probe on the current path ends that probe early and lowers the next candidate. Any other is only counted. No report raises a size, confirms one or replaces a probe. A malformed record is refused (-1, -2 or -3); a well-formed one that does not apply returns 0 and shows in `hints_ignored`.
+
 ## Process-wide accounting and clocks
 
 Initiation (10/s, 16 KiB/s), response (100/s, 64 KiB/s) and inner-feedback (100/s) budgets and the 8 MiB retained pool are one process-wide authority shared by every context and, on Linux, every Device (`pmtu::shared`). Creating another context or Device never replenishes them. Per-context timing -- deadlines, leases, per-peer pacing and the per-peer response bucket -- runs on the host's clock. The shared buckets are charged on one accounting clock (a monotonic epoch shared with the Device): for the one call that uses them, every bucket is first refilled on the accounting clock, so the credit it earned is settled. Then the buckets are moved into the host's domain and back. Refills are therefore real elapsed accounting time, however young the host's clock is, and polling one class never erases the other's credit. Retry instants come back in host time, and a jump of the host's clock alone earns nothing. The accounting clock never decides a deadline or evidence. A host must service all its contexts and their deadlines fairly; the library promises nothing for a context the host never calls, and 10 probes/s cannot keep 1000 peers confirmed at once.
@@ -177,6 +216,8 @@ The loop then is: on every socket datagram `read_v1`; on every tunnel-interface 
 
 `next_deadline_ms` (result, for anything but a network output; status, with presence bit 128) is the earliest instant the context does something without input: the controller's and the E codec's deadlines, an outstanding output's local or network deadline, an admission retry, and WireGuard's own timer work -- a handshake retransmission or the end of its cycle, a passive or persistent keepalive, a rekey, a session's or the key material's expiry, a cookie's expiry, the next datagram of a pending junk/imitation burst, and the handshake an Activate requested. Noise reports that work on its own clock; the library converts it into the host's at the call that returned it, rounding up, so polling at the returned instant finds it due.
 
+Where the deadline is WireGuard's, it is therefore `now` plus the wait left on that other clock. Two calls at the same `now`, made a few milliseconds apart, can report it a few milliseconds earlier the second time; nothing else of a status changes that way.
+
 A deadline equal to the call's `now` means work is due now: poll. It is advertised only while a poll can produce it -- while the ordinary output class is busy or a cancellation record is pending, the completion, the record or that output's own deadline wakes the host instead. If a poll still cannot produce due WireGuard work or an owed Activate handshake (a host cap or `dst` too small for it), the next deadline is 250 ms after that poll (the Device's own service interval), and polling earlier does not postpone it. A valid status or poll at the same time never moves a deadline that is already owed; an invalid call changes nothing.
 
 ## Using it from Rust
@@ -197,6 +238,7 @@ pmtu.detach();
 
 - Entry-point tests (`ffi::pmtu_tests`) drive two real tunnels through the exported functions, natively and with the mock clock, covering every rule above; `device::pmtu_tests::pmtu_coexistence_shares_one_accounting_authority` covers a Device and an FFI context in one process.
 - `tests/pmtu/task5_ffi_conformance.sh` runs two independent `task5_ffi_host` processes over qualified UDP sockets in network namespaces it creates, for IPv4 and IPv6 outer paths, connected and unconnected sockets, preferred and required modes, a plain WireGuard and an AWG S4 profile, with captures decoded independently; it also runs an old C caller built against the previous header. Its results qualify only the measured Linux kernel, socket profile and lab.
-- The JVM guard runner (`tests/pmtu/task5_jni_guard.sh`) attaches a context to a JNI-created tunnel through a test-only shim and checks that the JNI aliases refuse with error 20 and recover after destroy.
-- Windows i686 and x86_64 builds with Rust 1.75 are a build gate only. No Windows, macOS, relay, SOCKS, TCP, GSO, jumbogram, ICMP/error-queue hint or R/I-tier behavior is qualified.
+- `tests/pmtu/task7_ffi_v2_conformance.sh` runs a version 2 host, `task7_ffi_v2_host`, over qualified IPv4 UDP sockets against the unchanged version 1 host and a stock amneziawg-go, and judges every call from its logged bytes and independent captures; `tests/pmtu/task7_v1_host_compat.sh` runs the whole suite above with a caller built from the header and host of the last commit before version 2 (*Stage 7.F* in [DPLPMTUD_QUALIFICATION.md](DPLPMTUD_QUALIFICATION.md)).
+- The JVM guard runner (`tests/pmtu/task5_jni_guard.sh`) attaches a version 1 or version 2 context to a JNI-created tunnel through a test-only shim and checks that the JNI aliases refuse with error 20 and recover after destroy.
+- Windows i686 and x86_64 builds with Rust 1.75 are a build gate only. No Windows, macOS, relay, SOCKS, TCP, GSO, jumbogram, inner IPv6 target or outer IPv6 behavior of version 2 is qualified.
 - The plan Task 6 matrix ([DPLPMTUD_QUALIFICATION.md](DPLPMTUD_QUALIFICATION.md)) retains this conformance suite and adds 1000 host pairs driven through these entry points on one accounting authority under three host service orders. Initiations of every context and every Device owner of the process share one first-come-first-served order; a context still waiting for its turn reports a deadline at most 100 ms ahead, and a host that calls each context by its reported deadline keeps that context's place (see *Many peers* there).
