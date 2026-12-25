@@ -1232,12 +1232,9 @@ impl wgp_secondary_v2 {
     }
 }
 
-/// The value checks of a hint (-3), after its context's gate.
-fn hint_of<'a>(
-    h: &wgp_hint_v2,
-    quote: &'a [u8],
-    now: MonotonicMillis,
-) -> Result<HintReport<'a>, Ret> {
+/// The encodings of a hint (-3), after its context's gate; the owner checks
+/// its values.
+fn hint_of<'a>(h: &wgp_hint_v2, quote: &'a [u8]) -> Result<HintReport<'a>, Ret> {
     let origin = match h.origin {
         1 => HintOrigin::Local,
         2 => HintOrigin::Icmp,
@@ -1245,9 +1242,7 @@ fn hint_of<'a>(
         _ => return Err(WGP_E_BOUNDS),
     };
     let byte = |v: u32| u8::try_from(v).map_err(|_| WGP_E_BOUNDS);
-    if !matches!(h.kind, 1 | 2)
-        || (h.quote_flags & WGP_QUOTE_UDP_PAYLOAD != 0) == quote.is_empty()
-        || h.received_at_ms.get() > now.0
+    if !matches!(h.kind, 1 | 2) || (h.quote_flags & WGP_QUOTE_UDP_PAYLOAD != 0) == quote.is_empty()
     {
         return Err(WGP_E_BOUNDS);
     }
@@ -2187,7 +2182,7 @@ pub unsafe extern "C" fn wireguard_pmtu_hint_v2(
         let now = MonotonicMillis(now_ms.get());
         let r = with(c, |o, t| {
             o.hint_gate().map_err(err)?;
-            let report = hint_of(&h, quote, now)?;
+            let report = hint_of(&h, quote)?;
             Ok(ret_of(o.hint(t, &report, now)))
         });
         r.unwrap_or_else(|e| e)

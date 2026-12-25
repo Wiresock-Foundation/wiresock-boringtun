@@ -9854,6 +9854,8 @@ mod v2 {
             ("U7 generation", -4),
             ("U7 nonce", -9),
         ];
+        // A U4 fault already seen while the fields are read.
+        const ENCODING: usize = FAULTS.len();
         // An otherwise valid mask 3 on a context without a secondary.
         let run = |faults: &[usize]| {
             let has = |i: usize| faults.contains(&i);
@@ -9882,6 +9884,9 @@ mod v2 {
             }
             if has(5) {
                 u.target_address = v4([239, 1, 2, 3]);
+            }
+            if has(ENCODING) {
+                u.secondary_scope = 9;
             }
             unsafe {
                 seams::owner(ctx, |o| {
@@ -9912,7 +9917,12 @@ mod v2 {
             for (j, (second, _)) in FAULTS.iter().enumerate().skip(i + 1) {
                 assert_eq!(run(&[i, j]), *code, "{} + {}", first, second);
             }
+            if i != 5 {
+                let want = if i < 5 { *code } else { -3 };
+                assert_eq!(run(&[i, ENCODING]), want, "{} + scope 9", first);
+            }
         }
+        assert_eq!(run(&[ENCODING]), -3);
     }
 
     #[test]
