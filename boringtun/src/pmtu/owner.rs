@@ -45,19 +45,32 @@
 
 use std::collections::VecDeque;
 use std::convert::TryFrom;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use subtle::ConstantTimeEq;
+
+use super::echo::{
+    self, Claim, ClaimFilter, EchoEpoch, EchoFlow, EchoPending, EchoReceive, FragmentSink,
+    Reservation, Unmatched,
+};
+use super::hints::{HintFlow, HintObservation, HintOrigin, HintOutcome, HintReport};
+use super::hints::{SentClass, SentDatagram};
 use super::inner::{
     classify_inner, make_feedback, FeedbackContext, FeedbackLimiter, FeedbackOutcome, FragmentStep,
     InnerDisposition, InnerError, Ipv4Fragmenter, LinkLayer,
 };
+use super::responder::{
+    self, AckReservation, ResponderCredential, ResponderEpoch, ResponderFlow, ResponderPending,
+};
+use super::secret::SecretKey;
 use super::shared::{Accounting, Initiator, INIT_TURN_RETRY_MS};
 use super::{
-    Actions, Binding, CapabilityOutcome, Config, Controller, Event, Family, InnerHandling,
-    InnerIpBytes, IpPacketBytes, LocalFailure, MonotonicMillis, Policy, ProbeRequest,
-    Qualification, Reason, RequestKind, Scope, SendHandle, State, Status, Tier, UdpPayloadBytes,
+    Actions, Binding, CapabilityOutcome, Config, Controller, Event, EventError, Family,
+    InnerHandling, InnerIpBytes, IpPacketBytes, LocalFailure, MonotonicMillis, Policy,
+    ProbeRequest, Qualification, Reason, RequestKind, Scope, SecondaryConfig, SecondaryOutcome,
+    SecondaryScope, SendHandle, State, Status, TargetId, Tier, UdpPayloadBytes,
 };
 use crate::noise::budget::{transport_frame, transport_plaintext_room};
 use crate::noise::errors::WireGuardError;
@@ -65,7 +78,7 @@ use crate::noise::op_report::PacketKind;
 use crate::noise::pmtu_control::{
     AnswerHold, AnswerRefusal, Completion, ControlConfig, ControlEntropy, ControlSizes,
     Disposition as Control, EncodeInput, Ingress, Limits, MandatoryRefusal, MandatorySizes,
-    OsEntropy, PathCodec, PmtuControl, Refusal, MAX_U, SUPPORTED_V1,
+    OsEntropy, PathCodec, PmtuControl, Refusal, SecondaryRx, SharedAdmission, MAX_U, SUPPORTED_V1,
 };
 use crate::noise::{Tunn, TunnResult};
 
@@ -83,6 +96,8 @@ const MAX_CANDIDATES: usize = 8;
 const MAX_ORIGINAL: usize = 65535;
 /// The largest generated feedback packet (an IPv6 PTB).
 const MAX_FEEDBACK: usize = 1280;
+/// The largest quote a host size report may carry.
+pub(crate) const MAX_QUOTE: usize = 1280;
 
 // ------------------------------------------------------------------ public vocabulary
 
@@ -90,7 +105,7 @@ const MAX_FEEDBACK: usize = 1280;
 pub const HOST_FEEDBACK_INJECTION: u32 = 1;
 pub const HOST_ENCRYPTED_FRAGMENTS: u32 = 2;
 pub const HOST_IPV6_UNSUPPORTED: u32 = 4;
-const HOST_FEATURES_REQUIRED: u32 =
+pub(crate) const HOST_FEATURES_REQUIRED: u32 =
     HOST_FEEDBACK_INJECTION | HOST_ENCRYPTED_FRAGMENTS | HOST_IPV6_UNSUPPORTED;
 
 /// R3 qualification bits; E requires all of them.
@@ -112,6 +127,12 @@ pub mod flags {
     pub const PROBE_OUTPUT: u32 = 64;
     pub const CONTROL_OUTPUT: u32 = 128;
     pub const APPLICATION_OUTPUT: u32 = 256;
+    /// A request to the configured secondary target. Never set on a context
+    /// attached without the additions of [`super::AttachExtras`].
+    pub const SECONDARY_OUTPUT: u32 = 512;
+    /// The received datagram was the secondary's reserved reply: consumed,
+    /// never delivered; the outcome's `secondary` says what became of it.
+    pub const SECONDARY_CONSUMED: u32 = 1024;
 }
 
 /// The function results of R3 section 9, as one Rust error type. The
@@ -154,8 +175,30 @@ pub enum OutputKind {
     Canceled = 6,
 }
 
+/// What became of a claimed secondary reply (contract section 13.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecondaryDisposition {
+    /// The datagram was not a claimed secondary reply.
+    #[default]
+    None = 0,
+    /// It verified against the live sized probe.
+    Evidence = 1,
+    /// It verified against the live readiness request.
+    Readiness = 2,
+    /// It names no field set the live request carried.
+    ConsumedUnmatched = 3,
+    /// Late, retired, duplicate, or of another epoch, session or path.
+    ConsumedStale = 4,
+    /// Its headers, lengths or checksums are not a reply's.
+    ConsumedMalformed = 5,
+    ConsumedFragment = 6,
+    /// The host reported a truncated or inexact receive.
+    ConsumedInexact = 7,
+}
+
 /// The R3 status reason namespace, 0..=21, including the owner's own
-/// reasons the pure controller never produces (17, 18, 19).
+/// reasons the pure controller never produces (17, 18, 19), and the
+/// secondary and hint reasons 22..=28.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OwnerReason {
@@ -239,6 +282,88 @@ pub struct OwnerConfig {
     /// `HOST_*` bits; the enabled scope requires all three.
     pub host_features: u32,
     pub profile_id: u32,
+}
+
+/// The one configured secondary target (contract sections 7.1 and 8.1): the
+/// target's own ICMP echo (`Tier::I`) or a BTPR1 responder (`Tier::R`).
+/// Never chosen automatically; used only after E's terminal failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecondaryTarget {
+    /// `Tier::I` or `Tier::R`.
+    pub tier: Tier,
+    /// The operator's assertion about where the target resides. It labels
+    /// the scope of a confirmation; it is never evidence.
+    pub scope: SecondaryScope,
+    /// The inner source of every request: this host's address in the tunnel.
+    pub source: IpAddr,
+    pub target: IpAddr,
+    /// The responder's UDP port; 0 for tier I.
+    pub port: u16,
+}
+
+/// A responder credential: a nonzero key identifier and a 32-byte secret.
+///
+/// The library's copy of the secret lives in wiped storage from the moment
+/// it is made and is wiped with this value, or as soon as the keys derived
+/// from it exist. It is never formatted and cannot be read back.
+///
+/// ```compile_fail,E0616
+/// fn read(c: boringtun::pmtu::SecondaryCredential) {
+///     let _ = c.secret;
+/// }
+/// ```
+#[derive(Debug)]
+pub struct SecondaryCredential {
+    key_id: u32,
+    secret: SecretKey,
+}
+
+impl SecondaryCredential {
+    /// `InvalidBounds` for a zero key identifier or an all-zero secret.
+    pub fn new(key_id: u32, secret: &[u8; 32]) -> Result<Self, OwnerError> {
+        if key_id == 0 || bool::from(secret[..].ct_eq(&[0u8; 32])) {
+            return Err(OwnerError::InvalidBounds);
+        }
+        let secret = SecretKey::draw(|k| {
+            k.copy_from_slice(secret);
+            Ok::<(), OwnerError>(())
+        })?;
+        Ok(Self { key_id, secret })
+    }
+
+    fn derive(self) -> Result<ResponderCredential, OwnerError> {
+        ResponderCredential::new(self.key_id, &self.secret).ok_or(OwnerError::InvalidBounds)
+    }
+}
+
+/// What `wgp_config_v2` and `wgp_credential_v2` add to [`OwnerConfig`]. The
+/// default adds nothing.
+#[derive(Debug, Default)]
+pub struct AttachExtras {
+    pub secondary: Option<SecondaryTarget>,
+    /// Present exactly for a `Tier::R` secondary.
+    pub credential: Option<SecondaryCredential>,
+    /// The host routes a secondary target into this tunnel's peer (contract
+    /// section 5.4). Required to configure one, here or later: a host
+    /// assertion about routing, never evidence of delivery.
+    pub target_routed: bool,
+    /// Accept outer size reports with [`PmtuTunnel::hint`].
+    pub host_reports: bool,
+}
+
+/// `wgp_secondary_v2`: one same-path change of the configured secondary.
+#[derive(Debug)]
+pub enum SecondaryUpdate {
+    /// Set the target and tier. A responder target is bound to one
+    /// credential, so `Tier::R` needs one here; `Tier::I` takes none.
+    Target {
+        target: SecondaryTarget,
+        credential: Option<SecondaryCredential>,
+    },
+    /// Replace the credential of the configured responder.
+    Credential(SecondaryCredential),
+    /// Remove the configured secondary.
+    Disable,
 }
 
 /// `wgp_path_v1`: a trusted host route/socket fact. Tokens are the host's
@@ -363,9 +488,11 @@ pub struct CallOutcome {
     pub next_deadline: Option<MonotonicMillis>,
     pub event_flags: u32,
     pub reason: OwnerReason,
+    /// A read's claimed secondary reply, if it was one.
+    pub secondary: SecondaryDisposition,
 }
 
-/// `wgp_status_v1` with `Option` for every presence bit.
+/// `wgp_status_v1`, and the additions of `wgp_status_v2`, with `Option` for every presence bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwnerStatus {
     pub state: State,
@@ -399,6 +526,24 @@ pub struct OwnerStatus {
     pub observed_u: Option<u32>,
     pub outstanding_outputs: u32,
     pub inbound_base_seen: bool,
+    pub secondary: SecondaryOutcome,
+    /// The configured secondary's scope assertion.
+    pub secondary_scope: Option<SecondaryScope>,
+    /// Counts committed changes of the configured secondary.
+    pub secondary_generation: u64,
+    /// The request/response upper bound of the secondary search.
+    pub rr_upper_u: Option<u32>,
+    pub local_bound_u: Option<u32>,
+    /// The latest validated outer size report: a diagnostic, never evidence.
+    pub os_hint: Option<HintObservation>,
+    pub search_bound_u: Option<u32>,
+    pub l_hint_cap_u: Option<u32>,
+    /// The last claimed reply's datagram size: a diagnostic, never evidence.
+    pub reverse_envelope_u: Option<u32>,
+    pub hints_applied: u32,
+    pub hints_ignored: u32,
+    /// Claimed replies that were not evidence.
+    pub claimed_unmatched: u32,
 }
 
 // ------------------------------------------------------------------ capability
@@ -464,15 +609,58 @@ enum Kind {
     Timer,
     Drain,
     Handshake,
+    SecondaryReadiness,
+    SecondaryProbe,
 }
 
 impl Kind {
     fn flags(self) -> u32 {
         match self {
             Kind::Probe => flags::PROBE_OUTPUT,
+            Kind::SecondaryReadiness => flags::CONTROL_OUTPUT | flags::SECONDARY_OUTPUT,
+            Kind::SecondaryProbe => flags::PROBE_OUTPUT | flags::SECONDARY_OUTPUT,
             Kind::Data | Kind::Fragment | Kind::Drain => flags::APPLICATION_OUTPUT,
             _ => flags::CONTROL_OUTPUT,
         }
+    }
+}
+
+/// The send-time correlation window of one transport frame (contract section
+/// 10.3): its actual prefix length and the 32 bytes after it. The host holds
+/// the datagram, so this is what a later size report is matched against.
+#[derive(Clone, Copy, Debug)]
+struct Window {
+    prefix: u16,
+    bytes: [u8; Window::LEN],
+}
+
+impl Window {
+    const LEN: usize = 32;
+
+    /// The window of `datagram` framed with `prefix` bytes of S4; `None`
+    /// unless its producer framed it as transport (`produced`).
+    fn of(kind: Kind, produced: PacketKind, prefix: usize, datagram: &[u8]) -> Option<Self> {
+        let transport = match kind {
+            Kind::CapReq
+            | Kind::Probe
+            | Kind::SecondaryReadiness
+            | Kind::SecondaryProbe
+            | Kind::ControlAck
+            | Kind::Data
+            | Kind::Fragment
+            | Kind::Drain => true,
+            Kind::WgResponse | Kind::Timer => matches!(
+                produced,
+                PacketKind::TransportKeepalive | PacketKind::TransportData
+            ),
+            Kind::Handshake | Kind::Cookie => false,
+        };
+        let window = datagram.get(prefix..prefix.checked_add(Self::LEN)?)?;
+        transport.then_some(())?;
+        Some(Self {
+            prefix: u16::try_from(prefix).ok()?,
+            bytes: <[u8; Self::LEN]>::try_from(window).ok()?,
+        })
     }
 }
 
@@ -501,6 +689,8 @@ struct Output {
     issued_at: u64,
     /// `now >= deadline` expires it unsent.
     deadline: u64,
+    /// Kept only while host reports are enabled.
+    window: Option<Window>,
 }
 
 /// The host cap of `wgp_limits_v1` that bounds an output: transport frames
@@ -518,8 +708,12 @@ impl CapClass {
     fn of(kind: Kind, produced: PacketKind) -> Self {
         match kind {
             Kind::Data | Kind::Fragment | Kind::Drain => CapClass::Transport,
-            Kind::Probe => CapClass::Candidate,
-            Kind::CapReq | Kind::ControlAck | Kind::Cookie | Kind::Handshake => CapClass::Control,
+            Kind::Probe | Kind::SecondaryProbe => CapClass::Candidate,
+            Kind::SecondaryReadiness
+            | Kind::CapReq
+            | Kind::ControlAck
+            | Kind::Cookie
+            | Kind::Handshake => CapClass::Control,
             // A timer output or a WG answer is a transport keepalive or a
             // control datagram, as the producing site recorded it.
             Kind::Timer | Kind::WgResponse => match produced {
@@ -680,6 +874,12 @@ pub(crate) struct Owner {
     reported: Option<[u64; 6]>,
     legacy_pending: bool,
     counters: Counters,
+    /// `Some` for an owner attached with the additions of [`AttachExtras`].
+    extras: Option<Extras>,
+    /// The configured secondary's adapter, while one is configured.
+    secondary: Option<Secondary>,
+    /// Claimed secondary replies that were not evidence; saturates.
+    claimed_unmatched: u32,
     /// Every handle allocation with the cancellation records pending then.
     #[cfg(test)]
     pub(crate) draws: Vec<(u64, usize)>,
@@ -923,6 +1123,1055 @@ fn status_reason(s: &Status) -> OwnerReason {
     OwnerReason::from(s.reason)
 }
 
+// ------------------------------------------------------------------ secondary and hint additions
+
+/// What an owner attached with [`AttachExtras`] keeps of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Extras {
+    /// The host asserted `AttachExtras::target_routed`.
+    routed: bool,
+    host_reports: bool,
+    /// The last target identity given to the controller: never reused, so
+    /// setting a target is a target change even at the same address.
+    last_target: u64,
+}
+
+struct Added {
+    extras: Extras,
+    secondary: Option<Secondary>,
+}
+
+/// Contract section 7.1 without the Device's interface facts, which a C host
+/// covers with `AttachExtras::target_routed`.
+fn unicast(a: IpAddr) -> bool {
+    match a {
+        IpAddr::V4(a) => {
+            !(a.is_unspecified()
+                || a.is_loopback()
+                || a.is_multicast()
+                || a.octets()[0] >= 240
+                || a.is_link_local())
+        }
+        IpAddr::V6(a) => {
+            !(a.is_unspecified()
+                || a.is_loopback()
+                || a.is_multicast()
+                || (a.segments()[0] & 0xffc0) == 0xfe80
+                || a.to_ipv4_mapped().is_some())
+        }
+    }
+}
+
+impl SecondaryTarget {
+    fn inner_family(&self) -> Family {
+        match self.target {
+            IpAddr::V4(_) => Family::Ipv4,
+            IpAddr::V6(_) => Family::Ipv6,
+        }
+    }
+
+    /// The field values alone (create C2, update U4).
+    fn check(&self) -> Result<(), OwnerError> {
+        let port_ok = match self.tier {
+            Tier::I => self.port == 0,
+            Tier::R => self.port != 0,
+            _ => false,
+        };
+        if !port_ok
+            || self.source.is_ipv4() != self.target.is_ipv4()
+            || !unicast(self.source)
+            || !unicast(self.target)
+            || self.source == self.target
+        {
+            return Err(OwnerError::InvalidBounds);
+        }
+        Ok(())
+    }
+}
+
+/// Whether this build runs `tier` over `inner`: a responder over inner IPv6
+/// has no approved runtime, as on the Device.
+fn tier_supported(tier: Tier, inner: Family) -> bool {
+    !(tier == Tier::R && inner == Family::Ipv6)
+}
+
+/// The admission of `attach_extended`, first failing check first: C1
+/// credential presence, C2 values, C3 features, C4 readiness size, C5
+/// required policy (contract section 13.4). Reads the tunnel's profile only.
+fn admit(
+    tunnel: &Tunn,
+    config: &OwnerConfig,
+    extras: &AttachExtras,
+    path: &PathFacts,
+) -> Result<Settings, OwnerError> {
+    if config.profile_id != 1
+        || config.host_features & !HOST_FEATURES_REQUIRED != 0
+        || path.qualification_bits & !QUAL_ALL != 0
+    {
+        return Err(OwnerError::Unsupported);
+    }
+    let responder = extras.secondary.is_some_and(|s| s.tier == Tier::R);
+    if responder != extras.credential.is_some() {
+        return Err(OwnerError::InvalidRecord);
+    }
+    check_path(path)?;
+    if path.family != config.family {
+        return Err(OwnerError::InvalidBounds);
+    }
+    let settings = Settings::new(config, path)?;
+    if let Some(s) = &extras.secondary {
+        s.check()?;
+    }
+    let host = config.host_features & HOST_FEATURES_REQUIRED == HOST_FEATURES_REQUIRED;
+    if extras.host_reports && !host {
+        return Err(OwnerError::UnsupportedAdapter);
+    }
+    if let Some(s) = &extras.secondary {
+        if !host || !extras.target_routed || !tier_supported(s.tier, s.inner_family()) {
+            return Err(OwnerError::UnsupportedAdapter);
+        }
+        let (_, floor) = settings
+            .bases(path.family, path.ip_header_bytes)
+            .ok_or(OwnerError::InvalidBounds)?;
+        let bootstrap = settings
+            .bootstrap(path.family, path.ip_header_bytes)
+            .ok_or(OwnerError::InvalidBounds)?;
+        let s4 = tunnel.pmtu_transport_overhead().saturating_sub(32);
+        let sizes = SecondaryConfig {
+            tier: s.tier,
+            inner_family: s.inner_family(),
+            scope: s.scope,
+            target: 1,
+            credential: None,
+        }
+        .sizes(s4);
+        if !sizes.is_some_and(|(_, ready)| ready.get() <= floor.min(bootstrap)) {
+            return Err(OwnerError::UnsupportedAdapter);
+        }
+        if settings.policy == Policy::Required {
+            return Err(OwnerError::UnsupportedAdapter);
+        }
+    }
+    Ok(settings)
+}
+
+/// The inner endpoints of a secondary's requests, by tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    Echo(EchoFlow),
+    Responder(ResponderFlow),
+}
+
+impl Flow {
+    fn new(t: &SecondaryTarget) -> Option<Self> {
+        match t.tier {
+            Tier::R => ResponderFlow::new(t.source, t.target, t.port).map(Flow::Responder),
+            _ => EchoFlow::new(t.source, t.target).map(Flow::Echo),
+        }
+    }
+
+    fn min_inner(self) -> usize {
+        match self {
+            Flow::Echo(f) => echo::min_inner(f.family()),
+            Flow::Responder(f) => responder::min_inner(f.family()),
+        }
+    }
+}
+
+/// What names an epoch on the wire: the ICMP identifier of an echo, the
+/// client port of a responder request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Label {
+    Echo(u16),
+    Port(u16),
+}
+
+/// One adapter epoch, by tier (contract section 6.2). A responder's holds
+/// no credential: replies are verified with the current one only.
+enum Epoch {
+    Echo(EchoEpoch),
+    Responder(ResponderEpoch),
+}
+
+impl Epoch {
+    /// Draw an epoch of `tier`; `None` when the entropy source fails. A
+    /// draw the tier cannot use (a zero identifier) is drawn again.
+    fn draw(tier: Tier, entropy: &mut dyn ControlEntropy) -> Option<Self> {
+        for _ in 0..8 {
+            let mut failed = false;
+            let fill = |d: &mut [u8]| entropy.fill(d).map_err(|_| failed = true);
+            let epoch = match tier {
+                Tier::R => ResponderEpoch::draw(fill).map(Epoch::Responder),
+                _ => EchoEpoch::draw(fill).map(Epoch::Echo),
+            };
+            if epoch.is_some() || failed {
+                return epoch;
+            }
+        }
+        None
+    }
+
+    fn tier(&self) -> Tier {
+        match self {
+            Epoch::Echo(_) => Tier::I,
+            Epoch::Responder(_) => Tier::R,
+        }
+    }
+
+    fn label(&self) -> Label {
+        match self {
+            Epoch::Echo(e) => Label::Echo(e.identifier()),
+            Epoch::Responder(e) => Label::Port(e.client_port()),
+        }
+    }
+}
+
+/// A serialized secondary request, by tier.
+enum Request {
+    Echo(EchoPending),
+    Responder(ResponderPending),
+}
+
+impl Request {
+    fn probe(&self) -> &ProbeRequest {
+        match self {
+            Request::Echo(p) => &p.probe,
+            Request::Responder(p) => &p.probe,
+        }
+    }
+
+    fn flow(&self) -> Flow {
+        match self {
+            Request::Echo(p) => Flow::Echo(p.request.flow),
+            Request::Responder(p) => Flow::Responder(p.request.flow),
+        }
+    }
+
+    fn label(&self) -> Label {
+        match self {
+            Request::Echo(p) => Label::Echo(p.request.identifier),
+            Request::Responder(p) => Label::Port(p.request.client_port),
+        }
+    }
+
+    /// Whether the claimed reply `x` names an earlier attempt's sequence.
+    fn other_attempt(&self, x: &[u8]) -> bool {
+        match self {
+            Request::Echo(p) => reply_sequence(x).is_some_and(|q| q != p.request.sequence as u16),
+            Request::Responder(p) => {
+                responder::ack_sequence(x).is_some_and(|q| q != p.request.sequence)
+            }
+        }
+    }
+
+    /// The library matcher of the request's tier (contract sections 7.3 and
+    /// 8.6), with the epoch and credential in force now: the only source of
+    /// secondary evidence.
+    fn verify(
+        &self,
+        epoch: &Epoch,
+        credential: Option<&ResponderCredential>,
+        x: &[u8],
+        receive: EchoReceive,
+    ) -> Result<Event, Unmatched> {
+        match (self, epoch, credential) {
+            (Request::Echo(p), Epoch::Echo(e), _) => {
+                echo::match_echo_reply(p, e, x, receive).map(Event::EchoReply)
+            }
+            (Request::Responder(p), Epoch::Responder(_), Some(c)) => {
+                responder::match_responder_reply(p, c, x, receive).map(Event::ResponderReply)
+            }
+            _ => Err(Unmatched::Late),
+        }
+    }
+}
+
+/// The one request a reply can still be verified against.
+struct Track {
+    pending: Request,
+    /// When the controller emitted it: its local deadline minus this is T.
+    emitted: u64,
+    /// The full local Sent's time: the network deadline is this plus T.
+    accepted_at: Option<u64>,
+    /// The controller retired it: replies are late.
+    retired: bool,
+    /// Its evidence was produced: a second reply is a duplicate.
+    consumed: bool,
+}
+
+impl Track {
+    fn network_deadline(&self) -> Option<u64> {
+        let t = self
+            .pending
+            .probe()
+            .local_deadline
+            .0
+            .saturating_sub(self.emitted);
+        self.accepted_at.map(|at| at.saturating_add(t))
+    }
+}
+
+/// The secondary adapter: the configured target and credential, its adapter
+/// epochs, the one tracked request and the fragment sink. The claim filter
+/// installed in the codec is derived from these.
+struct Secondary {
+    target: SecondaryTarget,
+    /// The controller's identity of the target.
+    token: u64,
+    credential: Option<ResponderCredential>,
+    /// (evidence generation, flow, epoch): the current one and at most one
+    /// retained previous one, claim-only until the controller's expiry.
+    epochs: Vec<(u64, Flow, Epoch)>,
+    /// An epoch drawn before the change that needs it.
+    spare: Option<Epoch>,
+    pending: Option<Track>,
+    sink: Option<FragmentSink>,
+    reverse_envelope_u: Option<u32>,
+}
+
+impl Secondary {
+    fn new(target: SecondaryTarget, token: u64, credential: Option<ResponderCredential>) -> Self {
+        Self {
+            target,
+            token,
+            credential,
+            epochs: Vec::new(),
+            spare: None,
+            pending: None,
+            sink: None,
+            reverse_envelope_u: None,
+        }
+    }
+
+    fn config(&self) -> SecondaryConfig {
+        SecondaryConfig {
+            tier: self.target.tier,
+            inner_family: self.target.inner_family(),
+            scope: self.target.scope,
+            target: self.token,
+            credential: self.credential.as_ref().map(ResponderCredential::token),
+        }
+    }
+
+    /// The claim filter now (contract sections 6.1, 6.2 and 6.4). Forgotten
+    /// epochs are dropped.
+    fn filter(&mut self, controller: &Controller, now: u64) -> Option<ClaimFilter> {
+        let current = controller.status().binding.evidence;
+        let retained = controller.retained_secondary_epoch();
+        self.epochs.retain(|(g, _, _)| {
+            *g == current || retained.is_some_and(|r| r.binding.evidence == *g)
+        });
+        self.sink = self.sink.filter(|s| now < s.expires);
+        let mut f = ClaimFilter {
+            sink: self.sink,
+            ..ClaimFilter::default()
+        };
+        for (slot, (g, flow, epoch)) in self.epochs.iter().rev().take(2).enumerate() {
+            let expires = match *g == current {
+                true => None,
+                false => retained.map(|r| r.expires.0),
+            };
+            match (flow, epoch) {
+                (Flow::Echo(flow), Epoch::Echo(e)) => {
+                    f.reserved[slot] = Some(Reservation {
+                        flow: *flow,
+                        identifier: e.identifier(),
+                        expires,
+                    });
+                }
+                (Flow::Responder(flow), Epoch::Responder(e)) => {
+                    f.acks[slot] = Some(AckReservation {
+                        flow: *flow,
+                        client_port: e.client_port(),
+                        expires,
+                    });
+                }
+                _ => {}
+            }
+        }
+        (!self.epochs.is_empty() || f.sink.is_some()).then_some(f)
+    }
+}
+
+/// The ICMP sequence of a claimed unfragmented reply `x`.
+fn reply_sequence(x: &[u8]) -> Option<u16> {
+    let icmp = match x.first().map(|b| b >> 4) {
+        Some(4) if x.len() >= 20 => usize::from(x[0] & 0x0f) * 4,
+        Some(6) => 40,
+        _ => return None,
+    };
+    x.get(icmp + 6..icmp + 8)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+}
+
+/// The epoch label of a claimed unfragmented reply `x`: the ICMP identifier
+/// of an echo reply, the destination port of a responder ACK.
+fn reply_label(x: &[u8]) -> Option<Label> {
+    let (protocol, at) = match x.first().map(|b| b >> 4) {
+        Some(4) if x.len() >= 20 => (x[9], usize::from(x[0] & 0x0f) * 4),
+        Some(6) if x.len() >= 40 => (x[6], 40),
+        _ => return None,
+    };
+    let word = |at: usize| x.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    match protocol {
+        17 => word(at + 2).map(Label::Port),
+        _ => word(at + 4).map(Label::Echo),
+    }
+}
+
+fn disposition(why: Unmatched) -> SecondaryDisposition {
+    match why {
+        Unmatched::Fragment => SecondaryDisposition::ConsumedFragment,
+        Unmatched::Inexact => SecondaryDisposition::ConsumedInexact,
+        Unmatched::Late
+        | Unmatched::StalePath
+        | Unmatched::StaleSession
+        | Unmatched::PreviousEpoch
+        | Unmatched::Duplicate => SecondaryDisposition::ConsumedStale,
+        Unmatched::Header
+        | Unmatched::IpChecksum
+        | Unmatched::Length
+        | Unmatched::Type
+        | Unmatched::IcmpChecksum
+        | Unmatched::Udp => SecondaryDisposition::ConsumedMalformed,
+        Unmatched::Source
+        | Unmatched::Identifier
+        | Unmatched::Sequence
+        | Unmatched::Payload
+        | Unmatched::Nonce
+        | Unmatched::Filler
+        | Unmatched::KeyId
+        | Unmatched::Epoch
+        | Unmatched::Mapping
+        | Unmatched::ReceivedLength
+        | Unmatched::RequestTag
+        | Unmatched::AckTag => SecondaryDisposition::ConsumedUnmatched,
+    }
+}
+
+impl Owner {
+    /// `config` with the configured secondary where that path can carry it
+    /// (SZ-ACCEPT, checked again at every path change), else without: E is
+    /// never refused because of a secondary.
+    fn with_secondary(&self, config: Config) -> Config {
+        let with = Config {
+            secondary: self.secondary.as_ref().map(Secondary::config),
+            ..config
+        };
+        match with.secondary_accepted() {
+            true => with,
+            false => config,
+        }
+    }
+
+    /// Bind an adapter epoch to the controller's evidence generation and
+    /// install the claim filter that shows it (contract sections 6.1 and
+    /// 6.2). A failed draw leaves the generation without one -- nothing is
+    /// reserved and a request is refused locally -- until the next entry.
+    /// A context without a secondary is not touched.
+    fn sync_secondary(&mut self, now: u64) {
+        let running = self.stopped.is_none() && self.controller.config().secondary.is_some();
+        let generation = self.controller.status().binding.evidence;
+        let Some(a) = self.secondary.as_mut() else {
+            return;
+        };
+        if !running {
+            a.epochs.clear();
+            a.pending = None;
+            a.sink = None;
+            self.ctx.set_claim(None);
+            return;
+        }
+        if let Some(flow) = Flow::new(&a.target) {
+            let bound = |(g, f, _): &(u64, Flow, Epoch)| *g == generation && *f == flow;
+            if !a.epochs.iter().any(bound) {
+                let tier = a.target.tier;
+                let epoch = match a.spare.take().filter(|e| e.tier() == tier) {
+                    Some(e) => Some(e),
+                    None => Epoch::draw(tier, self.entropy.as_mut()),
+                };
+                if let Some(epoch) = epoch {
+                    a.epochs.retain(|(g, _, _)| *g != generation);
+                    a.epochs.push((generation, flow, epoch));
+                    if a.epochs.len() > 2 {
+                        a.epochs.remove(0);
+                    }
+                }
+            }
+        }
+        let filter = a.filter(&self.controller, now);
+        self.ctx.set_claim(filter);
+    }
+
+    /// Serialize a secondary request (contract sections 4, 7.2 and 8.3): the
+    /// epoch of the request's evidence generation, a fresh nonce drawn only
+    /// after every codec refusal, and the exact inner packet sealed by the
+    /// codec. Every refusal spends nothing.
+    #[allow(clippy::type_complexity)]
+    fn seal_secondary(
+        &mut self,
+        tunnel: &mut Tunn,
+        admission: &mut SharedAdmission,
+        input: EncodeInput<'_>,
+        dst: &mut [u8],
+    ) -> Result<(usize, usize, Event, SendHandle, Binding, RequestKind), Refusal> {
+        let request = *input.request;
+        let emitted = input.emitted_at.0;
+        let generation = self.controller.status().secondary_generation;
+        let Owner {
+            secondary,
+            entropy,
+            ctx,
+            ..
+        } = self;
+        let a = secondary.as_mut().ok_or(Refusal::Disabled)?;
+        let flow = Flow::new(&a.target).ok_or(Refusal::Disabled)?;
+        let target = TargetId {
+            id: a.token,
+            generation,
+        };
+        let epoch = &a
+            .epochs
+            .iter()
+            .find(|(g, f, _)| *g == request.binding.evidence && *f == flow)
+            .ok_or(Refusal::EntropyFailure)?
+            .2;
+        let credential = a.credential.as_ref();
+        let mut built = None;
+        let mut build = |inner: &mut [u8]| {
+            if inner.len() < flow.min_inner() {
+                return Err(Refusal::SizeMismatch);
+            }
+            let nonce = fresh_nonce(entropy.as_mut()).map_err(|_| Refusal::EntropyFailure)?;
+            let sequence = request.id.sequence;
+            built = Some(match (epoch, flow, credential) {
+                (Epoch::Echo(e), Flow::Echo(f), _) => Request::Echo(EchoPending {
+                    request: echo::write_request(e, f, sequence, nonce, inner)
+                        .map_err(|_| Refusal::SizeMismatch)?,
+                    probe: request,
+                    target,
+                }),
+                (Epoch::Responder(e), Flow::Responder(f), Some(c)) => {
+                    let u = request.target.get();
+                    Request::Responder(ResponderPending {
+                        request: responder::write_request(c, e, f, sequence, nonce, u, inner)
+                            .map_err(|_| Refusal::SizeMismatch)?,
+                        probe: request,
+                        target,
+                    })
+                }
+                _ => return Err(Refusal::Disabled),
+            });
+            Ok(())
+        };
+        let base = dst.as_ptr();
+        let encoded = tunnel
+            .pmtu_seal_inner(ctx, admission, input, &mut build, dst)
+            .map(|e| {
+                (
+                    offset_of(base, e.bytes.as_ptr()),
+                    e.bytes.len(),
+                    e.serialized(),
+                    e.handle,
+                    e.binding,
+                    e.kind,
+                )
+            })?;
+        a.pending = built.map(|pending| Track {
+            pending,
+            emitted,
+            accepted_at: None,
+            retired: false,
+            consumed: false,
+        });
+        Ok(encoded)
+    }
+
+    /// One claimed packet (contract sections 5.4, 6 and 7.3), already
+    /// authenticated and replay-checked by the tunnel: the fragment rules,
+    /// then the library matcher against the one tracked request. Only a
+    /// verified reply reaches the controller. The host's routing assertion
+    /// stands in for the Device's AllowedIPs step.
+    fn secondary_received(&mut self, rx: SecondaryRx, x: &[u8], now: u64) -> SecondaryDisposition {
+        match self.match_secondary(rx, x) {
+            Ok((event, handle)) => {
+                let kind = self
+                    .secondary
+                    .as_ref()
+                    .and_then(|a| a.pending.as_ref())
+                    .map(|t| t.pending.probe().kind);
+                self.event(now, event);
+                // The reply ends the request's codec lifecycle as a matched
+                // ACK does; an accepted output leaves its slot with it.
+                if self.ctx.secondary_receipt(handle, rx.facts.arrived_at) {
+                    self.drop_accepted(handle);
+                }
+                match kind {
+                    Some(RequestKind::SecondaryReadiness) => SecondaryDisposition::Readiness,
+                    _ => SecondaryDisposition::Evidence,
+                }
+            }
+            Err(why) => {
+                self.claimed_unmatched = self.claimed_unmatched.saturating_add(1);
+                disposition(why)
+            }
+        }
+    }
+
+    fn match_secondary(
+        &mut self,
+        rx: SecondaryRx,
+        x: &[u8],
+    ) -> Result<(Event, SendHandle), Unmatched> {
+        let generation = self.controller.status().binding.evidence;
+        let arrival = rx.facts.arrived_at.0;
+        let a = self.secondary.as_mut().ok_or(Unmatched::Late)?;
+        a.reverse_envelope_u = Some(rx.facts.original_u);
+        match rx.claim {
+            Claim::FirstFragment {
+                source,
+                destination,
+                protocol,
+                id,
+            } => {
+                // Section 6.4: the live request's network deadline, else
+                // arrival + T_start.
+                let deadline = a
+                    .pending
+                    .as_ref()
+                    .filter(|t| !t.retired && !t.consumed)
+                    .and_then(Track::network_deadline)
+                    .filter(|&d| arrival < d);
+                a.sink = Some(FragmentSink {
+                    source,
+                    destination,
+                    protocol,
+                    id,
+                    expires: deadline.unwrap_or(arrival.saturating_add(T_START_MS)),
+                });
+                return Err(Unmatched::Fragment);
+            }
+            Claim::Fragment => return Err(Unmatched::Fragment),
+            Claim::Reply => {}
+        }
+        if rx.facts.path_adopted {
+            // The adoption retired the request before this dispatch.
+            return Err(Unmatched::StalePath);
+        }
+        let label = reply_label(x);
+        let none_pending = a.pending.is_none();
+        let Some(track) = a
+            .pending
+            .as_mut()
+            .filter(|t| label == Some(t.pending.label()))
+        else {
+            // The current epoch's label with nothing pending (section 6.3),
+            // or a retained previous epoch's, claim-only (section 6.2).
+            let named = |(_, _, e): &&(u64, Flow, Epoch)| Some(e.label()) == label;
+            let current = a.epochs.iter().filter(named).any(|e| e.0 == generation);
+            let previous = a.epochs.iter().any(|e| named(&e));
+            return Err(match (current, previous) {
+                (true, _) => Unmatched::Late,
+                (false, true) => Unmatched::PreviousEpoch,
+                (false, false) if none_pending => Unmatched::Late,
+                (false, false) => Unmatched::Identifier,
+            });
+        };
+        let (_, _, epoch) = a
+            .epochs
+            .iter()
+            .find(|(g, f, e)| {
+                *g == track.pending.probe().binding.evidence
+                    && *f == track.pending.flow()
+                    && e.label() == track.pending.label()
+            })
+            .ok_or(Unmatched::Late)?;
+        let receive = EchoReceive {
+            decrypt_session: rx.facts.decrypt_session,
+            exact: rx.facts.exact,
+            arrived_at: rx.facts.arrived_at,
+        };
+        let credential = a.credential.as_ref();
+        if track.consumed {
+            track.pending.verify(epoch, credential, x, receive)?;
+            return Err(Unmatched::Duplicate);
+        }
+        // Deadlines first (`now >= deadline`); an earlier attempt's reply is
+        // late too (section 6.3).
+        if track.retired
+            || track.network_deadline().is_some_and(|d| arrival >= d)
+            || track.pending.other_attempt(x)
+        {
+            return Err(Unmatched::Late);
+        }
+        let event = track.pending.verify(epoch, credential, x, receive)?;
+        track.consumed = true;
+        Ok((event, track.pending.probe().handle))
+    }
+
+    /// Drop the accepted initiated output of `handle`. One the host still
+    /// holds is kept: its own Sent or cancellation completes it.
+    fn drop_accepted(&mut self, handle: SendHandle) {
+        let slot = &mut self.outputs[Class::Initiated.index()];
+        if self.ctx.initiated_handle() != Some(handle)
+            && slot.is_some_and(|o| {
+                o.internal == Some(handle) && matches!(o.state, OutState::Accepted { .. })
+            })
+        {
+            *slot = None;
+        }
+    }
+
+    /// End a fully Sent request that a secondary update or a size report
+    /// canceled (contract section 13.4, ABI-RETIRE): its owner metadata and
+    /// codec identity go before another candidate can be offered, with no
+    /// kind 6 -- the host gave the datagram up at its Sent.
+    fn retire(&mut self, handle: SendHandle, now: u64) {
+        self.ctx
+            .initiated_completion(handle, Completion::Canceled, MonotonicMillis(now));
+        self.drop_accepted(handle);
+    }
+
+    // -------------------------------------------------------- updates
+
+    /// U2 and U3 of `secondary_v2`: the context has the additions, the
+    /// selected tier's features are there, and the policy allows a
+    /// secondary. `enables`: the target tier and inner family a target
+    /// update selects.
+    pub(crate) fn secondary_gate(
+        &self,
+        selects: Option<(Tier, Family)>,
+        enabling: bool,
+    ) -> Result<(), OwnerError> {
+        let Some(extras) = self.extras else {
+            return Err(OwnerError::UnsupportedAdapter);
+        };
+        if let Some((tier, inner)) = selects {
+            if !extras.routed || !tier_supported(tier, inner) {
+                return Err(OwnerError::UnsupportedAdapter);
+            }
+        }
+        if enabling && self.settings.policy == Policy::Required {
+            return Err(OwnerError::UnsupportedAdapter);
+        }
+        Ok(())
+    }
+
+    /// How many evidence generations an entry at `now` may spend before an
+    /// update commits (contract section 13.4, U7), from the same locked
+    /// inputs and changing nothing: one if the session the codec knows is
+    /// not the tunnel's or a due Noise timer may end it, one if a due
+    /// controller deadline may select the secondary.
+    fn entry_generations(&self, tunnel: &Tunn, now: u64) -> (bool, bool) {
+        let s = self.controller.status();
+        let known = s.binding.session;
+        let session = known != tunnel.pmtu_current_session().unwrap_or(0)
+            || (known != 0 && tunnel.pmtu_timer_wakeup() == Some(Duration::ZERO));
+        let select = s.tier == Tier::E
+            && self.controller.config().secondary.is_some()
+            && self.controller.next_deadline().is_some_and(|d| d.0 <= now);
+        (session, select)
+    }
+
+    fn secondary_call(
+        &mut self,
+        tunnel: &mut Tunn,
+        update: SecondaryUpdate,
+        now: MonotonicMillis,
+    ) -> Result<(), OwnerError> {
+        // U2, U3
+        let selects = match &update {
+            SecondaryUpdate::Target { target, .. } => Some((target.tier, target.inner_family())),
+            _ => None,
+        };
+        let enabling = !matches!(update, SecondaryUpdate::Disable);
+        self.secondary_gate(selects, enabling)?;
+        // U4
+        let current = self.secondary.as_ref().map(|a| a.target.tier);
+        match &update {
+            SecondaryUpdate::Target { target, credential } => {
+                target.check()?;
+                if (target.tier == Tier::R) != credential.is_some() {
+                    return Err(OwnerError::InvalidBounds);
+                }
+            }
+            SecondaryUpdate::Credential(_) if current != Some(Tier::R) => {
+                return Err(OwnerError::InvalidBounds);
+            }
+            SecondaryUpdate::Disable if current.is_none() => {
+                return Err(OwnerError::InvalidBounds);
+            }
+            _ => {}
+        }
+        // U5: the resulting secondary against the configured floor and
+        // bootstrap of the current path.
+        let result = match &update {
+            SecondaryUpdate::Target { target, .. } => Some(*target),
+            SecondaryUpdate::Credential(_) => self.secondary.as_ref().map(|a| a.target),
+            SecondaryUpdate::Disable => None,
+        };
+        if let Some(t) = result {
+            let config = Config {
+                secondary: Some(SecondaryConfig {
+                    tier: t.tier,
+                    inner_family: t.inner_family(),
+                    scope: t.scope,
+                    target: 1,
+                    credential: (t.tier == Tier::R).then_some(1),
+                }),
+                ..self.controller.config()
+            };
+            if !config.secondary_accepted() {
+                return Err(OwnerError::UnsupportedAdapter);
+            }
+        }
+        // U6
+        self.check_entry(tunnel, now)?;
+        // U7: nothing below may fail once the call is admitted.
+        if self.stopped.is_some() {
+            return Err(OwnerError::Unavailable);
+        }
+        let (session, select) = self.entry_generations(tunnel, now.0);
+        let s = self.controller.status();
+        let spent = 1 + u64::from(session) + u64::from(select);
+        let token = self
+            .extras
+            .and_then(|e| e.last_target.checked_add(1))
+            .ok_or(OwnerError::Busy)?;
+        if s.secondary_generation == u64::MAX || s.binding.evidence.checked_add(spent).is_none() {
+            return Err(OwnerError::Busy);
+        }
+        let entry_nonce = match session {
+            true => Some(self.nonce().ok_or(OwnerError::Entropy)?),
+            false => None,
+        };
+        let nonce = self.nonce().ok_or(OwnerError::Entropy)?;
+        let epoch = match result {
+            Some(t) => {
+                let e = Epoch::draw(t.tier, self.entropy.as_mut());
+                Some(e.ok_or(OwnerError::Entropy)?)
+            }
+            None => None,
+        };
+        let (target, credential) = match update {
+            SecondaryUpdate::Target { target, credential } => (
+                Some((target, token)),
+                credential.map(SecondaryCredential::derive).transpose()?,
+            ),
+            SecondaryUpdate::Credential(c) => (
+                self.secondary.as_ref().map(|a| (a.target, a.token)),
+                Some(c.derive()?),
+            ),
+            SecondaryUpdate::Disable => (None, None),
+        };
+        // Admitted.
+        self.prepared_nonces.extend(entry_nonce);
+        let entered = self.enter(tunnel, now);
+        self.prepared_nonces.clear();
+        let now = entered?;
+        if self.stopped.is_some() {
+            return Err(OwnerError::Unavailable);
+        }
+        self.commit_secondary(target, credential, epoch, nonce, now)
+    }
+
+    /// One same-path configuration change (contract section 9.4b): E
+    /// restarts, every unsent output is canceled, nothing is raised. Never a
+    /// selection or readiness event.
+    fn commit_secondary(
+        &mut self,
+        target: Option<(SecondaryTarget, u64)>,
+        credential: Option<ResponderCredential>,
+        epoch: Option<Epoch>,
+        nonce: [u8; 16],
+        now: u64,
+    ) -> Result<(), OwnerError> {
+        let reason = match (&target, &self.secondary) {
+            (None, _) => OwnerReason::Config,
+            (Some((_, token)), Some(a)) if a.token == *token => OwnerReason::CredentialChanged,
+            _ => OwnerReason::TargetChanged,
+        };
+        let next = target.map(|(target, token)| Secondary::new(target, token, credential));
+        let config = Config {
+            secondary: next.as_ref().map(Secondary::config),
+            ..self.controller.config()
+        };
+        let event = Event::SecondaryChanged {
+            config,
+            epoch_nonce: nonce,
+        };
+        // A secondary the current path could not carry left the controller's
+        // configuration at that path change; removing it is still an update.
+        let removes_stopped = next.is_none() && self.controller.config().secondary.is_none();
+        let at = MonotonicMillis(now);
+        let a = match removes_stopped {
+            true => self.controller.stopped_secondary_removed(at, event),
+            false => self.controller.on_event(at, event),
+        };
+        let error = a.error;
+        if error.is_some_and(|e| e != EventError::TimeOverflow) {
+            // Unreachable after U7; nothing was committed.
+            self.absorb(now, a);
+            return Err(OwnerError::Unavailable);
+        }
+        self.pending_probe = None;
+        let canceled = a.cancellation.map(|c| c.handle);
+        self.absorb(now, a);
+        if let Some(h) = canceled {
+            self.retire(h, now);
+        }
+        for class in Class::ALL {
+            if self.unsent(class) {
+                self.cancel(class, reason, now);
+            }
+        }
+        match next {
+            Some(mut next) => {
+                next.spare = epoch;
+                if let (Some(e), Some(old)) = (self.extras.as_mut(), self.secondary.take()) {
+                    // Retained for claiming only (section 6.2); the replaced
+                    // credential goes with `old`.
+                    e.last_target = e.last_target.max(old.token);
+                    next.epochs = old.epochs;
+                    next.pending = old.pending;
+                    next.sink = old.sink;
+                    next.reverse_envelope_u = old.reverse_envelope_u;
+                }
+                if let Some(e) = self.extras.as_mut() {
+                    e.last_target = e.last_target.max(next.token);
+                }
+                self.secondary = Some(next);
+                self.sync_secondary(now);
+            }
+            None => {
+                // The claim filter, the retained epoch and the fragment sink
+                // go at once (SU-D, SU-E).
+                self.secondary = None;
+                self.ctx.set_claim(None);
+            }
+        }
+        match error {
+            Some(_) => Err(OwnerError::Unavailable),
+            None => Ok(()),
+        }
+    }
+
+    // -------------------------------------------------------- size reports
+
+    /// Whether this owner takes host size reports at all.
+    pub(crate) fn hint_gate(&self) -> Result<(), OwnerError> {
+        match self.extras {
+            Some(e) if e.host_reports => Ok(()),
+            _ => Err(OwnerError::UnsupportedAdapter),
+        }
+    }
+
+    /// The owner's facts of the classifier's flow. The controller supplies
+    /// path, family, headers, operational and floor. The host's path token
+    /// names the socket: a report names the token of the socket it came from.
+    fn hint_flow(&self) -> HintFlow {
+        let facts = &self.path.facts;
+        let (_, floor) = family_bases(facts.family, facts.ip_header_bytes).unwrap_or((1200, 548));
+        HintFlow {
+            active: self.stopped.is_none(),
+            hints_enabled: self.extras.is_some_and(|e| e.host_reports),
+            shared_socket: facts.qualification_bits & QUAL_DIRECT_UDP == 0,
+            family: facts.family,
+            ip_headers: facts.ip_header_bytes,
+            path: self.path.internal,
+            socket: facts.path_generation,
+            endpoint: self.path.endpoint,
+            operational: None,
+            floor: UdpPayloadBytes::new(floor).expect("a family floor is a valid U"),
+            window_ms: T_START_MS,
+        }
+    }
+
+    /// Record a fully Sent transport frame in the correlation ring from the
+    /// window kept when it was returned. The classifier reads only that
+    /// window, so the rest of the datagram, which the host held, is zero.
+    fn record_sent(&mut self, class: Class, out: &Output, accepted_at: u64) {
+        let (Some(window), Some(endpoint)) = (out.window, self.path.endpoint) else {
+            return;
+        };
+        if out.path != self.path.internal {
+            return;
+        }
+        let (handle, class) = match (class, out.internal) {
+            (Class::Initiated, Some(h)) => (h, SentClass::Initiated),
+            (Class::Initiated, None) => return,
+            (Class::Response, _) => (SendHandle(out.handle), SentClass::Response),
+            (Class::Ordinary, _) => (SendHandle(out.handle), SentClass::Ordinary),
+        };
+        let mut payload = vec![0u8; out.len as usize];
+        let at = usize::from(window.prefix);
+        match payload.get_mut(at..at + Window::LEN) {
+            Some(to) => to.copy_from_slice(&window.bytes),
+            None => return,
+        }
+        let binding = out
+            .binding
+            .unwrap_or_else(|| self.controller.status().binding);
+        let flow = self.hint_flow();
+        self.controller.record_hint_sent(
+            SentDatagram {
+                handle,
+                class,
+                transport_data: true,
+                accepted_bytes: out.len,
+                payload: &payload,
+                prefix_len: window.prefix,
+                binding,
+                socket: out.host_path,
+                endpoint,
+                sent_at: MonotonicMillis(accepted_at),
+            },
+            flow,
+        );
+    }
+
+    fn hint_call(
+        &mut self,
+        tunnel: &mut Tunn,
+        report: &HintReport<'_>,
+        now: MonotonicMillis,
+    ) -> Result<CallDisposition, OwnerError> {
+        self.hint_gate()?;
+        let local_code =
+            report.origin == HintOrigin::Local && (report.icmp_type != 0 || report.icmp_code != 0);
+        if local_code
+            || report.quote.len() > MAX_QUOTE
+            || report.socket == 0
+            || report.destination.port() == 0
+            || report.received_at.0 > now.0
+        {
+            return Err(OwnerError::InvalidBounds);
+        }
+        let errors = self.counters.controller_errors;
+        let now = self.enter(tunnel, now)?;
+        if self.stopped.is_some() || self.counters.controller_errors != errors {
+            // The entry itself ended the owner's discovery: not classified.
+            return Err(OwnerError::Unavailable);
+        }
+        let flow = self.hint_flow();
+        let (outcome, actions) = self
+            .controller
+            .ingest_hint(MonotonicMillis(now), flow, *report);
+        let failed = actions.error.is_some();
+        let canceled = actions.cancellation.map(|c| c.handle);
+        self.absorb(now, actions);
+        if let Some(h) = canceled {
+            self.retire(h, now);
+        }
+        match outcome {
+            _ if failed => Err(OwnerError::Unavailable),
+            Some(HintOutcome::Validated(_)) => Ok(CallDisposition::Output),
+            Some(HintOutcome::Rejected(_)) => Ok(CallDisposition::NoOutput),
+            None => Err(OwnerError::Unavailable),
+        }
+    }
+}
+
 // ------------------------------------------------------------------ outcomes
 
 impl Owner {
@@ -947,6 +2196,7 @@ impl Owner {
                 0
             },
             reason: self.stopped.unwrap_or_else(|| status_reason(&s)),
+            secondary: SecondaryDisposition::None,
         }
     }
 
@@ -980,7 +2230,54 @@ impl Owner {
         config: &OwnerConfig,
         path: &PathFacts,
         now: MonotonicMillis,
+        entropy: Box<dyn ControlEntropy + Send>,
+    ) -> Result<Owner, OwnerError> {
+        Self::attach_inner(tunnel, accounting, config, path, now, entropy, None)
+    }
+
+    /// [`Self::attach`] with the additions of `extras` (contract section
+    /// 13.4, C1..C5): everything is validated under every policy, disabled
+    /// included. `Ok(None)`: the policy is disabled; nothing was attached
+    /// and the credential copy is already wiped.
+    pub(crate) fn attach_extended(
+        tunnel: &mut Tunn,
+        accounting: &Arc<Accounting>,
+        config: &OwnerConfig,
+        extras: AttachExtras,
+        path: &PathFacts,
+        now: MonotonicMillis,
+        entropy: Box<dyn ControlEntropy + Send>,
+    ) -> Result<Option<Owner>, OwnerError> {
+        let settings = admit(tunnel, config, &extras, path)?;
+        if settings.policy == Policy::Disabled {
+            return Ok(None);
+        }
+        let secondary = match extras.secondary {
+            Some(target) => {
+                let credential = extras.credential.map(SecondaryCredential::derive);
+                Some(Secondary::new(target, 1, credential.transpose()?))
+            }
+            None => None,
+        };
+        let added = Added {
+            extras: Extras {
+                routed: extras.target_routed,
+                host_reports: extras.host_reports,
+                last_target: u64::from(secondary.is_some()),
+            },
+            secondary,
+        };
+        Self::attach_inner(tunnel, accounting, config, path, now, entropy, Some(added)).map(Some)
+    }
+
+    fn attach_inner(
+        tunnel: &mut Tunn,
+        accounting: &Arc<Accounting>,
+        config: &OwnerConfig,
+        path: &PathFacts,
+        now: MonotonicMillis,
         mut entropy: Box<dyn ControlEntropy + Send>,
+        added: Option<Added>,
     ) -> Result<Owner, OwnerError> {
         if config.profile_id != 1 {
             return Err(OwnerError::Unsupported);
@@ -1018,7 +2315,17 @@ impl Owner {
         // configuration spends neither.
         let nonce = fresh_nonce(entropy.as_mut())?;
         let token = accounting.next_attachment().ok_or(OwnerError::Busy)?;
-        let config_c = controller_config(&settings, &mandatory, token, path)?;
+        let (extras, mut secondary) = match added {
+            Some(a) => (Some(a.extras), a.secondary),
+            None => (None, None),
+        };
+        let mut config_c = controller_config(&settings, &mandatory, token, path)?;
+        if let Some(s) = secondary.as_mut() {
+            // Admitted (SZ-ACCEPT), so the controller accepts it.
+            config_c.secondary = Some(s.config());
+            let epoch = Epoch::draw(s.target.tier, entropy.as_mut());
+            s.spare = Some(epoch.ok_or(OwnerError::Entropy)?);
+        }
         let controller = Controller::new(config_c, nonce).map_err(|_| OwnerError::InvalidBounds)?;
         let sizes = codec_sizes(&settings, &mandatory, path)?;
         let ctx = PmtuControl::new(ControlConfig {
@@ -1037,7 +2344,7 @@ impl Owner {
         if !tunnel.pmtu_attach(&cap) {
             return Err(OwnerError::Busy);
         }
-        Ok(Owner {
+        let mut owner = Owner {
             cap,
             accounting: Arc::clone(accounting),
             entropy,
@@ -1076,9 +2383,15 @@ impl Owner {
             reported: None,
             legacy_pending: false,
             counters: Counters::default(),
+            extras,
+            secondary,
+            claimed_unmatched: 0,
             #[cfg(test)]
             draws: Vec::new(),
-        })
+        };
+        // The first epoch's discriminator is reserved before any traffic.
+        owner.sync_secondary(now.0);
+        Ok(owner)
     }
 
     /// Detach: cancel every owned output, release retained storage once and
@@ -1088,6 +2401,8 @@ impl Owner {
         self.outputs = [None, None, None];
         self.cancellations.clear();
         self.pending_probe = None;
+        // Drops the adapter, which wipes its credential and epoch keys.
+        self.secondary = None;
         self.leave_queue();
         self.release_retained();
         self.release_notice();
@@ -1141,7 +2456,7 @@ impl Owner {
     #[cfg(test)]
     pub(crate) fn fingerprint(&self) -> String {
         format!(
-            "{} {} {} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            "{} {} {} {:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
             self.last_now,
             self.profile,
             self.host_profile,
@@ -1160,7 +2475,54 @@ impl Owner {
             self.noise_wake,
             self.noise_retry_at,
             self.host_limits,
+            self.extras,
+            self.claimed_unmatched,
+            self.controller.hint_counters(),
+            self.secondary.as_ref().map(|a| {
+                let epochs: Vec<_> = a
+                    .epochs
+                    .iter()
+                    .map(|(g, f, e)| (*g, *f, e.label()))
+                    .collect();
+                (
+                    a.config(),
+                    epochs,
+                    a.spare.is_some(),
+                    a.pending.as_ref().map(|t| (t.retired, t.consumed)),
+                    a.sink,
+                    a.reverse_envelope_u,
+                )
+            }),
         )
+    }
+
+    /// The key identifier of the credential held now.
+    #[cfg(test)]
+    pub(crate) fn held_key(&self) -> Option<u32> {
+        let a = self.secondary.as_ref()?;
+        a.credential.as_ref().map(ResponderCredential::key_id)
+    }
+
+    /// Put one controller counter near its end.
+    #[cfg(test)]
+    pub(crate) fn set_controller_counter(&mut self, field: &str, value: u64) {
+        super::controller::set_test_counter(&mut self.controller, field, value);
+    }
+
+    /// The terminal stop itself, whatever its cause would be.
+    #[cfg(test)]
+    pub(crate) fn stop_for_test(&mut self) {
+        self.fail_closed(self.last_now, OwnerReason::Disabled);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_claimed_unmatched(&mut self, value: u32) {
+        self.claimed_unmatched = value;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recovery_cap(&self) -> u32 {
+        self.controller.test_recovery_cap().get()
     }
 
     /// The active path's host token and hard ceiling.
@@ -1348,6 +2710,14 @@ impl Owner {
                 .is_some_and(|(p, _)| p.handle == c.handle)
             {
                 self.pending_probe = None;
+            }
+            if let Some(t) = self
+                .secondary
+                .as_mut()
+                .and_then(|a| a.pending.as_mut())
+                .filter(|t| t.pending.probe().handle == c.handle)
+            {
+                t.retired = true;
             }
             // The controller canceled its initiated request: an unsent or
             // blocked output for that handle is canceled before any send.
@@ -1555,7 +2925,7 @@ impl Owner {
         kind: Kind,
         internal: Option<SendHandle>,
         binding: Option<Binding>,
-        len: usize,
+        datagram: &[u8],
         deadline: Option<u64>,
         host_path: Option<u64>,
         now: u64,
@@ -1579,11 +2949,15 @@ impl Owner {
             host_profile: self.host_profile,
             session,
             data,
-            len: len as u32,
+            len: datagram.len() as u32,
             cap: CapClass::of(kind, tunnel.last_output_kind()),
             state: OutState::Ready,
             issued_at: now,
             deadline,
+            window: match self.extras.is_some_and(|e| e.host_reports) {
+                true => Window::of(kind, tunnel.last_output_kind(), self.s4(tunnel), datagram),
+                false => None,
+            },
         };
         self.outputs[class.index()] = Some(out);
         out
@@ -1828,6 +3202,7 @@ impl Owner {
         self.sync_session(tunnel, now);
         self.event(now, Event::Tick);
         self.expire_outputs(tunnel, now);
+        self.sync_secondary(now);
         // An Activate demand that ended -- lapsed, satisfied by a session or
         // taken over by Noise -- is released here, at this call's time and
         // before its action, whichever call comes first: a new Activate is
@@ -1924,6 +3299,7 @@ impl Owner {
             if self.noise_retry_at.is_some_and(|r| r <= now) {
                 self.noise_retry_at = None;
             }
+            self.sync_secondary(now);
             self.noise_wake = self.noise_wake_at(tunnel, now);
         }
     }
@@ -2016,7 +3392,7 @@ impl Owner {
                     Kind::Data,
                     None,
                     None,
-                    len,
+                    &dst[..len],
                     None,
                     None,
                     now,
@@ -2201,7 +3577,7 @@ impl Owner {
                             Kind::Fragment,
                             None,
                             None,
-                            len,
+                            &dst[..len],
                             None,
                             None,
                             now,
@@ -2261,7 +3637,7 @@ impl Owner {
             Kind::Handshake,
             None,
             None,
-            len,
+            &dst[..len],
             None,
             None,
             now,
@@ -2459,6 +3835,13 @@ impl Owner {
         if let Some(evidence) = report.evidence {
             self.event(now, evidence.event());
         }
+        let mut secondary = SecondaryDisposition::None;
+        if let Some(rx) = report.secondary {
+            secondary = self.secondary_received(rx, &dst[..rx.ip_len], now);
+            event_flags |= flags::SECONDARY_CONSUMED;
+            // Consumed by the library: its plaintext is not the host's.
+            dst[..rx.len].fill(0);
+        }
         self.sync_session(tunnel, now);
         if self.ctx_session() != session_before {
             event_flags |= flags::SESSION_CHANGED;
@@ -2499,7 +3882,7 @@ impl Owner {
                             kind,
                             None,
                             None,
-                            len,
+                            &dst[..len],
                             None,
                             host_path,
                             now,
@@ -2552,6 +3935,7 @@ impl Owner {
             Got::Nothing => self.outcome(Ok(CallDisposition::NoOutput)),
         };
         o.input_consumed = true;
+        o.secondary = secondary;
         o.event_flags |= event_flags;
         if self.ctx.response_pending()
             || self.pending_probe.is_some()
@@ -2574,6 +3958,7 @@ impl Owner {
         let nonce = self.nonce();
         match (config, nonce) {
             (Ok(config), Some(n)) => {
+                let config = self.with_secondary(config);
                 self.new_path(facts, internal, Some(source), config, n, now);
                 Ok(())
             }
@@ -2635,6 +4020,9 @@ impl Owner {
             endpoint,
         };
         self.max_token = self.max_token.max(facts.path_generation);
+        if let Some(a) = self.secondary.as_mut() {
+            a.reverse_envelope_u = None;
+        }
         // Tokens at or below the new current one are stale from now on; a
         // newer candidate keeps its binding.
         self.candidates.retain(|&(t, _)| t > facts.path_generation);
@@ -2871,29 +4259,30 @@ impl Owner {
         let encoded = {
             let mut shared = accounting.admission();
             let mut local = shared.rebased(acct, MonotonicMillis(now));
-            let r = tunnel
-                .pmtu_encode(
-                    &mut self.ctx,
-                    &mut local,
-                    EncodeInput {
-                        request: &request,
-                        emitted_at: MonotonicMillis(emitted),
-                        srtt_ms,
-                        limits,
-                        now: MonotonicMillis(now),
-                    },
-                    dst,
-                )
-                .map(|e| {
-                    (
-                        offset_of(base, e.bytes.as_ptr()),
-                        e.bytes.len(),
-                        e.serialized(),
-                        e.handle,
-                        e.binding,
-                        e.kind,
-                    )
-                });
+            let input = EncodeInput {
+                request: &request,
+                emitted_at: MonotonicMillis(emitted),
+                srtt_ms,
+                limits,
+                now: MonotonicMillis(now),
+            };
+            let r = match request.kind {
+                RequestKind::SecondaryReadiness | RequestKind::SecondaryProbe => {
+                    self.seal_secondary(tunnel, &mut local, input, dst)
+                }
+                _ => tunnel
+                    .pmtu_encode(&mut self.ctx, &mut local, input, dst)
+                    .map(|e| {
+                        (
+                            offset_of(base, e.bytes.as_ptr()),
+                            e.bytes.len(),
+                            e.serialized(),
+                            e.handle,
+                            e.binding,
+                            e.kind,
+                        )
+                    }),
+            };
             *shared = local.rebased(MonotonicMillis(now), acct);
             r
         };
@@ -2909,9 +4298,8 @@ impl Owner {
                 let kind = match kind {
                     RequestKind::Capability => Kind::CapReq,
                     RequestKind::Probe => Kind::Probe,
-                    RequestKind::SecondaryReadiness | RequestKind::SecondaryProbe => {
-                        unreachable!("the v1 owner only attaches the primary adapter")
-                    }
+                    RequestKind::SecondaryReadiness => Kind::SecondaryReadiness,
+                    RequestKind::SecondaryProbe => Kind::SecondaryProbe,
                 };
                 let out = self.store(
                     tunnel,
@@ -2920,7 +4308,7 @@ impl Owner {
                     kind,
                     Some(internal),
                     Some(binding),
-                    len,
+                    &dst[..len],
                     Some(request.local_deadline.0),
                     None,
                     now,
@@ -3000,7 +4388,7 @@ impl Owner {
                     Kind::ControlAck,
                     Some(internal),
                     None,
-                    len,
+                    &dst[..len],
                     None,
                     None,
                     now,
@@ -3058,7 +4446,7 @@ impl Owner {
             Kind::Timer,
             None,
             None,
-            len,
+            &dst[..len],
             None,
             None,
             now,
@@ -3104,7 +4492,7 @@ impl Owner {
             Kind::Drain,
             None,
             None,
-            len,
+            &dst[..len],
             None,
             None,
             now,
@@ -3300,6 +4688,15 @@ impl Owner {
     fn sent(&mut self, class: Class, out: &Output, accepted_at: u64, now: u64) {
         self.counters.sent += 1;
         let at = MonotonicMillis(accepted_at);
+        self.record_sent(class, out, accepted_at);
+        if let Some(t) = self
+            .secondary
+            .as_mut()
+            .and_then(|a| a.pending.as_mut())
+            .filter(|t| Some(t.pending.probe().handle) == out.internal)
+        {
+            t.accepted_at = Some(accepted_at);
+        }
         match (class, out.internal, out.binding) {
             (Class::Initiated, Some(h), Some(b)) => {
                 self.event(
@@ -3418,6 +4815,7 @@ impl Owner {
                 Some(Notice::Feedback { reserved, .. }) => *reserved,
                 _ => 0,
             };
+        let hints = self.controller.hint_counters();
         Ok(OwnerStatus {
             state: s.state,
             tier: s.tier,
@@ -3450,6 +4848,18 @@ impl Owner {
             observed_u: get(s.observed),
             outstanding_outputs: self.outputs.iter().flatten().count() as u32,
             inbound_base_seen: self.ctx.inbound_ready(),
+            secondary: s.secondary,
+            secondary_scope: self.secondary.as_ref().map(|a| a.target.scope),
+            secondary_generation: s.secondary_generation,
+            rr_upper_u: get(s.rr_upper),
+            local_bound_u: get(s.local_bound),
+            os_hint: s.os_hint,
+            search_bound_u: get(s.search_bound),
+            l_hint_cap_u: get(s.l_hint_cap),
+            reverse_envelope_u: self.secondary.as_ref().and_then(|a| a.reverse_envelope_u),
+            hints_applied: hints.applied_u32(),
+            hints_ignored: hints.ignored_total_u32(),
+            claimed_unmatched: self.claimed_unmatched,
         })
     }
 
@@ -3477,6 +4887,7 @@ impl Owner {
         codec_sizes(&self.settings, &self.mandatory, facts)?;
         let internal = self.path.internal.checked_add(1).ok_or(OwnerError::Busy)?;
         let nonce = self.nonce().ok_or(OwnerError::Entropy)?;
+        let config = self.with_secondary(config);
         self.new_path(*facts, internal, None, config, nonce, now);
         Ok(())
     }
@@ -3526,6 +4937,7 @@ impl Owner {
             self.cap.token,
             &self.path.facts,
         )?;
+        let config = self.with_secondary(config);
         let profile = self.profile.checked_add(1).ok_or(OwnerError::Busy)?;
         // Drawn before `enter`, so a failed draw moves nothing either.
         let nonce = self.nonce().ok_or(OwnerError::Entropy)?;
@@ -3663,6 +5075,28 @@ impl Owner {
         self.refresh_wake(tunnel);
         r
     }
+
+    pub(crate) fn secondary(
+        &mut self,
+        tunnel: &mut Tunn,
+        update: SecondaryUpdate,
+        now: MonotonicMillis,
+    ) -> Result<(), OwnerError> {
+        let r = self.secondary_call(tunnel, update, now);
+        self.refresh_wake(tunnel);
+        r
+    }
+
+    pub(crate) fn hint(
+        &mut self,
+        tunnel: &mut Tunn,
+        report: &HintReport<'_>,
+        now: MonotonicMillis,
+    ) -> Result<CallDisposition, OwnerError> {
+        let r = self.hint_call(tunnel, report, now);
+        self.refresh_wake(tunnel);
+        r
+    }
 }
 
 // ------------------------------------------------------------------ safe Rust wrapper
@@ -3750,6 +5184,108 @@ impl<'t> PmtuTunnel<'t> {
             tunnel,
             owner: Some(owner),
         }))
+    }
+
+    /// [`Self::attach`] with a configured secondary target, host size
+    /// reports, or both (contract section 13.5). The whole configuration is
+    /// validated under every policy; `Ok(None)` is the disabled policy, with
+    /// nothing attached and the credential copy wiped.
+    ///
+    /// ```no_run
+    /// use boringtun::noise::Tunn;
+    /// use boringtun::pmtu::hints::{HintOrigin, HintReport};
+    /// use boringtun::pmtu::{
+    ///     AttachExtras, CallDisposition, MonotonicMillis, OwnerConfig, OwnerError, PathFacts,
+    ///     PmtuTunnel, SecondaryCredential, SecondaryScope, SecondaryTarget, SecondaryUpdate,
+    ///     Tier,
+    /// };
+    /// fn drive(
+    ///     tunn: &mut Tunn,
+    ///     config: &OwnerConfig,
+    ///     path: &PathFacts,
+    ///     secret: &[u8; 32],
+    /// ) -> Result<(), OwnerError> {
+    ///     let target = SecondaryTarget {
+    ///         tier: Tier::R,
+    ///         scope: SecondaryScope::TunnelHost,
+    ///         source: "10.77.0.2".parse().unwrap(),
+    ///         target: "10.77.0.1".parse().unwrap(),
+    ///         port: 4797,
+    ///     };
+    ///     let extras = AttachExtras {
+    ///         secondary: Some(target),
+    ///         credential: Some(SecondaryCredential::new(1, secret)?),
+    ///         target_routed: true,
+    ///         host_reports: true,
+    ///     };
+    ///     let now = MonotonicMillis(0);
+    ///     let Some(mut pmtu) = PmtuTunnel::attach_with_secondary(tunn, config, extras, path, now)?
+    ///     else {
+    ///         return Ok(());
+    ///     };
+    ///     pmtu.secondary(SecondaryUpdate::Credential(SecondaryCredential::new(2, secret)?), now)?;
+    ///     let report = HintReport {
+    ///         socket: path.path_generation,
+    ///         destination: "192.0.2.1:51820".parse().unwrap(),
+    ///         message_too_large: true,
+    ///         origin: HintOrigin::Icmp,
+    ///         icmp_type: 3,
+    ///         icmp_code: 4,
+    ///         mtu: Some(1400),
+    ///         received_at: now,
+    ///         quote: &[],
+    ///     };
+    ///     let _validated = pmtu.hint(&report, now)? == CallDisposition::Output;
+    ///     let status = pmtu.status(now)?;
+    ///     let _ = (status.secondary, status.secondary_scope, status.os_hint);
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn attach_with_secondary(
+        tunnel: &'t mut Tunn,
+        config: &OwnerConfig,
+        extras: AttachExtras,
+        path: &PathFacts,
+        now: MonotonicMillis,
+    ) -> Result<Option<Self>, OwnerError> {
+        let owner = Owner::attach_extended(
+            tunnel,
+            Accounting::global(),
+            config,
+            extras,
+            path,
+            now,
+            Box::new(OsEntropy),
+        )?;
+        Ok(owner.map(move |owner| Self {
+            tunnel,
+            owner: Some(owner),
+        }))
+    }
+
+    /// Change the configured secondary: one same-path change that restarts
+    /// E and never raises a cap. The target is used only after E's terminal
+    /// failure. A refusal before admission changes nothing, the clock
+    /// included. `UnsupportedAdapter` on a context made by [`Self::attach`].
+    pub fn secondary(
+        &mut self,
+        update: SecondaryUpdate,
+        now: MonotonicMillis,
+    ) -> Result<(), OwnerError> {
+        let (o, t) = self.parts();
+        o.secondary(t, update, now)
+    }
+
+    /// Submit one outer size report from the socket whose path token is
+    /// `report.socket`. `Output`: validated; `NoOutput`: the classifier
+    /// rejected it. A report can only lower or delay; it confirms nothing.
+    pub fn hint(
+        &mut self,
+        report: &HintReport<'_>,
+        now: MonotonicMillis,
+    ) -> Result<CallDisposition, OwnerError> {
+        let (o, t) = self.parts();
+        o.hint(t, report, now)
     }
 
     fn parts(&mut self) -> (&mut Owner, &mut Tunn) {
