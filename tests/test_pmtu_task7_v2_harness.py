@@ -685,7 +685,10 @@ def hint_program(name, report, hold=80):
         for event, at in (("held", 41), ("released", hold - 29)):
             h.files["branch"].append({"event": event, "t": (WALL + (h.t + at) * 1000) / 1e6,
                                       "sha256": hashlib.sha256(ack).hexdigest(), "len": 136})
-        h.wait(hold)
+        h.wait(10)
+        h.receive(1372, event_flags=19)  # the peer's own search goes on meanwhile
+        h.status()
+        h.wait(hold - 10)
         h.receive(136, raw=ack, only=(), event_flags=3)
         if not report:
             h.state.update(confirmed_u=1472, operational_u=1472, pending=0, outstanding=0)
@@ -698,7 +701,8 @@ def hint_program(name, report, hold=80):
             h.call("hint", 2, 1, [rec("hint", raw)], quote=quote)
             h.state.update(hints_ignored=1)
             h.status()
-        h.send(h.write())  # the setup's own traffic, inside the attempt
+        h.send(h.output(136, 128))  # the setup's own traffic, inside the attempt
+        h.send(h.write())
         h.status()
         h.wait(1000)
         with h.clause("V2-09", "S1", "none", fixture):
@@ -1147,6 +1151,29 @@ def after(h, r, record=None, api=None):
 def received(h, r):
     """The socket record a read took its datagram from."""
     return h.records[h.records.index(r) - 1]
+
+
+def held_answer(h):
+    """The size-report attempt's read of the peer's held acknowledgement: the
+    one read, and the one reception, of the datagram the branch let go."""
+    key = "report" if h.name == "hint-report" else "no-hint-control"
+    note, = [b for b in h.files["branch"] if b["event"] == "released"]
+
+    def same(x):
+        raw = bytes.fromhex((x.get("src") or x).get("bytes", ""))
+        return (hashlib.sha256(raw).hexdigest(), len(raw)) == (note["sha256"], note["len"])
+    rows = of(h, "V2-09", "S1", "none", key)
+    got, = [x for x in rows if x["record"] == "recv" and same(x)]
+    read, = [x for x in rows if x.get("api") == READ and same(x)]
+    assert h.records.index(got) + 1 == h.records.index(read)
+    return read
+
+
+def peer_request(h):
+    """The peer's own request read inside the attempt: no part of the proof."""
+    key = "report" if h.name == "hint-report" else "no-hint-control"
+    read, = [r for r in of(h, "V2-09", "S1", "none", key, api="read") if r is not held_answer(h)]
+    return read
 
 
 def carrier(h, r, raw):
@@ -2489,7 +2516,7 @@ class EvaluatorTest(unittest.TestCase):
         key = ("V2-09", "S1", "none", "report")
 
         def canceled(h):
-            r = of(h, *key, api="read")[0]
+            r = held_answer(h)
             at = h.records.index(r)
             h.records.insert(at, copy.deepcopy(r))
             c = h.records[at]
@@ -2580,7 +2607,7 @@ class EvaluatorTest(unittest.TestCase):
             return after(h, probe(h, n), api=EVENT)
 
         def answer_(h):
-            return of(h, *key(h.name[5:].replace("control", "no-hint-control")), api="read")[-1]
+            return held_answer(h)
 
         def short(h):
             event_word(sent(h), actual_u=1471)
@@ -2743,6 +2770,20 @@ class EvaluatorTest(unittest.TestCase):
         def still_pending(h):
             poke(after(h, hint(h), api=STATUS)["out"], "status2", pending=1)
 
+        def settled_before(h):
+            poke(after(h, sent(h), api=STATUS)["out"], "status2", pending=0)
+
+        def another_size(h):
+            for x in of(h, *key("report"), api="status"):
+                poke(x["out"], "status2", confirmed_u=1192)
+
+        def counted_twice(h):
+            for x in of(h, *key("report"), api="status")[2:]:
+                poke(x["out"], "status2", hints_applied=2)
+
+        def left_pending(h):
+            poke(after(h, answer_(h), api=STATUS)["out"], "status2", pending=1)
+
         def other_lease(h):
             poke(after(h, hint(h), api=STATUS)["out"], "status2", confirmation_due=1)
 
@@ -2755,6 +2796,7 @@ class EvaluatorTest(unittest.TestCase):
             drop(h, [second(h)])
 
         def second_sent_first(h):
+            second(h)["now"] = hint(h)["now"]
             behind(h, after(h, hint(h), api=STATUS), second(h))
 
         def larger(h):
@@ -2771,6 +2813,10 @@ class EvaluatorTest(unittest.TestCase):
                 (conf.FAIL, "the submitted report is not the socket's", other_mtu),
                 (conf.FAIL, "the report did not retire the request", still_pending),
                 (conf.FAIL, "the report changed the confirmation", other_lease),
+                (conf.FAIL, "the request was not pending before the report", settled_before),
+                (conf.FAIL, "the report changed the confirmation", another_size),
+                (conf.FAIL, "the report was not counted once", counted_twice),
+                (conf.FAIL, "a retired request's answer left it pending", left_pending),
                 (conf.INCOMPLETE, "the answer was read before the report",
                  answered_before_the_report),
                 (conf.INCOMPLETE, "no second Sent of the retired handle", no_second_sent),
@@ -2785,8 +2831,9 @@ class EvaluatorTest(unittest.TestCase):
             r = [x for x in of(h, *key("no-hint-control"), api="status")
                  if h.records.index(x) < h.records.index(answer_(h))][-1]
             poke(r["out"], "status2", pending=0)
-        self.expect(conf.FAIL, instance(*key("no-hint-control")), control_settled, "hint-control",
-                    "the request was not pending before its answer")
+        for edit in (control_settled, settled_before):
+            self.expect(conf.FAIL, instance(*key("no-hint-control")), edit, "hint-control",
+                        "the request was not pending before its answer")
 
         def reported_after_all(h):
             """The control's own search never learns of the report."""
@@ -2803,7 +2850,7 @@ class EvaluatorTest(unittest.TestCase):
             key = ("V2-09", "S1", "none", "report" if h.name == "hint-report"
                    else "no-hint-control")
             asked = calls(h, POLL, kind=1, event_flags=32 | conf.EV_PROBE)
-            first, read = asked[1], of(h, *key, api="read")[0]
+            first, read = asked[1], held_answer(h)
             sent = after(h, first, api=EVENT)
             out = {"request": first, "send": after(h, first, "send"), "Sent": sent,
                    "status after the Sent": after(h, sent, api=STATUS),
@@ -2847,6 +2894,56 @@ class EvaluatorTest(unittest.TestCase):
                 steps(h)["status after the Sent"]["subject"] = "ctx-9"
                 h.records.insert(1, made)
             self.expect(conf.INCOMPLETE, inst, on_another_context, program, "of one context")
+
+            def unrelated(h):
+                """A selector control: the peer's own request and its read."""
+                x = peer_request(h)
+                self.assertNotEqual(x["src"]["len"], conf.ACK_U)
+                for y in (received(h, x), x):
+                    lend(y, **others[0][1])
+            self.expect(conf.PASS, inst, unrelated, program)
+            if program == "hint-control":  # its status is the one before the answer
+                self.expect(conf.INCOMPLETE, inst,
+                            lambda h: lend(after(h, peer_request(h), api=STATUS), **others[0][1]),
+                            program, "no status right before the answer")
+
+            def gaps(h):
+                """Where one more call may come between a step and the status
+                next to it, and whether the proof rests on that status."""
+                at, control = steps(h), h.name == "hint-control"
+                last = [x for x in of(h, *conf.key_of(inst), api="status")
+                        if h.records.index(x) < h.records.index(at["read"])][-1]
+                out = {"after the Sent": (at["Sent"], control),
+                       "before the answer": (last, control),
+                       "after the answer": (at["read"], True)}
+                if not control:
+                    out.update({"before the report": (at["status after the Sent"], True),
+                                "after the report": (at["report"], True)})
+                return out
+
+            def setup_status(h, step):
+                x = copy.deepcopy(step if step.get("api") == STATUS else after(h, step, api=STATUS))
+                lend(x, **others[0][1])
+                behind(h, step, x)
+
+            def setup_poll(h, step):
+                """A poll that had nothing to do, made between the two."""
+                x = copy.deepcopy(next(r for r in h.records if r.get("api") == POLL))
+                x.update({"now": step["now"], "return": 1})
+                poke(x["out"], "result2", kind=0, handle=0, output_len=0, event_flags=0)
+                x["dst"].update(output="", clean=True)
+                behind(h, step, x)
+
+            def own_poll(h, step):
+                setup_poll(h, step)
+                lend(after(h, step), **{k: step[k] for k in others[0][1]})
+            for gap, (_, needed) in gaps(self.ev.hosts[program]).items():
+                for insert in (setup_status, setup_poll, own_poll):
+                    lost = needed and insert is not setup_status
+                    with self.subTest((program, gap, insert.__name__)):
+                        self.expect(conf.INCOMPLETE if lost else conf.PASS, inst,
+                                    lambda h: insert(h, gaps(h)[gap][0]), program,
+                                    "no status right " + gap if lost else "")
 
             def borrowed_and_short(h):
                 lend(steps(h)["Sent"], **others[0][1])
@@ -3408,7 +3505,11 @@ class CommandTest(unittest.TestCase):
             h = Host.__new__(Host)
             with open(path) as f:
                 h.records = [json.loads(x) for x in f]
-            h.name = program
+            h.name, h.files = program, {}
+            notes = os.path.join(ev, "programs", program, "branch.jsonl")
+            if os.path.exists(notes):
+                with open(notes) as f:
+                    h.files["branch"] = [json.loads(x) for x in f]
             edit(h)
             with open(path, "w", newline="\n") as f:
                 f.writelines(json.dumps(r) + "\n" for r in h.records)
@@ -3588,11 +3689,9 @@ class CommandTest(unittest.TestCase):
                               report)),
             "no-replacement-event": (3, on(replacement_event, report)),
             "immediate-replacement": (1, on(lambda h: both_arms(h, 2).update(
-                now=[r for r in of(h, "V2-09", "S1", "none", "report", api="read")][0]["now"]),
-                report)),
-            "wrong-binding": (1, on(lambda h: poke(after(h, of(
-                h, "V2-09", "S1", "none", "report", api="read")[0], api=STATUS)["out"], "status2",
-                path=999), report))}
+                now=held_answer(h)["now"]), report)),
+            "wrong-binding": (1, on(lambda h: poke(after(h, held_answer(h), api=STATUS)["out"],
+                                                  "status2", path=999), report))}
 
     def second_review_cases(self):
         """The second review's altered copies, chosen by meaning."""
@@ -3614,10 +3713,6 @@ class CommandTest(unittest.TestCase):
                 x.update(before=x["before"][:32], after=x["after"][:32])
             return edit
 
-        def answer(h):
-            key = "report" if h.name == "hint-report" else "no-hint-control"
-            return of(h, "V2-09", "S1", "none", key, api="read")[0]
-
         def polled(h):
             return [r for r in calls(h, POLL, kind=1, event_flags=32 | conf.EV_SECONDARY
                                      | conf.EV_PROBE) if h.records.index(r)
@@ -3635,12 +3730,12 @@ class CommandTest(unittest.TestCase):
         for name, program, pick in (
                 ("request-send", report, lambda h: after(h, probe(h, 1), "send")),
                 ("request-sent", report, lambda h: after(h, probe(h, 1), api=EVENT)),
-                ("answer-reception", report, lambda h: received(h, answer(h))),
-                ("second-sent", report, lambda h: after(h, answer(h), api=EVENT)),
+                ("answer-reception", report, lambda h: received(h, held_answer(h))),
+                ("second-sent", report, lambda h: after(h, held_answer(h), api=EVENT)),
                 ("replacement-send", report, lambda h: after(h, probe(h, 2), "send")),
                 ("replacement-sent", report, lambda h: after(h, probe(h, 2), api=EVENT)),
                 ("control-sent", control, lambda h: after(h, probe(h, 1), api=EVENT)),
-                ("control-reception", control, lambda h: received(h, answer(h)))):
+                ("control-reception", control, lambda h: received(h, held_answer(h)))):
             out["as-setup-" + name] = 3, on(program, lent(pick)), "is not of this attempt"
         for program in (report, control):
             out["held-length-" + program] = (1, noted(program, lambda b: b.update(len=1)),

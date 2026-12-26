@@ -2530,9 +2530,17 @@ BOTTLENECK = 1400
 LEASE = ("confirmed_u", "operational_u", "confirmation_due", "evidence_expiry")
 
 
-def reported_at(o):
-    """Where the attempt first reports its output."""
-    return o["events"][0]["seq"] if o["events"] else o["seq"]
+def beside(j, p, rows, r, step, what):
+    """The attempt's own successful status next to `r` in the order the
+    program made its calls: after it (`step` 1) or before it (-1). Only
+    status calls of others, which change nothing, may stand between."""
+    own = {id(x) for x in rows}
+    near = [x for x in p.records if x["record"] == "call" and (x["seq"] - r["seq"]) * step > 0
+            and (id(x) in own or op_of(x) != "status")]
+    x = near[0 if step > 0 else -1] if near else {}
+    b = body_of(x) if op_of(x) == "status" and x["return"] == 0 else None
+    j.need(b, "no status right %s %s" % ("after" if step > 0 else "before", what))
+    return b
 
 
 def judge_report(j, inst, p, rows, run):
@@ -2551,14 +2559,16 @@ def judge_report(j, inst, p, rows, run):
             s["hints_applied"] or s["os_hint_grade"] or s["value_flags2"] & 36
             for _, s in statuses(p.records)), "a report reached the control")
         r = released(j, p, rows, o, accepted, marks)
-        was = [s for x, s in statuses(rows) if r and reported_at(o) < x["seq"] < r["seq"]]
-        after = [s for x, s in statuses(rows) if r and x["seq"] > r["seq"]]
-        if r and j.need(was and after, "no status on both sides of the answer"):
-            j.check(was[-1]["pending"] == 1 and was[-1]["confirmed_u"] < o["u"],
+        sent = accepted is not None and beside(j, p, rows, o["events"][0]["rec"], 1, "the Sent")
+        was = r and beside(j, p, rows, r, -1, "the answer")
+        after = r and beside(j, p, rows, r, 1, "the answer")
+        for s in filter(None, (sent, was)):
+            j.check(s["pending"] == 1 and s["confirmed_u"] < o["u"],
                     "the request was not pending before its answer")
-            j.check((after[0]["confirmed_u"], after[0]["operational_u"], after[0]["pending"])
+        if after:
+            j.check((after["confirmed_u"], after["operational_u"], after["pending"])
                     == (e["confirmed_u"], e["confirmed_u"], 0),
-                    "the answer confirmed U %d" % after[0]["confirmed_u"])
+                    "the answer confirmed U %d" % after["confirmed_u"])
         return
     control = next(i for i in run.manifest["instances"] if i["case"] == "V2-09"
                    and i["fixture"] == "no-hint-control")
@@ -2579,30 +2589,29 @@ def judge_report(j, inst, p, rows, run):
                 and o["now"] <= v["received_at"] <= h["now"],
                 "the submitted report is not the socket's")
     j.check(h["return"] == 0, "the report returned %s" % h["return"])
-    a, b = around(j, rows, h, "the report")
-    if not a:
-        return
-    j.need(not o["events"] or a[0]["seq"] > reported_at(o),
-           "no status between the Sent and the size report")
-    settled, a, b = b[0]["seq"], a[1], b[1]
-    j.check((a["pending"], b["pending"]) == (1, 0), "the report did not retire the request")
-    j.check((b["os_hint_grade"], b["os_hint_u"], b["search_bound_u"], b["hints_applied"],
-             b["hints_ignored"]) == (e["grade"], e["raw_u"], e["grid_u"], a["hints_applied"] + 1,
-                                     a["hints_ignored"]) and b["value_flags2"] & 36 == 36,
-            "the report gave grade %d, raw %d, bound %d" % (b["os_hint_grade"], b["os_hint_u"],
-                                                            b["search_bound_u"]))
-    j.check(b["confirmed_u"] == e["confirmed_u"] and all(a[k] == b[k] for k in LEASE),
-            "the report changed the confirmation")
+    a, b = beside(j, p, rows, h, -1, "the report"), beside(j, p, rows, h, 1, "the report")
+    if a:
+        j.check(a["pending"] == 1, "the request was not pending before the report")
+    if b:
+        j.check(b["pending"] == 0, "the report did not retire the request")
+        j.check((b["os_hint_grade"], b["os_hint_u"], b["search_bound_u"]) == (
+            e["grade"], e["raw_u"], e["grid_u"]) and b["value_flags2"] & 36 == 36,
+            "the report gave grade %d, raw %d, bound %d" % (
+                b["os_hint_grade"], b["os_hint_u"], b["search_bound_u"]))
+        j.check(b["confirmed_u"] == e["confirmed_u"], "the report changed the confirmation")
+    if a and b:
+        j.check((b["hints_applied"], b["hints_ignored"]) == (
+            a["hints_applied"] + 1, a["hints_ignored"]), "the report was not counted once")
+        j.check(all(a[k] == b[k] for k in LEASE), "the report changed the confirmation")
     r = released(j, p, rows, o, accepted, marks, h)
     if r:
         j.need(r["seq"] > h["seq"], "the answer was read before the report")
-        j.need(settled < r["seq"], "no status between the report and the answer")
-        after = [(y["seq"], s) for y, s in statuses(rows) if y["seq"] > r["seq"]]
-        more = [x["seq"] for x in p.view.outputs() if x["seq"] > r["seq"] and x["flags"] & EV_PROBE]
-        if j.need(after and (not more or after[0][0] < more[0]),
-                  "no status between the answer and the replacement"):
-            j.check(all(s[k] == b[k] for _, s in after for k in LEASE + ("search_bound_u",))
-                    and after[0][1]["pending"] == 0,
+        c = beside(j, p, rows, r, 1, "the answer")
+        if c:
+            j.check(c["pending"] == 0, "a retired request's answer left it pending")
+        after = [s for y, s in statuses(rows) if y["seq"] > r["seq"]]
+        if b:
+            j.check(all(s[k] == b[k] for s in after for k in LEASE + ("search_bound_u",)),
                     "a retired request's answer changed the confirmation")
     j.check(not any(x and x.get("kind") == 6 and x["handle"] == o["handle"]
                     for x in map(body_of, p.records)), "a fully sent request was canceled")
