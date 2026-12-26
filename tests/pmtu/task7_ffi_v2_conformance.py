@@ -866,6 +866,56 @@ def shown_fields(record, raw):
             if at + width <= len(raw)}
 
 
+def allowed(part, width, legal):
+    """Whether the first bytes `part` of a little-endian value of `width`
+    bytes belong to one of the `legal` values: None when they may and the
+    rest is not shown."""
+    if len(part) == width:
+        return int.from_bytes(part, "little") in legal
+    if not part or any(v.to_bytes(width, "little").startswith(part) for v in legal):
+        return None
+    return False
+
+
+class Shown(dict):
+    """What `raw` shows of a record: the fields it covers whole, and of one
+    cut short whether it could still be a legal value."""
+
+    def __init__(self, record, raw):
+        dict.__init__(self, shown_fields(record, raw))
+        self.raw, self.at = raw, RECORDS[record]["fields"]
+
+    def part(self, name):
+        at, width = self.at[name]
+        return self.raw[at:at + width]
+
+    def allows(self, name, legal):
+        return allowed(self.part(name), self.at[name][1], legal)
+
+    def said(self, name):
+        """The field as a reason names it."""
+        if name in self:
+            return "%s %s" % (name, self[name])
+        return "%s beginning %s" % (name, self.part(name).hex())
+
+
+def broken(*allows):
+    """Whether any of these checks fails, as a rule asks it: one that cannot
+    be decided leaves the rule open unless another one fails."""
+    if False in allows:
+        return True
+    if None in allows:
+        raise LookupError("not shown")
+    return False
+
+
+def size_allowed(x, known):
+    """Whether the library takes a record of the size an input gives itself:
+    the one the driver noted, else the record's own first word."""
+    n, sizes = x.get("declared"), range(known, MAX_RECORD + 1)
+    return n in sizes if _int(n) else allowed(shown_bytes(x)[:4], 4, sizes)
+
+
 def shown_of(r, name, record):
     """What an input record shows, decoded. A record cut short still tells
     the fields its bytes cover."""
@@ -1105,9 +1155,9 @@ class Rules:
 
 
 def some(v, *names):
-    """Whether any of these fields is not zero; one that is not shown leaves
-    it open only while the others are."""
-    if any(any(v[n]) if isinstance(v[n], bytes) else v[n] for n in names if n in v):
+    """Whether any of these fields is not zero; one that is not shown whole
+    leaves it open only while no byte of any is."""
+    if any(any(v.part(n)) for n in names):
         return True
     if not set(names) <= set(v):
         raise KeyError(names)
@@ -1117,15 +1167,15 @@ def some(v, *names):
 def _record_rules(found, name, x, record, checks=(), tail=True):
     """The record phase of one input record."""
     raw = shown_bytes(x)
-    v, size = shown_fields(record, raw), RECORDS[record]["size"]
+    v, size = Shown(record, raw), RECORDS[record]["size"]
 
     def extension():
         n = x["declared"]
         return any(raw[size:n]) or size < n and not raw[n - 1:n] and raw[n]
     found.rules(
         "record", -2,
-        (name + "-version", lambda: v["abi_version"] != int(record[-1])),
-        (name + "-flags", lambda: v["flags"]),
+        (name + "-version", lambda: broken(v.allows("abi_version", (int(record[-1]),)))),
+        (name + "-flags", lambda: some(v, "flags")),
         (name + "-header-reserved", lambda: some(v, "header_reserved")),
         *[(name + "-reserved", lambda: some(v, "reserved"))]
         * ("reserved" in RECORDS[record]["fields"]),
@@ -1144,11 +1194,10 @@ def _target_rules(found, phase, v, tier):
     """The address, port and scope rules of a tier's own fields (C2/U4)."""
     found.rules(
         phase, -3,
-        ("scope", lambda: v.get("scope", 1) not in (1, 2) or v["inner_family"] != 4
-         or v["scope"] not in (1, 2)),
+        ("scope", lambda: broken(v.allows("scope", (1, 2)), v.allows("inner_family", (4,)))),
         ("target", lambda: not unicast4(v["target"]) or v["target"] == v["source"]),
         ("source", lambda: not unicast4(v["source"])),
-        ("port", lambda: v["port"] != 0 if tier == 3 else not 0 < v["port"] < 65536))
+        ("port", lambda: broken(v.allows("port", (0,) if tier == 3 else range(1, 65536)))))
 
 
 def _key_rules(found, phase, c):
@@ -1178,25 +1227,24 @@ def create_faults(r):
                        lambda: i["align"] % (8 if name == "out" else 4))
     for name, i, known in given:
         if name not in absent:
-            found.rule("M2", -1, name + "-size",
-                       lambda: not known <= i["declared"] <= MAX_RECORD)
+            found.rule("M2", -1, name + "-size", lambda: broken(size_allowed(i, known)))
     if out.get("view") == "backing":
         found.rule("M3", -1, "overlap", lambda: out["of"] in x
                    and 0 <= out["offset"] < x[out["of"]]["declared"])
     c = _record_rules(found, "config", cfg, "config2", (
-        ("hint-flags", lambda v: v["hint_features"] & ~1),
-        ("profile", lambda v: v["profile_id"] != 1)))
+        ("hint-flags", lambda v: broken(v.allows("hint_features", range(2)))),
+        ("profile", lambda v: broken(v.allows("profile_id", (1,))))))
     _credential_rules(found, cr)
     p = {} if "path" in absent else _record_rules(found, "path", pth, "path1")
     if "credential" in r:
         found.rules("C1", -1, ("credential-missing", lambda: not cr and c["tier"] == 2),
-                    ("credential-unexpected", lambda: cr and c["tier"] != 2))
-    found.rule("C2", -3, "value", lambda: c.get("policy", 0) > 2
-               or c.get("family", 4) not in (4, 6) or c["tier"] not in (0, 2, 3)
-               or c["policy"] > 2 or c["family"] not in (4, 6))
+                    ("credential-unexpected", lambda: cr and broken(c.allows("tier", (2,)))))
+    found.rule("C2", -3, "value", lambda: broken(
+        c.allows("policy", range(3)), c.allows("family", (4, 6)), c.allows("tier", (0, 2, 3))))
     if "path" not in absent:
         found.rule("C2", -3, "path-value", lambda: not p.get("path", 1) or not p.get("profile", 1)
-                   or p["family"] != c["family"] or not p["path"] or not p["profile"]
+                   or broken(p.allows("family", (c["family"],))) or not p["path"]
+                   or not p["profile"]
                    or p["hard_u"] + p["ip_header"] + 8 > 1500)
     if c.get("tier") == 0:
         found.rule("C2", -3, "inactive-field", lambda: some(
@@ -1232,7 +1280,7 @@ def update_faults(r, subject, clock):
     found.rule("M1", -1, "update-misaligned", lambda: up["align"] % 4)
     if cr:
         found.rule("M1", -1, "credential-misaligned", lambda: cr["align"] % 4)
-    found.rule("M2", -1, "update-size", lambda: not 80 <= up["declared"] <= MAX_RECORD)
+    found.rule("M2", -1, "update-size", lambda: broken(size_allowed(up, 80)))
     if cr:
         found.rule("M2", -1, "credential-size",
                    lambda: not CREDENTIAL_SIZE <= cr["declared"] <= MAX_RECORD)
@@ -1241,7 +1289,7 @@ def update_faults(r, subject, clock):
     # In a shared allocation the extension is the credential's own header.
     shared = bool(cr and ("of" in cr or "offset" in cr))
     v = _record_rules(found, "update", up, "secondary2",
-                      (("unknown-mask", lambda v: v["mask"] & ~7),),
+                      (("unknown-mask", lambda v: broken(v.allows("mask", range(8)))),),
                       tail="credential" in r and not shared)
     _credential_rules(found, cr)
     mask = v.get("mask")
@@ -1252,7 +1300,7 @@ def update_faults(r, subject, clock):
         found.found.append(("U2", "kind", -10))
         return found
     cfg = next((i for i in _views(subject) if i.get("name") == "config"), {})
-    cfg = shown_fields("config2", shown_bytes(cfg))
+    cfg = Shown("config2", shown_bytes(cfg))
     if mask is None:
         found.whole = False
         return found
@@ -1266,7 +1314,7 @@ def update_faults(r, subject, clock):
     if mask == 4:
         found.rule("U4", -3, "nothing-configured", lambda: not cfg["tier"])
     if mask & 1:
-        found.rule("U4", -3, "value", lambda: v["tier"] not in (2, 3))
+        found.rule("U4", -3, "value", lambda: broken(v.allows("tier", (2, 3))))
         if tier in (2, 3):
             _target_rules(found, "U4", v, tier)
         found.rule("U4", -3, "r-target-only", lambda: not mask & 2 and v["tier"] == 2)
@@ -1275,7 +1323,7 @@ def update_faults(r, subject, clock):
             v, "tier", "scope", "inner_family", "port", "target", "source"))
     if mask & 2 and cr:
         found.rule("U4", -3, "credential-tier",
-                   lambda: (v if mask & 1 else cfg)["tier"] != 2)
+                   lambda: broken((v if mask & 1 else cfg).allows("tier", (2,))))
         _key_rules(found, "U4", cr)
     if mask & 3 and tier in (2, 3):
         found.rule("U5", -10, "size-admission",
@@ -1318,8 +1366,9 @@ EVENT_USES = {SENT: ("accepted", "actual_u"), WOULD_BLOCK: (), REFUSED: ("code",
 def header_faults(record, raw, declared):
     """What the shown bytes of a record break of the rules every record has:
     its own version, no flags, and an extension of zeros."""
-    v, own = shown_fields(record, raw), {"abi_version": int(record[-1]), "flags": 0}
-    return ["%s %d" % (k, v[k]) for k in own if v.get(k, own[k]) != own[k]] \
+    v = Shown(record, raw)
+    return [v.said(k) for k, own in (("abi_version", int(record[-1])), ("flags", 0))
+            if v.allows(k, (own,)) is False] \
         + ["header_reserved bytes"] * any(raw[12:16]) \
         + ["an extension that is not zero"] * any(raw[RECORDS[record]["size"]:declared])
 
@@ -1327,55 +1376,59 @@ def header_faults(record, raw, declared):
 def body_faults(record, raw):
     """And of its own record rules: reserved bytes, unknown bits and, inside
     a reception, the embedded path's header."""
-    v, fields = shown_fields(record, raw), RECORDS[record]["fields"]
-    out = ["%s bytes" % k for k in RESERVED
-           if k in fields and any(raw[fields[k][0]:sum(fields[k])])]
-    bits = dict(BITS, mask=7 if record == "secondary2" else 3)
-    out += ["%s %d" % (k, v[k]) for k in bits if v.get(k, 0) & ~bits[k]]
-    out += ["%s %d" % (k, v[k]) for k, own in (("path_version", 1), ("path_flags", 0))
-            if v.get(k, own) != own]
-    return out
+    v = Shown(record, raw)
+    out = ["%s bytes" % k for k in RESERVED if k in v.at and any(v.part(k))]
+    legal = dict({k: range(b + 1) for k, b in BITS.items()}, path_version=(1,), path_flags=(0,),
+                 mask=range(8 if record == "secondary2" else 4))
+    return out + [v.said(k) for k in legal if k in v.at and v.allows(k, legal[k]) is False]
 
 
 def value_faults(record, raw):
     """And of the values the call checks before it does anything."""
-    v, out = shown_fields(record, raw), []
+    v, out, sizes = Shown(record, raw), [], range(1, MAX_U + 1)
 
-    def bad(k, ok):
-        if k in v and not ok(v[k]):
-            out.append("%s %s" % (k, v[k]))
+    def bad(k, legal):
+        if v.allows(k, legal) is False:
+            out.append(v.said(k))
 
-    def size(u):
-        return 1 <= u <= MAX_U
+    def zero(k):
+        if v.get(k) == 0:
+            out.append(v.said(k))
     if record == "limits1":
         for k in ("transport_u", "control_u", "candidate_u"):
-            bad(k, size)
+            bad(k, sizes)
     if record in ("path1", "rx1"):
-        bad("path", bool)
-        bad("profile", bool)
-        bad("hard_u", size)
+        zero("path")
+        zero("profile")
+        bad("hard_u", sizes)
         either = [*IP_HEADERS[4], *IP_HEADERS[6]]
-        bad("ip_header", lambda n: n in IP_HEADERS.get(v.get("family"), either))
+        bad("ip_header", IP_HEADERS.get(v.get("family"), either))
     if record in ("path1", "rx1", "config1"):
-        bad("family", lambda f: f in (4, 6))
+        bad("family", (4, 6))
     if record == "rx1":
-        bad("source_family", lambda f: f in (4, 6) and f == v["family"])
-        bad("source_port", lambda n: 0 < n < 65536)
+        bad("source_family", [f for f in (4, 6) if f == v.get("family")])
+        bad("source_port", range(1, 65536))
         if v.get("source_family") == 4 and any(raw[84:96]):
             out.append("source_address beyond IPv4")
     if record == "config1":
-        bad("policy", lambda n: n <= 2)
-    if record == "inner1" and "address_flags" in v:
+        bad("policy", range(3))
+    if record == "inner1" and v.part("address_flags"):
+        # The two known bits are in the first byte.
         out += ["%s its flags do not name" % k for k, bit in (("ipv4", 1), ("ipv6", 2))
-                if any(v[k]) and not v["address_flags"] & bit]
+                if any(v[k]) and not v.part("address_flags")[0] & bit]
     if record == "update1" and "mask" in v:
         for k, bit in (("padding_mtu", 1), ("keepalive_low", 2), ("keepalive_high", 2)):
-            bad(k, lambda n: not n or v["mask"] & bit)
-    if record == "event1" and "kind" in v:
-        bad("kind", EVENT_USES.__contains__)
+            if not v["mask"] & bit:
+                bad(k, (0,))
+    if record == "event1":
+        bad("kind", EVENT_USES)
         for k in ("code", "accepted", "actual_u", "limit_u"):
-            bad(k, lambda n: not n or k in EVENT_USES.get(v["kind"], (k,)))
-        bad("handle", lambda n: bool(n) == (v["kind"] != 6))
+            if k not in EVENT_USES.get(v.get("kind"), (k,)):
+                bad(k, (0,))
+        if v.get("kind") == 6:
+            bad("handle", (0,))
+        elif "kind" in v:
+            zero("handle")
     return out
 
 
@@ -1389,19 +1442,23 @@ def input_faults(api, ret, name, x):
     v2 = api.endswith("_v2")
     headers = ret not in (-1, -2)
     memory, bodies = (ret != -1, headers) if v2 else (headers, headers and ret != -3)
-    out = []
+    out, n = [], x.get("declared")
+    if memory and not _int(n) and size_allowed(x, KNOWN[api, name]) is False:
+        out.append("at %s bytes" % (int.from_bytes(raw[:4], "little") if len(raw) > 3
+                                    else "a size beginning " + raw[:4].hex()))
     if memory and _int(x.get("align")) and x["align"] % 4:
-        out.append("a misaligned address")
+        out.append("with a misaligned address")
     if (memory if v2 else bodies) and record == "rx1":
-        size = shown_fields(record, raw).get("path_size", 56)
-        out += ["path_size %d" % size] * (size != 56)
+        v = Shown(record, raw)
+        out += ["with " + v.said("path_size")] * (v.allows("path_size", (56,)) is False)
+    more = []
     if headers:
-        out += header_faults(record, raw, x["declared"] if _int(x.get("declared")) else len(raw))
+        more += header_faults(record, raw, n if _int(n) else len(raw))
     if bodies:
-        out += body_faults(record, raw)
+        more += body_faults(record, raw)
     if ret >= 0 or ret in ENTERED:
-        out += value_faults(record, raw)
-    return out
+        more += value_faults(record, raw)
+    return out + ["with " + why for why in more]
 
 
 def input_whole(x):
@@ -1444,12 +1501,12 @@ def check_inputs(j, r):
         what, n = "%s: input %s" % (where, i.get("name")), i.get("declared")
         j.check(i.get("unchanged") is not False and (b.startswith(a) or a.startswith(b)),
                 "%s changed" % what)
-        j.check(len(raw) < 4 or n in (None, struct.unpack("<I", raw[:4])[0]),
+        j.check(not _int(n) or allowed(raw[:4], 4, (n,) if 0 <= n < 1 << 32 else ()) is not False,
                 "%s declares another size" % what)
         j.check(ret == -1 or not _int(n) or KNOWN.get((api, i.get("name")), 16) <= n
                 <= MAX_RECORD, "%s was taken at %s bytes" % (what, n))
         for why in input_faults(api, ret, i.get("name"), i):
-            j.fail("%s was taken with %s" % (what, why))
+            j.fail("%s was taken %s" % (what, why))
         j.need(input_whole(i) and i.get("view") in ("slot", "backing")
                and _int(i.get("align")) and _flag(i.get("unchanged")),
                "%s is not shown whole" % what)
@@ -1512,9 +1569,11 @@ def check_ceiling(j, p, r):
         # A keepalive: no control datagram, no application's either. Without
         # its type it may be a control datagram: only both caps bind.
         cls = ["transport_u"] + cls * (len(dst) < s4 + 4)
-    limits = shown_of(r, "limits", "limits1")
-    j.check(any(u <= limits.get(c, u) for c in cls), "%s: an output of U %d over its call's %s" % (
-        where, u, " and ".join("%s %s" % (c, limits.get(c)) for c in cls)))
+    limits = Shown("limits1", next((shown_bytes(x) for x in _views(r)
+                                    if x.get("name") == "limits"), b""))
+    j.check(any(limits.allows(c, range(u, MAX_U + 1)) is not False for c in cls),
+            "%s: an output of U %d over its call's %s" % (
+                where, u, " and ".join(limits.said(c) for c in cls)))
 
 
 def published(name, ret):

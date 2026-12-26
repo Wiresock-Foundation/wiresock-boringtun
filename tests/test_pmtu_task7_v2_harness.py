@@ -3404,6 +3404,37 @@ class EvaluatorTest(unittest.TestCase):
             # Another class's cap says nothing of this output.
             self.expect(conf.INCOMPLETE, i, cap(b"\1", CONTROL), unsaid="an output of U")
 
+    def test_what_the_first_bytes_of_a_value_may_still_become(self):
+        """The shared rule against a count of every two-byte value."""
+        for legal in ((), (0,), (1, 2), range(1, 300), (0x0100, 0x0203), range(255, 257)):
+            for n in range(65536):
+                raw = bytes((n & 255, n >> 8))
+                self.assertIs(conf.allowed(raw, 2, legal), n in tuple(legal)
+                              if len(legal) < 9 else 1 <= n < 300)
+            for low in range(256):
+                like = [n for n in range(65536) if n % 256 == low and n in legal]
+                self.assertIs(conf.allowed(bytes((low,)), 2, legal), None if like else False)
+            self.assertIsNone(conf.allowed(b"", 2, legal))
+        # A rule asks for several: one that fails decides, else an open one.
+        for allows, whole, names in (((True, True), True, []), ((True, None), False, []),
+                                     ((None, False), True, ["it"]), ((False, None), True, ["it"])):
+            found = conf.Rules()
+            found.rule("C2", -3, "it", lambda: conf.broken(*allows))
+            self.assertEqual((found.whole, found.names), (whole, names), allows)
+
+    def test_the_handle_of_an_event(self):
+        """Zero with the last kind and only there, also when it is cut."""
+        at = conf.RECORDS["event1"]["fields"]["handle"][0]
+        for kind, handle, shown, want in (
+                (6, 5, 8, "handle 5"), (6, 5, 1, "handle beginning 05"),
+                (6, 1 << 16, 3, "handle beginning 000001"), (6, 1 << 16, 2, None),
+                (6, 0, 8, None), (5, 0, 8, "handle 0"), (5, 0, 7, None), (5, 5, 1, None)):
+            raw = conf.pack("event1", kind=kind, handle=handle)[:at + shown].hex()
+            x = {"name": "event", "declared": 64, "align": 0, "before": raw, "after": raw}
+            with self.subTest((kind, handle, shown)):
+                self.assertEqual([w.replace("with ", "") for w in conf.input_faults(
+                    conf.API % ("event", 1), 0, "event", x)], [want] if want else [])
+
     def test_the_size_a_record_gives_itself(self):
         """Its first word, against the size the driver noted and, whether or
         not it did, against the sizes the library takes: from the known
@@ -3466,7 +3497,8 @@ class EvaluatorTest(unittest.TestCase):
             for at, field in ((4, "abi_version"), (8, "flags"), (16, "path_size"),
                               (20, "path_version"), (24, "path_flags")):
                 self.pairs(i, (field, lambda h: short(base_read(h), "rx", at + 1),
-                               lambda h: word(base_read(h), "rx", at, 2), "was taken with " + field))
+                               lambda h: word(base_read(h), "rx", at, 2),
+                               "was taken with " + field))
                 with self.subTest((conf.name_of(conf.key_of(i)), field, "beside another gap")):
                     self.expect(conf.FAIL, i, lambda h: (
                         cut_in_word(base_read(h), "rx", at, 1, 0), elsewhere(h)),
@@ -3513,9 +3545,9 @@ class EvaluatorTest(unittest.TestCase):
             for ret in proven + silent:
                 with self.subTest((version, proven, ret)):
                     self.assertEqual(faults(version, ret, change), ret in proven)
-        # A version 1 call looks at one record after the other: the size of
-        # the second one may be anything when the first was refused.
-        for version, ret, want in ((1, -2, False), (1, -3, True), (2, -2, True), (2, -1, False)):
+        # A size the driver itself noted stays a fault of any call that was
+        # not refused for its memory.
+        for version, ret, want in ((1, -2, True), (1, -3, True), (2, -2, True), (2, -1, False)):
             with self.subTest((version, ret, "a noted size")):
                 self.assertEqual(faults(version, ret, lambda r: (
                     small("limits", {"declared": 8})(r), r.pop("src"))), want)
@@ -4432,6 +4464,7 @@ class EvaluatorTest(unittest.TestCase):
         created = instance("V2-04", "S3.pointer.out-misaligned")
         updated = instance("V2-11", "S5.pointer", "I", "misaligned")
         target, text = instance("V2-11", "S4", "I"), "the inputs break"
+        keyed = instance("V2-11", "S5.pointer", "R", "misaligned")
         for i, name in ((created, "config"), (created, "path"), (updated, "update")):
             pick = call(i)
             for at in (4, 8):
@@ -4471,7 +4504,8 @@ class EvaluatorTest(unittest.TestCase):
                 (host, "config", 60, b"\1", b"\3"), (host, "config", 64, b"\4", b"\6"),
                 (host, "config", 68, b"\0", b"\1"), (host, "config", 68, b"\0\0", b"\0\1"),
                 (updated, "update", 16, b"\1", b"\x09"), (updated, "update", 16, b"\1\0", b"\1\1"),
-                (updated, "update", 20, b"\3", b"\1"), (updated, "update", 24, b"\1", b"\3"),
+                (updated, "update", 20, b"\3", b"\1"),
+                (keyed, "update", 20, b"\2", b"\3"), (updated, "update", 24, b"\1", b"\3"),
                 (updated, "update", 28, b"\4", b"\5"), (updated, "update", 32, b"\0", b"\1"),
                 (updated, "update", 68, b"\0", b"\1")):
             pick = call(i)
