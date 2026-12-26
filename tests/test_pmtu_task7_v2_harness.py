@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import unittest.mock
 
@@ -890,9 +891,11 @@ def update_fixture(h, inst):
     if e["fault"] == "update-misaligned":
         up.update(align=1, view="backing")
     if e["fault"] == "overlap":
-        b = struct.pack("<I", 144) + raw[4:]
+        # The credential's own record follows; the driver withholds its secret.
+        b = (struct.pack("<I", 144) + raw[4:] + struct.pack("<IIQQ", 64, 2, 0, KEY)).hex() \
+            + "xx" * 32 + "00" * 8
         up = {"name": "update", "view": "backing", "align": 0, "declared": 144,
-              "before": b.hex() + "xx" * 64, "after": b.hex() + "xx" * 64, "unchanged": True}
+              "before": b, "after": b, "unchanged": True}
         credential = cred(of="update", offset=80)
     h.wait(10)
     h.status(by)
@@ -1267,10 +1270,10 @@ class EvaluatorTest(unittest.TestCase):
         conf.judge_instance(j, inst, conf.Run(self.tmp, MANIFEST))
         return j.status(), j.fails + j.missing
 
-    def expect(self, want, inst, edit, program=None, text=""):
+    def expect(self, want, inst, edit, program=None, text="", unsaid=None):
         """`edit` one program's evidence; the instance's verdict is `want`,
-        for a reason that says `text`, and PASS again once the evidence is
-        restored."""
+        for a reason that says `text` and none that says `unsaid`, and PASS
+        again once the evidence is restored."""
         program = program or inst["program"]
         try:
             self.ev.broken(program, edit)
@@ -1279,6 +1282,7 @@ class EvaluatorTest(unittest.TestCase):
             self.ev.restore(program)
         self.assertEqual(got_, want, (conf.name_of(conf.key_of(inst)), why))
         self.assertTrue(not text or any(text in w for w in why), (text, why))
+        self.assertFalse(unsaid and any(unsaid in w for w in why), (unsaid, why))
 
     # ---------------------------------------------------- the whole model
 
@@ -2217,7 +2221,7 @@ class EvaluatorTest(unittest.TestCase):
             return lambda h: of_(h).pop(name)
 
         def no_input_bytes(h):
-            read(h)["inputs"][0].update(before="00" * 4, after="00" * 4)
+            short(read(h), "rx", 4)
 
         def input_changed(h):
             x = read(h)["inputs"][0]
@@ -2347,7 +2351,7 @@ class EvaluatorTest(unittest.TestCase):
         """The other way round: what is wrong elsewhere stays wrong."""
         for case, tier, fixture in POSITIVES:
             def edit(h):
-                calls(h, POLL, kind=1, output_len=192)[0].pop("dst")
+                calls(h, POLL, kind=1, event_flags=32 | 128)[0].pop("dst")
                 poke(after(h, calls(h, READ, disposition=1)[0], api=STATUS)["out"], "status2",
                      path=999)
             with self.subTest((case, fixture)):
@@ -2356,10 +2360,10 @@ class EvaluatorTest(unittest.TestCase):
     def test_a_log_with_holes_proves_no_count_wrong(self):
         """An unreadable request may be the one that is not counted."""
         def unreadable(h):
-            calls(h, POLL, kind=1, output_len=192)[1]["now"] = "x"
+            calls(h, POLL, kind=1, event_flags=32 | 128)[1]["now"] = "x"
 
         def absent(h):
-            o = calls(h, POLL, kind=1, output_len=192)[1]
+            o = calls(h, POLL, kind=1, event_flags=32 | 128)[1]
             drop(h, [o, after(h, o, "send"), after(h, o, api=EVENT)])
         i = instance("V2-07", "S1", "R", "tunnel_host")
         text = "follows 2 endpoint requests, not 3"
@@ -2763,7 +2767,7 @@ class EvaluatorTest(unittest.TestCase):
             poke(probe(h, 1)["out"], "result2", session=2)
 
         def not_a_step_up(h):
-            poke(probe(h, 1)["out"], "result2", event_flags=32 | 512)
+            poke(probe(h, 1)["out"], "result2", event_flags=32 | 64 | 512)
         for want, edit in (
                 (conf.FAIL, duplicate_accepted), (conf.FAIL, early_replacement),
                 (conf.FAIL, just_early), (conf.INCOMPLETE, no_replacement_event),
@@ -2775,7 +2779,7 @@ class EvaluatorTest(unittest.TestCase):
                 self.expect(want, i, edit)
 
         def low_flags(h):
-            poke(probe(h)["out"], "result2", event_flags=32 | 64 | 128)
+            poke(probe(h)["out"], "result2", event_flags=32 | 128)
 
         def other_quote(h):
             x = of(h, *key(h.name[5:].replace("control", "no-hint-control")),
@@ -3202,7 +3206,9 @@ class EvaluatorTest(unittest.TestCase):
                     status, why = graded(lambda x: word(x, name, at, value))
                     self.assertEqual(status, conf.FAIL)
                     self.assertTrue([w for w in why if "input %s" % name in w and field in w], why)
-                    if at + 8 <= size and field not in ("path 0", "profile 0", "handle"):
+                    # Eight-byte fields, and rules that need a later field.
+                    if at + 8 <= size and field not in ("path 0", "profile 0", "handle", "ipv6",
+                                                        "padding_mtu"):
                         status, why = graded(lambda x: (word(x, name, at, value),
                                                         short(x, name, at + 4)))
                         self.assertEqual(status, conf.FAIL, why)
@@ -3271,7 +3277,9 @@ class EvaluatorTest(unittest.TestCase):
     # ------------------------------------------------- what a receipt rests on
 
     def receipts(self):
-        """[(instance, name, the read's selector, is it a claimed receipt)]."""
+        """[(instance, name, the read's selector, is it a claimed receipt)]:
+        a clause rests on the endpoint's held answer and on every secondary
+        reply, a late one and the setup's included."""
         out = []
         for case, tier, fixture in POSITIVES:
             for name, disposition in (("readiness", 2), ("Base", 1)):
@@ -3280,7 +3288,11 @@ class EvaluatorTest(unittest.TestCase):
         for fixture in ("report", "no-hint-control"):
             out.append((instance("V2-09", "S1", "none", fixture), "held answer", held_answer, True))
         out += [(instance("V2-12", "S1", "R"), "old acknowledgement",
-                 lambda h: of(h, "V2-12", "S1", "R", api="read")[0], False)]
+                 lambda h: of(h, "V2-12", "S1", "R", api="read")[0], True),
+                (instance("V2-08", "S3", "R"), "readiness before the update",
+                 lambda h: calls(h, READ, disposition=2)[0], True),
+                (instance("V2-08", "S1", "I"), "readiness after the update",
+                 lambda h: calls(h, READ, disposition=2)[-1], True)]
         out += [(instance("V2-03", "S1"), "version %d" % (n + 1),
                  lambda h, n=n: of(h, "V2-03", "S1", api="read")[n], False) for n in (0, 1)]
         return out + [(instance("V2-01", "S1"), "endpoint reply",
@@ -3316,6 +3328,24 @@ class EvaluatorTest(unittest.TestCase):
                         next(r for r in h.records if r["record"] == "create"), "path", at, value),
                         text=text)
 
+    def test_a_receipts_result_is_of_the_path_in_use(self):
+        """Every result of a run may agree on a path its context never had."""
+        def renamed(**kw):
+            def edit(h):
+                for r in h.records:
+                    for x in (r, r.get("probe") or {}):
+                        out = x.get("out")
+                        if isinstance(out, dict) and out.get("name") in ("result2", "status2"):
+                            poke(out, out["name"], **kw)
+                    if r.get("api") == EVENT:
+                        event_word(r, **kw)
+            return edit
+        for i, name, _, claimed in self.receipts():
+            for field in ("path", "profile") if claimed else ():
+                with self.subTest((conf.name_of(conf.key_of(i)), name, field)):
+                    self.expect(conf.FAIL, i, renamed(**{field: 9}),
+                                text="the read's result is not of the path in use")
+
     def test_the_held_answer_was_accepted(self):
         """No output is what a retired or a forged datagram gives as well."""
         for fixture in ("report", "no-hint-control"):
@@ -3343,6 +3373,34 @@ class EvaluatorTest(unittest.TestCase):
                 with self.subTest((case, fixture, field)):
                     self.expect(conf.PASS, instance(case, "S1", tier, fixture),
                                 dropped(field, value))
+            # What the call checks before it drops anything still holds.
+            self.expect(conf.FAIL, instance(case, "S1", tier, fixture),
+                        dropped("source_family", 6), text="source_family 6")
+
+    def test_an_accepted_datagram_may_be_cut_short_by_the_socket(self):
+        """Only a claimed receipt needs the whole datagram."""
+        text = "another source, size or path"
+        for i, name, pick, claimed in self.receipts():
+            if claimed:
+                continue
+
+            def cut(h, more):
+                word(pick(h), "rx", RX["receive_flags"], 1)
+                if more:
+                    word(pick(h), "rx", RX["original_u"], pick(h)["src"]["len"] + more)
+            with self.subTest((conf.name_of(conf.key_of(i)), name)):
+                for more in (0, 40):
+                    self.expect(conf.PASS, i, lambda h: cut(h, more))
+                self.expect(conf.FAIL, i, lambda h: cut(h, -1), text=text)
+
+    def test_a_receipt_needs_the_path_of_its_context(self):
+        for i, name, pick, _ in self.receipts():
+            def edit(h):
+                subject = pick(h)["subject"]
+                short(next(r for r in h.records if r["record"] == "create"
+                           and r["subject"] == subject), "path", 40)
+            with self.subTest((conf.name_of(conf.key_of(i)), name)):
+                self.expect(conf.INCOMPLETE, i, edit, text="the path of its context is not shown")
 
     def test_a_path_or_profile_change_moves_what_a_receipt_needs(self):
         """The facts follow the accepted calls, not the creation alone."""
@@ -3411,8 +3469,8 @@ class EvaluatorTest(unittest.TestCase):
         out = []
         for case, tier, fixture in POSITIVES:
             i = instance(case, "S1", tier, fixture)
-            out += [(i, "endpoint request", lambda h: calls(h, POLL, kind=1, output_len=192)[0],
-                     CONTROL),
+            out += [(i, "endpoint request",
+                     lambda h: calls(h, POLL, kind=1, event_flags=32 | 128)[0], CONTROL),
                     (i, "readiness", lambda h: calls(h, POLL, kind=1, event_flags=flags(
                         conf.EV_SECONDARY, conf.EV_CONTROL))[0], CONTROL),
                     (i, "Base", lambda h: calls(h, POLL, kind=1, event_flags=flags(
@@ -3428,7 +3486,8 @@ class EvaluatorTest(unittest.TestCase):
                 (instance("V2-13", "S2"), "application write",
                  lambda h: of(h, "V2-13", "S2", api="write")[0], TRANSPORT),
                 (instance("V2-02", "S3", "none", "event"), "handshake",
-                 lambda h: of(h, "V2-02", "S3", "none", "event", api="poll")[0], CONTROL)]
+                 lambda h: next(r for r in of(h, "V2-02", "S3", "none", "event", "call")
+                                if (conf.body_of(r) or {}).get("kind") == 1), CONTROL)]
         return out + [(instance("V2-03", "S1"), "write through version %d" % (n + 1),
                        lambda h, n=n: of(h, "V2-03", "S1", api="write")[n], TRANSPORT)
                       for n in (0, 1)]
@@ -3477,7 +3536,7 @@ class EvaluatorTest(unittest.TestCase):
         every output is of exactly one class."""
         i = instance("V2-07", "S1", "R", "tunnel_host")
 
-        def answered(at, value, u=32):
+        def answered(at, value, u=32, kind=4):
             def edit(h):
                 made = next(r for r in h.records if r["record"] == "create")
                 x = copy.deepcopy(calls(h, READ, disposition=2)[0])
@@ -3486,20 +3545,21 @@ class EvaluatorTest(unittest.TestCase):
                 x["src"]["bytes"] = "02" + "07" * (x["src"]["len"] - 1)
                 poke(x["out"], "result2", kind=1, handle=9, output_len=u, disposition=0,
                      event_flags=32 | conf.EV_CONTROL | 27, deadline=made["now"] + 9)
-                x["dst"].update(output=struct.pack("<I", 4).hex() + "00" * (u - 4))
+                x["dst"].update(output=struct.pack("<I", kind).hex() + "00" * (u - 4))
                 word(x, "limits", at, value)
                 behind(h, made, x)
             return edit
         self.expect(conf.FAIL, i, answered(TRANSPORT, 31), text="over its call's transport_u")
         self.expect(conf.PASS, i, answered(TRANSPORT, 32))
         self.expect(conf.PASS, i, answered(CONTROL, 1))
-        self.expect(conf.PASS, i, answered(TRANSPORT, 1, 136))
-        self.expect(conf.FAIL, i, answered(CONTROL, 135, 136), text="over its call's control_u")
+        self.expect(conf.PASS, i, answered(TRANSPORT, 1, 92, 2))
+        self.expect(conf.FAIL, i, answered(CONTROL, 91, 92, 2), text="over its call's control_u")
+        self.expect(conf.FAIL, i, answered(CONTROL, 31, 32, 2), text="over its call's control_u")
         for flags in (32, 32 | conf.EV_PROBE | conf.EV_CONTROL, 32 | conf.EV_PROBE | 256,
                       32 | conf.EV_CONTROL | 256):
             with self.subTest(flags):
                 self.expect(conf.FAIL, i, lambda h: poke(calls(
-                    h, POLL, kind=1, output_len=192)[0]["out"], "result2", event_flags=flags),
+                    h, POLL, kind=1, event_flags=32 | 128)[0]["out"], "result2", event_flags=flags),
                     text="not of one class")
 
     # ------------------------------- a contradiction beside a missing part
@@ -3602,6 +3662,683 @@ class EvaluatorTest(unittest.TestCase):
             self.expect(conf.FAIL, k, lambda h: cut(published_(h), n, 9),
                         text="the header or the extension changed")
             self.expect(conf.INCOMPLETE, k, lambda h: cut(published_(h), n))
+
+    def test_a_cut_output_still_tells_its_size(self):
+        """The result's own length and flags against the call's cap, although
+        the output's bytes or the end of the result are not shown."""
+        def no_bytes(r):
+            del r["dst"]["output"]
+
+        def no_end(r):
+            for k in ("before", "after"):
+                r["out"][k] = r["out"][k][:2 * 92]  # up to the event flags
+        for i, name, pick, cap in self.ceilings():
+            u = len(pick(self.ev.hosts[i["program"]])["dst"]["output"]) // 2
+            for cut in (no_bytes, no_end, lambda r: (no_bytes(r), no_end(r))):
+                with self.subTest((conf.name_of(conf.key_of(i)), name)):
+                    self.expect(conf.FAIL, i, lambda h: (word(pick(h), "limits", cap, u - 1),
+                                                         cut(pick(h))), text="over its call's")
+                    self.expect(conf.INCOMPLETE, i, lambda h: (
+                        word(pick(h), "limits", cap, u), cut(pick(h))))
+        # A control output of a keepalive's size may be one: only both caps bind.
+        i = instance("V2-07", "S1", "R", "tunnel_host")
+
+        def request(h):
+            return calls(h, POLL, kind=1, event_flags=32 | 128)[0]
+
+        def keepalive_size(*caps):
+            def edit(h):
+                r = request(h)
+                poke(r["out"], "result2", output_len=32)
+                no_bytes(r)
+                for at in caps:
+                    word(r, "limits", at, 31)
+            return edit
+        self.expect(conf.FAIL, i, keepalive_size(CONTROL, TRANSPORT), text="over its call's")
+        for caps in ((CONTROL,), (TRANSPORT,)):
+            self.expect(conf.INCOMPLETE, i, keepalive_size(*caps), unsaid="over its call's")
+
+    def test_a_cut_datagram_disproves_no_size(self):
+        """The size a read was given is that of the whole datagram: shown in
+        part, only a smaller one contradicts."""
+        for i, name, pick, _ in self.receipts():
+            def cut(h, length, more=0, shown=-20):
+                r = pick(h)
+                n = r["src"]["len"]
+                r["src"]["bytes"] = r["src"]["bytes"][:shown]
+                if not length:
+                    del r["src"]["len"]
+                if more:
+                    word(r, "rx", RX["original_u"], n + more)
+            with self.subTest((conf.name_of(conf.key_of(i)), name)):
+                for length in (True, False):
+                    self.expect(conf.INCOMPLETE, i, lambda h: cut(h, length),
+                                unsaid="another source, size or path")
+                    self.expect(conf.FAIL, i, lambda h: cut(h, length, -11),
+                                text="another source, size or path")
+                for shown in (-20, 0):
+                    self.expect(conf.FAIL, i, lambda h: cut(h, True, 1, shown),
+                                text="another source, size or path")
+
+    def test_a_cut_result_still_tells_its_path(self):
+        """The end of an accepted read's result is not shown; its path is."""
+        for i, name, pick, claimed in self.receipts():
+            if not claimed:
+                continue
+
+            def cut(h, **kw):
+                out = pick(h)["out"]
+                poke(out, out["name"], **kw)
+                for k in ("before", "after"):
+                    out[k] = out[k][:2 * 92]
+            with self.subTest((conf.name_of(conf.key_of(i)), name)):
+                self.expect(conf.FAIL, i, lambda h: cut(h, path=9),
+                            text="the read's result is not of the path in use")
+                self.expect(conf.INCOMPLETE, i, cut)
+
+    def test_bytes_not_shown_contradict_nothing(self):
+        """An output, a refused argument or an event cut short is a gap; what
+        is still shown of it, or shown too much, contradicts."""
+        def of_case(i):
+            return lambda h: next(r for r in h.records if conf.key_of(r) == conf.key_of(i)
+                                  and r["record"] in ("call", "create") and "out" in r
+                                  and r.get("return") not in (0, 1))
+
+        def hexes(at, **new):
+            for k, f in new.items():
+                at[k] = f(at[k])
+        for i, name, pick, _ in self.ceilings():
+            with self.subTest((conf.name_of(conf.key_of(i)), name)):
+                self.expect(conf.INCOMPLETE, i, lambda h: hexes(
+                    pick(h)["dst"], output=lambda x: x[:40]), unsaid="bytes it owns")
+                self.expect(conf.FAIL, i, lambda h: hexes(
+                    pick(h)["dst"], output=lambda x: x + "00"), text="bytes it owns")
+        for name in ("result-exact", "result-misaligned", "status-tail", "semantic-write"):
+            i = instance("V2-01", "S4", "none", name)
+            pick = of_case(i) if name != "result-exact" else (
+                lambda h, i=i: next(r for r in h.records if conf.key_of(r) == conf.key_of(i)
+                                    and conf.op_of(r) == "poll"))
+
+            def cut(h, n, byte=None):
+                def f(x):
+                    raw = bytearray.fromhex(x)[:n]
+                    if byte is not None:
+                        raw[byte] ^= 1
+                    return raw.hex()
+                hexes(pick(h)["out"], before=f, after=f)
+            with self.subTest(name):
+                for n in (0, 10):
+                    self.expect(conf.INCOMPLETE, i, lambda h: cut(h, n),
+                                unsaid="is not this control's")
+                self.expect(conf.FAIL, i, lambda h: cut(h, 10, 5), text="is not this control's")
+        i = instance("V2-04", "S3.overlap")
+
+        def backing(h):
+            return of_case(i)(h)["out"]
+        self.expect(conf.INCOMPLETE, i, lambda h: hexes(backing(h), after=lambda x: x[:20]),
+                    unsaid="backing changed")
+        self.expect(conf.FAIL, i, lambda h: hexes(backing(h), after=lambda x: "0f" + x[2:20]),
+                    text="backing changed")
+        i = instance("V2-13", "S3")
+
+        def short_sent(h):
+            return of(h, "V2-13", "S3", api="event")[0]
+        self.expect(conf.INCOMPLETE, i, lambda h: short(short_sent(h), "event", 40),
+                    unsaid="a short Sent returned")
+
+        def other_answer(h):
+            short(short_sent(h), "event", 40)
+            short_sent(h)["return"] = 0
+        self.expect(conf.FAIL, i, other_answer, text="a short Sent returned")
+
+    # ------------- a gap softens only what the missing part could have shown
+
+    def pairs(self, i, *cases):
+        """(name, the gap, the violation, its text): the gap alone is missing
+        evidence, the violation alone and beside that gap a contradiction."""
+        for name, gap, wrong, text in cases:
+            with self.subTest((conf.name_of(conf.key_of(i)), name)):
+                self.expect(conf.INCOMPLETE, i, gap, unsaid=text)
+                self.expect(conf.FAIL, i, wrong, text=text)
+                self.expect(conf.FAIL, i, lambda h: (wrong(h), gap(h)), text=text)
+
+    @staticmethod
+    def unread(r):
+        """The record is there and says what it was, but cannot be used."""
+        r["now"] = "x"
+
+    def test_a_hole_softens_only_the_counts_it_may_change(self):
+        i = instance("V2-07", "S1", "R", "tunnel_host")
+
+        def requests(h):
+            return calls(h, POLL, kind=1, event_flags=32 | 128)
+
+        def one_less(h):
+            o = requests(h)[1]
+            drop(h, [o, after(h, o, "send"), after(h, o, api=EVENT)])
+        text = "follows 2 endpoint requests, not 3"
+
+        def base_read(h):
+            return calls(h, READ, disposition=1)[0]
+
+        def idle(h):
+            return next(r for r in calls(h, POLL, kind=0) if r["return"] == 1)
+
+        def cut_result(h, r, n):
+            for k in ("before", "after"):
+                r["out"][k] = r["out"][k][:2 * n]
+        self.pairs(
+            i, ("a cut reception", lambda h: short(base_read(h), "rx", 16), one_less, text),
+            ("cut limits", lambda h: short(base_read(h), "limits", 16), one_less, text),
+            ("a cut status", lambda h: cut_result(h, after(h, base_read(h), api=STATUS), 40),
+             one_less, text),
+            ("an unread status", lambda h: self.unread(after(h, base_read(h), api=STATUS)),
+             one_less, text),
+            ("the end of a read's result", lambda h: cut_result(h, base_read(h), 100),
+             one_less, text),
+            ("a read's name", lambda h: base_read(h)["out"].pop("name"), one_less, text),
+            ("a cut poll that returned no output", lambda h: cut_result(h, idle(h), 16),
+             one_less, text),
+            ("the return of a poll without output", lambda h: idle(h).pop("return"),
+             one_less, text))
+        for gap in (lambda h: self.unread(requests(h)[1]),
+                    lambda h: cut_result(h, requests(h)[1], 16),
+                    lambda h: requests(h)[1].update(record="x", api="x")):
+            self.expect(conf.INCOMPLETE, i, gap, text=text)
+        # One event is missing: that handle's report may be the one.
+        i = instance("V2-13", "S2")
+
+        def row(h, api, sub="S2"):
+            return of(h, "V2-13", sub, api=api)[0]
+
+        def two_reports(h):
+            e = row(h, "event")
+            behind(h, e, copy.deepcopy(e))
+        text = "Sent was not accepted once"
+        self.pairs(
+            i, ("a cut limit", lambda h: short(row(h, "write"), "limits", 20), two_reports, text),
+            ("another clause's event", lambda h: self.unread(row(h, "event", "S1")),
+             two_reports, text))
+        self.expect(conf.INCOMPLETE, i, lambda h: self.unread(row(h, "event")), text=text)
+
+        # What is shown of the reports still counts, and so do the statuses.
+        def another_unread(h):
+            e = row(h, "event")
+            behind(h, e, copy.deepcopy(e))
+            self.unread(e)
+        for wrong in (two_reports, lambda h: row(h, "event").update({"return": -7})):
+            self.expect(conf.FAIL, i, lambda h: (wrong(h), another_unread(h)), text=text)
+
+        def no_report(h):
+            e = row(h, "event")
+            drop(h, [e] + [r for r in of(h, "V2-13", "S2", api="status") if r["seq"] > e["seq"]])
+
+        def one_more(h):
+            poke(row(h, "status")["out"], "status2", outstanding=5)
+        self.pairs(
+            i, ("another clause's event, no report", lambda h: self.unread(row(h, "event", "S1")),
+                no_report, text),
+            ("another clause's event, a status", lambda h: self.unread(row(h, "event", "S1")),
+             one_more, "5 outstanding"))
+        self.expect(conf.INCOMPLETE, i, lambda h: short(row(h, "event"), "event", 16), text=text)
+
+    def test_a_gap_counts_where_its_record_would(self):
+        """Of its own clause and handle, or of any where it does not say."""
+        life, sent, short_ = (instance("V2-01", "S1"), instance("V2-13", "S2"),
+                              instance("V2-13", "S1"))
+
+        def writes(h, sub):
+            return of(h, "V2-13", sub, api="write")
+
+        def reports(h):
+            """The reports of the setup's first two outputs."""
+            out = [conf.body_of(r)["handle"] for r in h.records
+                   if r["record"] == "call" and (conf.body_of(r) or {}).get("kind") == 1][:2]
+            return [next(r for r in h.records if r.get("api") == EVENT
+                         and conf.input_of(r, "event", "event1")["handle"] == x) for x in out]
+        text = "has no terminal report"
+        self.expect(conf.FAIL, life, lambda h: (self.unread(reports(h)[1]),
+                                                drop(h, reports(h)[:1])), text=text)
+        self.expect(conf.INCOMPLETE, life, lambda h: self.unread(reports(h)[0]), text=text)
+        for label in ("case", "subcase", "tier", "fixture"):
+            with self.subTest(label):
+                self.expect(conf.INCOMPLETE, sent, lambda h: of(h, "V2-13", "S2", api="event")[
+                    0].pop(label))
+                self.expect(conf.INCOMPLETE, short_, lambda h: (
+                    self.unread(writes(h, "S1")[0]), writes(h, "S1")[0].pop(label)))
+        # The other clause's write may not be this one's short write.
+        self.expect(conf.FAIL, short_, lambda h: (self.unread(writes(h, "S2")[0]),
+                                                  drop(h, writes(h, "S1")[:1])),
+                    text="not refused as it must be")
+
+    def test_a_damaged_log_may_hide_what_is_missing(self):
+        """A line that is no record, one that is not there although the next
+        is numbered behind it, and an end that is cut off."""
+        i, last = instance("V2-07", "S1", "R", "tunnel_host"), instance("V2-13", "S2")
+
+        def judged(inst, change):
+            path = os.path.join(self.tmp, "programs", inst["program"], "host.jsonl")
+            try:
+                with open(path) as f:
+                    lines = f.read().split("\n")
+                rows = [json.loads(x) for x in lines[:-1]]
+                with open(path, "w", newline="\n") as f:
+                    f.write("\n".join(change(lines, rows)))
+                return self.verdict(inst)
+            finally:
+                self.ev.restore(inst["program"])
+
+        def second(rows):
+            """The lines of the second endpoint request, its send and Sent."""
+            h = types.SimpleNamespace(records=rows)
+            o = calls(h, POLL, kind=1, event_flags=32 | 128)[1]
+            return {rows.index(x) for x in (o, after(h, o, "send"), after(h, o, api=EVENT))}
+
+        def no_record(lines, rows):
+            return ["{" if n in second(rows) else x for n, x in enumerate(lines)]
+
+        def line_between(lines, rows):
+            """No number is missing; one line is no record."""
+            gone = second(rows)
+            rows = [x for n, x in enumerate(rows) if n not in gone]
+            for n, x in enumerate(rows):
+                x["seq"] = n
+            lines = [json.dumps(x) for x in rows] + [""]
+            return lines[:min(gone)] + ["{"] + lines[min(gone):]
+
+        def not_there(lines, rows):
+            return [x for n, x in enumerate(lines) if n not in second(rows)]
+
+        def behind_the_end(lines, rows):
+            """Everything is numbered and ended, and a torn line follows. It
+            may be the report of a clause that names no later action, but not
+            a request that belongs before one."""
+            sent = of(types.SimpleNamespace(records=rows), "V2-13", "S2", api="event")
+            gone = second(rows) if rows[0]["program"] == i["program"] else {
+                n for n in range(rows.index(sent[0]), len(rows)) if rows[n]["record"] != "end"}
+            rows = [x for n, x in enumerate(rows) if n not in gone]
+            for n, x in enumerate(rows):
+                x["seq"] = n
+            self.assertEqual(rows[-1]["record"], "end")
+            return [json.dumps(x) for x in rows] + ['{"suite": "v2", "rec']
+
+        def cut_off(lines, rows):
+            sent = of(types.SimpleNamespace(records=rows), "V2-13", "S2", api="event")[0]
+            return lines[:rows.index(sent)] + [lines[rows.index(sent)][:40]]
+
+        def whole_lines_only(lines, rows):
+            return cut_off(lines, rows)[:-1] + [""]
+        requests, report = "follows 2 endpoint requests, not 3", "Sent was not accepted once"
+        for inst, change, text, want in ((i, no_record, requests, conf.INCOMPLETE),
+                                         (i, line_between, requests, conf.INCOMPLETE),
+                                         (i, not_there, requests, conf.INCOMPLETE),
+                                         (i, behind_the_end, requests, conf.FAIL),
+                                         (last, behind_the_end, report, conf.INCOMPLETE),
+                                         (last, whole_lines_only, report, conf.INCOMPLETE),
+                                         (last, cut_off, report, conf.INCOMPLETE)):
+            with self.subTest((change.__name__, text)):
+                got_, why = judged(inst, change)
+                self.assertEqual(got_, want, why)
+                self.assertTrue(any(text in w for w in why), why)
+
+    def test_a_sleep_is_explained_only_by_the_calls_before_it(self):
+        """What a call tells of the next deadline counts until the next one
+        does: only a gap in between may be why a sleep looks wrong."""
+        i = instance("V2-01", "S3")
+
+        def near(h, step):
+            """The last call before the first sleep, one before that, ..."""
+            wake = next(r for r in h.records if r["record"] == "wake")
+            at = h.records.index(wake)
+            if step > 0:
+                return next(r for r in h.records[at:] if r["record"] == "call")
+            return [r for r in h.records[:at] if r["record"] == "call"][step]
+
+        def cut(r):
+            for k in ("before", "after"):
+                r["out"][k] = r["out"][k][:32]
+
+        def shifted(h):
+            w = next(r for r in h.records if r["record"] == "wake")
+            w.update(until=w["until"] - 5, at=w["at"] - 5)
+        text = "slept until"
+        first = [n for n in range(-12, -1) if conf.op_of(near(self.ev.hosts[i["program"]], n))
+                 == "status"][0]
+        for change in (cut, self.unread):
+            self.pairs(i, ("superseded", lambda h: change(near(h, first)), shifted, text),
+                       ("later", lambda h: change(near(h, 1)), shifted, text))
+            self.expect(conf.INCOMPLETE, i, lambda h: (shifted(h), change(near(h, -1))), text=text)
+
+    def test_the_action_that_is_left_is_told_by_its_facts(self):
+        """One of two writes cannot be read: the other is the short one or
+        the retry by what it shows, and is judged as that."""
+        i = instance("V2-13", "S1")
+
+        def write(h, n):
+            return of(h, "V2-13", "S1", api="write")[n]
+        short_text, retry = "not refused as it must be", "the retry gave U"
+        self.pairs(
+            i, ("the retry is not read", lambda h: self.unread(write(h, 1)),
+                lambda h: poke(write(h, 0)["out"], "result2", required_len=99), short_text),
+            ("the retry is not read, the short one accepted", lambda h: self.unread(write(h, 1)),
+             lambda h: write(h, 0).update({"return": 0}), short_text),
+            ("a status is not read", lambda h: self.unread(of(h, "V2-13", "S1", api="status")[0]),
+             lambda h: poke(write(h, 0)["out"], "result2", required_len=99), short_text),
+            ("a status is not read, the retry", lambda h: self.unread(
+                of(h, "V2-13", "S1", api="status")[0]),
+             lambda h: poke(write(h, 1)["out"], "result2", consumed=0), retry))
+
+        def lone_retry(h):
+            poke(write(h, 1)["out"], "result2", consumed=0)
+            self.unread(write(h, 0))
+        self.expect(conf.INCOMPLETE, i, lambda h: self.unread(write(h, 0)), unsaid=short_text)
+        self.expect(conf.FAIL, i, lone_retry, text=retry)
+        # Its size is not shown either: it may be the one or the other.
+        for n in (0, 1):
+            with self.subTest(n):
+                self.expect(conf.INCOMPLETE, i, lambda h: (
+                    self.unread(write(h, 1 - n)), write(h, n)["dst"].pop("len")), unsaid="the ")
+
+    def test_a_missing_report_excuses_only_the_refused_sent(self):
+        """The report that retired the request is not there. A second Sent
+        behind the first is that trace's only if it was refused."""
+        i = instance("V2-09", "S1", "none", "report")
+
+        def report(h):
+            return of(h, "V2-09", "S1", "none", "report", api="hint")[0]
+
+        def sents(h):
+            return of(h, "V2-09", "S1", "none", "report", api="event")
+
+        text = "the search request has reports"
+        self.expect(conf.INCOMPLETE, i, lambda h: self.unread(report(h)), unsaid=text)
+        for wrong in (lambda h: sents(h)[1].update({"return": 0}),
+                      lambda h: sents(h)[0].update({"return": -7}),
+                      lambda h: event_word(sents(h)[1], kind=conf.REFUSED, accepted=0, actual_u=0),
+                      lambda h: event_word(sents(h)[0], actual_u=1471)):
+            self.expect(conf.FAIL, i, lambda h: (wrong(h), self.unread(report(h))), text=text)
+        # Without a gap that may be it, no report was made: nothing excuses the Sent.
+        for gap in (lambda h: None, lambda h: self.unread(
+                of(h, "V2-09", "S1", "none", "report", api="status")[-1])):
+            self.expect(conf.FAIL, i, lambda h: (gap(h), drop(h, [report(h)])), text=text)
+
+    def test_a_missing_label_hides_no_other(self):
+        i = instance("V2-07", "S1", "R", "tunnel_host")
+
+        def made(h):
+            return next(r for r in h.records if r["record"] == "create")
+
+        def probe_out(h):
+            made(h)["probe"]["out"]["name"] = "result2"
+        self.pairs(
+            i, ("version", lambda h: made(h).pop("api_version"),
+                lambda h: made(h).update(subject_created_by="create_v1"), "falsified constructor"),
+            ("maker", lambda h: made(h).pop("subject_created_by"),
+             lambda h: made(h).update(api_version=1), "falsified constructor"),
+            ("probe's time", lambda h: made(h)["probe"].pop("now"),
+             lambda h: made(h)["probe"].update({"return": -3}), "not of this context"),
+            ("probe's return", lambda h: made(h)["probe"].pop("return"),
+             lambda h: made(h)["probe"].update(now=7), "not of this context"),
+            ("probe's pointer", lambda h: made(h)["probe"].pop("pointer"),
+             lambda h: made(h)["probe"].update(now=7), "not of this context"),
+            ("probe's pointer cut", lambda h: made(h)["probe"].update(pointer="0x00"),
+             lambda h: made(h)["probe"].update(now=7), "not of this context"),
+            ("probe's name", lambda h: made(h)["probe"].pop("api"), probe_out,
+             "the record is a result2"),
+            ("slot's view", lambda h: made(h)["out"].pop("view"),
+             lambda h: made(h)["out"].update(after=made(h)["out"]["before"]),
+             "no new pointer was published"),
+            ("argument's name", lambda h: made(h)["inputs"][0].pop("name"),
+             lambda h: word(made(h), "config", 60, 7), "accepted although it breaks"),
+            ("sentinel", lambda h: made(h)["out"].pop("sentinel"),
+             lambda h: word(made(h), "config", 60, 7), "accepted although it breaks"))
+
+        self.pairs(
+            instance("V2-13", "S1"), ("label", lambda h: made(h).pop("fixture"),
+                                      lambda h: made(h).update(case="V2-13", subcase="S2"),
+                                      "by another clause"))
+
+    def test_a_cut_argument_still_breaks_the_rules_it_shows(self):
+        """A refused call's input, cut right behind one field: what is left
+        still breaks that field's rule, and nothing else is held against it."""
+        def call(i):
+            return lambda h: next(r for r in h.records if conf.key_of(r) == conf.key_of(i)
+                                  and (r["record"] == "create" or conf.op_of(r) == "secondary"))
+        misaligned, host, target = (
+            instance("V2-04", "S3.pointer.out-misaligned"), instance("V2-04", "S2.host", "I"),
+            instance("V2-11", "S4", "I"))
+        for i, name, record, field, value in (
+                (misaligned, "config", "config2", "flags", 1),
+                (misaligned, "config", "config2", "header_reserved", 1),
+                (misaligned, "config", "config2", "policy", 3),
+                (misaligned, "config", "config2", "family", 7),
+                (misaligned, "config", "config2", "scope", 1),
+                (misaligned, "config", "config2", "hint_features", 2),
+                (misaligned, "path", "path1", "path", 0),
+                (misaligned, "path", "path1", "profile", 0),
+                (host, "config", "config2", "scope", 9),
+                (target, "update", "secondary2", "scope", 9)):
+            at, width = conf.RECORDS[record]["fields"][field]
+            pick = call(i)
+            self.pairs(i, ("%s.%s" % (name, field), lambda h: short(pick(h), name, at + width),
+                           lambda h: word(pick(h), name, at, value), "the inputs break"))
+        # The path's record, which would disagree, is not shown either.
+        self.expect(conf.FAIL, misaligned, lambda h: (
+            word(call(misaligned)(h), "config", conf.RECORDS["config2"]["fields"]["family"][0], 7),
+            short(call(misaligned)(h), "config", 24), short(call(misaligned)(h), "path", 12)),
+            text="the inputs break")
+        # The very part that breaks the fixture's rule is not shown.
+        for sub, size in (("S4.tail", 120), ("S4.reserved", 108), ("S4.flags", 104)):
+            i = instance("V2-04", sub)
+            self.expect(conf.INCOMPLETE, i, lambda h: short(call(i)(h), "config", size),
+                        unsaid="the inputs break")
+
+    def test_an_update_cut_short_names_what_is_missing(self):
+        """The clause itself says why it is open, besides the program."""
+        self.expect(conf.INCOMPLETE, instance("V2-08", "S3", "R"), lambda h: short(
+            of(h, "V2-08", "S3", "R", api="secondary")[0], "update", 40),
+            text="the update's inputs are not shown")
+
+    def test_one_side_or_label_that_is_missing_contradicts_nothing(self):
+        sent, retry = instance("V2-13", "S2"), instance("V2-13", "S1")
+        shared = instance("V2-11", "S5.overlap", "I")
+
+        def last(h, i, api):
+            return [r for r in h.records if conf.key_of(r) == conf.key_of(i)
+                    and conf.op_of(r) == api][-1]
+        for side in ("before", "after"):
+            self.expect(conf.INCOMPLETE, sent, lambda h: last(h, sent, "event")["inputs"][0].pop(
+                side), unsaid="the host holds")
+        for part in ("align", "declared", "version"):
+            self.expect(conf.INCOMPLETE, shared, lambda h: last(h, shared, "secondary")[
+                "credential"].pop(part), unsaid="the inputs break")
+        # Behind the update's own record may be the credential that is not shown.
+        self.expect(conf.INCOMPLETE, shared, lambda h: last(h, shared, "secondary").pop(
+            "credential"), unsaid="the inputs break")
+        for api in ("write", "event"):
+            self.expect(conf.INCOMPLETE, retry, lambda h: last(h, retry, api).pop("subject"),
+                        unsaid="was not sent")
+        # A report that names its context is of no other one's output.
+        self.expect(conf.FAIL, instance("V2-01", "S1"), lambda h: next(
+            r for r in h.records if r.get("api") == EVENT).update(subject="another"),
+            text="has no terminal report")
+
+    def test_a_slot_shows_its_pointers_whole(self):
+        """In the clause of the attempt, and as a gap of the whole program."""
+        i, other = instance("V2-04", "S4.tail"), instance("V2-04", "S4.flags")
+
+        def slot(h):
+            return next(r for r in h.records if r["record"] == "create"
+                        and conf.key_of(r) == conf.key_of(i))["out"]
+        for part in ("before", "after", "sentinel"):
+            with self.subTest(part):
+                self.expect(conf.INCOMPLETE, i, lambda h: slot(h).update({part: "0x00"}),
+                            text="the slot is not shown whole")
+        self.expect(conf.INCOMPLETE, i, lambda h: h.records[0].pop("sentinel"),
+                    text="the slot is not shown whole")
+        self.expect(conf.INCOMPLETE, other, lambda h: slot(h).update(sentinel="0x00"),
+                    text="shows no out.sentinel")
+
+    def test_a_log_line_shows_its_datagram_whole(self):
+        """The same for every line of a program, whichever clause it is of."""
+        i = instance("V2-01", "S1")
+
+        def first(h, kind):
+            return next(r for r in h.records if r["record"] == kind)
+        for kind in ("send", "recv", "tun"):
+            for n in (0, 2, 6, 20, -1):
+                with self.subTest((kind, n)):
+                    self.expect(conf.INCOMPLETE, i, lambda h: first(h, kind).update(
+                        bytes=bytes.fromhex(first(h, kind)["bytes"])[:n].hex()))
+        # Its length field agrees, but that is no whole IP header.
+        self.expect(conf.INCOMPLETE, i, lambda h: first(h, "tun").update(
+            bytes="4500000a" + 12 * "0"))
+        for part in ("name", "view"):
+            with self.subTest(part):
+                self.expect(conf.INCOMPLETE, i, lambda h: first(h, "create")["probe"]["out"].pop(
+                    part))
+
+    def test_a_missing_part_of_an_argument_hides_no_other(self):
+        def one(i, record=None, api=None):
+            return lambda h: next(r for r in h.records if conf.key_of(r) == conf.key_of(i)
+                                  and r["record"] == (record or "call")
+                                  and (api is None or conf.op_of(r) == api))
+
+        def touched(r, at):
+            raw = bytearray.fromhex(r["out"]["after"])
+            raw[at] ^= 1
+            r["out"]["after"] = raw.hex()
+        i = instance("V2-02", "S1", "none", "read")
+        pick = one(i, api="read")
+        for field in ("view", "name", "align", "declared"):
+            self.pairs(i, ("out." + field, lambda h: pick(h)["out"].pop(field),
+                           lambda h: touched(pick(h), 40), "and wrote"))
+        for side in ("before", "after"):
+            def cut(h):
+                pick(h)["dst"][side] = pick(h)["dst"][side][:8]
+
+            def wrote(h):
+                x = pick(h)["dst"]
+                x["after"] = "%02x" % (int(x["after"][:2], 16) ^ 1) + x["after"][2:]
+            self.pairs(i, ("dst " + side, cut, wrote, "wrote the destination"))
+        for name, field in (("result-exact", "view"), ("result-exact", "align"),
+                            ("status-tail", "view")):
+            i = instance("V2-01", "S4", "none", name)
+            pick_ = one(i, api=name.split("-")[0].replace("result", "poll")) \
+                if name != "status-tail" else (lambda h, i=i: [
+                    r for r in h.records if conf.key_of(r) == conf.key_of(i)
+                    and conf.op_of(r) == "status"][1])
+
+            def header(h):
+                x = pick_(h)["out"]
+                for k in ("before", "after"):
+                    x[k] = x[k][:8] + "07" + x[k][10:]
+            self.pairs(i, ("%s without %s" % (name, field), lambda h: pick_(h)["out"].pop(field),
+                           header, "is not this control's"))
+        # A fixture with a part of its inputs missing still breaks no other rule.
+        i = instance("V2-04", "S3.pointer.out-misaligned")
+        made = one(i, "create")
+        self.pairs(i, ("alignment", lambda h: made(h)["out"].pop("align"),
+                       lambda h: word(made(h), "path", 8, 1), "the inputs break"))
+        i = instance("V2-04", "S1")
+        made_ = one(i, "create")
+        self.pairs(i, ("sentinel", lambda h: made_(h)["out"].pop("sentinel"),
+                       lambda h: made_(h)["out"].update(after=SENTINEL), "the slot holds"),
+                   ("part of the sentinel", lambda h: made_(h)["out"].update(sentinel="0x00"),
+                    lambda h: made_(h)["out"].update(after=SENTINEL), "the slot holds"))
+
+        def flags(h):  # not through word(): the credential's part is not in the log
+            x = pick__(h)["inputs"][0]
+            for side in ("before", "after"):
+                x[side] = x[side][:16] + "01" + x[side][18:]
+        for name, field in (("overlap", "of"), ("overlap", "offset")):
+            i = instance("V2-11", "S5." + name, "I")
+            pick__ = one(i, api="secondary")
+            self.pairs(i, ("credential." + field, lambda h: pick__(h)["credential"].pop(field),
+                           flags, "the inputs break"))
+
+    def test_a_shown_byte_that_differs_beats_a_missing_one(self):
+        """Every byte string that may be cut: the matching start of it alone
+        is a gap, a differing byte in that start a contradiction."""
+        report, control = [instance("V2-09", "S1", "none", f) for f in ("report",
+                                                                        "no-hint-control")]
+        i = instance("V2-07", "S1", "R", "tunnel_host")
+
+        def base_poll(h):
+            return calls(h, POLL, kind=1, event_flags=32 | conf.EV_SECONDARY | conf.EV_PROBE)[0]
+
+        def quote(h):
+            return next(r for r in h.records if r["record"] == "errqueue"
+                        and r["case"] == "V2-09")
+
+        def hint(h):
+            return of(h, "V2-09", "S1", "none", "report", api="hint")[0]["quote"]
+
+        def retained(h):
+            return of(h, "V2-13", "S2", record="send")[0]
+        for inst, pick, key, text in (
+                (i, lambda h: after(h, base_poll(h), "send"), "bytes", "of other bytes"),
+                (i, lambda h: base_poll(h)["dst"], "output", "of other bytes"),
+                (instance("V2-13", "S2"), retained, "bytes", "not the bytes returned"),
+                (report, quote, "quote", "quotes another datagram"),
+                (control, quote, "quote", "quotes another datagram"),
+                (report, hint, "bytes", "the submitted quote is not the socket's")):
+            def edit(h, differs):
+                x = pick(h)
+                first = "%02x" % (int(x[key][:2], 16) ^ differs)
+                x[key] = first + x[key][2:32]
+            with self.subTest((conf.name_of(conf.key_of(inst)), key, text)):
+                self.expect(conf.INCOMPLETE, inst, lambda h: edit(h, 0))
+                self.expect(conf.FAIL, inst, lambda h: edit(h, 1), text=text)
+
+    def missing_fields(self, *programs):
+        """Each kind of record a program writes, without one of its fields at
+        any depth: that is a gap, never a wrong value, and never unreadable."""
+        def fields(x, path=()):
+            for k in list(x) if isinstance(x, dict) else range(len(x)):
+                if isinstance(x, dict):
+                    yield path + (k,)
+                if isinstance(x[k], (dict, list)):
+                    yield from fields(x[k], path + (k,))
+        run = conf.Run(self.tmp, MANIFEST)
+        for program in programs:
+            mine = [i for i in MANIFEST["instances"] if i["program"] == program]
+            seen = set()
+            try:
+                for n, r in enumerate(self.ev.hosts[program].records):
+                    b = conf.body_of(r) or {} if "api" in r else {}
+                    kind = (conf.key_of(r)[0] == "setup", r["record"], r.get("api"),
+                            r.get("return"), b.get("kind"), str(r.get("out"))[:20],
+                            program in ("hint-report", "expiry-I") and conf.key_of(r))
+                    if kind in seen:
+                        continue
+                    seen.add(kind)
+                    inst = next((i for i in mine if conf.key_of(i) == conf.key_of(r)), mine[0])
+                    for path in fields(r):
+                        if path == ("run_id",) or path == ("suite",):
+                            continue  # evidence of another run or suite is refused whole
+                        value = "absent"
+                        if len(path) > 1:
+                            value = copy.deepcopy(r[path[0]])
+                            at = value
+                            for k in path[1:-1]:
+                                at = at[k]
+                            del at[path[-1]]
+                        with self.subTest((program, r["seq"], r.get("api"), path)):
+                            status, why = self.judged(run, inst, n, path[0], value)
+                            self.assertNotEqual(status, conf.FAIL, why)
+                            self.assertFalse([w for w in why if "unreadable" in w], why)
+            finally:
+                self.ev.restore(program)
+
+    def test_a_missing_field_of_a_fixture_is_a_gap(self):
+        self.missing_fields("fixtures")
+
+    def test_a_missing_field_of_a_trace_is_a_gap(self):
+        self.missing_fields("lifecycle", "cross", "expiry-I")
+
+    def test_a_missing_field_of_an_attempt_is_a_gap(self):
+        self.missing_fields("hint-report", "responder-tunnel_host")
 
     def test_a_contexts_clock_never_goes_back(self):
         """An admitted call at an earlier time than one admitted before it on
