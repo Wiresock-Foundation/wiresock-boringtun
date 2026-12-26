@@ -133,6 +133,15 @@ INPUTS = {API % (n, v): x for n, vs, x in (
     ("path", (1,), ("path",)), ("update", (1,), ("update",)), ("destroy", (1,), ()),
     ("secondary", (2,), ("update",)), ("hint", (2,), ("hint",)),
     ("create", (1, 2), ("config", "path"))) for v in vs}
+KNOWN = {(API % ("create", 1), "config"): 64}
+KNOWN.update({(API % (n, v), x): RECORDS[x + "%d" % k]["size"] for n, v, x, k in (
+    ("create", 2, "config", 2), ("create", 1, "path", 1), ("create", 2, "path", 1),
+    ("path", 1, "path", 1), ("write", 1, "inner", 1), ("write", 2, "inner", 1),
+    ("write", 1, "limits", 1), ("write", 2, "limits", 1), ("read", 1, "rx", 1),
+    ("read", 2, "rx", 1), ("read", 1, "limits", 1), ("read", 2, "limits", 1),
+    ("poll", 1, "limits", 1), ("poll", 2, "limits", 1), ("event", 1, "event", 1),
+    ("update", 1, "update", 1), ("hint", 2, "hint", 2))})
+KNOWN[API % ("secondary", 2), "update"] = RECORDS["secondary2"]["size"]
 EV_REQUEST, EV_SECONDARY, EV_CONSUMED, EV_PROBE, EV_CONTROL = 32, 512, 1024, 64, 128
 SENT, WOULD_BLOCK, REFUSED, UNKNOWN, WRITABLE = 1, 2, 3, 4, 5
 T_START = 16000
@@ -412,8 +421,8 @@ def credential_shown(x):
 class Program:
     """One driver process: its log, its cell record and its witness files.
     `broken` says what its evidence lacks. A record that cannot be read is
-    not among `records`, and `whole` is then false: what a log with holes
-    does not show, it does not disprove."""
+    not among `records`, and `whole` is then false, as it is when an input is
+    cut short: what a log with holes does not show, it does not disprove."""
 
     def __init__(self, ev, name):
         self.name, self.dir = name, os.path.join(ev, "programs", name)
@@ -480,6 +489,9 @@ class Program:
                 self.whole = False
             for arg in unshown(r) if set(bad) <= LABELS else ():
                 self.broken.append("%s at %s shows no %s" % (r["api"], r.get("seq"), arg))
+                self.whole = False
+            if r.get("record") in ("call", "create") and not all(
+                    x.get("view") == "absent" or input_whole(x) for x in _views(r)):
                 self.whole = False
             if set(bad) <= LABELS:
                 self.records.append(dict({k: x for k, x in r.items() if k not in bad},
@@ -705,6 +717,18 @@ def input_of(r, name, record):
     return None
 
 
+def shown_of(r, name, record):
+    """What an input record shows, decoded: the fields its bytes cover, on
+    the side that shows more. A record cut short still tells these."""
+    for x in _views(r):
+        if x.get("name") == name:
+            raw = max(_bytes(x, "before") or b"", _bytes(x, "after") or b"", key=len)
+            whole = unpack(record, raw.ljust(RECORDS[record]["size"], b"\0"))
+            return {n: whole[n] for n, (at, width) in RECORDS[record]["fields"].items()
+                    if at + width <= len(raw)}
+    return {}
+
+
 def op_of(r):
     """write, read, poll, status, secondary, ... of a call record."""
     return r["api"].split("_")[2] if r.get("record") == "call" and r["api"] in INPUTS else None
@@ -789,9 +813,10 @@ class View:
                     by[r.get("subject"), o["handle"]] = o
                     self._out.append(o)
                 elif op_of(r) == "event":
-                    e = input_of(r, "event", "event1")
-                    o = by.get((r.get("subject"), e["handle"])) if e else None
+                    e = shown_of(r, "event", "event1")
+                    o = by.get((r.get("subject"), e.get("handle")))
                     if o:
+                        e = dict(dict.fromkeys(RECORDS["event1"]["fields"]), **e)
                         o["events"].append(dict(e, ret=r.get("return"), seq=r["seq"],
                                                 now=r["now"], rec=r))
                 elif r.get("record") == "send":
@@ -1058,6 +1083,22 @@ def check_trigger(j, found, e):
 # ---------------------------------------------------------------- what every call must show
 
 
+def input_whole(x):
+    """An input's record holds every byte the call may read, before and
+    after: the declared record with its extension, or only the header when the
+    declared size itself is refused. A header is no evidence of a body."""
+    a, b, n = _bytes(x, "before"), _bytes(x, "after"), x.get("declared")
+    return a is not None and b is not None and _int(n) and len(a) == len(b) \
+        and len(a) >= (n if 16 <= n <= MAX_RECORD else 16)
+
+
+def bytes_shown(j, raw, n, what):
+    """`raw` is all `n` bytes: fewer are not shown, more contradict."""
+    if j.need(raw is not None and _int(n) and len(raw) >= n, "%s are not shown whole" % what):
+        return j.check(len(raw) == n, "%s: %d for %d" % (what, len(raw), n))
+    return False
+
+
 def check_inputs(j, r):
     """The call is of the entry point it names, and shows each of its
     arguments: the bytes before and after, or that it was NULL, which only a
@@ -1078,13 +1119,17 @@ def check_inputs(j, r):
             j.check(ret == -1, "%s: accepted no %s" % (where, i.get("name")))
             continue
         a, b = _bytes(i, "before"), _bytes(i, "after")
-        if j.need(a is not None and b is not None and len(a) == len(b) and len(a) >= 16
-                  and i.get("view") in ("slot", "backing") and _int(i.get("align"))
-                  and _int(i.get("declared")) and _flag(i.get("unchanged")),
-                  "%s: no bytes of input %s" % (where, i.get("name"))):
-            j.check(a == b and i["unchanged"], "%s: input %s changed" % (where, i.get("name")))
-            j.check(struct.unpack("<I", a[:4])[0] == i["declared"],
-                    "%s: input %s declares another size" % (where, i.get("name")))
+        what = "%s: input %s" % (where, i.get("name"))
+        if a and b and min(len(a), len(b)) >= 16:  # what is shown may contradict
+            j.check(b.startswith(a) or a.startswith(b), "%s changed" % what)
+            j.check(i.get("declared") in (None, struct.unpack("<I", a[:4])[0]),
+                    "%s declares another size" % what)
+        if j.need(input_whole(i) and i.get("view") in ("slot", "backing")
+                  and _int(i.get("align")) and _flag(i.get("unchanged")),
+                  "%s is not shown whole" % what):
+            j.check(i["unchanged"], "%s changed" % what)
+            j.check(ret == -1 or KNOWN.get((api, i.get("name")), 16) <= i["declared"]
+                    <= MAX_RECORD, "%s was taken at %d bytes" % (what, i["declared"]))
     if api in (API % ("create", 2), API % ("secondary", 2)):
         if j.need("credential" in r, "%s: the credential argument is not shown" % where) \
                 and r["credential"]:
@@ -1092,10 +1137,8 @@ def check_inputs(j, r):
     for name, ops_ in (("src", ("write", "read")), ("quote", ("hint",))):
         if api.split("_")[2] in ops_:
             x = r.get(name)
-            raw = _bytes(x, "bytes")
-            if j.need(raw is not None and _int(x.get("len")), "%s: no %s bytes" % (where, name)):
-                j.check(len(raw) == x["len"], "%s: %d %s bytes for %d" % (where, len(raw), name,
-                                                                         x["len"]))
+            bytes_shown(j, _bytes(x, "bytes"), x.get("len") if isinstance(x, dict) else None,
+                        "%s: the %s bytes" % (where, name))
 
 
 def published(name, ret):
@@ -1254,6 +1297,29 @@ def check_provenance(j, inst, p, rows):
         j.check(r["seq"] >= c["seq"], "%s used before its creation" % token)
 
 
+ENTERED = (-7, -8, -14)  # refused, but only after the call's time was taken
+
+
+def check_clock(j, p, rows):
+    """The time each context was entered at never goes back. A call that
+    returned 0 or more, or a refusal that comes after the entry, took its
+    `now`; every other refusal may name any time and moves nothing."""
+    mine, last = {id(r) for r in rows}, {}
+    for r in p.records:
+        op, ret, was = op_of(r) or r.get("record"), r.get("return"), last.get(r.get("subject"))
+        if op != "create" and (op_of(r) is None or op == "destroy") or not _int(ret) \
+                or not (ret >= 0 or op != "create" and ret in ENTERED):
+            continue
+        if was and {id(was), id(r)} & mine:
+            j.check(r["now"] >= was["now"], "%s at %d was admitted at %d, %s at %d before it"
+                    " at %d" % (r["api"], r["seq"], r["now"], was["api"], was["seq"], was["now"]))
+        if was is None or r["now"] >= was["now"]:
+            last[r["subject"]] = r
+        if op_of(r) == "status" and id(r) in mine:
+            j.need(r["now"] <= r["t"], "%s at %d: its time is not the driver's" % (
+                r["api"], r["seq"]))
+
+
 def judge_instance(j, inst, run):
     p, key = run.programs[inst["program"]], key_of(inst)
     for why in run.errors + ["%s: %s" % (p.name, x) for x in p.broken]:
@@ -1282,6 +1348,7 @@ def judge_instance(j, inst, run):
     for name in p.view.exposed():
         j.fail("%s shows a credential" % name)
     check_provenance(j, inst, p, rows)
+    check_clock(j, p, rows)
     for r in rows:
         if r.get("record") == "call":
             check_output(j, r)
@@ -1430,9 +1497,23 @@ def ledger(j, p, rows):
                         r["seq"], b["outstanding"], b["pending"], len(held)))
 
 
+def own_action(j, rows, r, what):
+    """The record is one of the attempt `rows`: neither the setup nor another
+    clause lends an attempt what it has to show itself."""
+    return j.need(any(r is x for x in rows), "%s is not of this attempt" % what)
+
+
+def own_output(j, rows, o, what):
+    """An attempt's output, with every send and report of its handle."""
+    for x in [o["rec"]] + o["sends"] + [e["rec"] for e in o["events"]]:
+        own_action(j, rows, x, "record %d of the %s" % (x["seq"], what))
+    return o
+
+
 def first_output(j, p, rows, what="output"):
     ids = {r["seq"] for r in rows}
-    return only(j, [o for o in p.view.outputs() if o["seq"] in ids][:1], what)
+    o = only(j, [o for o in p.view.outputs() if o["seq"] in ids][:1], what)
+    return o and own_output(j, rows, o, what)
 
 
 def judge_blocked(j, inst, p, rows, run):
@@ -1871,12 +1952,15 @@ def sent_once(j, o, what, before=None):
     if not j.need(done, "%s was never reported" % what):
         return None
     x, b = done[0], body_of(o["rec"])
-    if not j.check(len(done) == 1 and (x["kind"], x["code"], x["ret"], x["actual_u"]) == (
-            SENT, 0, 0, o["u"]), "%s has reports %s" % (what, [
-                (x["kind"], x["ret"], x["actual_u"]) for x in done])):
+    want = dict(kind=SENT, code=0, ret=0, actual_u=o["u"])
+    if not j.check(len(done) == 1 and all(x[k] in (None, v) for k, v in want.items()),
+                   "%s has reports %s" % (what, [(x["kind"], x["ret"], x["actual_u"])
+                                                 for x in done])):
         return None
-    j.check((x["path"], x["profile"]) == (b["path"], b["profile"]),
+    j.check(all(x[k] in (None, b[k]) for k in ("path", "profile")),
             "the Sent of %s is of another binding" % what)
+    if not j.need(None not in x.values(), "the Sent of %s is not shown whole" % what):
+        return None
     if j.need(o["sends"], "%s has no record of its send" % what):
         s = o["sends"][0]
         j.check(len(o["sends"]) == 1 and (s["len"], s["n"], s["errno"]) == (o["u"], o["u"], 0)
@@ -1919,9 +2003,10 @@ def outward(j, p, o, what):
         for side in ("ra", "rb")]
 
 
-def received(j, p, r, what, was=None):
+def received(j, p, rows, r, what):
     """The steps of the datagram behind the read `r` from B's link to the
-    library: one carrier, crossed, received and read once."""
+    library: one carrier, crossed, received and read once, in the attempt
+    `rows`."""
     raw = _bytes(r.get("src"), "bytes")
     if not j.need(raw, "%s: the read shows no datagram" % what):
         return []
@@ -1930,18 +2015,21 @@ def received(j, p, r, what, was=None):
     got = [x for x in p.records if x["record"] == "recv" and _bytes(x, "bytes") == raw]
     if j.need(got, "%s: the answer was never received" % what):
         x = got[0]
+        own_action(j, rows, x, "the reception of the answer to " + what)
         last = [y for y in p.records if y["record"] == "recv" and y["seq"] < r["seq"]]
         j.check(len(got) == 1 and last and last[-1] is x and not x["truncated"]
-                and x["len"] == len(raw) and x["from"] == p.cell.get("outer_b"),
+                and x["len"] == len(raw) and x["from"] == p.cell.get("outer_b")
+                and r["src"].get("len") in (None, len(raw)),
                 "%s: the read is not of one datagram just received from the peer" % what)
         marks.append(("its reception", x["wall"]))
     j.check(sum(_bytes(x.get("src"), "bytes") == raw for x in ops(p.records, "read")) == 1,
             "%s: one datagram was read more than once" % what)
-    v, b = input_of(r, "rx", "rx1"), body_of(r)
-    if v and b:
-        host, port = p.cell.get("outer_b", ":0").rsplit(":", 1)
-        j.check((text4(v["source_address"]), str(v["source_port"]), v["original_u"], v["path"])
-                == (host, port, len(raw), b["path"]),
+    v, b = shown_of(r, "rx", "rx1"), body_of(r)
+    host, port = p.cell.get("outer_b", ":0").rsplit(":", 1)
+    want = dict(source_address=host, source_port=port, original_u=len(raw))
+    want.update({"path": b["path"]} if b else {})
+    for k in set(want) & set(v):
+        j.check((text4 if k == "source_address" else type(want[k]))(v[k]) == want[k],
                 "%s: the read was given another source, size or path" % what)
     j.need(r["now"] <= r["t"], "%s: the read's time is not the driver's" % what)
     return marks + [("its read", r["wall"])]
@@ -2090,7 +2178,7 @@ def exchange(j, inst, p, secs, k, end, what, target, packets):
     if carried:
         j.check(raw is None or len(raw) == carried,
                 "the reply to %s was carried in U %s" % (what, raw and len(raw)))
-    marks += received(j, p, r, what)
+    marks += received(j, p, p.records, r, what)
     # The status right behind the read, and the last one before it.
     then = next((x for x in p.records if x["seq"] > r["seq"] and x["record"] == "call"), None)
     now = body_of(then) if then and op_of(then) == "status" and then["return"] == 0 else None
@@ -2289,6 +2377,9 @@ def judge_rotation(j, inst, p, rows, run):
     mine = [q for q in reqs or () if len(q[1]) == old[-1]["u"] - 32 and q[0] < r["wall"]]
     back = replies_to(p, "R", mine[-1], reps, p.cell.get("key_id")) if mine else []
     j.need(back and back[0][0] < r["wall"], "the old request was not answered before the update")
+    raw = _bytes(got[0].get("src"), "bytes")
+    j.need(raw and any(x["record"] == "recv" and _bytes(x, "bytes") == raw for x in rows),
+           "the old acknowledgement was not received in this attempt")
     b = body_of(got[0])
     j.check(b["disposition"] in (3, 4) and b["kind"] == 0,
             "an old acknowledgement has disposition %d" % b["disposition"])
@@ -2351,6 +2442,16 @@ def reported(p, raw):
     return out
 
 
+def noted(j, note, raw, why):
+    """The branch's note names exactly the datagram `raw`. A digest or a
+    length it does not hold is missing; one that differs contradicts."""
+    sha, n = note.get("sha256"), note.get("len")
+    known = isinstance(sha, str) and matrix.SHA256_HEX.match(sha)
+    j.need(known and _int(n), "the branch's note of a datagram is not whole")
+    j.check((not known or sha == hashlib.sha256(raw).hexdigest())
+            and (not _int(n) or n == len(raw)), why)
+
+
 def released(j, p, rows, o, accepted, marks, hint=None):
     """The read of the peer's held answer, timely, before any other search
     request; None when it is not established. The branch handed the peer the
@@ -2366,23 +2467,27 @@ def released(j, p, rows, o, accepted, marks, hint=None):
                   "the branch did not hand over, hold and release once"):
         return None
     step = {e: x[0] for e, x in step.items()}
-    j.need((step["forwarded"].get("sha256"), step["forwarded"].get("len")) == (
-        hashlib.sha256(raw).hexdigest(), len(raw)) and alt is not None
-        and [(ends, x) for _, ends, x in alt] == [(p.view.ends(True), raw)],
-        "the exact request was not handed to the peer once")
-    sha = step["held"].get("sha256")
-    j.need(sha and (sha, ACK_U) == (step["released"].get("sha256"), step["released"].get("len")),
-           "the branch released another datagram than it held")
+    j.need(alt is not None and [(ends, x) for _, ends, x in alt] == [(p.view.ends(True), raw)],
+           "the exact request was not handed to the peer once")
+    what = "the search request"
+    if j.need(step["forwarded"].get("sha256") == hashlib.sha256(raw).hexdigest(),
+              "the branch handed over another datagram"):
+        noted(j, step["forwarded"], raw, "the branch handed over another size than the request's")
+    notes = {step[e].get("sha256") for e in ("held", "released")}
     got = [r for r in ops(rows, "read") if r["seq"] > o["seq"]
-           and hashlib.sha256(_bytes(r.get("src"), "bytes") or b"").hexdigest() == sha]
+           and hashlib.sha256(_bytes(r.get("src"), "bytes") or b"").hexdigest() in notes]
     if not j.need(got, "the peer's held answer did not reach the subject"):
         return None
     r, b = got[0], body_of(got[0])
-    what = "the search request"
+    ack = _bytes(r["src"], "bytes")
+    j.check(len(ack) == ACK_U, "the answer is of U %d" % len(ack))
+    for e in ("held", "released"):
+        noted(j, step[e], ack, "the branch %s another datagram than the answer read, or notes"
+                               " another size of it" % e)
 
     def us(e):
         return int(step[e]["t"] * 1e6) + 1
-    back = received(j, p, r, what)
+    back = received(j, p, rows, r, what)
     ordered(j, p, what, marks + [("its hand-over", alt[0][0] if alt else None),
                                  ("the branch's note of it", us("forwarded"))] + back[:1]
             + [("the hold", us("held"))] + back[1:])
@@ -2425,12 +2530,20 @@ BOTTLENECK = 1400
 LEASE = ("confirmed_u", "operational_u", "confirmation_due", "evidence_expiry")
 
 
+def reported_at(o):
+    """Where the attempt first reports its output."""
+    return o["events"][0]["seq"] if o["events"] else o["seq"]
+
+
 def judge_report(j, inst, p, rows, run):
     e = inst["expect"]
     h = next(iter(ops(rows, "hint")), None)
-    o, accepted, marks = candidate(j, inst, p, rows, h and h["seq"])
+    end = h or next(iter(ops(p.records, "hint")), None)  # not its own: no other proof is lost
+    o, accepted, marks = candidate(j, inst, p, rows, end and end["seq"])
     bodies = [b for r in rows for b in [body_of(r)] if b]
     if o:
+        j.need({r.get("subject") for r in rows if r["record"] == "call"}
+               == {o["rec"].get("subject")}, "the attempt is not of one context")
         j.check(all(binding(b) == binding(body_of(o["rec"])) for b in bodies),
                 "the binding changed during the attempt")
     if inst["fixture"] == "no-hint-control":
@@ -2438,7 +2551,7 @@ def judge_report(j, inst, p, rows, run):
             s["hints_applied"] or s["os_hint_grade"] or s["value_flags2"] & 36
             for _, s in statuses(p.records)), "a report reached the control")
         r = released(j, p, rows, o, accepted, marks)
-        was = [s for x, s in statuses(rows) if r and o["seq"] < x["seq"] < r["seq"]]
+        was = [s for x, s in statuses(rows) if r and reported_at(o) < x["seq"] < r["seq"]]
         after = [s for x, s in statuses(rows) if r and x["seq"] > r["seq"]]
         if r and j.need(was and after, "no status on both sides of the answer"):
             j.check(was[-1]["pending"] == 1 and was[-1]["confirmed_u"] < o["u"],
@@ -2469,7 +2582,9 @@ def judge_report(j, inst, p, rows, run):
     a, b = around(j, rows, h, "the report")
     if not a:
         return
-    a, b = a[1], b[1]
+    j.need(not o["events"] or a[0]["seq"] > reported_at(o),
+           "no status between the Sent and the size report")
+    settled, a, b = b[0]["seq"], a[1], b[1]
     j.check((a["pending"], b["pending"]) == (1, 0), "the report did not retire the request")
     j.check((b["os_hint_grade"], b["os_hint_u"], b["search_bound_u"], b["hints_applied"],
              b["hints_ignored"]) == (e["grade"], e["raw_u"], e["grid_u"], a["hints_applied"] + 1,
@@ -2481,10 +2596,13 @@ def judge_report(j, inst, p, rows, run):
     r = released(j, p, rows, o, accepted, marks, h)
     if r:
         j.need(r["seq"] > h["seq"], "the answer was read before the report")
-        after = [s for y, s in statuses(rows) if y["seq"] > r["seq"]]
-        if j.need(after, "no status after the answer"):
-            j.check(all(s[k] == b[k] for s in after for k in LEASE + ("search_bound_u",))
-                    and after[0]["pending"] == 0,
+        j.need(settled < r["seq"], "no status between the report and the answer")
+        after = [(y["seq"], s) for y, s in statuses(rows) if y["seq"] > r["seq"]]
+        more = [x["seq"] for x in p.view.outputs() if x["seq"] > r["seq"] and x["flags"] & EV_PROBE]
+        if j.need(after and (not more or after[0][0] < more[0]),
+                  "no status between the answer and the replacement"):
+            j.check(all(s[k] == b[k] for _, s in after for k in LEASE + ("search_bound_u",))
+                    and after[0][1]["pending"] == 0,
                     "a retired request's answer changed the confirmation")
     j.check(not any(x and x.get("kind") == 6 and x["handle"] == o["handle"]
                     for x in map(body_of, p.records)), "a fully sent request was canceled")
@@ -2501,10 +2619,10 @@ def replaced(j, inst, p, rows, o, h):
     handle of its own, a whole pacing interval later, sent like any other."""
     more = [x for x in p.view.outputs() if x["seq"] > h["seq"]
             and x["flags"] == EV_REQUEST | EV_PROBE]
-    if not j.need(more, "no replacement was admitted") or not j.need(
-            any(more[0]["rec"] is r for r in rows), "the next request is not of this attempt"):
+    if not j.need(more, "no replacement was admitted"):
         return
     m, e, what = more[0], inst["expect"], "the replacement"
+    own_output(j, rows, m, "replacement")
     j.check(e["confirmed_u"] < m["u"] <= e["grid_u"], "the replacement is of U %d" % m["u"])
     j.check(m["handle"] not in {x["handle"] for x in p.view.outputs() if x["seq"] < m["seq"]},
             "the replacement reuses a handle")
@@ -2528,8 +2646,11 @@ def judge_hint(j, inst, p, rows, run):
     if inst["subcase"] == "S1":
         first = next((r for r in ops(p.records, "hint") if r["seq"] < h["seq"]), None)
         if j.need(first, "no earlier report"):
-            j.check(first["return"] == 0 and input_of(first, "hint", "hint2") == v
-                    and _bytes(first["quote"], "bytes") == quote, "not the same report")
+            was, said = input_of(first, "hint", "hint2"), _bytes(first.get("quote"), "bytes")
+            if j.need(was and said is not None and len(said) >= first["quote"].get("len", 0),
+                      "the earlier report is not shown whole"):
+                j.check(first["return"] == 0 and was == v and said == quote,
+                        "not the same report")
         a, b = around(j, rows, h, "the report")
         if a and j.need(a[0]["now"] == b[0]["now"], "the two status calls are not of one time"):
             j.check(dict(a[1], hints_ignored=a[1]["hints_ignored"] + 1) == b[1],

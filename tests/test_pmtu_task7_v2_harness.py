@@ -650,6 +650,9 @@ def hint_program(name, report, hold=80):
     h.wait(1000)
     with h.clause("V2-09", "S1", "none", fixture):
         o = h.output(1472, 64, deadline=h.t + 2000)
+        h.state.update(state=3, outstanding=1, pending=1, evidence_expiry=900000,
+                       confirmation_due=600000, secondary_generation=0)
+        h.status()
         h.send(o, only=("ra", "alt"))
         accepted = h.t
         sha = hashlib.sha256(o["raw"]).hexdigest()
@@ -664,8 +667,6 @@ def hint_program(name, report, hold=80):
              "consumed": 0},
             {"t": h.t + 2, "send": 9, "len": 136, "result": "sent", "path": 1}]
         h.wire["ra"].append((h.t + 1, too_big(o["raw"], 1400)))
-        h.state.update(state=3, outstanding=1, pending=1, evidence_expiry=900000,
-                       confirmation_due=600000, secondary_generation=0)
         h.status()
         h.wait(30)
         h.emit("errqueue", errno=90, origin=2, type=3, code=4, info=1400,
@@ -697,10 +698,14 @@ def hint_program(name, report, hold=80):
             h.call("hint", 2, 1, [rec("hint", raw)], quote=quote)
             h.state.update(hints_ignored=1)
             h.status()
+        h.send(h.write())  # the setup's own traffic, inside the attempt
+        h.status()
         h.wait(1000)
         with h.clause("V2-09", "S1", "none", fixture):
-            h.attempt = h.records[-1]["attempt_id"]
-            h.send(h.output(1336, 64))
+            more = h.output(1336, 64)
+            h.state.update(pending=1, outstanding=1)
+            h.status()
+            h.send(more)
     if report:
         # The replacement belongs to the report's own attempt.
         first = next(r["attempt_id"] for r in h.records if r["case"] == "V2-09")
@@ -1672,8 +1677,9 @@ class EvaluatorTest(unittest.TestCase):
             drop(h, [r for r in rows[1:at]])
 
         def too_early(h):
-            for r in of(h, "V2-13", "S4", record="call")[1:]:
-                r["now"] -= 1000
+            rows = of(h, "V2-13", "S4", record="call")
+            for r in rows[1:]:
+                r["now"] = max(r["now"] - 1000, rows[0]["now"])
 
         def ledger(h):
             poke(of(h, "V2-13", "S2", api="status")[0]["out"], "status2", outstanding=0)
@@ -1949,7 +1955,8 @@ class EvaluatorTest(unittest.TestCase):
             behind(h, received(h, reply(h)), x)
 
         def read_in_the_future(h):
-            reply(h)["now"] = reply(h)["t"] + 1
+            late = reply(h)["t"] + 1
+            after(h, reply(h), api=STATUS)["now"] = reply(h)["now"] = late
 
         def asked_too_soon(h):
             asked(h, 0)["now"] -= 1000
@@ -2148,6 +2155,9 @@ class EvaluatorTest(unittest.TestCase):
             x = creation(h)["inputs"][0]
             x["after"] = x["after"][:-2] + "77"
 
+        def marked_changed(h):
+            read(h)["inputs"][0]["unchanged"] = False
+
         def input_of_another_size(h):
             read(h)["inputs"][0]["declared"] += 8
 
@@ -2181,14 +2191,15 @@ class EvaluatorTest(unittest.TestCase):
                 (bad, "said to be version 1", put(read, api_version=1)),
                 (no, "the inputs shown are", put(read, inputs=[])),
                 (bad, "accepted no limits", null_accepted),
-                (no, "no bytes of input rx", no_input_bytes),
+                (no, "input rx is not shown whole", no_input_bytes),
                 (bad, "input rx changed", input_changed),
+                (bad, "input rx changed", marked_changed),
                 (bad, "input config changed", configuration_changed),
                 (bad, "input rx declares another size", input_of_another_size),
                 (no, "the credential argument is not shown", without(creation, "credential")),
                 (bad, "the credential changed", credential_changed),
-                (no, "no src bytes", without(read, "src")),
-                (bad, "src bytes for", packet_length),
+                (no, "the src bytes are not shown whole", without(read, "src")),
+                (bad, "is not of one datagram just received", packet_length),
                 (bad, "the record is a result1", another_record),
                 (no, "the body was not marked before", unmarked),
                 (bad, "accepted although it breaks", breaks_a_rule),
@@ -2200,8 +2211,13 @@ class EvaluatorTest(unittest.TestCase):
                 (bad, "created by create_v2", put(read, subject_created_by="create_v1")),
                 (no, "a setup record of another program", setup_of_another),
                 (no, "no instance of this program", put(creation, case="V2-04"))):
-            with self.subTest(text):
+            with self.subTest((text, edit)):
                 self.expect(want, i, edit, text=text)
+
+        def quote_length(h):
+            of(h, "V2-09", "S1", "none", "report", api="hint")[0]["quote"]["len"] -= 1
+        self.expect(bad, instance("V2-09", "S1", "none", "report"), quote_length,
+                    text="the quote bytes: 520 for 519")
         self.expect(bad, instance("V2-08", "S3", "R"), put(creation, control=True),
                     text="its control mark is not its clause's")
 
@@ -2627,9 +2643,8 @@ class EvaluatorTest(unittest.TestCase):
         both = [(conf.FAIL, e) for e in (short, not_sent, sent_again, other_bytes, other_binding,
                                          other_profile_sent, reported_before_it_was_sent)]
         both += [(conf.INCOMPLETE, e) for e in (no_event, no_send, nobody_reported, never_held,
-                                                released_twice, held_another, peer_saw_nothing,
-                                                peer_refused)]
-        both += [(conf.FAIL, peer_answered_first)]
+                                                released_twice, peer_saw_nothing, peer_refused)]
+        both += [(conf.FAIL, e) for e in (peer_answered_first, held_another)]
         for fixture, program in (("report", "hint-report"), ("no-hint-control", "hint-control")):
             for want, edit in both:
                 with self.subTest((fixture, edit.__name__)):
@@ -2709,7 +2724,7 @@ class EvaluatorTest(unittest.TestCase):
             for want, text, edit in (
                     (conf.INCOMPLETE, "the first request is of U 1472, flags", low_flags),
                     (conf.FAIL, "the report quotes another datagram", other_quote),
-                    (conf.INCOMPLETE, "the branch released another datagram", released_another),
+                    (conf.FAIL, "the branch released another datagram", released_another),
                     (conf.INCOMPLETE, "the peer received 2 datagrams", peer_received_twice),
                     (conf.FAIL, "the answer gave", answer_with_a_handle),
                     (conf.INCOMPLETE, "another request was admitted before", asked_again)):
@@ -2733,6 +2748,7 @@ class EvaluatorTest(unittest.TestCase):
 
         def answered_before_the_report(h):
             r = answer_(h)
+            r["now"] = hint(h)["now"]
             behind(h, after(h, sent(h), record="errqueue"), received(h, r), r)
 
         def no_second_sent(h):
@@ -2778,6 +2794,261 @@ class EvaluatorTest(unittest.TestCase):
                  hints_applied=1)
         self.expect(conf.FAIL, instance(*key("no-hint-control")), reported_after_all,
                     "hint-control")
+
+    def test_an_attempt_borrows_none_of_its_steps(self):
+        """Every action the size report rests on is the attempt's own: not
+        the setup's, another clause's, another attempt's or another
+        context's. The setup's own calls in between stay legitimate."""
+        def steps(h):
+            key = ("V2-09", "S1", "none", "report" if h.name == "hint-report"
+                   else "no-hint-control")
+            asked = calls(h, POLL, kind=1, event_flags=32 | conf.EV_PROBE)
+            first, read = asked[1], of(h, *key, api="read")[0]
+            sent = after(h, first, api=EVENT)
+            out = {"request": first, "send": after(h, first, "send"), "Sent": sent,
+                   "status after the Sent": after(h, sent, api=STATUS),
+                   "socket report": after(h, first, "errqueue"), "reception": received(h, read),
+                   "read": read, "status after the read": after(h, read, api=STATUS)}
+            if h.name == "hint-report":
+                hint = of(h, *key, api="hint")[0]
+                more = asked[2]
+                out.update({"report": hint, "status after the report": after(h, hint, api=STATUS),
+                            "second Sent": after(h, read, api=EVENT), "replacement": more,
+                            "its send": after(h, more, "send"),
+                            "its Sent": after(h, more, api=EVENT)})
+            return out
+
+        def lend(r, **kw):
+            r.update(kw)
+        i = {n: instance("V2-09", "S1", "none", f) for n, f in (
+            ("hint-report", "report"), ("hint-control", "no-hint-control"))}
+        for program, inst in i.items():
+            names = steps(self.ev.hosts[program])
+            self.assertEqual(len({id(r) for r in names.values()}), len(names))
+            others = [("the setup", dict(case="setup", subcase=program, fixture="default",
+                                         attempt_id="setup", control=False)),
+                      ("another attempt", dict(attempt_id="a77"))]
+            if program == "hint-report":
+                others.append(("another clause", dict(case="V2-10", fixture="default",
+                                                      attempt_id="a2")))
+            for name in names:
+                for who, label in others:
+                    with self.subTest((program, name, who)):
+                        self.expect(conf.INCOMPLETE, inst,
+                                    lambda h: lend(steps(h)[name], **label), program)
+                if names[name]["record"] == "call":
+                    with self.subTest((program, name, "no known context")):
+                        self.expect(conf.INCOMPLETE, inst,
+                                    lambda h: steps(h)[name].update(subject="ctx-9"), program)
+
+            def on_another_context(h):
+                made = copy.deepcopy(next(r for r in h.records if r["record"] == "create"))
+                made["subject"] = "ctx-9"
+                steps(h)["status after the Sent"]["subject"] = "ctx-9"
+                h.records.insert(1, made)
+            self.expect(conf.INCOMPLETE, inst, on_another_context, program, "of one context")
+
+            def borrowed_and_short(h):
+                lend(steps(h)["Sent"], **others[0][1])
+                event_word(steps(h)["Sent"], actual_u=1471)
+            self.expect(conf.FAIL, inst, borrowed_and_short, program, "has reports")
+        at = [r["seq"] for r in of(self.ev.hosts["hint-report"], "V2-09", "S1", "none", "report")]
+        self.assertTrue([r for r in calls(self.ev.hosts["hint-report"], WRITE)
+                         if r["case"] == "setup" and at[0] < r["seq"] < at[-1]])
+
+        def held_output(h):
+            lend(of(h, "V2-11", "S4", "R", api="event")[0], case="setup", subcase=h.name,
+                 tier="R", attempt_id="setup")
+
+        def old_reply(h):
+            lend(received(h, of(h, "V2-12", "S1", "R", api="read")[0]), case="setup",
+                 subcase=h.name, attempt_id="setup")
+        self.expect(conf.INCOMPLETE, instance("V2-11", "S4", "R"), held_output,
+                    text="is not of this attempt")
+        self.expect(conf.INCOMPLETE, instance("V2-12", "S1", "R"), old_reply,
+                    text="was not received in this attempt")
+
+    def test_the_answer_read_is_the_one_held_and_released(self):
+        """The branch's notes against the datagram that was read: another
+        size or digest contradicts, an absent one is missing."""
+        def note(event, **values):
+            def edit(h):
+                x = next(b for b in h.files["branch"] if b["event"] == event)
+                for k, v in values.items():
+                    x.pop(k) if v is None else x.update({k: v})
+            return edit
+
+        def both(*edits):
+            return lambda h: [e(h) for e in edits]
+        no, bad = conf.INCOMPLETE, conf.FAIL
+        cases = []
+        for e in ("held", "released"):
+            cases += [(bad, e, dict(len=n)) for n in (0, 1, 135, 137)]
+            cases += [(no, e, dict(len=n)) for n in (None, "136", True)]
+            cases += [(bad, e, dict(sha256="0" * 64)), (no, e, dict(sha256=None)),
+                      (no, e, dict(sha256="0" * 63)), (bad, e, dict(sha256=None, len=1)),
+                      (bad, e, dict(sha256="0" * 64, len=None))]
+        cases += [(bad, "forwarded", dict(len=1471)), (no, "forwarded", dict(len=None))]
+        for fixture, program in (("report", "hint-report"), ("no-hint-control", "hint-control")):
+            i = instance("V2-09", "S1", "none", fixture)
+            for want, event, values in cases:
+                with self.subTest((fixture, event, values)):
+                    self.expect(want, i, note(event, **values), program)
+            for want, edit in (
+                    (bad, both(note("held", len=1), note("released", len=1))),
+                    (bad, both(note("held", len=1), note("released", len=None))),
+                    (no, both(note("held", sha256=None), note("released", sha256=None))),
+                    (no, both(note("held", sha256="0" * 64), note("released", sha256="0" * 64)))):
+                self.expect(want, i, edit, program)
+
+    def test_an_input_is_shown_whole(self):
+        """Every input of every entry point, cut at its header, at its last
+        byte or on one side: missing, never whole and never wrong. A declared
+        extension is part of the record."""
+        run, found, sizes = conf.Run(self.tmp, MANIFEST), {}, {}
+        for i in MANIFEST["instances"]:
+            if i["program"] == "fixtures" and i["expect"].get("return") == -1:
+                continue
+            h = self.ev.hosts[i["program"]]
+            for n, r in enumerate(h.records):
+                if r["record"] in ("call", "create") and (
+                        conf.key_of(r) == conf.key_of(i)
+                        or r["case"] == "setup" and i["program"] != "fixtures"):
+                    for k, x in enumerate(r["inputs"]):
+                        if x["view"] == "slot":
+                            found.setdefault((r["api"], x["name"]), (i, n, k))
+        self.assertEqual(set(found), {(a, n) for a, names in conf.INPUTS.items() for n in names})
+        for (api, name), (i, n, k) in found.items():
+            r = self.ev.hosts[i["program"]].records[n]
+
+            def graded(**kw):
+                inputs = copy.deepcopy(r["inputs"])
+                inputs[k].update(kw)
+                return self.damaged(run, i, n, "inputs",
+                                    [{a: b for a, b in x.items() if b is not None}
+                                     for x in inputs])
+            raw = r["inputs"][k]["before"]
+            size = r["inputs"][k]["declared"]
+            self.assertEqual(len(raw), 2 * size)
+            sizes[api, name] = size
+            head, last = raw[:32], raw[:-2]
+            longer = (size + 8).to_bytes(4, "little").hex() + raw[8:]
+            changed = head[:-2] + "%02x" % (int(head[-2:], 16) ^ 1)
+            with self.subTest((api, name)):
+                for cut in (head, last):
+                    for sides in (("before", "after"), ("before",), ("after",)):
+                        self.assertEqual(graded(**{s: cut for s in sides}), conf.INCOMPLETE,
+                                         (len(cut), sides))
+                for side in ("before", "after"):
+                    self.assertEqual(graded(**{side: None}), conf.INCOMPLETE, side)
+                self.assertEqual(graded(before=head, after=changed), conf.FAIL)
+                self.assertEqual(graded(before=head, after=head, declared=size + 8), conf.FAIL)
+                self.assertEqual(graded(before=longer, after=longer, declared=size + 8),
+                                 conf.INCOMPLETE)
+                whole = longer + "00" * 8
+                self.assertEqual(graded(before=whole[:-2], after=whole[:-2], declared=size + 8),
+                                 conf.INCOMPLETE)
+                if api not in (UPDATE, HINT):  # their clauses fix the size themselves
+                    self.assertEqual(graded(before=whole, after=whole, declared=size + 8),
+                                     conf.PASS)
+                small = (size - 1).to_bytes(4, "little").hex() + raw[8:]
+                self.assertEqual(graded(before=small, after=small, declared=size - 1), conf.FAIL)
+            self.ev.restore(i["program"])
+            run.programs[i["program"]] = run.program(i["program"])
+        self.assertEqual(sizes, conf.KNOWN)
+
+    def test_a_cut_input_never_hides_what_it_shows(self):
+        def cut(r, n, at, **kw):
+            x = r["inputs"][n]
+            x.update(before=x["before"][:2 * at], after=x["after"][:2 * at], **kw)
+
+        def base_read(h):
+            return calls(h, READ, disposition=1)[0]
+
+        def other_path(h):
+            given(base_read(h), 0, "rx1", path=9)
+            cut(base_read(h), 0, 103)
+
+        def wrong_elsewhere(h):
+            cut(base_read(h), 0, 16)
+            poke(after(h, calls(h, READ, disposition=2)[0], api=STATUS)["out"], "status2", tier=1)
+        for case, tier, fixture in POSITIVES:
+            i = instance(case, "S1", tier, fixture)
+            self.expect(conf.FAIL, i, other_path, text="another source, size or path")
+            self.expect(conf.FAIL, i, wrong_elsewhere)
+
+        def cut_event(actual_u, at=63):
+            def edit(h):
+                e = after(h, calls(h, POLL, kind=1, event_flags=32 | conf.EV_PROBE)[1], api=EVENT)
+                event_word(e, actual_u=actual_u)
+                cut(e, 0, at)
+            return edit
+        i = instance("V2-09", "S1", "none", "report")
+        for at in (63, 32):  # the last byte; everything behind the handle
+            self.expect(conf.INCOMPLETE, i, cut_event(1472, at),
+                        text="the Sent of the search request is not shown whole")
+        self.expect(conf.FAIL, i, cut_event(1471), text="has reports")
+
+    def test_a_contexts_clock_never_goes_back(self):
+        """An admitted call at an earlier time than one admitted before it on
+        the same context contradicts; a refused one moves nothing."""
+        def status_of(h, phase):
+            return after(h, calls(h, READ, disposition=phase)[0], api=STATUS)
+
+        def shifted(phase, ms, more=None):
+            def edit(h):
+                r = status_of(h, phase)
+                r["now"] = calls(h, READ, disposition=phase)[0]["now"] + ms
+                if more:
+                    more(h)
+            return edit
+
+        def no_clock(phase):
+            return lambda h: status_of(h, phase).pop("now")
+
+        def no_inputs(h):
+            calls(h, READ, disposition=1)[0].pop("inputs")
+
+        def extra(ms, ret, op=STATUS, behind_read=False):
+            """One more call behind the Base read or its status, `ms` from
+            their time."""
+            def edit(h):
+                read = calls(h, READ, disposition=1)[0]
+                x = copy.deepcopy(status_of(h, 1))
+                x.update({"now": read["now"] + ms, "return": ret})
+                if op == STATUS and ret < 0:
+                    x["out"]["after"] = x["out"]["before"]
+                if op == EVENT:
+                    x = copy.deepcopy(next(r for r in h.records if r.get("api") == EVENT))
+                    x.update({"now": read["now"] + ms, "return": ret, "t": read["t"] + 5})
+                behind(h, read if behind_read else status_of(h, 1), x)
+            return edit
+        for case, tier, fixture in POSITIVES:
+            i = instance(case, "S1", tier, fixture)
+            for phase in (2, 1):
+                for want, edit, text in (
+                        (conf.PASS, shifted(phase, 0), ""),
+                        (conf.FAIL, shifted(phase, -1), "was admitted at"),
+                        (conf.FAIL, shifted(phase, -20000), "was admitted at"),
+                        (conf.FAIL, shifted(phase, -1, no_inputs), "was admitted at"),
+                        (conf.INCOMPLETE, shifted(phase, 1), "its time is not the driver's"),
+                        (conf.INCOMPLETE, no_clock(phase), "")):
+                    with self.subTest((case, fixture, phase, text)):
+                        self.expect(want, i, edit, text=text)
+            for want, *how in ((conf.PASS, -1, -3), (conf.PASS, -20000, -3), (conf.FAIL, -1, 0),
+                               (conf.PASS, 0, 0), (conf.FAIL, -1, -7, EVENT),
+                               (conf.FAIL, 1, -7, EVENT, True)):
+                with self.subTest((case, fixture, how)):
+                    self.expect(want, i, extra(*how),
+                                text="was admitted at" if want == conf.FAIL else "")
+        def ahead_elsewhere(h):
+            """Another clause's call names a later time than the setup's next."""
+            of(h, "V2-10", "S1", api="status")[0]["now"] += 50
+        self.expect(conf.FAIL, instance("V2-09", "S1", "none", "report"), ahead_elsewhere,
+                    text="write_v2 at")
+        # The clauses that rest on a refused earlier time keep their pass.
+        for key in (("V2-11", "S5.clock", "I"), ("V2-11", "S4", "R")):
+            self.expect(conf.PASS, instance(*key), lambda h: None)
 
     def test_hint_negatives(self):
         def applied(h):
@@ -3322,6 +3593,74 @@ class CommandTest(unittest.TestCase):
             "wrong-binding": (1, on(lambda h: poke(after(h, of(
                 h, "V2-09", "S1", "none", "report", api="read")[0], api=STATUS)["out"], "status2",
                 path=999), report))}
+
+    def second_review_cases(self):
+        """The second review's altered copies, chosen by meaning."""
+        def probe(h, n):
+            return calls(h, POLL, kind=1, event_flags=32 | conf.EV_PROBE)[n]
+
+        def reads(h):
+            return calls(h, READ, disposition=2)[0], calls(h, READ, disposition=1)[0]
+
+        def lent(pick):
+            def edit(h):
+                pick(h).update(case="setup", subcase=h.name, fixture="default", tier="none",
+                               attempt_id="setup", control=False)
+            return edit
+
+        def header_only(pick, n):
+            def edit(h):
+                x = pick(h)["inputs"][n]
+                x.update(before=x["before"][:32], after=x["after"][:32])
+            return edit
+
+        def answer(h):
+            key = "report" if h.name == "hint-report" else "no-hint-control"
+            return of(h, "V2-09", "S1", "none", key, api="read")[0]
+
+        def polled(h):
+            return [r for r in calls(h, POLL, kind=1, event_flags=32 | conf.EV_SECONDARY
+                                     | conf.EV_PROBE) if h.records.index(r)
+                    < h.records.index(reads(h)[1])][-1]
+
+        def noted(program, change):
+            rows = copy.deepcopy(model()[program].files["branch"])
+            change(next(b for b in rows if b["event"] == "held"))
+            return dict(files={"programs/%s/branch.jsonl" % program: "".join(
+                json.dumps(b) + "\n" for b in rows).encode()})
+
+        def on(program, edit):
+            return dict(program=program, edit=edit)
+        out, report, control = {}, "hint-report", "hint-control"
+        for name, program, pick in (
+                ("request-send", report, lambda h: after(h, probe(h, 1), "send")),
+                ("request-sent", report, lambda h: after(h, probe(h, 1), api=EVENT)),
+                ("answer-reception", report, lambda h: received(h, answer(h))),
+                ("second-sent", report, lambda h: after(h, answer(h), api=EVENT)),
+                ("replacement-send", report, lambda h: after(h, probe(h, 2), "send")),
+                ("replacement-sent", report, lambda h: after(h, probe(h, 2), api=EVENT)),
+                ("control-sent", control, lambda h: after(h, probe(h, 1), api=EVENT)),
+                ("control-reception", control, lambda h: received(h, answer(h)))):
+            out["as-setup-" + name] = 3, on(program, lent(pick)), "is not of this attempt"
+        for program in (report, control):
+            out["held-length-" + program] = (1, noted(program, lambda b: b.update(len=1)),
+                                             "the branch held another datagram")
+            out["no-held-length-" + program] = (3, noted(program, lambda b: b.pop("len")),
+                                                "note of a datagram is not whole")
+        for program in ("responder-tunnel_host", "echo-tunnel_host"):
+            for name, pick, n in (("rx", lambda h: reads(h)[1], 0),
+                                  ("limits", polled, 0)):
+                out["header-only-%s-%s" % (name, program)] = (
+                    3, on(program, header_only(pick, n)), "input %s is not shown whole" % name)
+            out["ready-status-before-" + program] = (1, on(program, lambda h: after(
+                h, reads(h)[0], api=STATUS).update(now=h.records[1]["now"])), "was admitted at")
+            out["base-status-before-" + program] = (1, on(program, lambda h: after(
+                h, reads(h)[1], api=STATUS).update(now=reads(h)[0]["now"])), "was admitted at")
+        return out
+
+    def test_the_second_reviews_copies_lose_the_pass(self):
+        self.refused([(name, want, change, text) for name, (want, change, text)
+                      in self.second_review_cases().items()])
 
     def test_the_reviewed_copies_lose_the_pass(self):
         self.refused([(name, want, change, "")
