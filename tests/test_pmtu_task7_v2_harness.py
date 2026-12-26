@@ -1235,6 +1235,16 @@ def short(r, name, n):
     x["before"] = x["after"] = x["before"][:2 * n]
 
 
+def cut_in_word(r, name, at, shown, wrong=None):
+    """The call's input `name` ends `shown` bytes into the word at `at`, the
+    byte `wrong` of that word another one than it was."""
+    x = input_at(r, name)
+    raw = bytearray.fromhex(x["before"])[:at + shown]
+    if wrong is not None:
+        raw[at + wrong] ^= 2
+    x["before"] = x["after"] = raw.hex()
+
+
 def extended(r, name, tail):
     """The call's input `name` declares and shows an extension."""
     x = input_at(r, name)
@@ -3254,6 +3264,262 @@ class EvaluatorTest(unittest.TestCase):
             self.ev.restore(i["program"])
             run.programs[i["program"]] = run.program(i["program"])
 
+    # What every record says at one place: {offset: (value, its name)}. The ABI
+    # number is the record's own; a reception holds a path record at 16.
+    FIXED = {8: (0, "flags"), 12: (0, "header_reserved")}
+    ABI = {("config", 2): 2, ("update", 2): 2, ("hint", 2): 2}
+    NESTED = {16: (56, "path_size"), 20: (1, "path_version"), 24: (0, "path_flags"),
+              28: (0, "path_header_reserved")}
+
+    def test_a_fixed_word_cut_short_contradicts_with_what_it_shows(self):
+        """Each fixed word of every accepted input, one to three of its bytes
+        shown: alike they are missing evidence, one other byte is enough to
+        contradict, the last shown one alone included."""
+        run = conf.Run(self.tmp, MANIFEST)
+        for (api, name), (i, n, k) in self.accepted_inputs().items():
+            r = self.ev.hosts[i["program"]].records[n]
+            raw = bytes.fromhex(r["inputs"][k]["before"])
+
+            def graded(change):
+                x = copy.deepcopy(r)
+                change(x)
+                return self.judged(run, i, n, "inputs", x["inputs"])
+            words = {4: (self.ABI.get((name, r["api_version"]), 1), "abi_version")}
+            words.update(self.FIXED)
+            words.update(self.NESTED if name == "rx" else {})
+            for at, (value, field) in words.items():
+                self.assertEqual(raw[at:at + 4], value.to_bytes(4, "little"), (api, name, field))
+                for shown in (1, 2, 3):
+                    with self.subTest((api, name, field, shown)):
+                        status, why = graded(lambda x: cut_in_word(x, name, at, shown))
+                        self.assertEqual(status, conf.INCOMPLETE, why)
+                        self.assertFalse([w for w in why if "was taken" in w], why)
+                    for wrong in range(shown):
+                        with self.subTest((api, name, field, shown, wrong)):
+                            status, why = graded(lambda x: cut_in_word(x, name, at, shown, wrong))
+                            self.assertEqual(status, conf.FAIL, why)
+                            self.assertTrue([w for w in why if "input %s was taken with %s" % (
+                                name, field) in w], why)
+                for side, other in (("before", "after"), ("after", "before")):
+                    with self.subTest((api, name, field, "only " + side)):
+                        def one_side(x, wrong):
+                            cut_in_word(x, name, at, 1, wrong)
+                            input_at(x, name).pop(other)
+                        self.assertEqual(graded(lambda x: one_side(x, None))[0], conf.INCOMPLETE)
+                        self.assertEqual(graded(lambda x: one_side(x, 0))[0], conf.FAIL)
+            self.ev.restore(i["program"])
+            run.programs[i["program"]] = run.program(i["program"])
+
+    # What an accepted input may hold in one word, as the library checks it:
+    # {(input, version of its call): [(offset, its name, [(what is shown of a
+    # value, is some legal value like it?)])]}. The numbers are written out.
+    U = [(b"\0", True), (b"\0\0", False), (b"\0\0\0", False), (b"\1\0\0", True),
+         (b"\xe3\xff", True), (b"\xe3\xff\0", True), (b"\xe4\xff", False),
+         (b"\xe4\xff\0", False), (b"\xe4", True), (b"\xb0\4\1", False), (b"\xb0\4", True)]
+    FAMILY = [(b"\4", True), (b"\6\0", True), (b"\5", False), (b"\4\1", False),
+              (b"\4\0\1", False)]
+    PORT = [(b"\0", True), (b"\0\0", False), (b"\0\0\0", False), (b"\1\0\0", True),
+            (b"\xff\xff", True), (b"\xff\xff\0", True), (b"\1\0\1", False)]
+
+    @staticmethod
+    def bits(known):
+        """Of a word of flags: the first unknown bit, one in each later byte,
+        and every known bit."""
+        return [(bytes([known]), True), (bytes([known, 0]), True), (bytes([known, 0, 0]), True),
+                (bytes([known + 1]), False), (b"\0\1", False), (b"\0\0\x80", False),
+                (bytes([known, 0, 1]), False)]
+
+    def words(self):
+        path = [(32, "hard_u", self.U),
+                (36, "ip_header", [(b"\x14", True), (b"\x3c\0", True), (b"\x15", False),
+                                   (b"\x10", True), (b"\x10\0", False), (b"\x28\5", False),
+                                   (b"\x14\0\1", False)]),
+                (40, "qualification", self.bits(31)), (44, "family", self.FAMILY)]
+        zero = [(b"\0", True), (b"\0\0\0", True), (b"\7", False), (b"\0\1", False),
+                (b"\0\0\1", False)]
+        return {
+            ("config", 1): [(16, "policy", [(b"\2", True), (b"\3", False), (b"\1\1", False),
+                                            (b"\0\0\1", False)]), (20, "family", self.FAMILY)],
+            ("config", 2): [(104, "hint_features", self.bits(1))],
+            ("path", 0): path,
+            ("update", 1): [(16, "mask", self.bits(3)), (24, "keepalive_low", zero)],
+            ("update", 2): [(16, "mask", self.bits(7))],
+            ("hint", 0): [(76, "quote_flags", self.bits(1))],
+            ("inner", 0): [(36, "address_flags", self.bits(3)[1:]), (36, "ipv4", [(b"\2", False)])],
+            ("limits", 0): [(16, "transport_u", self.U), (20, "control_u", self.U),
+                            (24, "candidate_u", self.U)],
+            ("event", 0): [(16, "kind", [(b"\0", False), (b"\7", False), (b"\1\1", False),
+                                         (b"\1\0\1", False), (b"\1\0\0", True)]),
+                           (20, "code", zero), (60, "limit_u", zero)],
+            ("rx", 0): [(at + 16, name, rows) for at, name, rows in path] + [
+                (72, "source_family", [(b"\4", True), (b"\6", False), (b"\4\0\1", False)]),
+                (76, "source_port", self.PORT), (100, "receive_flags", self.bits(3))],
+        }
+
+    def test_a_value_cut_short_contradicts_when_no_legal_one_begins_so(self):
+        """The bit masks and value ranges the library checks, with one to
+        three bytes of a word shown. A part that a legal value has too is
+        missing evidence; of the last of an accepted read's own facts, the
+        receipt itself may say more."""
+        run = conf.Run(self.tmp, MANIFEST)
+        for (api, name), (i, n, k) in self.accepted_inputs().items():
+            r = self.ev.hosts[i["program"]].records[n]
+            rows = self.words().get((name, r["api_version"]), self.words().get((name, 0)))
+            raw = bytes.fromhex(r["inputs"][k]["before"])
+            for at, field, cases in rows:
+                for part, legal in cases:
+                    x = copy.deepcopy(r)
+                    e = input_at(x, name)
+                    e["before"] = e["after"] = (raw[:at] + part).hex()
+                    with self.subTest((api, name, field, part)):
+                        status, why = self.judged(run, i, n, "inputs", x["inputs"])
+                        why = [w for w in why if "input %s was taken with" % name in w]
+                        self.assertEqual([w for w in why if field in w] != [], not legal, why)
+                        self.assertEqual(status == conf.FAIL or legal, True, status)
+                        if part == raw[at:at + len(part)]:
+                            self.assertEqual(status, conf.INCOMPLETE)
+            self.ev.restore(i["program"])
+            run.programs[i["program"]] = run.program(i["program"])
+
+    def test_a_cap_cut_short_against_the_output_it_let_out(self):
+        """The Base request of 1200 bytes and its call's own candidate cap:
+        open while a cap of 1200 to 65507 begins with the shown bytes."""
+        def request(h):
+            return calls(h, POLL, kind=1, event_flags=32 | conf.EV_SECONDARY | conf.EV_PROBE)[0]
+
+        def cap(part, at=CANDIDATE):
+            def edit(h):
+                x = input_at(request(h), "limits")
+                x["before"] = x["after"] = x["before"][:2 * at] + part.hex()
+            return edit
+        text = "an output of U 1200 over its call's candidate_u"
+        for case, tier, fixture in POSITIVES:
+            i = instance(case, "S1", tier, fixture)
+            for part in (b"\xb0", b"\xb0\4", b"\xb0\4\0", b"\xaf", b"\0", b"\0\5", b"\1\xff\0"):
+                with self.subTest((case, fixture, part)):
+                    self.expect(conf.INCOMPLETE, i, cap(part), unsaid="an output of U")
+            for part in (b"\xaf\4", b"\xaf\4\0", b"\1\0", b"\xff\0\0", b"\xff\3"):
+                with self.subTest((case, fixture, part)):
+                    self.expect(conf.FAIL, i, cap(part), text=text)
+            # Another class's cap says nothing of this output.
+            self.expect(conf.INCOMPLETE, i, cap(b"\1", CONTROL), unsaid="an output of U")
+
+    def test_the_size_a_record_gives_itself(self):
+        """Its first word, against the size the driver noted and, whether or
+        not it did, against the sizes the library takes: from the known
+        record to 1024 bytes. Of a size cut short, only one that no hidden
+        byte could make a permitted one contradicts."""
+        run = conf.Run(self.tmp, MANIFEST)
+        for (api, name), (i, n, k) in self.accepted_inputs().items():
+            r = self.ev.hosts[i["program"]].records[n]
+            size = r["inputs"][k]["declared"]
+
+            def graded(own, shown=None, **noted):
+                x = copy.deepcopy(r)
+                e = input_at(x, name)
+                raw = own.to_bytes(4, "little") + bytes.fromhex(e["before"])[4:]
+                e["before"] = e["after"] = raw[:shown].hex()
+                e.update(noted)
+                if None in noted.values():
+                    e.pop("declared")
+                return self.judged(run, i, n, "inputs", x["inputs"])
+            no, bad = conf.INCOMPLETE, conf.FAIL
+            noted, other, taken = {}, "declares another size", "was taken at"
+            unnoted = {"declared": None}
+            for want, text, case in (
+                    [(no, "", (size, k, noted)) for k in (1, 2, 3)]
+                    + [(bad, other, (size ^ 2 << 8 * b, k, noted)) for k in (1, 2, 3)
+                       for b in range(k)]
+                    + [(no, "", (size, k, unnoted)) for k in (1, 2, 3, None)]
+                    + [(no, "", (size, None, {"declared": x})) for x in ("104", True, 104.0)]
+                    + [(bad, taken, (x, None, unnoted)) for x in (0, 8, size - 1, 1025, 1 << 24)]
+                    + [(no, "", (8, 1, unnoted)), (no, "", (0x200, 2, unnoted)),
+                       (no, "", (0x400, 2, unnoted)), (no, "", (0x200, 3, unnoted)),
+                       (bad, taken, (0x401, 2, unnoted)), (bad, taken, (8, 2, unnoted)),
+                       (bad, taken, (8, 3, unnoted)), (bad, taken, (0x10000 + size, 3, unnoted))]):
+                with self.subTest((api, name, want, case)):
+                    status, why = graded(case[0], case[1], **case[2])
+                    self.assertEqual(status, want, why)
+                    self.assertTrue(not text or [w for w in why if "input %s %s" % (
+                        name, text) in w], why)
+            with self.subTest((api, name, "an extension of zeros")):
+                def longer(x):
+                    extended(x, name, bytes(8))
+                x = copy.deepcopy(r)
+                longer(x)
+                if name not in ("hint", "update"):  # their clauses fix the size themselves
+                    self.assertEqual(self.judged(run, i, n, "inputs", x["inputs"])[0], conf.PASS)
+                input_at(x, name).pop("declared")
+                self.assertEqual(self.judged(run, i, n, "inputs", x["inputs"])[0], no)
+            self.ev.restore(i["program"])
+            run.programs[i["program"]] = run.program(i["program"])
+
+    def test_a_cut_word_of_the_base_read(self):
+        """In the clause that rests on that read, and beside another gap."""
+        def base_read(h):
+            return calls(h, READ, disposition=1)[0]
+
+        def elsewhere(h):
+            self.unread(calls(h, POLL, kind=0)[-1])
+        for case, tier, fixture in POSITIVES:
+            i = instance(case, "S1", tier, fixture)
+            for at, field in ((4, "abi_version"), (8, "flags"), (16, "path_size"),
+                              (20, "path_version"), (24, "path_flags")):
+                self.pairs(i, (field, lambda h: short(base_read(h), "rx", at + 1),
+                               lambda h: word(base_read(h), "rx", at, 2), "was taken with " + field))
+                with self.subTest((conf.name_of(conf.key_of(i)), field, "beside another gap")):
+                    self.expect(conf.FAIL, i, lambda h: (
+                        cut_in_word(base_read(h), "rx", at, 1, 0), elsewhere(h)),
+                        text="was taken with " + field)
+            self.pairs(i, ("size", lambda h: input_at(base_read(h), "rx").pop("declared"),
+                           lambda h: (word(base_read(h), "rx", 0, 8), input_at(
+                               base_read(h), "rx").update(declared=8)), "was taken at 8 bytes"))
+
+    def test_a_refusal_proves_no_more_of_a_cut_word(self):
+        """The same order of checks for a word that is not shown whole and
+        for a size only the record itself gives."""
+        def faults(version, ret, change):
+            r = next(copy.deepcopy(x) for h in self.ev.hosts.values() for x in h.records
+                     if x["record"] == "call" and x["api"] == conf.API % ("read", version)
+                     and x["return"] >= 0)
+            r["return"] = ret
+            change(r)
+            j = conf.Judge()
+            conf.check_inputs(j, r)
+            self.assertTrue(j.missing)
+            return bool(j.fails)
+
+        def cut(at, wrong=0):
+            return lambda r: cut_in_word(r, "rx", at, 1, wrong)
+
+        def small(name, noted):
+            def change(r):
+                x = input_at(r, name)
+                x["before"] = x["after"] = "08000000" + x["before"][8:]
+                x.pop("declared")
+                x.update(noted)
+            return change
+        first, all_ = (-1, -2), (0, 1, -3, -7, -8, -12)
+        for version, change, proven, silent in (
+                (2, cut(4), all_, first), (1, cut(4), all_, first),
+                (2, cut(8), all_, first), (1, cut(8), all_, first),
+                (2, cut(16), (0, -2, -3, -7), (-1,)), (1, cut(16), (0, -7), (-1, -2, -3)),
+                (2, cut(20), (0, -3, -7), first), (1, cut(20), (0, -7), (-1, -2, -3)),
+                (2, cut(24), (0, -3, -7), first), (1, cut(24), (0, -7), (-1, -2, -3)),
+                (2, small("limits", {}), (0, -2, -3, -7), (-1,)),
+                (1, small("limits", {}), (0, -3, -7), first),
+                (1, small("rx", {}), (0, -3, -7), first),
+                (2, cut(4, None), (), (0, -1, -2, -3, -7))):
+            for ret in proven + silent:
+                with self.subTest((version, proven, ret)):
+                    self.assertEqual(faults(version, ret, change), ret in proven)
+        # A version 1 call looks at one record after the other: the size of
+        # the second one may be anything when the first was refused.
+        for version, ret, want in ((1, -2, False), (1, -3, True), (2, -2, True), (2, -1, False)):
+            with self.subTest((version, ret, "a noted size")):
+                self.assertEqual(faults(version, ret, lambda r: (
+                    small("limits", {"declared": 8})(r), r.pop("src"))), want)
+
     def test_the_fields_of_one_event_kind(self):
         """The event record's unused fields are zero, each kind its own."""
         i = instance("V2-01", "S2")
@@ -4154,6 +4420,86 @@ class EvaluatorTest(unittest.TestCase):
             i = instance("V2-04", sub)
             self.expect(conf.INCOMPLETE, i, lambda h: short(call(i)(h), "config", size),
                         unsaid="the inputs break")
+
+    def test_a_cut_header_word_still_breaks_the_rules_it_shows(self):
+        """A refused call's record, cut inside a word of its header or
+        without its noted size: the rule that the rest breaks stays broken,
+        and the fixture's own fault may be the one that is shown in part."""
+        def call(i):
+            return lambda h: [r for r in h.records if conf.key_of(r) == conf.key_of(i) and (
+                r["record"] == "create" if i["case"] == "V2-04" else
+                conf.op_of(r) == "secondary")][-1]
+        created = instance("V2-04", "S3.pointer.out-misaligned")
+        updated = instance("V2-11", "S5.pointer", "I", "misaligned")
+        target, text = instance("V2-11", "S4", "I"), "the inputs break"
+        for i, name in ((created, "config"), (created, "path"), (updated, "update")):
+            pick = call(i)
+            for at in (4, 8):
+                for shown in (1, 2, 3):
+                    with self.subTest((conf.name_of(conf.key_of(i)), name, at, shown)):
+                        self.expect(conf.INCOMPLETE, i, lambda h: cut_in_word(
+                            pick(h), name, at, shown), unsaid=text)
+                        self.expect(conf.FAIL, i, lambda h: cut_in_word(
+                            pick(h), name, at, shown, shown - 1), text=text)
+            for own, shown, want in ((8, None, conf.FAIL), (1025, None, conf.FAIL),
+                                     (8, 3, conf.FAIL), (8, 1, conf.INCOMPLETE)):
+                with self.subTest((conf.name_of(conf.key_of(i)), name, "size", own, shown)):
+                    def sized(h):
+                        x = input_at(pick(h), name)
+                        x["before"] = x["after"] = (
+                            own.to_bytes(4, "little").hex() + x["before"][8:])[
+                                :shown and 2 * shown]
+                        x.pop("declared")
+                    self.expect(want, i, sized, **{
+                        "text" if want == conf.FAIL else "unsaid": text})
+            self.expect(conf.INCOMPLETE, i, lambda h: input_at(pick(h), name).pop("declared"),
+                        unsaid=text)
+        with self.subTest("a refusal behind the header"):
+            self.expect(conf.FAIL, target, lambda h: cut_in_word(
+                call(target)(h), "update", 4, 1, 0), text="was taken with abi_version")
+        # The words behind the header, by the ranges and masks of their own rules.
+        host, disabled = instance("V2-04", "S2.host", "I"), instance("V2-04", "S1")
+        for i, name, at, legal, wrong in (
+                (created, "config", 12, b"\0", b"\1"), (created, "config", 12, b"\0\0", b"\0\1"),
+                (created, "path", 12, b"\0\0\0", b"\0\0\1"),
+                (created, "config", 16, b"\2", b"\3"), (created, "config", 16, b"\1\0", b"\1\1"),
+                (created, "config", 20, b"\4", b"\5"), (created, "config", 20, b"\4\0", b"\4\1"),
+                (created, "config", 52, b"\1", b"\2"), (created, "config", 56, b"\0", b"\1"),
+                (disabled, "config", 60, b"\0", b"\1"), (created, "config", 104, b"\1", b"\2"),
+                (created, "config", 108, b"\0\0", b"\0\1"), (created, "path", 48, b"\0", b"\1"),
+                (created, "path", 44, b"\4", b"\6"),
+                (host, "config", 60, b"\1", b"\3"), (host, "config", 64, b"\4", b"\6"),
+                (host, "config", 68, b"\0", b"\1"), (host, "config", 68, b"\0\0", b"\0\1"),
+                (updated, "update", 16, b"\1", b"\x09"), (updated, "update", 16, b"\1\0", b"\1\1"),
+                (updated, "update", 20, b"\3", b"\1"), (updated, "update", 24, b"\1", b"\3"),
+                (updated, "update", 28, b"\4", b"\5"), (updated, "update", 32, b"\0", b"\1"),
+                (updated, "update", 68, b"\0", b"\1")):
+            pick = call(i)
+
+            def ends(part):
+                def edit(h):
+                    x = input_at(pick(h), name)
+                    x["before"] = x["after"] = x["before"][:2 * at] + part.hex()
+                return edit
+            with self.subTest((conf.name_of(conf.key_of(i)), name, at, wrong)):
+                self.expect(conf.INCOMPLETE, i, ends(legal), unsaid=text)
+                self.expect(conf.FAIL, i, ends(wrong), text=text)
+        # A tier that cannot be the one a credential is for.
+        beside = instance("V2-04", "S2.key-id", "R")
+        for part, want in ((b"\2", conf.INCOMPLETE), (b"\3", conf.FAIL)):
+            def tier_cut(h):
+                x = input_at(call(beside)(h), "config")
+                x["before"] = x["after"] = x["before"][:112] + part.hex()
+            with self.subTest(("credential", part)):
+                self.expect(want, beside, tier_cut, **{
+                    "text" if want == conf.FAIL else "unsaid": text})
+        # What the fixture itself does wrong, shown only in part, is no other fault.
+        for sub, name, at in (("S4.version.v2", "config", 4), ("S4.version.shared", "path", 4),
+                              ("S4.header-reserved", "config", 12)):
+            i = instance("V2-04", sub)
+            with self.subTest(sub):
+                self.expect(conf.INCOMPLETE, i, lambda h: short(call(i)(h), name, at + 1),
+                            unsaid=text)
 
     def test_an_update_cut_short_names_what_is_missing(self):
         """The clause itself says why it is open, besides the program."""
