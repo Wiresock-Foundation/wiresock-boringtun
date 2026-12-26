@@ -6,7 +6,8 @@ A model writes a complete evidence directory by hand -- the driver's log,
 full captures, the service's and the peers' records -- as the contract says a
 conforming run looks. The evaluator must pass it whole, and each test then
 breaks one observation and says what the verdict has to become. No product
-code runs here.
+code runs here. One class compiles the driver against a scripted library, to
+show the order of its own calls.
 """
 
 import concurrent.futures
@@ -577,6 +578,7 @@ def cross():
     r = h.records[-1]
     r["inputs"][0] = rec("config", struct.pack("<IIII", 64, 1, 0, 0) + bytes(48))
     converge(h)
+    h.result("poll", 1, 1)  # the setup ends with nothing left to do
     with h.clause("V2-03", "S1"):
         for v in (1, 2):
             o = h.output(116, 256, "write", consumed=1) if v == 2 else None
@@ -3785,6 +3787,288 @@ class CommandTest(unittest.TestCase):
             with self.subTest(edit.__name__):
                 self.expect(want, "offline evaluation exit %d" % want,
                             self.resealed(program, edit))
+
+    def test_the_cross_clause_needs_its_own_idle_polls(self):
+        """The setup's idle polls do not stand in for the clause's."""
+        def notice(h):  # what the lab of b804f84 recorded
+            r = of(h, "V2-03", "S1", api="poll")[0]
+            r["return"] = 0
+            poke(r["out"], "result1", kind=5)
+
+        def lent(h):
+            of(h, "V2-03", "S1", api="poll")[0].update(case="setup", subcase=h.name,
+                                                       attempt_id="setup", control=False)
+
+        def dropped(h):
+            drop(h, of(h, "V2-03", "S1", api="poll")[:1])
+        first = of(model()["cross"], "V2-03", "S1")[0]
+        self.assertTrue([r for r in calls(model()["cross"], "wireguard_pmtu_poll_v1")
+                         if r["case"] == "setup" and r["return"] == 1 and r["seq"] < first["seq"]])
+        for edit in (notice, lent, dropped):
+            with self.subTest(edit.__name__):
+                self.expect(3, "V2-03.S1/none/default: no poll through both versions",
+                            self.resealed("cross", edit))
+
+
+# The driver's own source and a library that does what it is told: status and
+# poll follow the mode, every packet is answered once, nothing waits.
+SCRIPTED = r"""
+#define main driver_main
+#include "%s"
+#undef main
+
+static int live, notices, replies, asked, extra;
+static const char *mode;
+static int far[2];
+
+static int is(const char *name) { return strcmp(mode, name) == 0; }
+
+static void blank(void *p, int kind, uint32_t len, struct wgp_u64 now)
+{
+    struct wgp_result_v1 *r = p;
+    memset((uint8_t *)p + 16, 0, r->hdr.struct_size - 16);
+    r->kind = (uint32_t)kind;
+    r->output_len = len;
+    r->path_generation = r->profile_generation = u64v(1);
+    r->next_deadline_ms = u64v(u64g(now) + 10000);
+}
+
+static int packet(void *p, uint8_t *dst, int reply, struct wgp_u64 now)
+{
+    static uint64_t handle;
+    blank(p, WGP_RESULT_NETWORK, 116, now);
+    ((struct wgp_result_v1 *)p)->handle = u64v(++handle);
+    memset(dst, 0x5a, 116);
+    replies = reply;
+    return WGP_OK;
+}
+
+static int fake_poll(uint8_t *dst, void *p, struct wgp_u64 now)
+{
+    asked++;
+    if (!live && !strstr(mode, "status-first"))
+        live = notices = 1; // the poll itself shows the change
+    if (live && is("error") && !notices)
+        return blank(p, 0, 0, now), WGP_E_BUSY;
+    if (live && is("endless"))
+        notices = 1;
+    if (live && is("held"))
+        W.held = 1;
+    if (notices) {
+        notices = 0;
+        blank(p, WGP_RESULT_STATUS_CHANGED, 0, now);
+        return WGP_OK;
+    }
+    if (live && strstr(mode, "output") && !extra++)
+        return packet(p, dst, 0, now);
+    blank(p, 0, 0, now);
+    return WGP_NO_OUTPUT;
+}
+
+static int fake_status(void *p, struct wgp_u64 now)
+{
+    struct wgp_status_v1 *s = p;
+    if (!live && asked)
+        live = notices = 1; // this status shows the change, its notice waits
+    memset((uint8_t *)p + 16, 0, s->hdr.struct_size - 16);
+    s->state = live ? 4 : 3;
+    s->confirmed_u = 1472;
+    s->value_flags = WGP_VAL_CONFIRMED | WGP_VAL_NEXT_DEADLINE;
+    s->next_deadline_ms = u64v(u64g(now) + 10000);
+    return WGP_OK;
+}
+
+static int fake_read(uint8_t *dst, void *p, struct wgp_u64 now)
+{
+    blank(p, WGP_RESULT_INNER_IPV4, PING, now);
+    memset(dst, 0x45, PING);
+    return WGP_OK;
+}
+
+#define CTX wireguard_pmtu_v1 *c
+#define LIM const struct wgp_limits_v1 *l
+#define DST uint8_t *d, uint32_t dn
+#define SRC const uint8_t *s, uint32_t sn
+#define NOW struct wgp_u64 t
+#define NOT_USED (void)c, (void)l, (void)dn
+
+int32_t wireguard_pmtu_poll_v1(CTX, LIM, NOW, DST, struct wgp_result_v1 *r)
+{ NOT_USED; return fake_poll(d, r, t); }
+int32_t wireguard_pmtu_poll_v2(CTX, LIM, NOW, DST, struct wgp_result_v2 *r)
+{ NOT_USED; return fake_poll(d, r, t); }
+int32_t wireguard_pmtu_status_v1(CTX, NOW, struct wgp_status_v1 *r)
+{ (void)c; return fake_status(r, t); }
+int32_t wireguard_pmtu_status_v2(CTX, NOW, struct wgp_status_v2 *r)
+{ (void)c; return fake_status(r, t); }
+int32_t wireguard_pmtu_write_v1(CTX, SRC, const struct wgp_inner_v1 *i, LIM, NOW, DST,
+                                struct wgp_result_v1 *r)
+{ NOT_USED, (void)s, (void)sn, (void)i; return packet(r, d, 1, t); }
+int32_t wireguard_pmtu_write_v2(CTX, SRC, const struct wgp_inner_v1 *i, LIM, NOW, DST,
+                                struct wgp_result_v2 *r)
+{ NOT_USED, (void)s, (void)sn, (void)i; return packet(r, d, 1, t); }
+int32_t wireguard_pmtu_read_v1(CTX, SRC, const struct wgp_rx_v1 *x, LIM, NOW, DST,
+                               struct wgp_result_v1 *r)
+{ NOT_USED, (void)s, (void)sn, (void)x; return fake_read(d, r, t); }
+int32_t wireguard_pmtu_read_v2(CTX, SRC, const struct wgp_rx_v1 *x, LIM, NOW, DST,
+                               struct wgp_result_v2 *r)
+{ NOT_USED, (void)s, (void)sn, (void)x; return fake_read(d, r, t); }
+int32_t wireguard_pmtu_event_v1(CTX, const struct wgp_event_v1 *e, NOW)
+{
+    uint8_t reply[116] = {4};
+    (void)c, (void)e, (void)t;
+    if (replies && send(far[1], reply, sizeof reply, 0) != (ssize_t)sizeof reply)
+        return WGP_E_BUSY;
+    replies = 0;
+    return WGP_OK;
+}
+int32_t wireguard_pmtu_create_v1(const struct wireguard_tunnel *w, const struct wgp_config_v1 *f,
+                                 const struct wgp_path_v1 *p, NOW, wireguard_pmtu_v1 **o)
+{
+    (void)w, (void)f, (void)p, (void)t;
+    *o = (wireguard_pmtu_v1 *)(void *)far;
+    return WGP_OK;
+}
+void wireguard_pmtu_destroy_v1(CTX) { (void)c; }
+struct wireguard_tunnel *new_tunnel_with_awg_params(const char *a, const char *b, const char *k,
+                                                    uint16_t keep, uint32_t n,
+                                                    const struct wireguard_awg_params *p,
+                                                    const char *i)
+{
+    (void)a, (void)b, (void)k, (void)keep, (void)n, (void)p, (void)i;
+    return (struct wireguard_tunnel *)(void *)far;
+}
+void tunnel_free(struct wireguard_tunnel *w) { (void)w; }
+
+int main(int argc, char **argv)
+{
+    mode = argc > 1 ? argv[1] : "";
+    H.program = "cross";
+    H.run_id = "scripted";
+    H.program_tier = "none";
+    H.log = stdout;
+    H.tun = open("/dev/null", O_WRONLY);
+    H.peer.sin_family = AF_INET;
+    H.delivered = 1; // discovery and the traffic before it are done
+    alarm(20);
+    if (H.tun < 0 || socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, far))
+        return 9;
+    H.sock = far[0];
+    setup();
+    cross();
+    return asked ? 0 : 9;
+}
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("gcc"),
+                     "the driver is a Linux program built with gcc")
+class CrossSetupTest(unittest.TestCase):
+    """The order in which the driver's cross program makes its calls."""
+    FIRST = "    // The status that showed completion"
+    CLAUSE = '    clause("V2-03", "S1", "none", "default");\n'
+    # One round trip of the clause as (what, return, kind of result), as in
+    # both labs that reached it; its poll comes last.
+    TRIP = [("write", 0, 1), "send", ("event", 0, None), "recv", ("read", 0, 2), "tun",
+            ("status", 0, None)]
+    IDLE, NOTICE = ("poll", 1, 0), ("poll", 0, 5)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.dir)
+        with open(os.path.join(HERE, "pmtu", "task7_ffi_v2_host.c"), encoding="utf-8") as f:
+            now = f.read()
+        head, block = now.split(cls.FIRST)
+        tail = cls.CLAUSE + block.split(cls.CLAUSE)[-1]
+        cls.driver = {}
+        for name, text in (("without", head + tail), ("with", now)):
+            source, unit = (os.path.join(cls.dir, name + x) for x in ("-driver.c", ".c"))
+            with open(source, "w", encoding="utf-8") as f:
+                f.write(text)
+            with open(unit, "w", encoding="utf-8") as f:
+                f.write(SCRIPTED.replace("%s", source))
+            cls.driver[name] = os.path.join(cls.dir, name)
+            subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", unit,
+                            "-I", os.path.join(HERE, "..", "boringtun", "src"),
+                            "-Wl,--unresolved-symbols=ignore-all", "-o", cls.driver[name]],
+                           check=True)
+
+    def drive(self, name, mode):
+        """The exit status and the records after the subject's creation."""
+        run = subprocess.run([self.driver[name], mode], stdout=subprocess.PIPE, timeout=60)
+        rows = [json.loads(x) for x in run.stdout.splitlines()]
+        return run.returncode, rows[[r["record"] for r in rows].index("create") + 1:]
+
+    @staticmethod
+    def order(rows):
+        out = []
+        for r in rows:
+            if r["record"] != "call":
+                out.append(r["record"])
+                continue
+            op = r["api"].split("_")[2]
+            kind = conf.body_of(r)["kind"] if op in ("write", "read", "poll") else None
+            out.append((op, r["return"], kind))
+        return out
+
+    def judged(self, rows):
+        j = conf.Judge()
+        conf.judge_cross(j, instance("V2-03", "S1"), None, rows, None)
+        return j.status(), j.fails + j.missing
+
+    def halves(self, name, mode):
+        code, rows = self.drive(name, mode)
+        self.assertEqual(code, 0, rows[-2:])
+        clause = [r for r in rows if r["case"] == "V2-03"]
+        before = rows[:rows.index(clause[0])]
+        self.assertEqual({r["case"] for r in before}, {"setup"})
+        self.assertEqual({r["subject"] for r in rows if r["record"] == "call"}, {"ctx-1"})
+        return self.order(before), self.order(clause), self.judged(clause)
+
+    def clause(self, first):
+        return self.TRIP + [first] + self.TRIP + [self.IDLE] + [("status", 0, None)] * 2
+
+    def test_a_notice_queued_by_the_last_status_is_served_in_setup(self):
+        """The lab of b804f84: the status that ended the setup changed the
+        state itself, and its notice reached the clause's first poll."""
+        status = ("status", 0, None)
+        before, clause, verdict = self.halves("without", "status-first")
+        self.assertEqual(before, [self.IDLE, status])
+        self.assertEqual(clause, self.clause(self.NOTICE))
+        self.assertEqual(verdict, (conf.INCOMPLETE, ["no poll through both versions"]))
+        before, clause, verdict = self.halves("with", "status-first")
+        self.assertEqual(before, [self.IDLE, status, self.NOTICE, self.IDLE])
+        self.assertEqual(clause, self.clause(self.IDLE))
+        self.assertEqual(verdict, (conf.PASS, []))
+
+    def test_an_idle_setup_only_gains_one_idle_poll(self):
+        """The lab of d223ca4: a poll of the setup had taken the notice."""
+        served = [self.NOTICE, self.IDLE, ("status", 0, None)]
+        for name, more in (("without", []), ("with", [self.IDLE])):
+            before, clause, verdict = self.halves(name, "poll-first")
+            self.assertEqual(before, served + more)
+            self.assertEqual(clause, self.clause(self.IDLE))
+            self.assertEqual(verdict, (conf.PASS, []))
+
+    def test_an_output_that_waits_is_sent_by_the_setup(self):
+        before, clause, verdict = self.halves("with", "status-first, output")
+        self.assertEqual(before, [self.IDLE, ("status", 0, None), self.NOTICE, ("poll", 0, 1),
+                                  "send", ("event", 0, None), self.IDLE])
+        self.assertEqual((clause, verdict), (self.clause(self.IDLE), (conf.PASS, [])))
+
+    def test_the_setup_stops_the_driver_when_it_cannot_finish(self):
+        for mode, what, polls in (("error", "the setup did not run out of work", None),
+                                  ("endless", "the setup did not run out of work", 32),
+                                  ("held", "the setup held an output", 1)):
+            with self.subTest(mode):
+                code, rows = self.drive("with", mode)
+                self.assertEqual((code, rows[-2]["record"], rows[-2]["what"], rows[-1]["exit"]),
+                                 (3, "error", what, 3))
+                self.assertEqual({r["case"] for r in rows}, {"setup"})
+                last = max(n for n, r in enumerate(rows) if r.get("api", "").find("status") > 0)
+                n = len([r for r in rows[last:] if r.get("api", "").find("poll") > 0])
+                self.assertEqual(n, polls or n)
+                self.assertGreater(n, 0)
 
 
 if __name__ == "__main__":

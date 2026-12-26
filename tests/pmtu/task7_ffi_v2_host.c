@@ -1691,6 +1691,15 @@ static void cross(void)
 {
     attach(1, 0, NULL, 0, 1, 0, 0, 1);
     need(run(e_complete, 0), "discovery did not complete");
+    // The status that showed completion may itself have queued the notice of
+    // it. The setup serves whatever waits, so the clause starts with nothing.
+    int left = WGP_OK;
+    for (int i = 0; i < 32 && left == WGP_OK; i++) {
+        left = io(POLL, 1, NULL, 0, now_ms());
+        need(!W.held, "the setup held an output");
+        take(left);
+    }
+    need(left == WGP_NO_OUTPUT, "the setup did not run out of work");
     clause("V2-03", "S1", "none", "default");
     for (int version = 1; version <= 2; version++) {
         write_held(version, now_ms());
