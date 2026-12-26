@@ -2347,6 +2347,28 @@ class EvaluatorTest(unittest.TestCase):
             self.ev.restore(i["program"])
             run.programs[i["program"]] = run.program(i["program"])
 
+    def test_an_argument_absent_in_another_clause_is_a_gap_of_the_program(self):
+        """The clause does not rest on that call, but it rests on the log."""
+        i = instance("V2-13", "S2")
+        for arg in ("inputs", "out", "dst", "src"):
+            with self.subTest(arg):
+                self.expect(conf.INCOMPLETE, i, lambda h: of(h, "V2-13", "S1", api="write")[0].pop(
+                    arg), text="shows no " + arg)
+
+    def test_the_short_write_and_its_retry_name_what_is_wrong(self):
+        """The clause itself says it, besides what the program lacks."""
+        i, text = instance("V2-13", "S1"), "the retry was not sent"
+
+        def sent(h):
+            return of(h, "V2-13", "S1", api="event")[0]
+        self.expect(conf.FAIL, i, lambda h: sent(h).update({"return": -7}), text=text)
+        self.expect(conf.FAIL, i, lambda h: drop(h, [sent(h)]), text=text)
+        self.expect(conf.INCOMPLETE, i, lambda h: self.unread(sent(h)), text=text)
+        for arg in ("out", "dst"):
+            with self.subTest(arg):
+                self.expect(conf.INCOMPLETE, i, lambda h: of(h, "V2-13", "S1", api="write")[0].pop(
+                    arg), text="the short write is not shown whole")
+
     def test_a_missing_argument_never_hides_a_failure(self):
         """The other way round: what is wrong elsewhere stays wrong."""
         for case, tier, fixture in POSITIVES:
