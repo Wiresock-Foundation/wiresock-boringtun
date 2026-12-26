@@ -90,6 +90,9 @@ RECORDS = {
                                  "profile_id", "tier", "scope", "inner_family", "port")
                        + [("target", 16), ("source", 16)] + _u32("hint_features")
                        + [("reserved", 12)]),
+    "config1": _layout(64, _u32("policy", "family", "base_u", "floor_u", "maximum_u",
+                                "fallback_u", "bootstrap_u", "receive_max_u", "host_features",
+                                "profile_id") + [("reserved", 8)]),
     "path1": _layout(56, _u64("path", "profile") + _u32("hard_u", "ip_header", "qualification",
                                                         "family") + [("reserved", 8)]),
     "secondary2": _layout(80, _u32("mask", "tier", "scope", "inner_family", "port")
@@ -102,7 +105,8 @@ RECORDS = {
                       + [("reserved", 24)]),
     "event1": _layout(64, _u32("kind", "code") + _u64("handle", "accepted", "path", "profile")
                       + _u32("actual_u", "limit_u")),
-    "rx1": _layout(104, [("path_header", 16), ("path", 8), ("profile", 8)]
+    "rx1": _layout(104, _u32("path_size", "path_version", "path_flags", "path_header_reserved")
+                   + _u64("path", "profile")
                    + _u32("hard_u", "ip_header", "qualification", "family")
                    + [("path_reserved", 8)] + _u32("source_family", "source_port")
                    + [("source_address", 16)] + _u32("original_u", "receive_flags")),
@@ -133,16 +137,18 @@ INPUTS = {API % (n, v): x for n, vs, x in (
     ("path", (1,), ("path",)), ("update", (1,), ("update",)), ("destroy", (1,), ()),
     ("secondary", (2,), ("update",)), ("hint", (2,), ("hint",)),
     ("create", (1, 2), ("config", "path"))) for v in vs}
-KNOWN = {(API % ("create", 1), "config"): 64}
-KNOWN.update({(API % (n, v), x): RECORDS[x + "%d" % k]["size"] for n, v, x, k in (
-    ("create", 2, "config", 2), ("create", 1, "path", 1), ("create", 2, "path", 1),
+INPUT_RECORD = {(API % (n, v), x): x + "%d" % k for n, v, x, k in (
+    ("create", 1, "config", 1), ("create", 2, "config", 2),
+    ("create", 1, "path", 1), ("create", 2, "path", 1),
     ("path", 1, "path", 1), ("write", 1, "inner", 1), ("write", 2, "inner", 1),
     ("write", 1, "limits", 1), ("write", 2, "limits", 1), ("read", 1, "rx", 1),
     ("read", 2, "rx", 1), ("read", 1, "limits", 1), ("read", 2, "limits", 1),
     ("poll", 1, "limits", 1), ("poll", 2, "limits", 1), ("event", 1, "event", 1),
-    ("update", 1, "update", 1), ("hint", 2, "hint", 2))})
-KNOWN[API % ("secondary", 2), "update"] = RECORDS["secondary2"]["size"]
+    ("update", 1, "update", 1), ("hint", 2, "hint", 2))}
+INPUT_RECORD[API % ("secondary", 2), "update"] = "secondary2"
+KNOWN = {k: RECORDS[x]["size"] for k, x in INPUT_RECORD.items()}
 EV_REQUEST, EV_SECONDARY, EV_CONSUMED, EV_PROBE, EV_CONTROL = 32, 512, 1024, 64, 128
+EV_ACCEPTED, EV_ADOPTED, EV_APPLICATION = 3, 4, 256  # accepted from the authenticated peer
 SENT, WOULD_BLOCK, REFUSED, UNKNOWN, WRITABLE = 1, 2, 3, 4, 5
 T_START = 16000
 PACE = 1000  # R3: at least max(1 s, SRTT) between two requests of one peer
@@ -349,6 +355,11 @@ def _hexed(x):
     return unhex(x) is not None
 
 
+def pointer(x):
+    """A pointer the driver recorded whole, or None."""
+    return x if isinstance(x, str) and re.match(r"^0x[0-9a-f]{16}$", x) else None
+
+
 def _fields(kind, *names):
     return dict.fromkeys(names, kind)
 
@@ -376,6 +387,7 @@ SHAPES = {
 # A record without one of these says only who wrote it: it stays readable.
 LABELS = {"run_id", "process_id", "role", "case", "subcase", "tier", "fixture", "attempt_id",
           "control", "api_version", "subject", "subject_created_by", "credential"}
+PLACE = {"case", "subcase", "tier", "fixture", "subject"}
 CELL = dict(_fields(_text, "program", "tier", "source", "target", "new_target", "outer_a",
                     "outer_b"), **_fields(_int, "port", "key_id", "new_key_id"))
 
@@ -409,6 +421,106 @@ def unshown(r):
     return [n for n, (kind, due) in want.items() if due and not isinstance(r.get(n), kind)]
 
 
+def datagram_cut(r):
+    """A socket or tunnel line that shows less than the datagram it is of."""
+    raw = _bytes(r, "bytes") or b""
+    if r["record"] == "tun":
+        v4 = raw[:1] and raw[0] >> 4 == 4
+        return len(raw) < 20 or len(raw) < (struct.unpack("!H", raw[2:4])[0] if v4 else
+                                            40 + struct.unpack("!H", raw[4:6])[0])
+    return r["record"] in ("send", "recv") and len(raw) < r["len"]
+
+
+def argument_gaps(r):
+    """What the arguments a call or a creation does show always say of
+    themselves, and here do not: "out.align", ..."""
+    if r.get("record") not in ("call", "create") or r.get("api") not in INPUTS:
+        return []
+    made, out = r["record"] == "create", []
+
+    def lacks(arg, x, *fields, **typed):
+        if isinstance(x, dict):
+            out.extend("%s.%s" % (arg, k) for k in fields if not _int(x.get(k)))
+            out.extend("%s.%s" % (arg, k) for k, ok in typed.items() if not ok(x.get(k)))
+
+    def placed(name, x):
+        if isinstance(x, dict) and ("of" in x) != ("offset" in x):
+            out.append("%s.%s" % (name, "offset" if "of" in x else "of"))
+    for x in _views(r):
+        lacks("input", x, name=_text, view=_text)
+        if x.get("view") != "absent":
+            lacks("input %s" % x.get("name"), x, "declared", "align", unchanged=_flag)
+    x = r.get("out") if isinstance(r.get("out"), dict) else {"view": "absent", "name": "none"}
+    lacks("out", x, view=_text)
+    if not made:
+        lacks("out", x, name=_text)
+        lacks("out", x if x.get("view") != "absent" else None, "declared", "align")
+        lacks("out", x if x.get("view") == "backing" else None, "offset")
+    elif x.get("view") == "backing":
+        lacks("out", x, "align", "offset", "width", of=_text)
+    elif x.get("view") != "absent":
+        lacks("out", x, sentinel=pointer)
+    lacks("dst", r.get("dst"), "len")
+    lacks("src", r.get("src"), "len")
+    lacks("probe", r.get("probe"), "now", "return", api=_text, pointer=pointer)
+    if made and isinstance(r.get("probe"), dict):
+        lacks("probe.out", r["probe"].get("out"), name=_text, view=_text)
+    placed("dst", r.get("dst"))
+    placed("credential", r.get("credential"))
+    return out
+
+
+def told(r):
+    """The record with the names its call implies where it lacks them: the
+    gap stays one, but it does not hide what the rest contradicts."""
+    if r.get("record") not in ("call", "create") or r.get("api") not in INPUTS:
+        return r
+
+    def named(x, **name):
+        if not isinstance(x, dict):
+            return x
+        x = dict({k: v for k, v in name.items() if not _text(x.get(k))}, **{
+            k: v for k, v in x.items() if k not in name or _text(v)})
+        if not _text(x.get("view")) and ("before" in x or "after" in x):
+            x["view"] = "backing" if "of" in x or "offset" in x else "slot"
+        return x
+    r, given = dict(r), INPUTS[r["api"]]
+    if isinstance(r.get("inputs"), list) and len(r["inputs"]) == len(given):
+        r["inputs"] = [named(x, name=n) for x, n in zip(r["inputs"], given)]
+    r["out"] = named(r.get("out"))
+    if r["record"] == "create":
+        r["probe"] = named(r.get("probe"), api=API % ("status", int(r["api"][-1])))
+        if isinstance(r["probe"], dict):
+            r["probe"]["out"] = named(r["probe"].get("out"))
+    return r
+
+
+def hidden(r, usable):
+    """What a record that is not shown whole may be besides what it shows:
+    "output" and "report" of a handle, or any call of its kind. A record that
+    does not even say its kind may be anything."""
+    api, ret = r.get("api"), r.get("return")
+    if r.get("record") not in SHAPES or r["record"] == "call" and api not in INPUTS:
+        return {"any"}, None
+    if r["record"] != "call":
+        return ({r["record"]} if not usable else set()), None
+    op, b = op_of(r), {}
+    out = set() if usable else {op, "call"}
+    if op == "event":
+        b = shown_of(r, "event", "event1")
+        if not usable or not {"handle", "kind"} <= set(b):
+            out.add("report")
+    elif op in ("write", "read", "poll"):
+        b = shown_result(r)
+        dst = r.get("dst") if isinstance(r.get("dst"), dict) else {}
+        if b.get("kind", 1) == 1 and (ret == 0 or not _int(ret)) and not (
+                usable and body_of(r) and _bytes(dst, "output")):
+            out.add("output")
+    if OUT_RECORD.get(api) and not body_of(r):
+        out |= {op, "call"}
+    return out, b.get("handle")
+
+
 CREDENTIAL = dict(_fields(_int, "declared", "backing", "version", "align", "key_id"),
                   **_fields(_flag, "secret_zero", "clean", "unchanged"))
 
@@ -421,13 +533,14 @@ def credential_shown(x):
 class Program:
     """One driver process: its log, its cell record and its witness files.
     `broken` says what its evidence lacks. A record that cannot be read is
-    not among `records`, and `whole` is then false, as it is when an input is
-    cut short: what a log with holes does not show, it does not disprove."""
+    not among `records`; `holes` says what it may have been, as it does for an
+    input or a result cut short: [(line, clause, what, handle)]. A number that
+    such a hole may change is not disproven."""
 
     def __init__(self, ev, name):
         self.name, self.dir = name, os.path.join(ev, "programs", name)
         self.broken, self.records, self.cell, self.view = [], [], {}, None
-        self.whole, self.exit, self.process_id = True, None, None
+        self.holes, self.exit, self.process_id = [], None, None
         try:
             with open(os.path.join(self.dir, "host.jsonl"), "rb") as f:
                 raw = f.read()
@@ -437,6 +550,7 @@ class Program:
         lines = raw.split(b"\n")
         if lines[-1] != b"":
             self.broken.append("the driver log ends in a partial line")
+            self.hole(len(lines))
         for n, line in enumerate(lines[:-1]):
             try:
                 rec = json.loads(line)
@@ -444,6 +558,7 @@ class Program:
                 rec = None
             if not isinstance(rec, dict):
                 self.broken.append("line %d is no record" % (n + 1))
+                self.hole(n)
                 continue
             if rec.get("suite") != "v2":
                 raise Refused("%s line %d: suite %r, not v2" % (name, n + 1, rec.get("suite")))
@@ -459,6 +574,22 @@ class Program:
             self.cell = cell
         self._structure()
 
+    def hole(self, line, r=None, usable=False):
+        what, handle = hidden(r, usable) if r else ({"any"}, None)
+        if what:
+            self.holes.append((line, key_of(r or {}), what, handle))
+
+    def hides(self, what, keys=None, handle=None, before=None, after=-1):
+        """Whether a hole may be one of `what`: of the clauses `keys`, about
+        `handle`, and between two lines. What the hole does not say of itself
+        may be anything."""
+        def clause(key):
+            return keys is None or any(all(a in (None, b) for a, b in zip(key, k)) for k in keys)
+        return any(kinds & (what | {"any"}) and clause(key)
+                   and (handle is None or h in (None, handle))
+                   and after < n and (before is None or n < before)
+                   for n, key, kinds, h in self.holes)
+
     def _structure(self):
         rs = self.records
         if not rs or rs[0].get("record") != "start":
@@ -468,10 +599,15 @@ class Program:
                 self.name, rs[0].get("abi"), rs[0].get("program")))
         if rs and rs[-1].get("record") == "end":
             self.exit = rs[-1].get("exit")
+        else:
+            self.hole(len(rs))
         if not _int(self.exit) or self.exit != 0:
             self.broken.append("the driver did not end normally")
         if [r.get("seq") for r in rs] != list(range(len(rs))):
             self.broken.append("the log's sequence numbers are not 0..n")
+            there = {r["seq"] for r in rs if _count(r.get("seq"))}
+            for n in set(range(min(max(there, default=0), 2 * len(rs)))) - there:
+                self.hole(n)
         ids = {str(r.get("process_id")) for r in rs}
         if len(ids) > 1:
             self.broken.append("records of more than one process")
@@ -486,16 +622,17 @@ class Program:
             bad = shape_faults(r)
             if bad:
                 self.broken.append("line %d has no valid %s" % (n + 1, ", ".join(bad)))
-                self.whole = False
-            for arg in unshown(r) if set(bad) <= LABELS else ():
+            usable = set(bad) <= LABELS
+            for arg in unshown(r) + argument_gaps(r) if usable else ():
                 self.broken.append("%s at %s shows no %s" % (r["api"], r.get("seq"), arg))
-                self.whole = False
-            if r.get("record") in ("call", "create") and not all(
-                    x.get("view") == "absent" or input_whole(x) for x in _views(r)):
-                self.whole = False
-            if set(bad) <= LABELS:
-                self.records.append(dict({k: x for k, x in r.items() if k not in bad},
-                                         **{k: None for k in bad if k != "credential"}))
+            if not bad and datagram_cut(r):
+                self.broken.append("line %d does not show its datagram whole" % (n + 1))
+            r = told(dict({k: x for k, x in r.items() if k not in bad},
+                          **{k: None for k in bad if k != "credential"}))
+            # Without its own clause or context it is missing from either.
+            self.hole(r["seq"] if _count(r.get("seq")) else n, r, usable and not set(bad) & PLACE)
+            if usable:
+                self.records.append(r)
 
     def attempts(self, keys):
         """Every record is the setup's or an instance's of this program, and
@@ -658,10 +795,10 @@ class Judge:
         """An observation that must exist."""
         return bool(ok) or self.lack(why)
 
-    def count(self, p, ok, why):
-        """A number or an order that must hold in a log without holes. With
-        records missing, it is not proven wrong."""
-        return bool(ok) or (self.fail(why) if p.whole else self.lack(why))
+    def count(self, ok, gap, why):
+        """A number or an order that must hold. Where a `gap` in the log may
+        be what is not counted, it is not proven wrong."""
+        return bool(ok) or (self.lack(why) if gap else self.fail(why))
 
     def status(self):
         return FAIL if self.fails else INCOMPLETE if self.missing else PASS
@@ -717,16 +854,60 @@ def input_of(r, name, record):
     return None
 
 
+def shown_bytes(x):
+    """The bytes of an input on the side that shows more of them."""
+    return max(_bytes(x, "before") or b"", _bytes(x, "after") or b"", key=len)
+
+
+def shown_fields(record, raw):
+    """{field: value} of the fields that `raw` covers whole."""
+    whole = unpack(record, raw.ljust(RECORDS[record]["size"], b"\0"))
+    return {n: whole[n] for n, (at, width) in RECORDS[record]["fields"].items()
+            if at + width <= len(raw)}
+
+
 def shown_of(r, name, record):
-    """What an input record shows, decoded: the fields its bytes cover, on
-    the side that shows more. A record cut short still tells these."""
-    for x in _views(r):
-        if x.get("name") == name:
-            raw = max(_bytes(x, "before") or b"", _bytes(x, "after") or b"", key=len)
-            whole = unpack(record, raw.ljust(RECORDS[record]["size"], b"\0"))
-            return {n: whole[n] for n, (at, width) in RECORDS[record]["fields"].items()
-                    if at + width <= len(raw)}
-    return {}
+    """What an input record shows, decoded. A record cut short still tells
+    the fields its bytes cover."""
+    return next((shown_fields(record, shown_bytes(x)) for x in _views(r)
+                 if x.get("name") == name), {})
+
+
+def shown_result(r):
+    """What the result a call published shows, decoded, cut short or not."""
+    name, out = OUT_RECORD.get(r["api"]) if _text(r.get("api")) else None, r.get("out")
+    if name is None or not isinstance(out, dict) or out.get("view") != "slot" \
+            or not published(name, r.get("return")):
+        return {}
+    return shown_fields(name, _bytes(out, "after") or b"")
+
+
+def src_size(r, unsaid):
+    """The size of the datagram a call was given: as said, or `unsaid`, and
+    no less than what is shown of it."""
+    src = r.get("src") if isinstance(r.get("src"), dict) else {}
+    size = src.get("len")
+    return max(len(_bytes(src, "bytes") or b""), size if _int(size) else unsaid)
+
+
+def agree(a, b, size):
+    """Two byte strings that should be the same `size` bytes, either cut
+    short: what both show is alike, and neither is longer."""
+    a, b = a or b"", b or b""
+    return max(len(a), len(b)) <= size and (a.startswith(b) or b.startswith(a))
+
+
+def differing(record, raw, want):
+    """The fields of `want` that the bytes `raw` contradict: a field shown
+    in part contradicts with that part."""
+    out = []
+    for k, v in want.items():
+        at, width = RECORDS[record]["fields"][k]
+        part = raw[at:at + width]
+        v = v if isinstance(v, bytes) else v.to_bytes(width, "little")
+        if part != v[:len(part)]:
+            out.append(k)
+    return out
 
 
 def op_of(r):
@@ -739,7 +920,7 @@ class View:
 
     def __init__(self, p):
         self.p, self._pcap, self._out, self._exposed = p, {}, None, None
-        self._flows, self._rows = {}, {}
+        self._flows, self._rows, self._facts = {}, {}, None
 
     def of(self, key):
         return [r for r in self.p.records if key_of(r) == key]
@@ -798,6 +979,28 @@ class View:
                 isinstance(x, dict) for x in out) else None
         return self._rows[name]
 
+    def facts(self, r):
+        """The path facts the context of the call `r` is bound to: those of
+        its creation, as every accepted change before the call left them."""
+        if self._facts is None:
+            self._facts, now = {}, {}
+            for x in self.p.records:
+                who, op = str(x.get("subject")), op_of(x) or x.get("record")
+                self._facts[id(x)] = now.get(who, {})
+                if op in ("create", "path") and x.get("return") == 0:
+                    v = shown_of(x, "path", "path1")
+                    now[who] = {k: v[k] for k in FACTS if k in v}
+                elif op == "update" and x.get("return") == 0:
+                    now[who] = dict(now.get(who, {}))
+                    now[who].pop("profile", None)
+                    v = shown_of(x, "update", "update1")
+                    now[who].update({"profile": v["new_profile"]} if "new_profile" in v else {})
+                elif op == "read" and (body_of(x) or {}).get("event_flags", 0) & EV_ADOPTED \
+                        and _int(x.get("return")) and x["return"] >= 0:
+                    v = shown_of(x, "rx", "rx1")
+                    now[who] = {k: v[k] for k in FACTS if k in v}
+        return self._facts[id(r)]
+
     def outputs(self):
         """Every network output, in order, with the reports and sends made of
         its handle."""
@@ -814,7 +1017,9 @@ class View:
                     self._out.append(o)
                 elif op_of(r) == "event":
                     e = shown_of(r, "event", "event1")
-                    o = by.get((r.get("subject"), e.get("handle")))
+                    o = by.get((r.get("subject"), e.get("handle"))) or next(
+                        (o for o in reversed(self._out) if o["handle"] == e.get("handle")
+                         and None in (o["rec"].get("subject"), r.get("subject"))), None)
                     if o:
                         e = dict(dict.fromkeys(RECORDS["event1"]["fields"]), **e)
                         o["events"].append(dict(e, ret=r.get("return"), seq=r["seq"],
@@ -875,191 +1080,207 @@ def unicast4(raw):
                 or raw[:4] == b"\xff" * 4)
 
 
-def _record_faults(name, x, record, checks=()):
-    """The record phase of one input record, as fault names."""
-    raw, v = _bytes(x, "before"), unpack(record, _bytes(x, "before"))
-    if v is None:
-        return None
-    out = []
-    if v["abi_version"] != int(record[-1]):
-        out.append(name + "-version")
-    if v["flags"]:
-        out.append(name + "-flags")
-    if v["header_reserved"]:
-        out.append(name + "-header-reserved")
-    if "reserved" in v and any(v["reserved"]):
-        out.append(name + "-reserved")
-    out += [fault for fault, bad in checks if bad(v)]
-    if any(raw[RECORDS[record]["size"]:x["declared"]]):
-        out.append(name + "-tail")
-    return out
+class Rules:
+    """The rules one call's own inputs break, in the order of section 13.4:
+    `found` is [(phase, fault, code)]. A rule about a part that is not shown
+    is neither broken nor kept, and `whole` is then false."""
+
+    def __init__(self):
+        self.found, self.whole = [], True
+
+    def rule(self, phase, code, fault, broken):
+        try:
+            if broken():
+                self.found.append((phase, fault, code))
+        except (LookupError, TypeError):
+            self.whole = False
+
+    def rules(self, phase, code, *pairs):
+        for fault, broken in pairs:
+            self.rule(phase, code, fault, broken)
+
+    @property
+    def names(self):
+        return [f for _, f, _ in self.found if f]
 
 
-def _credential_faults(c):
-    if not c:
-        return []
-    return ["credential-version"] * (c["version"] != 2) + ["credential-reserved"] * (not c["clean"])
+def some(v, *names):
+    """Whether any of these fields is not zero; one that is not shown leaves
+    it open only while the others are."""
+    if any(any(v[n]) if isinstance(v[n], bytes) else v[n] for n in names if n in v):
+        return True
+    if not set(names) <= set(v):
+        raise KeyError(names)
+    return False
 
 
-def _target_faults(v, tier):
+def _record_rules(found, name, x, record, checks=(), tail=True):
+    """The record phase of one input record."""
+    raw = shown_bytes(x)
+    v, size = shown_fields(record, raw), RECORDS[record]["size"]
+
+    def extension():
+        n = x["declared"]
+        return any(raw[size:n]) or size < n and not raw[n - 1:n] and raw[n]
+    found.rules(
+        "record", -2,
+        (name + "-version", lambda: v["abi_version"] != int(record[-1])),
+        (name + "-flags", lambda: v["flags"]),
+        (name + "-header-reserved", lambda: some(v, "header_reserved")),
+        *[(name + "-reserved", lambda: some(v, "reserved"))]
+        * ("reserved" in RECORDS[record]["fields"]),
+        *[(fault, lambda bad=bad: bad(v)) for fault, bad in checks],
+        *[(name + "-tail", extension)] * tail)
+    return v
+
+
+def _credential_rules(found, c):
+    if c:
+        found.rules("record", -2, ("credential-version", lambda: c["version"] != 2),
+                    ("credential-reserved", lambda: not c["clean"]))
+
+
+def _target_rules(found, phase, v, tier):
     """The address, port and scope rules of a tier's own fields (C2/U4)."""
-    out = []
-    if v["scope"] not in (1, 2) or v["inner_family"] != 4:
-        out.append("scope")
-    if not unicast4(v["target"]) or v["target"] == v["source"]:
-        out.append("target")
-    if not unicast4(v["source"]):
-        out.append("source")
-    if (v["port"] != 0) if tier == 3 else not 0 < v["port"] < 65536:
-        out.append("port")
-    return out
+    found.rules(
+        phase, -3,
+        ("scope", lambda: v.get("scope", 1) not in (1, 2) or v["inner_family"] != 4
+         or v["scope"] not in (1, 2)),
+        ("target", lambda: not unicast4(v["target"]) or v["target"] == v["source"]),
+        ("source", lambda: not unicast4(v["source"])),
+        ("port", lambda: v["port"] != 0 if tier == 3 else not 0 < v["port"] < 65536))
 
 
-def _key_faults(c):
-    return (["key-id"] if c["key_id"] == 0 else []) + (["secret"] if c["secret_zero"] else [])
+def _key_rules(found, phase, c):
+    found.rules(phase, -3, ("key-id", lambda: c["key_id"] == 0),
+                ("secret", lambda: c["secret_zero"]))
+
+
+def _size_bound(v):
+    return min(v["floor_u"] or 548, v["bootstrap_u"] or 548)
 
 
 def create_faults(r):
-    """Every rule of `create_v2` this attempt's own inputs break, in the
-    order of section 13.4: [(phase, fault, code)]. None when the record does
-    not hold the inputs."""
-    x = {i.get("name"): i for i in _views(r)}
-    cfg, pth, cr, out = x.get("config"), x.get("path"), r.get("credential"), r.get("out")
+    """Every rule of `create_v2` this attempt's own inputs break."""
+    x, found = {i.get("name"): i for i in _views(r)}, Rules()
+    cfg, pth, out = x.get("config"), x.get("path"), r.get("out")
     if not cfg or not pth or not isinstance(out, dict) or "credential" not in r:
-        return None
-    found = []
-
-    def add(phase, code, names):
-        found.extend((phase, n, code) for n in names)
-    for name, i in (("config", cfg), ("credential", cr), ("path", pth)):
-        if i and i.get("view") == "absent":
-            add("M1", -1, [name + "-null"])
-        elif i and i.get("align", 0) % 4:
-            add("M1", -1, [name + "-misaligned"])
-    if out.get("view") == "absent":
-        add("M1", -1, ["out-null"])
-    elif out.get("align", 0) % 8:
-        add("M1", -1, ["out-misaligned"])
-    for name, i, known in (("config", cfg, 120), ("credential", cr, 64), ("path", pth, 56)):
-        if i and i.get("view") != "absent" and not known <= i["declared"] <= MAX_RECORD:
-            add("M2", -1, [name + "-size"])
-    if out.get("view") == "backing" and out.get("of") in x \
-            and 0 <= out["offset"] < x[out["of"]]["declared"]:
-        add("M3", -1, ["overlap"])
-    c = unpack("config2", _bytes(cfg, "before"))
-    names = _record_faults("config", cfg, "config2", (
-        ("hint-flags", lambda v: v["hint_features"] & ~1), ("profile", lambda v: v["profile_id"] != 1)))
-    if c is None or names is None:
-        return None
-    add("record", -2, names)
-    add("record", -2, _credential_faults(cr))
-    p = None
-    if pth.get("view") != "absent":
-        p, names = unpack("path1", _bytes(pth, "before")), _record_faults("path", pth, "path1")
-        if p is None:
-            return None
-        add("record", -2, names)
-    if c["tier"] == 2 and not cr:
-        add("C1", -1, ["credential-missing"])
-    if c["tier"] != 2 and cr:
-        add("C1", -1, ["credential-unexpected"])
-    if c["policy"] > 2 or c["family"] not in (4, 6) or c["tier"] not in (0, 2, 3):
-        add("C2", -3, ["value"])
-    if p and (p["family"] != c["family"] or not p["path"] or not p["profile"]
-              or p["hard_u"] + p["ip_header"] + 8 > 1500):
-        add("C2", -3, ["path-value"])
-    if c["tier"] == 0:
-        if any((c["scope"], c["inner_family"], c["port"], any(c["target"]), any(c["source"]))):
-            add("C2", -3, ["inactive-field"])
-    else:
-        add("C2", -3, _target_faults(c, c["tier"]))
+        found.whole = False
+    cfg, pth, cr = cfg or {}, pth or {}, r.get("credential")
+    out = out if isinstance(out, dict) else {}
+    given = [("config", cfg, 120)] + [("credential", cr, 64)] * bool(cr) + [("path", pth, 56)]
+    absent = [name for name, i, _ in given if i.get("view") == "absent"]
+    for name, i, _ in given + [("out", out, 0)]:
+        found.rule("M1", -1, name + "-null",
+                   lambda: name != "credential" and i["view"] == "absent")
+        if i.get("view") != "absent" and (name != "out" or i.get("view") != "slot"):
+            found.rule("M1", -1, name + "-misaligned",
+                       lambda: i["align"] % (8 if name == "out" else 4))
+    for name, i, known in given:
+        if name not in absent:
+            found.rule("M2", -1, name + "-size",
+                       lambda: not known <= i["declared"] <= MAX_RECORD)
+    if out.get("view") == "backing":
+        found.rule("M3", -1, "overlap", lambda: out["of"] in x
+                   and 0 <= out["offset"] < x[out["of"]]["declared"])
+    c = _record_rules(found, "config", cfg, "config2", (
+        ("hint-flags", lambda v: v["hint_features"] & ~1),
+        ("profile", lambda v: v["profile_id"] != 1)))
+    _credential_rules(found, cr)
+    p = {} if "path" in absent else _record_rules(found, "path", pth, "path1")
+    if "credential" in r:
+        found.rules("C1", -1, ("credential-missing", lambda: not cr and c["tier"] == 2),
+                    ("credential-unexpected", lambda: cr and c["tier"] != 2))
+    found.rule("C2", -3, "value", lambda: c.get("policy", 0) > 2
+               or c.get("family", 4) not in (4, 6) or c["tier"] not in (0, 2, 3)
+               or c["policy"] > 2 or c["family"] not in (4, 6))
+    if "path" not in absent:
+        found.rule("C2", -3, "path-value", lambda: not p.get("path", 1) or not p.get("profile", 1)
+                   or p["family"] != c["family"] or not p["path"] or not p["profile"]
+                   or p["hard_u"] + p["ip_header"] + 8 > 1500)
+    if c.get("tier") == 0:
+        found.rule("C2", -3, "inactive-field", lambda: some(
+            c, "scope", "inner_family", "port", "target", "source"))
+    elif "tier" in c:
+        _target_rules(found, "C2", c, c["tier"])
         if cr and c["tier"] == 2:
-            add("C2", -3, _key_faults(cr))
-        if c["host_features"] & 15 != 15:
-            add("C3", -10, ["host"])
-    if c["hint_features"] & 1 and c["host_features"] & 7 != 7:
-        add("C3", -10, ["hint-host"])
-    if c["tier"]:
-        if ready_u(c["tier"], r.get("s4", 0)) > min(c["floor_u"] or 548, c["bootstrap_u"] or 548):
-            add("C4", -10, ["size-admission"])
-        if c["policy"] == 2:
-            add("C5", -10, ["required"])
-    if not found:
-        found.append(("C5", "disabled", 1) if c["policy"] == 0 else ("attach", None, 0))
+            _key_rules(found, "C2", cr)
+        found.rule("C3", -10, "host", lambda: c["host_features"] & 15 != 15)
+    found.rule("C3", -10, "hint-host", lambda: c["hint_features"] & 1
+               and c["host_features"] & 7 != 7)
+    if c.get("tier"):
+        found.rules("C4", -10, ("size-admission", lambda: ready_u(
+            c["tier"], r.get("s4") or 0) > _size_bound(c)) if c["tier"] in (2, 3)
+            else ("size-admission", bool))
+        found.rule("C5", -10, "required", lambda: c["policy"] == 2)
+    if not found.found and found.whole:
+        found.found.append(("C5", "disabled", 1) if c["policy"] == 0 else ("attach", None, 0))
     return found
 
 
 def update_faults(r, subject, clock):
     """As `create_faults`, for one `secondary_v2` call on `subject` (its
     creation record), whose owner clock stands at `clock`."""
-    up = next((i for i in _views(r) if i.get("name") == "update"), None)
+    up, found = next((i for i in _views(r) if i.get("name") == "update"), None), Rules()
     cr = r.get("credential")
     if up is None or "credential" not in r:
-        return None
-    if up.get("view") == "absent":
-        return [("M1", "update-null", -1)]
-    found = []
-
-    def add(phase, code, names):
-        found.extend((phase, n, code) for n in names)
-    if up.get("align", 0) % 4:
-        add("M1", -1, ["update-misaligned"])
-    if cr and cr.get("align", 0) % 4:
-        add("M1", -1, ["credential-misaligned"])
-    if not 80 <= up["declared"] <= MAX_RECORD:
-        add("M2", -1, ["update-size"])
-    if cr and not CREDENTIAL_SIZE <= cr["declared"] <= MAX_RECORD:
-        add("M2", -1, ["credential-size"])
-    shared = bool(cr and cr.get("of") == "update" and cr["offset"] < up["declared"])
-    if shared:
-        add("M3", -1, ["overlap"])
-    names = _record_faults("update", up, "secondary2",
-                           (("unknown-mask", lambda v: v["mask"] & ~7),))
-    if names is None:
-        return None
+        found.whole = False
+    up = up or {}
+    found.rule("M1", -1, "update-null", lambda: up["view"] == "absent")
+    if found.found:
+        return found
+    found.rule("M1", -1, "update-misaligned", lambda: up["align"] % 4)
+    if cr:
+        found.rule("M1", -1, "credential-misaligned", lambda: cr["align"] % 4)
+    found.rule("M2", -1, "update-size", lambda: not 80 <= up["declared"] <= MAX_RECORD)
+    if cr:
+        found.rule("M2", -1, "credential-size",
+                   lambda: not CREDENTIAL_SIZE <= cr["declared"] <= MAX_RECORD)
+        found.rule("M3", -1, "overlap", lambda: ("of" in cr or "offset" in cr)
+                   and cr["of"] == "update" and cr["offset"] < up["declared"])
     # In a shared allocation the extension is the credential's own header.
-    add("record", -2, [n for n in names if not (shared and n == "update-tail")])
-    add("record", -2, _credential_faults(cr))
-    v = unpack("secondary2", _bytes(up, "before"))
-    mask = v["mask"] & 7
-    if mask & 2 and not cr:
-        add("U1", -1, ["credential-missing"])
-    if not mask & 2 and cr:
-        add("U1", -1, ["credential-unexpected"])
-    if subject.get("api_version") == 1:
-        return found + [("U2", "kind", -10)]
-    cfg = next((i for i in _views(subject) if i.get("name") == "config"), None)
-    cfg = unpack("config2", _bytes(cfg, "before"))
-    if cfg is None:
-        return None
-    tier = v["tier"] if mask & 1 else cfg["tier"]
-    if mask & 3 and tier in (2, 3) and cfg["host_features"] & 15 != 15:
-        add("U2", -10, ["feature"])
-    if mask & 3 and cfg["policy"] == 2:
-        add("U3", -10, ["required"])
-    if mask == 0 or (mask & 4 and mask & 3):
-        add("U4", -3, ["mask-combination"])
-    elif mask == 4 and not cfg["tier"]:
-        add("U4", -3, ["nothing-configured"])
+    shared = bool(cr and ("of" in cr or "offset" in cr))
+    v = _record_rules(found, "update", up, "secondary2",
+                      (("unknown-mask", lambda v: v["mask"] & ~7),),
+                      tail="credential" in r and not shared)
+    _credential_rules(found, cr)
+    mask = v.get("mask")
+    if "credential" in r:
+        found.rules("U1", -1, ("credential-missing", lambda: not cr and mask & 2),
+                    ("credential-unexpected", lambda: cr and not mask & 2))
+    if str(subject.get("api")).endswith("_v1"):
+        found.found.append(("U2", "kind", -10))
+        return found
+    cfg = next((i for i in _views(subject) if i.get("name") == "config"), {})
+    cfg = shown_fields("config2", shown_bytes(cfg))
+    if mask is None:
+        found.whole = False
+        return found
+    mask &= 7
+    tier = v.get("tier") if mask & 1 else cfg.get("tier")
+    if mask & 3:
+        found.rule("U2", -10, "feature", lambda: cfg["host_features"] & 15 != 15
+                   and tier in (2, 3))
+        found.rule("U3", -10, "required", lambda: cfg["policy"] == 2)
+    found.rule("U4", -3, "mask-combination", lambda: mask == 0 or mask & 4 and mask & 3)
+    if mask == 4:
+        found.rule("U4", -3, "nothing-configured", lambda: not cfg["tier"])
     if mask & 1:
-        if tier not in (2, 3):
-            add("U4", -3, ["value"])
-        else:
-            add("U4", -3, _target_faults(v, tier))
-        if tier == 2 and not mask & 2:
-            add("U4", -3, ["r-target-only"])
-    elif any((v["tier"], v["scope"], v["inner_family"], v["port"], any(v["target"]),
-              any(v["source"]))):
-        add("U4", -3, ["inactive-field"])
+        found.rule("U4", -3, "value", lambda: v["tier"] not in (2, 3))
+        if tier in (2, 3):
+            _target_rules(found, "U4", v, tier)
+        found.rule("U4", -3, "r-target-only", lambda: not mask & 2 and v["tier"] == 2)
+    else:
+        found.rule("U4", -3, "inactive-field", lambda: some(
+            v, "tier", "scope", "inner_family", "port", "target", "source"))
     if mask & 2 and cr:
-        if tier != 2:
-            add("U4", -3, ["credential-tier"])
-        add("U4", -3, _key_faults(cr))
-    if mask & 3 and tier in (2, 3) and ready_u(tier, subject.get("s4", 0)) > min(
-            cfg["floor_u"] or 548, cfg["bootstrap_u"] or 548):
-        add("U5", -10, ["size-admission"])
-    if r["now"] < clock:
-        add("U6", -3, ["clock"])
+        found.rule("U4", -3, "credential-tier",
+                   lambda: (v if mask & 1 else cfg)["tier"] != 2)
+        _key_rules(found, "U4", cr)
+    if mask & 3 and tier in (2, 3):
+        found.rule("U5", -10, "size-admission",
+                   lambda: ready_u(tier, subject.get("s4") or 0) > _size_bound(cfg))
+    found.rule("U6", -3, "clock", lambda: r["now"] < clock)
     return found
 
 
@@ -1067,20 +1288,120 @@ def check_trigger(j, found, e):
     """The observed inputs break exactly the fixture's rule (and its named
     second one, and one its setup cannot avoid), and the first decides the
     return."""
-    if not j.need(found is not None, "the attempt does not hold its inputs"):
-        return
-    names = [f[1] for f in found]
     want = [e["fault"]] + [e[k] for k in ("also", "inherent") if k in e]
-    if names == [None] and want == [None]:
-        names = want
-    j.check(names == want, "the inputs break %s, not %s" % (names, want))
-    if found:
-        j.check((found[0][0], found[0][2]) == (e["phase"], e["return"]),
-                "phase %s gives %d, not %s and %d" % (found[0][0], found[0][2], e["phase"],
-                                                      e["return"]))
+    real = [f for f in want if f]
+    got = found.found and found.names if want == [None] else [f[1] for f in found.found]
+    if not j.need(found.whole, "the attempt does not hold its inputs"):
+        j.check(set(got) <= set(real), "the inputs break %s, not %s" % (got, want))
+        return
+    j.check((got or [None]) == want, "the inputs break %s, not %s" % (got, want))
+    first = found.found[0] if found.found else (None, None, None)
+    j.check((first[0], first[2]) == (e["phase"], e["return"]),
+            "phase %s gives %s, not %s and %d" % (first[0], first[2], e["phase"], e["return"]))
 
 
 # ---------------------------------------------------------------- what every call must show
+
+
+MAX_U = 65507
+ENTERED = (-7, -8, -14)  # refused, but only after the call's time was taken
+FACTS = ("path", "profile", "hard_u", "ip_header", "qualification", "family")
+IP_HEADERS = {4: range(20, 61, 4), 6: range(40, 1281, 8)}
+RESERVED = ("path_header_reserved", "reserved", "path_reserved")
+BITS = {"qualification": 31, "receive_flags": 3, "address_flags": 3, "hint_features": 1,
+        "quote_flags": 1}
+# The fields an event of each kind uses besides its handle and binding.
+EVENT_USES = {SENT: ("accepted", "actual_u"), WOULD_BLOCK: (), REFUSED: ("code", "limit_u"),
+              UNKNOWN: (), WRITABLE: (), 6: ()}
+
+
+def header_faults(record, raw, declared):
+    """What the shown bytes of a record break of the rules every record has:
+    its own version, no flags, and an extension of zeros."""
+    v, own = shown_fields(record, raw), {"abi_version": int(record[-1]), "flags": 0}
+    return ["%s %d" % (k, v[k]) for k in own if v.get(k, own[k]) != own[k]] \
+        + ["header_reserved bytes"] * any(raw[12:16]) \
+        + ["an extension that is not zero"] * any(raw[RECORDS[record]["size"]:declared])
+
+
+def body_faults(record, raw):
+    """And of its own record rules: reserved bytes, unknown bits and, inside
+    a reception, the embedded path's header."""
+    v, fields = shown_fields(record, raw), RECORDS[record]["fields"]
+    out = ["%s bytes" % k for k in RESERVED
+           if k in fields and any(raw[fields[k][0]:sum(fields[k])])]
+    bits = dict(BITS, mask=7 if record == "secondary2" else 3)
+    out += ["%s %d" % (k, v[k]) for k in bits if v.get(k, 0) & ~bits[k]]
+    out += ["%s %d" % (k, v[k]) for k, own in (("path_version", 1), ("path_flags", 0))
+            if v.get(k, own) != own]
+    return out
+
+
+def value_faults(record, raw):
+    """And of the values the call checks before it does anything."""
+    v, out = shown_fields(record, raw), []
+
+    def bad(k, ok):
+        if k in v and not ok(v[k]):
+            out.append("%s %s" % (k, v[k]))
+
+    def size(u):
+        return 1 <= u <= MAX_U
+    if record == "limits1":
+        for k in ("transport_u", "control_u", "candidate_u"):
+            bad(k, size)
+    if record in ("path1", "rx1"):
+        bad("path", bool)
+        bad("profile", bool)
+        bad("hard_u", size)
+        either = [*IP_HEADERS[4], *IP_HEADERS[6]]
+        bad("ip_header", lambda n: n in IP_HEADERS.get(v.get("family"), either))
+    if record in ("path1", "rx1", "config1"):
+        bad("family", lambda f: f in (4, 6))
+    if record == "rx1":
+        bad("source_family", lambda f: f in (4, 6) and f == v["family"])
+        bad("source_port", lambda n: 0 < n < 65536)
+        if v.get("source_family") == 4 and any(raw[84:96]):
+            out.append("source_address beyond IPv4")
+    if record == "config1":
+        bad("policy", lambda n: n <= 2)
+    if record == "inner1" and "address_flags" in v:
+        out += ["%s its flags do not name" % k for k, bit in (("ipv4", 1), ("ipv6", 2))
+                if any(v[k]) and not v["address_flags"] & bit]
+    if record == "update1" and "mask" in v:
+        for k, bit in (("padding_mtu", 1), ("keepalive_low", 2), ("keepalive_high", 2)):
+            bad(k, lambda n: not n or v["mask"] & bit)
+    if record == "event1" and "kind" in v:
+        bad("kind", EVENT_USES.__contains__)
+        for k in ("code", "accepted", "actual_u", "limit_u"):
+            bad(k, lambda n: not n or k in EVENT_USES.get(v["kind"], (k,)))
+        bad("handle", lambda n: bool(n) == (v["kind"] != 6))
+    return out
+
+
+def input_faults(api, ret, name, x):
+    """The rules of section 13.4 that an input breaks although the call's
+    return shows it passed them. Version 1 calls check a record at a time:
+    their refusals prove less."""
+    record, raw = INPUT_RECORD.get((api, name)), shown_bytes(x)
+    if record is None or not _int(ret):
+        return []
+    v2 = api.endswith("_v2")
+    headers = ret not in (-1, -2)
+    memory, bodies = (ret != -1, headers) if v2 else (headers, headers and ret != -3)
+    out = []
+    if memory and _int(x.get("align")) and x["align"] % 4:
+        out.append("a misaligned address")
+    if (memory if v2 else bodies) and record == "rx1":
+        size = shown_fields(record, raw).get("path_size", 56)
+        out += ["path_size %d" % size] * (size != 56)
+    if headers:
+        out += header_faults(record, raw, x["declared"] if _int(x.get("declared")) else len(raw))
+    if bodies:
+        out += body_faults(record, raw)
+    if ret >= 0 or ret in ENTERED:
+        out += value_faults(record, raw)
+    return out
 
 
 def input_whole(x):
@@ -1118,18 +1439,20 @@ def check_inputs(j, r):
         if i.get("view") == "absent":
             j.check(ret == -1, "%s: accepted no %s" % (where, i.get("name")))
             continue
-        a, b = _bytes(i, "before"), _bytes(i, "after")
-        what = "%s: input %s" % (where, i.get("name"))
-        if a and b and min(len(a), len(b)) >= 16:  # what is shown may contradict
-            j.check(b.startswith(a) or a.startswith(b), "%s changed" % what)
-            j.check(i.get("declared") in (None, struct.unpack("<I", a[:4])[0]),
-                    "%s declares another size" % what)
-        if j.need(input_whole(i) and i.get("view") in ("slot", "backing")
-                  and _int(i.get("align")) and _flag(i.get("unchanged")),
-                  "%s is not shown whole" % what):
-            j.check(i["unchanged"], "%s changed" % what)
-            j.check(ret == -1 or KNOWN.get((api, i.get("name")), 16) <= i["declared"]
-                    <= MAX_RECORD, "%s was taken at %d bytes" % (what, i["declared"]))
+        # What is shown may contradict, however much is not.
+        a, b, raw = _bytes(i, "before") or b"", _bytes(i, "after") or b"", shown_bytes(i)
+        what, n = "%s: input %s" % (where, i.get("name")), i.get("declared")
+        j.check(i.get("unchanged") is not False and (b.startswith(a) or a.startswith(b)),
+                "%s changed" % what)
+        j.check(len(raw) < 4 or n in (None, struct.unpack("<I", raw[:4])[0]),
+                "%s declares another size" % what)
+        j.check(ret == -1 or not _int(n) or KNOWN.get((api, i.get("name")), 16) <= n
+                <= MAX_RECORD, "%s was taken at %s bytes" % (what, n))
+        for why in input_faults(api, ret, i.get("name"), i):
+            j.fail("%s was taken with %s" % (what, why))
+        j.need(input_whole(i) and i.get("view") in ("slot", "backing")
+               and _int(i.get("align")) and _flag(i.get("unchanged")),
+               "%s is not shown whole" % what)
     if api in (API % ("create", 2), API % ("secondary", 2)):
         if j.need("credential" in r, "%s: the credential argument is not shown" % where) \
                 and r["credential"]:
@@ -1139,6 +1462,59 @@ def check_inputs(j, r):
             x = r.get(name)
             bytes_shown(j, _bytes(x, "bytes"), x.get("len") if isinstance(x, dict) else None,
                         "%s: the %s bytes" % (where, name))
+
+
+def check_reception(j, p, r, what, claimed=True):
+    """The facts a read was given are those of the peer's datagram, on the
+    path its context is bound to, and its result names that path. A `claimed`
+    receipt rests on all of them; otherwise the library accepted the
+    datagram, which it also does for one cut short and for a candidate
+    path's."""
+    x = next((x for x in _views(r) if x.get("name") == "rx"), {})
+    raw, facts = shown_bytes(x), p.view.facts(r)
+    v = shown_fields("rx1", raw)
+    size = v.get("original_u", 0)
+    j.need(set(FACTS) <= set(facts), "%s: the path of its context is not shown" % what)
+    host, port = p.cell.get("outer_b", "0.0.0.0:0").rsplit(":", 1)
+    want = dict(facts, source_family=4, source_port=int(port), receive_flags=0,
+                source_address=bytes(map(int, host.split("."))) + bytes(12),
+                original_u=src_size(r, size))
+    if claimed:
+        b = shown_result(r)
+        j.check(all(b[k] == facts[k] for k in ("path", "profile") if k in b and k in facts),
+                "%s: the read's result is not of the path in use" % what)
+    else:
+        if v.get("path", 0) > facts.get("path", v.get("path", 0)):
+            for k in set(FACTS) - {"profile"}:
+                want.pop(k, None)
+        if v.get("receive_flags", 0) & 1:
+            want.update(receive_flags=1, original_u=max(want["original_u"], size))
+    for k in differing("rx1", raw, want):
+        j.fail("%s: the read was given another source, size or path (%s)" % (what, k))
+
+
+CLASS = {EV_PROBE: "candidate_u", EV_CONTROL: "control_u", EV_APPLICATION: "transport_u"}
+
+
+def check_ceiling(j, p, r):
+    """A network output is of one class and no larger, as a whole UDP
+    payload, than that class's cap of the very call that produced it."""
+    b, dst = shown_result(r), _bytes(r.get("dst"), "output") or b""
+    if op_of(r) not in ("write", "read", "poll") or r.get("return") != 0 \
+            or b.get("kind") != 1 or "event_flags" not in b:
+        return
+    where = "%s at %s" % (r["api"], r["seq"])
+    cls = [c for bit, c in CLASS.items() if b["event_flags"] & bit]
+    if not j.check(len(cls) == 1, "%s: an output not of one class" % where):
+        return
+    s4, u = creation(p, r).get("s4") or 0, max(len(dst), b["output_len"])
+    if cls == ["control_u"] and u == 32 + s4 and b"\4\0\0\0".startswith(dst[s4:s4 + 4]):
+        # A keepalive: no control datagram, no application's either. Without
+        # its type it may be a control datagram: only both caps bind.
+        cls = ["transport_u"] + cls * (len(dst) < s4 + 4)
+    limits = shown_of(r, "limits", "limits1")
+    j.check(any(u <= limits.get(c, u) for c in cls), "%s: an output of U %d over its call's %s" % (
+        where, u, " and ".join("%s %s" % (c, limits.get(c)) for c in cls)))
 
 
 def published(name, ret):
@@ -1160,24 +1536,26 @@ def check_output(j, r, probe=False):
     if not j.need(isinstance(out, dict) and out.get("view") in ("slot", "backing", "absent"),
                   "%s: no output evidence" % where):
         return
-    j.check(out.get("name") == name, "%s: the record is a %s" % (where, out.get("name")))
+    j.check(out.get("name") in (None, name), "%s: the record is a %s" % (where, out.get("name")))
     if out.get("view") == "absent":
         j.check(ret == -1 and "after" not in out, "%s: an absent record was read" % where)
     else:
         a, b = _bytes(out, "before"), _bytes(out, "after")
         size, off = RECORDS[name]["size"], out.get("offset", 0)
+        n = min(len(a or b""), len(b or b""))  # what both sides show may contradict
+        if n and not published(name, ret):
+            j.check(a[:n] == b[:n], "%s: returned %s and wrote" % (where, ret))
+        elif n:
+            j.check(a[:min(n, 16)] == b[:min(n, 16)] and a[size:n] == b[size:n],
+                    "%s: the header or the extension changed" % where)
         if not j.need(a is not None and b is not None and len(a) == len(b)
                       and _int(out.get("declared")) and _int(off) and _int(out.get("align"))
                       and len(a) >= off + max(out["declared"], size),
                       "%s: the output record is not shown whole" % where):
             return
-        if not published(name, ret):
-            j.check(a == b, "%s: returned %s and wrote" % (where, ret))
-        else:
+        if published(name, ret):
             j.check(out["view"] == "slot", "%s: published through a refused argument" % where)
             j.need(set(a[16:size]) == {0xA5}, "%s: the body was not marked before" % where)
-            j.check(a[:16] == b[:16] and a[size:] == b[size:],
-                    "%s: the header or the extension changed" % where)
             check_body(j, where, name, ret, unpack(name, b))
     if name.startswith("status") and ret == 0:
         j.check(deadline_valid(r), "%s: the next deadline is not one" % where)
@@ -1196,12 +1574,15 @@ def check_output(j, r, probe=False):
             return
         # A read decrypts in place and leaves the rest of dst unspecified
         # (contract 5.1a); a write or a poll owns its output alone.
-        j.check(len(raw) == n
+        j.check(len(raw) <= n
                 and (name.startswith("result") and op_of(r) == "read" or dst.get("clean") is True),
                 "%s: the destination is not the %d bytes it owns" % (where, n))
+        j.need(len(raw) >= n, "%s: the output is not shown whole" % where)
     elif j.need("before" in dst and "after" in dst, "%s: no destination bytes" % where):
-        j.check(ret == 0 or dst["before"] == dst["after"],
+        a, b = _bytes(dst, "before") or b"", _bytes(dst, "after") or b""
+        j.check(ret == 0 or agree(a, b, dst["len"]),
                 "%s: returned %s and wrote the destination" % (where, ret))
+        j.need(len(a) == len(b) == dst["len"], "%s: the destination is not shown whole" % where)
 
 
 def check_body(j, where, name, ret, v):
@@ -1229,24 +1610,26 @@ def verify_creation(j, c):
     check_inputs(j, c)
     if c.get("api") == API % ("create", 2):
         found = create_faults(c)
-        if j.need(found is not None, "%s: its inputs are not shown" % where):
-            found = [x[1] for x in found if x[1]]
-            j.check(not found, "%s: accepted although it breaks %s" % (where, found))
-    if j.need(out.get("view") == "slot" and isinstance(c.get("live"), list)
-              and all(isinstance(out.get(k), str) and re.match(r"^0x[0-9a-f]{16}$", out[k])
-                      for k in ("before", "after", "sentinel")),
-              "%s: no slot evidence" % where):
-        j.check(out["before"] == out.get("sentinel") != out["after"]
-                and int(out["after"], 16) and out["after"] not in c["live"],
+        j.need(found.whole, "%s: its inputs are not shown" % where)
+        j.check(not found.names, "%s: accepted although it breaks %s" % (where, found.names))
+    j.need(out.get("view") == "slot" and isinstance(c.get("live"), list)
+           and all(pointer(out.get(k)) for k in ("before", "after", "sentinel")),
+           "%s: no slot evidence" % where)
+    if out.get("view") == "slot":
+        preset = {pointer(out.get(k)) for k in ("before", "sentinel")} - {None}
+        new = pointer(out.get("after"))
+        j.check(len(preset) < 2 and (new is None or int(new, 16) and new not in preset
+                                     and new not in (c.get("live") or ())),
                 "%s: no new pointer was published" % where)
     if j.need(isinstance(probe, dict), "%s: attachment was not verified" % where):
-        shown = out.get("after", probe.get("pointer"))
-        j.check(probe.get("return") == 0 and probe.get("pointer") == shown
-                and str(probe.get("api")).endswith("_status_v%s" % c.get("api_version"))
-                and probe.get("now") == c["now"],
+        api, at = probe.get("api"), {pointer(out.get("after")), pointer(probe.get("pointer"))}
+        j.check(probe.get("return") in (None, 0) and len(at - {None}) < 2
+                and (None in (api, c.get("api_version"))
+                     or str(api).endswith("_status_v%s" % c["api_version"]))
+                and probe.get("now") in (None, c["now"]),
                 "%s: the attachment probe is not of this context" % where)
-        if probe.get("return") == 0:
-            check_output(j, dict(probe, seq=c.get("seq")), probe=True)
+        if probe.get("return") == 0 and api in OUT_RECORD:
+            check_output(j, dict(probe, seq=c.get("seq"), now=c["now"]), probe=True)
 
 
 def mark_of(j, r):
@@ -1264,11 +1647,11 @@ def check_provenance(j, inst, p, rows):
     ended = {r.get("subject"): r["seq"] for r in reversed(p.records) if op_of(r) == "destroy"}
     made = {}
     for c in p.records:
-        if c.get("record") == "create" and c.get("subject") != "none":
+        if c.get("record") == "create" and c.get("subject") not in (None, "none"):
             made.setdefault(c["subject"], []).append(c)
     seen = set()
     for r in rows:
-        if r.get("record") == "create" and r.get("subject") != "none":
+        if r.get("record") == "create" and r.get("subject") not in (None, "none"):
             token = r["subject"]
         elif r.get("record") == "call":
             token = r.get("subject")
@@ -1278,15 +1661,18 @@ def check_provenance(j, inst, p, rows):
         if not j.need(cs, "%s has no creation record" % token):
             return
         c = cs[0]
-        by = "create_v%s" % c.get("api_version")
+        by = str(c.get("api")).split("wireguard_pmtu_")[-1]
         if token not in seen:
             seen.add(token)
             j.check(len(cs) == 1, "%s was created twice" % token)
-            j.check(str(c.get("api")).endswith("_create_v%s" % c.get("api_version"))
-                    and c.get("subject_created_by") == by, "%s: falsified constructor" % token)
+            j.check(c.get("api_version") in (None, int(by[-1]))
+                    and c.get("subject_created_by") in (None, by),
+                    "%s: falsified constructor" % token)
             j.check(by == inst["subject"], "provenance_mismatch: %s is by %s, the clause takes %s"
                     % (token, by, inst["subject"]))
-            j.check(c.get("case") == "setup" or key_of(c) in {key_of(x) for x in rows},
+            mine = {key_of(x) for x in rows} | {("setup", p.name, None, "default")}
+            j.check(c.get("case") == "setup" or any(
+                all(None in (a, b) or a == b for a, b in zip(key_of(c), key)) for key in mine),
                     "%s was created by another clause" % token)
             verify_creation(j, c)
         j.check(r["seq"] <= ended.get(token, r["seq"]), "%s used after its end" % token)
@@ -1295,9 +1681,6 @@ def check_provenance(j, inst, p, rows):
             j.fail("%s at %s: subject said to be by %s, created by %s" % (
                 r.get("api"), r.get("seq"), r.get("subject_created_by"), by))
         j.check(r["seq"] >= c["seq"], "%s used before its creation" % token)
-
-
-ENTERED = (-7, -8, -14)  # refused, but only after the call's time was taken
 
 
 def check_clock(j, p, rows):
@@ -1352,6 +1735,11 @@ def judge_instance(j, inst, run):
     for r in rows:
         if r.get("record") == "call":
             check_output(j, r)
+            check_ceiling(j, p, r)
+            flags = shown_result(r).get("event_flags", 0) if op_of(r) == "read" else 0
+            if flags & (EV_ACCEPTED | EV_CONSUMED):
+                check_reception(j, p, r, "%s at %d" % (r["api"], r["seq"]),
+                                bool(flags & EV_CONSUMED))
         if r.get("record") == "error":
             j.lack("the driver reported: %s" % r.get("what"))
     CLAUSES[inst["case"], inst["subcase"].split(".")[0]](j, inst, p, own, run)
@@ -1402,6 +1790,8 @@ def same_status(a, b, end=None):
     is a WireGuard timer -- `now` plus the wait that timer has left on the
     library's own clock, rounded up. It can only have shrunk, by the real
     time between the calls, and never below `now`."""
+    if not body_of(a) or not body_of(b):
+        return True  # a gap, and named as one where the call itself is judged
     if a["now"] != b["now"] or not (deadline_valid(a) and deadline_valid(b)):
         return False
     one, two = (bytearray(_bytes(r["out"], "after")[16:end]) for r in (a, b))
@@ -1446,8 +1836,8 @@ def judge_lifecycle(j, inst, p, rows, run):
     for o in setup:
         ends = [x for x in o["events"] if x["kind"] in (SENT, REFUSED, UNKNOWN)]
         j.check(len(ends) < 2, "handle %d has %d terminal reports" % (o["handle"], len(ends)))
-        j.count(p, ends or o["handle"] in canceled, "handle %d has no terminal report"
-                % o["handle"])
+        j.count(ends or o["handle"] in canceled, p.hides({"report", "output"}, None, o["handle"]),
+                "handle %d has no terminal report" % o["handle"])
         j.check(all(s["accepted"] < o["deadline"] for s in o["sends"]),
                 "handle %d was sent after its deadline" % o["handle"])
     done = [s for _, s in statuses(p.records) if s["confirmed_u"] and s["value_flags"] & 4]
@@ -1488,11 +1878,12 @@ def ledger(j, p, rows):
             j.need(b["event_flags"] & 256, "discovery was not idle")
             held[b["handle"]] = b["deadline"]
         elif op_of(r) == "event":
-            e = input_of(r, "event", "event1")
-            if e and e["kind"] in (SENT, REFUSED, UNKNOWN) and r["return"] in (0, -14):
-                held.pop(e["handle"], None)
+            e = shown_of(r, "event", "event1")
+            if e.get("kind") in (SENT, REFUSED, UNKNOWN) and r["return"] in (0, -14):
+                held.pop(e.get("handle"), None)
         elif op_of(r) == "status" and b and r["return"] == 0:
-            j.count(p, (b["outstanding"], b["pending"]) == (len(held), 0),
+            j.count((b["outstanding"], b["pending"]) == (len(held), 0),
+                    p.hides({"report", "output"}, {key_of(x) for x in rows}, None, r["seq"]),
                     "status at %d: %d outstanding, %d pending; the host holds %d" % (
                         r["seq"], b["outstanding"], b["pending"], len(held)))
 
@@ -1530,7 +1921,7 @@ def judge_blocked(j, inst, p, rows, run):
         if s:
             j.check(o["events"][1]["seq"] < s["seq"] < o["events"][2]["seq"],
                     "it was not sent between Writable and Sent")
-            j.check(_bytes(s, "bytes") == o["raw"], "the bytes sent are not the bytes returned")
+            same_bytes(j, s, o, "the bytes sent are not the bytes returned")
     j.need(len(statuses(rows)) >= 5, "no status around every step")
     ledger(j, p, rows)
 
@@ -1538,19 +1929,19 @@ def judge_blocked(j, inst, p, rows, run):
 def judge_wakes(j, inst, p, rows, run):
     slack = p.records[0].get("slack_ms", 0)
     j.check(0 < slack <= 100, "the declared slack is %r ms" % slack)
-    advertised, held, ran, by_deadline = 0, {}, 0, 0
+    advertised, said, held, ran, by_deadline = 0, -1, {}, 0, 0
     for r in p.records:
         b = body_of(r)
         if r.get("record") == "call":
             held = {h: d for h, d in held.items() if r["now"] < d}
             if op_of(r) == "event":
-                e = input_of(r, "event", "event1")
-                if e and e["kind"] in (SENT, REFUSED, UNKNOWN):
-                    held.pop(e["handle"], None)
+                e = shown_of(r, "event", "event1")
+                if e.get("kind") in (SENT, REFUSED, UNKNOWN):
+                    held.pop(e.get("handle"), None)
             elif b and b.get("kind") == 1:
                 held[b["handle"]] = b["deadline"]
             elif b and published(OUT_RECORD[r["api"]], r["return"]) and r["return"] >= 0:
-                advertised = b["deadline"]
+                advertised, said = b["deadline"], r["seq"]
         if r.get("record") != "wake":
             continue
         ran += 1
@@ -1558,8 +1949,9 @@ def judge_wakes(j, inst, p, rows, run):
                 "a sleep outside the holding clauses has the driver's own limit")
         due = min([x for x in [advertised, r.get("limit")] + list(held.values()) if x],
                   default=None)
-        j.count(p, r["until"] == due, "slept until %s, the library's next deadline is %s" % (
-            r["until"], due))
+        j.count(r["until"] == due, p.hides({"report", "output"}, before=r["seq"])
+                or p.hides({"call"}, before=r["seq"], after=said),
+                "slept until %s, the library's next deadline is %s" % (r["until"], due))
         j.check(r["at"] <= r["until"] + slack, "woke %d ms after a deadline" % (
             r["at"] - r["until"]))
         by_deadline += r["reason"] == "deadline"
@@ -1581,8 +1973,8 @@ def judge_region(j, inst, p, rows, run):
     a, b = unchanged(j, rows, r)
     out = r.get("out")
     if not j.need(isinstance(out, dict), "the record is not shown") or not j.check(
-            out.get("view") == e.get("view", "slot"), "the record's view is %r"
-            % out.get("view")):
+            out.get("view") in (None, e.get("view", "slot")), "the record's view is %r"
+            % out.get("view")) or out.get("view") is None:
         return
     size = RECORDS[record]["size"]
     if out["view"] != "absent":
@@ -1595,16 +1987,20 @@ def judge_region(j, inst, p, rows, run):
             width = 4 if "word" in x else 1
             want[x["offset"]:x["offset"] + width] = x.get("word", x.get("byte")).to_bytes(
                 width, "little")
-        got = raw[off:off + len(want)]
-        j.check(got[:16] == want[:16] and got[size:] == want[size:len(got)]
-                and out.get("declared") == declared, "the record is not this control's")
+        got = raw[off:off + len(want)] if _int(out.get("offset", 0)) \
+            and (out["view"] == "slot" or "offset" in out) else b""
+        j.check(want[:16].startswith(got[:16]) and got[size:] == want[size:len(got)]
+                and out.get("declared") in (None, declared), "the record is not this control's")
+        j.need(len(got) >= 16, "the record's header is not shown")
         j.need(set(got[16:size]) == {0xA5}, "the body was not marked before the call")
-        j.check(bool(out.get("align", 0) % 4) == f.endswith("misaligned"), "wrong alignment")
+        j.check(not _int(out.get("align")) or bool(out["align"] % 4) == f.endswith("misaligned"),
+                "wrong alignment")
         dst = r.get("dst")
         if op == "status" or j.need(isinstance(dst, dict), "the destination is not shown"):
             dst = dst or {}
             over = dst.get("of") == record and 0 <= dst.get("offset", -1) < declared
-            j.check(over == ("overlap" in f), "the destination %s the record"
+            j.check(over == ("overlap" in f) or ("of" in dst) != ("offset" in dst),
+                    "the destination %s the record"
                     % ("overlaps" if over else "does not overlap"))
     if not a or "publish" not in e:
         return
@@ -1612,9 +2008,9 @@ def judge_region(j, inst, p, rows, run):
     if not v:
         return
     if f == "semantic-write":
-        inner = input_of(r, "inner", "inner1")
+        inner = shown_of(r, "inner", "inner1")
         if j.need(inner, "no inner facts"):
-            j.check(any(inner["ipv4"]) and not inner["address_flags"] & 1,
+            j.check(any(inner.get("ipv4", b"\1")) and not inner.get("address_flags", 0) & 1,
                     "the inner facts are not this control's")
         j.check(_bytes(out, "after")[16:size] == pack(record, code=e["code"])[16:],
                 "an early refusal shows more than its code")
@@ -1639,7 +2035,7 @@ def judge_old_calls(j, inst, p, rows, run):
     if inst["subcase"] != "S3":
         unchanged(j, rows, r, "a refused version 1 call")
         if inst["fixture"] in ("write", "default"):
-            j.need(r["out"].get("declared", 0) > RECORDS[OUT_RECORD[e["api"]]]["size"],
+            j.need((r.get("out") or {}).get("declared", 0) > RECORDS[OUT_RECORD[e["api"]]]["size"],
                    "no extension was given")
         return
     a, b = around(j, rows, r)
@@ -1647,18 +2043,18 @@ def judge_old_calls(j, inst, p, rows, run):
         return
     a, b = a[1], b[1]
     if inst["fixture"] == "path":
-        x = input_of(r, "path", "path1")
-        if j.need(x, "the new path is not shown"):
+        x = shown_of(r, "path", "path1")
+        if j.need("path" in x, "the new path is not shown"):
             j.check(a["path"] != x["path"] == b["path"], "the new path is not in effect")
     elif inst["fixture"] == "update":
-        x = input_of(r, "update", "update1")
-        if j.need(x, "the new profile is not shown"):
+        x = shown_of(r, "update", "update1")
+        if j.need("new_profile" in x, "the new profile is not shown"):
             j.check(a["profile"] != x["new_profile"] == b["profile"],
                     "the new profile is not in effect")
     else:
         o = first_output(j, p, rows)
-        x = input_of(r, "event", "event1")
-        if o and j.need(x, "the event is not shown"):
+        x = shown_of(r, "event", "event1")
+        if o and j.need("handle" in x, "the event is not shown"):
             j.check((x["kind"], x["handle"]) == (SENT, o["handle"])
                     and b["outstanding"] == a["outstanding"] - 1, "Sent did not end the output")
 
@@ -1707,35 +2103,41 @@ def judge_create(j, inst, p, rows, run):
     j.check(c.get("api") == API % ("create", 2), "called %s" % c.get("api"))
     check_trigger(j, create_faults(c), e)
     j.check(c["return"] == e["return"], "returned %s, not %d" % (c["return"], e["return"]))
-    cfg = next((i for i in _views(c) if i.get("name") == "config"), None)
-    cfg = unpack("config2", _bytes(cfg, "before"))
-    if cfg:
+    cfg = shown_of(c, "config", "config2")
+    if "tier" in cfg:
         j.check(cfg["tier"] == TIER_CODE[inst["tier"]], "the tier is %d" % cfg["tier"])
+    if "policy" in cfg:
         j.check(cfg["policy"] == e.get("policy", cfg["policy"]), "policy %d" % cfg["policy"])
     check_inputs(j, c)
     token = (c.get("subject"), c.get("subject_created_by"))
     out = c.get("out")
     if not j.need(isinstance(out, dict), "the out argument is not shown"):
         return
-    j.check(out.get("view") == e["view"], "the out argument's view is %r" % out.get("view"))
+    j.check(out.get("view") in (None, e["view"]),
+            "the out argument's view is %r" % out.get("view"))
     if e["after"] == "new":
         j.check(token[0] != "none", "an attached context has no token")
         verify_creation(j, c)
         return
-    j.check(token == ("none", "none"), "a refused attempt names a subject")
+    j.check(set(token) <= {None, "none"}, "a refused attempt names a subject")
     if e["view"] == "absent":
         j.check("before" not in out and "after" not in out, "an absent slot was read")
-    elif out.get("view") == e["view"] and j.need("before" in out and "after" in out,
-                                                 "the slot is not shown before and after"):
+    elif out.get("view") == e["view"]:
+        j.need("before" in out and "after" in out, "the slot is not shown before and after")
         if e["view"] == "backing":
             a, b = _bytes(out, "before"), _bytes(out, "after")
-            if j.need(a and b and len(a) >= out["offset"] + out["width"], "no backing bytes"):
-                j.check(a == b, "a refused argument's backing changed")
+            j.check(agree(a, b, max(len(a or b""), len(b or b""))),
+                    "a refused argument's backing changed")
+            j.need(a == b and a and _int(out.get("offset")) and _int(out.get("width"))
+                   and len(a) >= out["offset"] + out["width"], "no backing bytes")
         else:
-            j.check(out["before"] == out.get("sentinel") == start.get("sentinel")
-                    and int(out["before"], 16), "the slot was not preset")
-            want = {"sentinel": out["before"], "null": "0x%016x" % 0}[e["after"]]
-            j.check(out["after"] == want, "the slot holds %s, not %s" % (out["after"], want))
+            preset = [pointer(x) for x in (out.get("before"), out.get("sentinel"),
+                                           start.get("sentinel"))]
+            known, now = sorted(set(preset) - {None}), pointer(out.get("after"))
+            j.check(len(known) < 2 and "0x%016x" % 0 not in known, "the slot was not preset")
+            want = {"sentinel": known[0] if known else None, "null": "0x%016x" % 0}[e["after"]]
+            j.need(None not in preset and now, "the slot is not shown whole")
+            j.check(None in (now, want) or now == want, "the slot holds %s, not %s" % (now, want))
     if (inst["case"], inst["subcase"]) == ("V2-04", "S1"):
         quiet(j, p, c)
 
@@ -1775,10 +2177,10 @@ def judge_update(j, inst, p, rows, run):
     clock = a[0]["now"]
     found = update_faults(r, creation(p, r), clock)
     check_trigger(j, found, e)
-    v = input_of(r, "update", "secondary2")
-    if v and e["mask"] is not None:
+    v = shown_of(r, "update", "secondary2")
+    if "mask" in v and e["mask"] is not None:
         j.check(v["mask"] == e["mask"], "mask %d, not %d" % (v["mask"], e["mask"]))
-    if found and "clock" not in [f[1] for f in found]:
+    if found.found and "clock" not in found.names:
         j.need(r["now"] > clock, "the call was not later than the status it must not move")
     j.check(not [o for o in p.view.outputs() if o["rec"] in rows and o["seq"] > r["seq"]],
             "a refused update produced an output")
@@ -1828,8 +2230,8 @@ def judge_expiry(j, inst, p, rows):
     unchanged(j, rows, r, "a refused update")
     j.check(all(s["now"] == d - 1 for s in snaps), "the status calls are not at %d" % (d - 1))
     check_trigger(j, update_faults(r, creation(p, r), snaps[0]["now"]), e)
-    v = input_of(r, "update", "secondary2")
-    if j.need(v, "the update is not shown"):
+    v = shown_of(r, "update", "secondary2")
+    if j.need("mask" in v, "the update is not shown"):
         j.check(v["mask"] == e["mask"], "not mask %d" % e["mask"])
     before = body_of(snaps[0])
     j.need(before and before["outstanding"] >= 1, "the output was not live before the call")
@@ -1839,7 +2241,7 @@ def judge_expiry(j, inst, p, rows):
         b = body_of(w)
         if j.need(b and w.get("dst") and w.get("src"), "the short write is not shown whole"):
             j.check(w["return"] == -8 and w["now"] == d and b["required_len"] == 116
-                    and w["dst"].get("len") == 32 and w["src"].get("len") == 84,
+                    and w["dst"].get("len") in (None, 32) and w["src"].get("len") in (None, 84),
                     "the short write is not the trace's")
         j.check(w["seq"] < snaps[2]["seq"], "the last status is not after the short write")
     late = [x for x in o["events"] if w and x["seq"] > w["seq"]]
@@ -1860,19 +2262,35 @@ def judge_short(j, inst, p, rows, run):
     e, w = inst["expect"], ops(rows, "write")
     if not j.need(w, "no write"):
         return
-    b = body_of(w[0])
-    if j.need(b and w[0].get("dst"), "the short write is not shown whole"):
-        j.check(w[0]["return"] == e["return"] and b["required_len"] == e["required_len"]
-                and b["consumed"] == 0 and w[0]["dst"].get("len") == e["dst_len"],
+    short, retry = (w + [None])[:2]
+    if len(w) == 1 and p.hides({"write"}, {key_of(inst)}):  # which one is left?
+        size = (short.get("dst") or {}).get("len")
+        short, retry = (short if size == e["dst_len"] else None,
+                        short if size not in (None, e["dst_len"]) else None)
+    if short:
+        b, dst = shown_result(short), short.get("dst") or {}
+        j.need({"required_len", "consumed"} <= set(b) and dst,
+               "the short write is not shown whole")
+        j.check(short["return"] == e["return"]
+                and b.get("required_len", e["required_len"]) == e["required_len"]
+                and not b.get("consumed") and dst.get("len") in (None, e["dst_len"]),
                 "the short write is not refused as it must be")
-    if j.need(len(w) == 2, "no second write with room"):
-        o, b = first_output(j, p, rows), body_of(w[1])
-        j.check(w[1]["return"] == 0, "the retry was refused")
+    j.need(len(w) == 2, "no second write with room")
+    if retry:
+        o, b = first_output(j, p, rows), body_of(retry)
+        j.check(retry["return"] == 0, "the retry was refused")
         if o and b:
             j.check(o["u"] == e["required_len"] and b["consumed"] == 1,
                     "the retry gave U %d, consumed %d" % (o["u"], b["consumed"]))
-            j.count(p, [(x["kind"], x["ret"]) for x in o["events"]] == [(SENT, 0)],
-                    "the retry was not sent")
+            sent_alone(j, p, inst, o, "the retry was not sent")
+
+
+def sent_alone(j, p, inst, o, why):
+    """The one report of `o` is an accepted Sent. A gap may be the report
+    that is not there; it takes none away."""
+    got = [(x["kind"], x["ret"]) for x in o["events"]]
+    j.count(got == [(SENT, 0)],
+            p.hides({"report"}, {key_of(inst)}, o["handle"]) and got in ([], [(None, 0)]), why)
 
 
 def judge_retained(j, inst, p, rows, run):
@@ -1880,9 +2298,8 @@ def judge_retained(j, inst, p, rows, run):
     s = only(j, o["sends"], "send") if o else None
     if s:
         j.need(s["t"] - o["rec"]["t"] >= 200, "the output was not held")
-        j.check(_bytes(s, "bytes") == o["raw"], "the bytes sent are not the bytes returned")
-        j.count(p, [(x["kind"], x["ret"]) for x in o["events"]] == [(SENT, 0)],
-                "Sent was not accepted once")
+        same_bytes(j, s, o, "the bytes sent are not the bytes returned")
+        sent_alone(j, p, inst, o, "Sent was not accepted once")
     ledger(j, p, rows)
 
 
@@ -1890,8 +2307,9 @@ def judge_short_sent(j, inst, p, rows, run):
     e, o = inst["expect"], first_output(j, p, rows)
     if o and j.need(len(o["events"]) == 2, "not the two reports of this trace"):
         a, b = o["events"]
-        j.check((a["kind"], a["actual_u"], a["ret"]) == (SENT, o["u"] - 1, e["return"]),
-                "a short Sent returned %s" % a["ret"])
+        j.check(a["kind"] in (None, SENT) and a["actual_u"] in (None, o["u"] - 1)
+                and a["ret"] == e["return"], "a short Sent returned %s" % a["ret"])
+        j.need(a["actual_u"] is not None, "the short Sent is not shown whole")
         j.check(b["ret"] == e["then"], "a report of a finished handle returned %s" % b["ret"])
 
 
@@ -1944,6 +2362,13 @@ def binding(b):
     return tuple(b[k] for k in BINDING)
 
 
+def same_bytes(j, s, o, why):
+    """The driver's send `s` is of the output `o`, byte for byte."""
+    raw = _bytes(s, "bytes")
+    if j.check(agree(raw, o["raw"], o["u"]), why):
+        j.need(raw == o["raw"] and len(raw) == o["u"], why + ", or not shown whole")
+
+
 def sent_once(j, o, what, before=None):
     """The acceptance time of `o`'s one full Sent, or None: the only report
     of its handle (before record `before`), for its own binding and size, of
@@ -1964,8 +2389,9 @@ def sent_once(j, o, what, before=None):
     if j.need(o["sends"], "%s has no record of its send" % what):
         s = o["sends"][0]
         j.check(len(o["sends"]) == 1 and (s["len"], s["n"], s["errno"]) == (o["u"], o["u"], 0)
-                and _bytes(s, "bytes") == o["raw"] and s["accepted"] == x["accepted"]
-                and o["seq"] < s["seq"] < x["seq"], "the send of %s is not the one reported" % what)
+                and s["accepted"] == x["accepted"] and o["seq"] < s["seq"] < x["seq"],
+                "the send of %s is not the one reported" % what)
+        same_bytes(j, s, o, "the send of %s is of other bytes" % what)
     j.check(o["now"] <= x["accepted"] <= x["now"] and x["accepted"] < o["deadline"],
             "%s was accepted outside its time" % what)
     return x["accepted"]
@@ -2024,13 +2450,7 @@ def received(j, p, rows, r, what):
         marks.append(("its reception", x["wall"]))
     j.check(sum(_bytes(x.get("src"), "bytes") == raw for x in ops(p.records, "read")) == 1,
             "%s: one datagram was read more than once" % what)
-    v, b = shown_of(r, "rx", "rx1"), body_of(r)
-    host, port = p.cell.get("outer_b", ":0").rsplit(":", 1)
-    want = dict(source_address=host, source_port=port, original_u=len(raw))
-    want.update({"path": b["path"]} if b else {})
-    for k in set(want) & set(v):
-        j.check((text4 if k == "source_address" else type(want[k]))(v[k]) == want[k],
-                "%s: the read was given another source, size or path" % what)
+    check_reception(j, p, r, what)
     j.need(r["now"] <= r["t"], "%s: the read's time is not the driver's" % what)
     return marks + [("its read", r["wall"])]
 
@@ -2042,7 +2462,8 @@ def on_wire(j, p, o, what):
 def e_failed_first(j, p, after, o, what):
     """Three unanswered requests of the endpoint tier, then `o`."""
     caps = e_requests(p, after, o["seq"])
-    if j.count(p, len(caps) == 3, "%s follows %d endpoint requests, not 3" % (what, len(caps))):
+    if j.count(len(caps) == 3, p.hides({"output", "read"}, before=o["seq"], after=after),
+               "%s follows %d endpoint requests, not 3" % (what, len(caps))):
         at = [sent_once(j, c, "an endpoint request") for c in caps]
         if None not in at:
             j.check(all(b - a >= T_START for a, b in zip(at, at[1:] + [o["now"]])),
@@ -2176,8 +2597,8 @@ def exchange(j, inst, p, secs, k, end, what, target, packets):
                 "the reply to %s came %d ms after its Sent" % (what, r["now"] - accepted))
     raw = _bytes(r.get("src"), "bytes")
     if carried:
-        j.check(raw is None or len(raw) == carried,
-                "the reply to %s was carried in U %s" % (what, raw and len(raw)))
+        u = src_size(r, carried)
+        j.check(u == carried, "the reply to %s was carried in U %d" % (what, u))
     marks += received(j, p, p.records, r, what)
     # The status right behind the read, and the last one before it.
     then = next((x for x in p.records if x["seq"] > r["seq"] and x["record"] == "call"), None)
@@ -2219,12 +2640,13 @@ def judge_positive(j, inst, p, rows, run):
     c = only(j, [r for r in p.records if r.get("record") == "create"], "creation")
     if not c:
         return
-    cfg = config_of(p, c)
+    cfg = shown_of(c, "config", "config2")
     target = {"tunnel_host": "10.77.0.1", "beyond_peer": "10.78.0.10"}[inst["fixture"]]
     if j.need(cfg, "the subject's configuration is not shown"):
-        j.check((cfg["policy"], cfg["tier"], cfg["scope"], text4(cfg["target"])) == (
-            1, TIER_CODE[tier], 1 + (inst["fixture"] == "beyond_peer"), target),
-            "the subject is not configured for this fixture")
+        want = dict(policy=1, tier=TIER_CODE[tier], scope=1 + (inst["fixture"] == "beyond_peer"),
+                    target=bytes(map(int, target.split("."))) + bytes(12))
+        j.check(all(cfg.get(k, x) == x for k, x in want.items()),
+                "the subject is not configured for this fixture")
     secs = [o for o in v.outputs() if o["flags"] & EV_SECONDARY]
     if not j.need(len(secs) >= 2, "%d secondary requests" % len(secs)):
         return
@@ -2257,20 +2679,20 @@ def accepted_update(j, inst, p, rows):
     if not r:
         return None, None, None
     j.check(r["return"] == 0, "the update returned %s" % r["return"])
-    v = input_of(r, "update", "secondary2")
-    if j.need(v, "the update is not shown"):
+    v = shown_of(r, "update", "secondary2")
+    if j.need("mask" in v, "the update is not shown"):
         j.check(v["mask"] == e["mask"], "not mask %d" % e["mask"])
     a, b = around(j, rows, r, "the update")
     if not a:
         return r, None, None
     found = update_faults(r, creation(p, r), a[0]["now"])
-    if j.need(found is not None, "the update's inputs are not shown"):
-        j.check(not found, "the update breaks %s" % found)
+    j.need(found.whole, "the update's inputs are not shown")
+    j.check(not found.found, "the update breaks %s" % found.names)
     cr = r.get("credential")
     if e["mask"] & 2:
         if j.need(cr, "the new credential is not shown"):
             j.check(cr["key_id"] == p.cell.get("new_key_id"), "not the new credential")
-    if v and e["mask"] & 1:
+    if "target" in v and e["mask"] & 1:
         j.check(text4(v["target"]) == p.cell.get("new_target") != text4(
             config_of(p, r).get("target", b"\0" * 4)), "not the new target")
     s, t = a[1], b[1]
@@ -2419,7 +2841,8 @@ def candidate(j, inst, p, rows, before=None):
                 == (90, 2, 3, 4, BOTTLENECK)
                 and x["to"] == p.cell.get("outer_b")
                 and (not ptb or x["from"] == ptb[0][1]), "not this path's report")
-        j.check(len(quote) >= 32 and raw.startswith(quote), "the report quotes another datagram")
+        j.check(agree(quote, raw, o["u"]), "the report quotes another datagram")
+        j.need(len(quote or b"") >= 32, "the report's quote is not shown")
         ordered(j, p, what, marks + [("the socket's report", x["wall"])])
     return o, accepted, marks[:2]
 
@@ -2500,8 +2923,8 @@ def released(j, p, rows, o, accepted, marks, hint=None):
     peer_answered(j, p, o, accepted, r)
     if j.need(b, "the read of the answer shows no result"):
         j.check((r["return"], b["kind"], b["handle"], b["output_len"], b["consumed"]) == (
-            1, 0, 0, 0, 1) and not b["event_flags"] & EV_CONSUMED,
-            "the answer gave %s, kind %d" % (r["return"], b["kind"]))
+            1, 0, 0, 0, 1) and b["event_flags"] & (EV_ACCEPTED | EV_CONSUMED) == EV_ACCEPTED,
+            "the answer gave %s, kind %d, flags %d" % (r["return"], b["kind"], b["event_flags"]))
     j.need(not [x for x in p.view.outputs() if o["seq"] < x["seq"] < r["seq"]
                 and x["flags"] & EV_PROBE], "another request was admitted before the answer")
     return r
@@ -2547,7 +2970,13 @@ def judge_report(j, inst, p, rows, run):
     e = inst["expect"]
     h = next(iter(ops(rows, "hint")), None)
     end = h or next(iter(ops(p.records, "hint")), None)  # not its own: no other proof is lost
-    o, accepted, marks = candidate(j, inst, p, rows, end and end["seq"])
+    before = end and end["seq"]
+    if not h and p.hides({"hint"}, {key_of(inst)}):
+        # A second Sent that was refused is the one behind the missing report.
+        seen = next((o["events"] for o in p.view.outputs() if o["rec"] in rows), [])
+        before = next((x["seq"] for x in seen[1:2] if x["ret"] == -7
+                       and x["kind"] in (None, SENT)), before)
+    o, accepted, marks = candidate(j, inst, p, rows, before)
     bodies = [b for r in rows for b in [body_of(r)] if b]
     if o:
         j.need({r.get("subject") for r in rows if r["record"] == "call"}
@@ -2578,16 +3007,19 @@ def judge_report(j, inst, p, rows, run):
     if not o or not j.need(h, "no report was submitted"):
         return
     q = [r for r in rows if r["record"] == "errqueue" and o["seq"] < r["seq"] < h["seq"]]
-    sent, v = _bytes(h.get("quote"), "bytes"), input_of(h, "hint", "hint2")
-    if j.need(q and sent is not None and v, "no size report before the submission"):
-        host, port = p.cell.get("outer_b", ":0").rsplit(":", 1)
-        j.check(sent and _bytes(q[-1], "quote").startswith(sent),
+    sent, v = _bytes(h.get("quote"), "bytes"), shown_of(h, "hint", "hint2")
+    if j.need(q and sent is not None, "no size report before the submission"):
+        quote = _bytes(q[-1], "quote") or b""
+        j.check(agree(sent, quote, max(len(sent), len(quote))),
                 "the submitted quote is not the socket's")
-        j.check((v["mtu"], v["origin"], v["icmp_type"], v["icmp_code"], v["kind"], v["path"],
-                 v["dst_family"], text4(v["dst_address"]), str(v["dst_port"])) == (
-                     e["mtu"], 2, 3, 4, 1, body_of(o["rec"])["path"], 4, host, port)
-                and o["now"] <= v["received_at"] <= h["now"],
-                "the submitted report is not the socket's")
+        j.need(sent and quote.startswith(sent), "the submitted quote is not shown")
+    host, port = p.cell.get("outer_b", "0.0.0.0:0").rsplit(":", 1)
+    want = dict(mtu=e["mtu"], origin=2, icmp_type=3, icmp_code=4, kind=1, dst_family=4,
+                path=body_of(o["rec"])["path"], dst_port=int(port), quote_flags=1,
+                dst_address=bytes(map(int, host.split("."))) + bytes(12))
+    j.check(all(v.get(k, x) == x for k, x in want.items())
+            and o["now"] <= v.get("received_at", o["now"]) <= h["now"],
+            "the submitted report is not the socket's")
     j.check(h["return"] == 0, "the report returned %s" % h["return"])
     a, b = beside(j, p, rows, h, -1, "the report"), beside(j, p, rows, h, 1, "the report")
     if a:
