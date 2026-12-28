@@ -843,8 +843,10 @@ pub(crate) struct Owner {
     /// accepted under, for its partial-drop feedback.
     inner_facts: InnerFacts,
     last_inner: Option<InnerIpBytes>,
-    /// An admission deferral's retry instant (host clock).
+    /// An initiation deferral's retry instant (host clock).
     retry_at: Option<u64>,
+    /// A response deferral's own: ending the waiting initiation leaves it.
+    response_retry_at: Option<u64>,
     /// Waiting in the process initiation queue (left on serialization,
     /// detach or drop).
     queued: bool,
@@ -2004,7 +2006,7 @@ impl Owner {
             self.absorb(now, a);
             return Err(OwnerError::Unavailable);
         }
-        self.pending_probe = None;
+        self.withdraw_pending();
         let canceled = a.cancellation.map(|c| c.handle);
         self.absorb(now, a);
         if let Some(h) = canceled {
@@ -2361,6 +2363,7 @@ impl Owner {
             inner_facts: InnerFacts::default(),
             last_inner: None,
             retry_at: None,
+            response_retry_at: None,
             queued: false,
             noise_wake: None,
             noise_retry_at: None,
@@ -2427,6 +2430,18 @@ impl Owner {
             self.accounting
                 .init_leave(Initiator::Context(self.cap.token));
         }
+    }
+
+    /// End the request that was not serialized yet, with its claim on the
+    /// process queue and its retry: a canceled waiter holds nobody back, and
+    /// what the controller asks for next waits its own turn. (One that only
+    /// expired waiting is replaced in its place; see [`InitQueue`].)
+    ///
+    /// [`InitQueue`]: super::shared::InitQueue
+    fn withdraw_pending(&mut self) {
+        self.pending_probe = None;
+        self.retry_at = None;
+        self.leave_queue();
     }
 
     #[cfg(test)]
@@ -2712,7 +2727,10 @@ impl Owner {
                 .pending_probe
                 .is_some_and(|(p, _)| p.handle == c.handle)
             {
-                self.pending_probe = None;
+                match c.reason {
+                    Reason::ConfirmationDeferred => self.pending_probe = None,
+                    _ => self.withdraw_pending(),
+                }
             }
             if let Some(t) = self
                 .secondary
@@ -2736,6 +2754,15 @@ impl Owner {
         }
         if let Some(p) = a.probe {
             self.pending_probe = Some((p, now));
+        }
+        // A place kept for a replacement goes when none will come.
+        if self.queued
+            && matches!(
+                self.controller.status().state,
+                State::Error | State::Disabled | State::LocalFallback
+            )
+        {
+            self.withdraw_pending();
         }
     }
 
@@ -2838,7 +2865,7 @@ impl Owner {
                 self.outputs[class.index()] = None;
             }
         }
-        self.pending_probe = None;
+        self.withdraw_pending();
         self.drop_retained(now, false);
         let a = self
             .controller
@@ -3266,7 +3293,10 @@ impl Owner {
             })
             .min();
         let last = self.last_now;
-        let owned = IntoIterator::into_iter([controller, codec, outputs, self.retry_at])
+        let response = self
+            .response_retry_at
+            .filter(|_| self.ctx.response_pending());
+        let owned = IntoIterator::into_iter([controller, codec, outputs, self.retry_at, response])
             .flatten()
             .filter(|&d| d > last);
         // A Noise demand due at `last` is advertised as `last` itself: the
@@ -4056,7 +4086,7 @@ impl Owner {
                 self.cancel(class, OwnerReason::PathChanged, now);
             }
         }
-        self.pending_probe = None;
+        self.withdraw_pending();
         self.drop_retained(now, true);
         self.reconfigure_codec(now);
         self.event(
@@ -4416,7 +4446,7 @@ impl Owner {
             }
             Err(Refusal::Deferred { retry_at }) => {
                 self.counters.deferred += 1;
-                self.retry_at = Some(retry_at.0);
+                self.response_retry_at = Some(retry_at.0);
                 None
             }
             Err(Refusal::NothingQueued) => None,
@@ -4985,7 +5015,7 @@ impl Owner {
                 self.cancel(class, OwnerReason::ProfileChanged, now);
             }
         }
-        self.pending_probe = None;
+        self.withdraw_pending();
         self.reconfigure_codec(now);
         self.event(
             now,

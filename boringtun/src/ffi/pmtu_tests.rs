@@ -11079,6 +11079,22 @@ mod v2 {
         }
     }
 
+    /// R2: a request this poll's caps refuse before it is serialized leaves
+    /// the context its place for the replacement; an overflow before that
+    /// one comes has nothing to cancel and still gives the place up.
+    #[test]
+    fn pmtu_ffi_hint_v2_overflow_releases_a_place_kept_for_a_replacement() {
+        let (mut n, ordinary) = he28_base_due(u64::MAX - 598_000);
+        n.lim = limits(1472, 1472, 1_000);
+        assert_eq!(t6_f3_poll(&mut n).0, 1, "Base 1200 is refused");
+        n.lim = open_limits();
+        let waiting = |n: &Net| n.acct.init_waiting();
+        assert_eq!((waiting(&n), n.status2().pending_count), (1, 0));
+        let h = n.report(1128);
+        assert_eq!(n.hint2(&h, &ordinary[..64]), -11);
+        assert_eq!((waiting(&n), n.status2().state), (0, 6));
+    }
+
     /// What ends a waiting request without a kind 6, on either API version.
     fn ended_by(n: &mut Net, cause: &str) {
         match cause {
