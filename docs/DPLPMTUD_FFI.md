@@ -165,7 +165,13 @@ Approved contract: `docs/superpowers/specs/2026-11-12-dplpmtud-secondary-contrac
 
 **The credential.** `create_v2` and `secondary_v2` read the caller's record during the call. The library keeps one copy, wiped when it is replaced, disabled or destroyed; the caller wipes its own. No status, log line or error shows a secret; the key identifier is not secret.
 
-**Size reports.** With `hint_features` 1, the host may pass on what its socket reports (`EMSGSIZE`, an ICMP or ICMPv6 size error), with the quoted bytes when it has them. A report that matches an outstanding probe on the current path ends that probe early and lowers the next candidate. Any other is only counted. No report raises a size, confirms one or replaces a probe. A malformed record is refused (-1, -2 or -3); a well-formed one that does not apply returns 0 and shows in `hints_ignored`.
+**Size reports.** With `hint_features` 1, the host may pass on what its socket reports (`EMSGSIZE`, an ICMP or ICMPv6 size error), with the quoted bytes when it has them. No report confirms a size, raises one or replaces a probe. The return value says whether the report was accepted:
+
+- **0: validated**, counted in `hints_applied`. Only an IPv4 "fragmentation needed" report (origin 2, type 3, code 4, kind 1) with a usable MTU can get this far. It must also be at most 16 s old and carry the right path token and destination. If its quote identifies a recently sent datagram, the reported size must be smaller than that datagram; otherwise smaller than the operational size. `os_hint_u` and `os_hint_grade` then show it. That can be all it does.
+- **1: ignored**, counted in `hints_ignored`, with no effect of its own. This is every other well-formed report: any ICMPv6 or local one, any on an IPv6 outer path, and also duplicates, old reports and those for another path token or destination. A report can be ignored although it names the right flow.
+- **Below 0: refused.** A malformed record or an impossible value is -1, -2 or -3, and a context without size reports is -10; neither is counted. -11 means that discovery is unavailable: usually the report was not looked at, but a deadline overflow after validation still counts it in `hints_applied`.
+
+What a validated report can do depends on its grade and on the state. If its quote identifies one recently sent datagram (`os_hint_grade` 1), it can limit the upward search for up to ten minutes, end a probe that is too large, lower the configured fallback, or make the context drop a larger confirmed size and search again. If it only names the flow (grade 2), it can at most bring the next confirmation forward, once for each confirmation held, and does not extend that one's expiry.
 
 ## Process-wide accounting and clocks
 

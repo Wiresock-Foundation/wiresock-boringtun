@@ -1627,8 +1627,12 @@ int32_t wireguard_pmtu_secondary_v2(wireguard_pmtu_v1 *ctx,
 /// Submit one outer size report to a v2-created context that enabled
 /// WGP_HINT_HOST_REPORTS. quote: the start of the original UDP payload as
 /// the report carried it, at most 1280 bytes, NULL iff quote_len is 0.
-/// WGP_OK: validated (it can only lower or delay, never confirm).
-/// WGP_NO_OUTPUT: processed, but the report did not match this flow.
+/// WGP_OK: validated and counted in hints_applied. It may only be recorded;
+/// otherwise it can limit the search, end a probe, lower a size or bring the
+/// next confirmation forward. It never confirms or raises a size.
+/// WGP_NO_OUTPUT: ignored and counted in hints_ignored. Only an IPv4 ICMP
+/// type 3, code 4 report with an MTU can be validated; ICMPv6 and local
+/// reports, duplicates and stale ones never are, whatever flow they name.
 int32_t wireguard_pmtu_hint_v2(wireguard_pmtu_v1 *ctx,
                                const struct wgp_hint_v2 *hint,
                                const uint8_t *quote, uint32_t quote_len,
