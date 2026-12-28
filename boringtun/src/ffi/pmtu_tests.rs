@@ -11179,7 +11179,9 @@ mod v2 {
                         for _ in 0..170 {
                             step(&mut n, &mut other, 100);
                             exhausted(&n);
-                            assert!(!granted(&mut n) && !granted(&mut other));
+                            // The other first: had A lost its place, it
+                            // would now queue behind the other's.
+                            assert!(!granted(&mut other) && !granted(&mut n));
                         }
                         assert_eq!(n.status2().reason, 5, "the first one expired waiting");
                         assert_eq!(n.status2().pending_count, first);
@@ -11198,24 +11200,102 @@ mod v2 {
     /// keeps its own retry time and is sent at it.
     #[test]
     fn pmtu_ffi_v2_canceled_initiation_leaves_the_response_retry() {
-        for cancel in [false, true] {
-            let mut n = Net::v2(&routed(0));
-            n.handshake_by_hand();
+        for cancel in ["nothing", "enable", "overflow"] {
+            let (mut n, ordinary) = match cancel {
+                "overflow" => he28_base_due(u64::MAX - 598_000),
+                _ => {
+                    let mut n = Net::v2(&routed(0));
+                    n.handshake_by_hand();
+                    (n, Vec::new())
+                }
+            };
+            if cancel == "overflow" {
+                // B asked already; a new path makes it ask again.
+                let p = path(21, 200, 1472);
+                assert_eq!(unsafe { wireguard_pmtu_path_v1(n.b.ctx, &p, n.t()) }, 0);
+                n.b.path = p;
+                n.advance(100);
+            }
             let (rb, cap) = n.take_len(B, 160).expect("B's CAP_REQ");
             assert_eq!(n.sent(B, &rb, 160), 0);
             assert_eq!(n.read(A, &cap).0, 1);
             exhausted(&n);
             n.acct.admission().exhaust_response(n.acct.now());
             assert_eq!(t6_f3_poll(&mut n).0, 1, "both are deferred");
+            assert_eq!(n.acct.init_waiting(), 1);
             let retry = n.status2().next_deadline_ms.get();
             assert_eq!(retry, n.now + 10, "100 responses per second");
-            if cancel {
-                ended_by(&mut n, "enable");
+            match cancel {
+                "overflow" => {
+                    let h = n.report(1128);
+                    assert_eq!(n.hint2(&h, &ordinary[..64]), -11);
+                }
+                "enable" => ended_by(&mut n, cancel),
+                _ => {}
             }
+            let waiting = usize::from(cancel == "nothing");
+            assert_eq!(n.acct.init_waiting(), waiting, "{}", cancel);
             assert_eq!(n.status2().next_deadline_ms.get(), retry, "{}", cancel);
             n.advance(10);
             let (_, ack) = n.take(A).expect("the answer, at its retry");
-            assert_eq!(ack.len(), 136);
+            assert_eq!(ack.len(), 136, "{}", cancel);
+        }
+    }
+
+    /// R2: the same while discovery goes on. A quoted report ends the
+    /// waiting search probe and starts again at a smaller size: the new
+    /// request goes behind the other context.
+    #[test]
+    fn pmtu_ffi_hint_v2_tighten_gives_the_waiting_turn_up() {
+        for a_first in [false, true] {
+            let mut n = Net::v2(&hinted(1, 0));
+            let pkt = n.app(A, 200);
+            n.send_app(A, &pkt);
+            let (r, base) = n.hold(false, |_, b| b.len() == 1200);
+            assert_eq!(n.sent(A, &r, 1200), 0);
+            assert_eq!(n.read(B, &base).0, 1);
+            let (rb, ack) = n.take_len(B, 136).expect("the Base's answer");
+            n.advance(40);
+            assert_eq!(n.sent(B, &rb, 136), 0);
+            assert_eq!(n.read(A, &ack).0, 1);
+            let ordinary = n.data_sent(A, 1168);
+            // The search follows the confirmation after a while.
+            for _ in 0..100 {
+                exhausted(&n);
+                assert_eq!(t6_f3_poll(&mut n).0, 1);
+                if n.acct.init_waiting() == 1 {
+                    break;
+                }
+                n.advance(100);
+            }
+            let mut other = both_wait(&mut n);
+            let s = n.status2();
+            assert_eq!((s.state, s.confirmed_u), (3, 1200), "a search probe waits");
+            let h = n.report(1100);
+            assert_eq!(n.hint2(&h, &ordinary[..64]), 0);
+            let s = n.status2();
+            assert_eq!((s.hints_applied, s.os_hint_grade), (1, 1));
+            assert_ne!(s.state, 6);
+            assert!(n.a.canceled.is_empty());
+            let waiting = n.acct.init_waiting();
+            let trace = grants(&mut n, &mut other, a_first, 2_000);
+            assert_eq!(trace[0], ('o', 100), "A first {}: {:?}", a_first, trace);
+            assert!(trace[1..].iter().any(|g| g.0 == 'A'), "{:?}", trace);
+            assert_eq!(waiting, 1);
+        }
+    }
+
+    /// R2: a stop ends the place at once, too.
+    #[test]
+    fn pmtu_ffi_v2_stop_gives_the_waiting_turn_up() {
+        for a_first in [false, true] {
+            let mut n = Net::v2(&routed(0));
+            n.handshake_by_hand();
+            let mut other = both_wait(&mut n);
+            arm(&n, |o| o.stop_for_test());
+            assert_eq!(n.acct.init_waiting(), 1);
+            let trace = grants(&mut n, &mut other, a_first, 300);
+            assert_eq!(trace, [('o', 100)], "A first {}", a_first);
         }
     }
 

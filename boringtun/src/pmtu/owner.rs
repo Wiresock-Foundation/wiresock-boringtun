@@ -2880,7 +2880,7 @@ impl Owner {
                 self.outputs[class.index()] = None;
             }
         }
-        self.withdraw_pending();
+        self.pending_probe = None;
         self.drop_retained(now, false);
         let a = self
             .controller
