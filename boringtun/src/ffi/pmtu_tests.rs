@@ -11243,6 +11243,32 @@ mod v2 {
     const FRESH: [u8; 16] = [0xb2; 16];
     const FRESH2: [u8; 16] = [0xc3; 16];
 
+    /// R3's rule against the controller itself, before the first session
+    /// (which restarts nothing) and after it.
+    #[test]
+    fn pmtu_ffi_v2_epoch_rule_is_the_controller_s_own() {
+        let mut n = Net::v2(&routed(I));
+        script(&n, &[NOW_IN_FORCE]);
+        assert_eq!(n.update2(&secondary(1, I, TARGET), &None), 0);
+        for first in [true, false] {
+            for (entry, update, want) in [
+                (None, NOW_IN_FORCE, false),
+                (None, FRESH, true),
+                (Some(FRESH), FRESH2, true),
+                (Some(NOW_IN_FORCE), NOW_IN_FORCE, false),
+                (Some(NOW_IN_FORCE), FRESH, first),
+                (Some(FRESH), FRESH, first),
+                (Some(FRESH), NOW_IN_FORCE, !first),
+            ] {
+                let got = unsafe { seams::owner(n.a.ctx, |o| o.epochs_fresh(entry, update)) };
+                assert_eq!(got, (want, want), "first {} {:?}", first, (entry, update));
+            }
+            if first {
+                n.handshake_by_hand();
+            }
+        }
+    }
+
     /// R3: a repeated epoch value is a failed draw (U7, -9): found before
     /// the entry, against the epoch in force where it would be used.
     #[test]

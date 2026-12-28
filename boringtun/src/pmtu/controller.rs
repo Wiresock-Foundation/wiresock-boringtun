@@ -488,6 +488,47 @@ impl Controller {
         }
     }
 
+    /// Whether a session change with `entry` (if one is due) and then an
+    /// update with `update` each restart with a value other than the one in
+    /// force there, which `validate_event` requires. The first session of a
+    /// controller restarts nothing, so its value is not used.
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn epochs_fresh(&self, entry: Option<[u8; 16]>, update: [u8; 16]) -> bool {
+        let in_force = match entry.filter(|_| self.last_session != 0) {
+            Some(n) if n == self.epoch_nonce => return false,
+            Some(n) => n,
+            None => self.epoch_nonce,
+        };
+        update != in_force
+    }
+
+    /// The two events themselves, made on a copy: whether both are taken.
+    #[cfg(all(test, feature = "ffi-bindings"))]
+    pub(crate) fn takes_epochs_for_test(
+        &self,
+        entry: Option<(Option<u64>, [u8; 16])>,
+        update: [u8; 16],
+    ) -> bool {
+        let mut c = self.scratch();
+        let now = MonotonicMillis(c.now.unwrap_or(0));
+        let entered = entry.map_or(true, |(session, epoch_nonce)| {
+            let e = Event::SessionChanged {
+                session,
+                epoch_nonce,
+            };
+            c.on_event(now, e).error.is_none()
+        });
+        let config = Config {
+            secondary: None,
+            ..c.config
+        };
+        let e = Event::SecondaryChanged {
+            config,
+            epoch_nonce: update,
+        };
+        entered && c.on_event(now, e).error.is_none()
+    }
+
     /// The evidence generation after an entry at `now` that relays `session`
     /// (if any) and then ticks: this controller's own transitions, made on a
     /// separate copy that is dropped. The hint state, which no generation

@@ -1938,6 +1938,9 @@ impl Owner {
             None => None,
         };
         let nonce = self.nonce().ok_or(OwnerError::Entropy)?;
+        if !self.controller.epochs_fresh(entry_nonce, nonce) {
+            return Err(OwnerError::Entropy);
+        }
         let epoch = match result {
             Some(t) => {
                 let e = Epoch::draw(t.tier, self.entropy.as_mut());
@@ -2505,6 +2508,18 @@ impl Owner {
     #[cfg(all(test, feature = "mock-instant"))]
     pub(crate) fn coherence(&self) -> (Binding, Option<u64>) {
         (self.controller.status().binding, self.ctx.known_session())
+    }
+
+    /// What [`Controller::epochs_fresh`] says of `entry` and `update`, and
+    /// whether a copy of this controller really takes both.
+    #[cfg(test)]
+    pub(crate) fn epochs_fresh(&self, entry: Option<[u8; 16]>, update: [u8; 16]) -> (bool, bool) {
+        let session = Some(self.controller.status().binding.session + 1);
+        (
+            self.controller.epochs_fresh(entry, update),
+            self.controller
+                .takes_epochs_for_test(entry.map(|n| (session, n)), update),
+        )
     }
 
     /// The key identifier of the credential held now.
