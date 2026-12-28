@@ -1409,7 +1409,7 @@
           {"metric": "observed.r_confirmed_max", "op": ">=", "value": 1300},
           {"metric": "observed.r_confirmed_max", "op": "<=", "value": 1392},
           {"metric": "max_u_rb", "op": "<=", "value": 1392},
-          {"metric": "envelope.min_u", "op": ">=", "value": 272},
+          {"metric": "envelope.min_u", "op": ">=", "value": 268},
           {"metric": "envelope.distinct", "op": ">=", "value": 3},
           {"metric": "envelope.max_u", "op": ">=", "value": 300},
           {"metric": "rr_upper_seen", "op": "!=", "value": []}

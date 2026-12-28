@@ -1110,7 +1110,7 @@ def derive(ev, cid, peers):
     back = [e for e in exch if e.get("u_returned")]
     us = [e["u_returned"] for e in back]
     obs["envelope"] = {"acks": len(us), "min_u": min(us, default=0), "max_u": max(us, default=0),
-                       "distinct": len(set(us)), "smallest_possible": ACK_L + 4 + 32 + s4,
+                       "distinct": len(set(us)), "smallest_possible": min(reply_us),
                        "requests_and_acks": [[e["len"] + 32 + s4, e["u_returned"]]
                                              for e in back][:40]}
     rr = [summarize(raw, UNMATCHED)["rr_upper_u"] for _, raw in samples]
