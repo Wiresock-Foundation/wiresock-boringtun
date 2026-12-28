@@ -2499,6 +2499,13 @@ impl Owner {
         a.credential.as_ref().map(ResponderCredential::key_id)
     }
 
+    /// The controller or codec handle of each class's output, by class.
+    #[cfg(test)]
+    pub(crate) fn internal_ids(&self) -> [Option<u64>; 3] {
+        self.outputs
+            .map(|o| o.and_then(|o| o.internal).map(|h| h.0))
+    }
+
     /// Put one controller counter near its end.
     #[cfg(test)]
     pub(crate) fn set_controller_counter(&mut self, field: &str, value: u64) {

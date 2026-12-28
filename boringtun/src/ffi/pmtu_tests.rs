@@ -10608,24 +10608,7 @@ mod v2 {
     /// HE-28a's Base request, fully Sent at `n - 1000`, reached with the
     /// owner's clock at `n`; also one ordinary datagram of 1200 from before.
     fn he28(n: u64) -> (Net, wgp_result_v1, Vec<u8>, Vec<u8>) {
-        let cfg = wgp_config_v2 {
-            bootstrap_u: 600,
-            ..hinted(1, 0)
-        };
-        // The initiation of 600 is the largest mandatory datagram, so the
-        // floor of 548 is no legal successor (row B2).
-        let mut net = Net::v2_awg(&cfg, n - 2_000, Some(t6_awg(452, 0, 0)));
-        net.handshake_by_hand();
-        let ordinary = net.data_sent(A, 1168);
-        assert_eq!(net.read(B, &ordinary).0, 0);
-        let (r, cap) = net.take_len(A, 160).expect("CAP_REQ");
-        assert_eq!(net.sent(A, &r, 160), 0);
-        assert_eq!(net.read(B, &cap).0, 1);
-        let (rb, ack) = net.take_len(B, 136).expect("CAP_ACK");
-        net.advance(40);
-        assert_eq!(net.sent(B, &rb, 136), 0);
-        assert_eq!(net.read(A, &ack).0, 1);
-        net.advance(960);
+        let (mut net, ordinary) = he28_base_due(n);
         let (r, base) = net.take_len(A, 1200).expect("Base");
         assert_eq!(net.sent(A, &r, 1200), 0);
         net.advance(998);
@@ -10903,6 +10886,420 @@ mod v2 {
                 s.tier == tier
             });
             assert!(ended, "{:?}", n.status2());
+        }
+    }
+
+    // ------------------------------- PR 135 review: identities and turns
+
+    fn internal(n: &Net) -> [Option<u64>; 3] {
+        unsafe { seams::owner(n.a.ctx, |o| o.internal_ids()) }
+    }
+
+    /// A's secondary Base request and one real answer of A's to an E request
+    /// of B's, both returned at this instant and not yet reported. `same`:
+    /// the codec numbers the answer as the controller numbers the request.
+    type Out = (wgp_result_v1, Vec<u8>);
+    fn overlap(tier: u32, same: bool) -> (Net, Out, Out) {
+        let mut n = Net::silent(&routed(tier));
+        let (r, request) = n.hold(true, |r, b| is_secondary(r, b) && b.len() == 1200);
+        let id = internal(&n)[0].expect("the request's own handle");
+        // Each new path makes B negotiate again; every answer takes the next
+        // number of the codec's own counter.
+        for generation in 21..30 {
+            let p = path(generation, 200, 1472);
+            assert_eq!(unsafe { wireguard_pmtu_path_v1(n.b.ctx, &p, n.t()) }, 0);
+            n.b.path = p;
+            let mut cap = None;
+            while cap.is_none() {
+                n.advance(100);
+                cap = n.take_len(B, 160);
+            }
+            let (rb, cap) = cap.expect("B's CAP_REQ");
+            assert_eq!(n.sent(B, &rb, cap.len()), 0);
+            assert_eq!(n.read(A, &cap).0, 1);
+            let (ra, ack) = n.take_len(A, 136).expect("A's answer");
+            let ids = internal(&n);
+            assert_eq!(ids[0], Some(id), "the request is still outstanding");
+            if (ids[1] == Some(id)) == same {
+                assert_ne!(ra.handle.get(), r.handle.get(), "public handles differ");
+                return (n, (r, request), (ra, ack));
+            }
+            assert_eq!(n.sent(A, &ra, ack.len()), 0);
+        }
+        panic!("no such pair of handles");
+    }
+
+    /// R1: the controller numbers requests and the codec numbers answers,
+    /// each from 1. An answer's Sent never times the secondary request that
+    /// happens to have its number: the network deadline is the request's own
+    /// acceptance plus T (16000 here), whatever is reported when.
+    #[test]
+    fn pmtu_ffi_v2_response_sent_never_times_the_secondary_request() {
+        for tier in [I, R] {
+            for same in [true, false] {
+                for answer_first in [false, true] {
+                    for (wait, want) in [(15_950, 1), (15_999, 1), (16_000, 4)] {
+                        let what = format!(
+                            "tier {} same {} answer first {} at +{}",
+                            tier, same, answer_first, wait
+                        );
+                        let (mut n, (r, request), (ra, ack)) = overlap(tier, same);
+                        let issued = n.now;
+                        // The answer left 90 ms before the request did.
+                        n.advance(90);
+                        if answer_first {
+                            assert_eq!(n.sent_at(A, &ra, 136, issued), 0, "{}", what);
+                        }
+                        assert_eq!(n.sent(A, &r, request.len()), 0, "{}", what);
+                        if !answer_first {
+                            assert_eq!(n.sent_at(A, &ra, 136, issued), 0, "{}", what);
+                        }
+                        // Both completions keep their own accounting.
+                        assert_eq!(n.sent_at(A, &ra, 136, issued), -7, "{}", what);
+                        assert_eq!(n.sent(A, &r, request.len()), -7, "{}", what);
+                        assert_eq!(n.read(B, &ack).0, 1, "{}: B takes the answer", what);
+                        let q = n.asked(&request);
+                        let reply = n.sealed(&answer_of(&q));
+                        n.advance(wait);
+                        assert_eq!(claimed(&mut n, &reply, |_| ()), [want], "{}", what);
+                        let u = if want == 1 { 1200 } else { 0 };
+                        assert_eq!(n.status2().confirmed_u, u, "{}", what);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Move both hosts' clocks, and the accounting clock they share, once.
+    fn step(n: &mut Net, other: &mut Net, ms: u64) {
+        n.advance(ms);
+        other.now += ms;
+        assert_eq!(n.now, other.now);
+    }
+
+    /// `n`'s A waits for the next initiation token with a request it has not
+    /// serialized, and behind it another context of the process.
+    fn both_wait(n: &mut Net) -> Net {
+        let mut other = Net::shared_awg_at(1, 1, 1472, None, Arc::clone(&n.acct), n.now);
+        other.handshake_by_hand();
+        exhausted(n);
+        assert_eq!(t6_f3_poll(n).0, 1, "A is deferred");
+        assert_eq!(t6_f3_poll(&mut other).0, 1, "the other is deferred");
+        assert_eq!(n.acct.init_waiting(), 2);
+        other
+    }
+
+    fn exhausted(n: &Net) {
+        n.acct.admission().exhaust_initiation(n.acct.now());
+    }
+
+    fn granted(n: &mut Net) -> bool {
+        let (ret, r) = t6_f3_poll(n);
+        if (ret, r.kind) == (0, 1) {
+            assert!(
+                r.event_flags & (64 | 128 | 512) != 0,
+                "an initiation: {:?}",
+                r
+            );
+            return true;
+        }
+        false
+    }
+
+    /// From now on, who gets each token as it refills (one each 100 ms) when
+    /// `first` is serviced first: ('A' or 'o', milliseconds waited).
+    fn grants(n: &mut Net, other: &mut Net, a_first: bool, ms: u64) -> Vec<(char, u64)> {
+        let start = n.now;
+        let mut order = Vec::new();
+        while n.now < start + ms {
+            step(n, other, 100);
+            for a in [a_first, !a_first] {
+                if a && granted(n) {
+                    order.push(('A', n.now - start));
+                } else if !a && granted(other) {
+                    order.push(('o', n.now - start));
+                }
+            }
+        }
+        order
+    }
+
+    /// HE-28a up to its Base request, which is due and not serialized.
+    fn he28_base_due(n: u64) -> (Net, Vec<u8>) {
+        let cfg = wgp_config_v2 {
+            bootstrap_u: 600,
+            ..hinted(1, 0)
+        };
+        // The initiation of 600 is the largest mandatory datagram, so the
+        // floor of 548 is no legal successor (row B2).
+        let mut net = Net::v2_awg(&cfg, n - 2_000, Some(t6_awg(452, 0, 0)));
+        net.handshake_by_hand();
+        let ordinary = net.data_sent(A, 1168);
+        assert_eq!(net.read(B, &ordinary).0, 0);
+        let (r, cap) = net.take_len(A, 160).expect("CAP_REQ");
+        assert_eq!(net.sent(A, &r, 160), 0);
+        assert_eq!(net.read(B, &cap).0, 1);
+        let (rb, ack) = net.take_len(B, 136).expect("CAP_ACK");
+        net.advance(40);
+        assert_eq!(net.sent(B, &rb, 136), 0);
+        assert_eq!(net.read(A, &ack).0, 1);
+        net.advance(960);
+        (net, ordinary)
+    }
+
+    /// R2: section 11.3, "release the matching queued initiation". A size
+    /// report whose bound does not fit in time ends the request that waits
+    /// for a token; the context then holds no place that others wait behind.
+    #[test]
+    fn pmtu_ffi_hint_v2_overflow_releases_the_waiting_initiation() {
+        for a_first in [false, true] {
+            let (mut n, ordinary) = he28_base_due(u64::MAX - 598_000);
+            let mut other = both_wait(&mut n);
+            let retry = n.status2().next_deadline_ms.get();
+            assert_eq!(retry, n.now + 100, "the deferred initiation's retry");
+            let last = n.last_handle(A);
+            let h = n.report(1128);
+            assert_eq!(n.hint2(&h, &ordinary[..64]), -11);
+            let s = n.status2();
+            assert_eq!((s.state, s.hints_applied, s.pending_count), (6, 1, 0));
+            assert_eq!(
+                (s.operational_u, s.confirmed_u, s.search_bound_u),
+                (0, 0, 0)
+            );
+            let left = (s.next_deadline_ms.get() == retry, n.acct.init_waiting());
+            // No kind 6: the request was never serialized.
+            for _ in 0..4 {
+                let (ret, r, _) = n.poll(A);
+                assert!(ret == 1 || r.kind == 5, "{:?}", r);
+            }
+            assert_eq!(n.last_handle(A), last, "no output");
+            let trace = grants(&mut n, &mut other, a_first, 2_500);
+            assert_eq!(trace, [('o', 100)], "the next token, A first {}", a_first);
+            assert_eq!(left, (false, 1), "no retry left, only the other waits");
+        }
+    }
+
+    /// What ends a waiting request without a kind 6, on either API version.
+    fn ended_by(n: &mut Net, cause: &str) {
+        match cause {
+            "enable" => assert_eq!(n.update2(&secondary(1, I, TARGET), &None), 0),
+            "path" => {
+                let p = path(11, 100, 1472);
+                assert_eq!(unsafe { wireguard_pmtu_path_v1(n.a.ctx, &p, n.t()) }, 0);
+                n.a.path = p;
+            }
+            "profile" => {
+                let u = update(1, 1400, 0, 0, 101);
+                assert_eq!(unsafe { wireguard_pmtu_update_v1(n.a.ctx, &u, n.t()) }, 0);
+                n.a.path.profile_generation = wgp_u64::new(101);
+            }
+            _ => unreachable!(),
+        }
+        assert!(n.a.canceled.is_empty());
+    }
+
+    /// R2: a change that ends the waiting request ends its place too. The
+    /// new request waits its own turn, behind those already waiting; it
+    /// neither holds them back nor goes before them.
+    fn turn_given_up(cause: &str) {
+        for a_first in [false, true] {
+            // Tokens at once, and only after the new request exists: pacing
+            // allows that one second after the canceled one was emitted.
+            for (dry, want) in [
+                (0, [('o', 100), ('A', 1_000)]),
+                (11, [('o', 100), ('A', 200)]),
+            ] {
+                let mut n = Net::v2(&routed(0));
+                n.handshake_by_hand();
+                let mut other = both_wait(&mut n);
+                ended_by(&mut n, cause);
+                let waiting = n.acct.init_waiting();
+                for _ in 0..dry {
+                    step(&mut n, &mut other, 100);
+                    exhausted(&n);
+                    assert!(!granted(&mut n) && !granted(&mut other));
+                }
+                let trace = grants(&mut n, &mut other, a_first, want[1].1);
+                let what = format!("{}, A first {}, {} steps dry", cause, a_first, dry);
+                assert_eq!(trace, want, "{}", what);
+                assert_eq!(waiting, 1, "{}", what);
+            }
+        }
+    }
+
+    #[test]
+    fn pmtu_ffi_v2_secondary_update_gives_the_waiting_turn_up() {
+        turn_given_up("enable");
+    }
+
+    #[test]
+    fn pmtu_ffi_v2_path_change_gives_the_waiting_turn_up() {
+        turn_given_up("path");
+    }
+
+    #[test]
+    fn pmtu_ffi_v2_profile_update_gives_the_waiting_turn_up() {
+        turn_given_up("profile");
+    }
+
+    /// R2's controls: a waiting request that nothing canceled keeps its
+    /// place, over a report that is only an observation and over its own
+    /// expiry (the controller replaces it; `InitQueue`).
+    #[test]
+    fn pmtu_ffi_v2_waiting_request_keeps_its_turn_without_a_cancellation() {
+        for cause in ["nothing", "observation", "expiry"] {
+            for a_first in [false, true] {
+                let mut n = Net::v2(&hinted(1, 0));
+                n.handshake_by_hand();
+                let mut other = both_wait(&mut n);
+                match cause {
+                    "observation" => {
+                        let h = n.report(1100);
+                        assert_eq!(n.hint2(&h, &[]), 0);
+                        assert_eq!(n.status2().hints_applied, 1);
+                    }
+                    "expiry" => {
+                        let first = n.status2().pending_count;
+                        for _ in 0..170 {
+                            step(&mut n, &mut other, 100);
+                            exhausted(&n);
+                            assert!(!granted(&mut n) && !granted(&mut other));
+                        }
+                        assert_eq!(n.status2().reason, 5, "the first one expired waiting");
+                        assert_eq!(n.status2().pending_count, first);
+                    }
+                    _ => {}
+                }
+                assert_eq!(n.acct.init_waiting(), 2, "{}", cause);
+                let trace = grants(&mut n, &mut other, a_first, 300);
+                let want = [('A', 100), ('o', 200)];
+                assert_eq!(trace, want, "{}, A first {}", cause, a_first);
+            }
+        }
+    }
+
+    /// R2's other control: an answer deferred beside the canceled initiation
+    /// keeps its own retry time and is sent at it.
+    #[test]
+    fn pmtu_ffi_v2_canceled_initiation_leaves_the_response_retry() {
+        for cancel in [false, true] {
+            let mut n = Net::v2(&routed(0));
+            n.handshake_by_hand();
+            let (rb, cap) = n.take_len(B, 160).expect("B's CAP_REQ");
+            assert_eq!(n.sent(B, &rb, 160), 0);
+            assert_eq!(n.read(A, &cap).0, 1);
+            exhausted(&n);
+            n.acct.admission().exhaust_response(n.acct.now());
+            assert_eq!(t6_f3_poll(&mut n).0, 1, "both are deferred");
+            let retry = n.status2().next_deadline_ms.get();
+            assert_eq!(retry, n.now + 10, "100 responses per second");
+            if cancel {
+                ended_by(&mut n, "enable");
+            }
+            assert_eq!(n.status2().next_deadline_ms.get(), retry, "{}", cancel);
+            n.advance(10);
+            let (_, ack) = n.take(A).expect("the answer, at its retry");
+            assert_eq!(ack.len(), 136);
+        }
+    }
+
+    /// Entropy whose 16-byte draws are `next` first.
+    struct Scripted {
+        next: Vec<[u8; 16]>,
+    }
+    impl crate::noise::pmtu_control::ControlEntropy for Scripted {
+        fn fill(&mut self, b: &mut [u8]) -> Result<(), crate::noise::pmtu_control::EntropyFailure> {
+            crate::noise::pmtu_control::OsEntropy.fill(b)?;
+            if b.len() == 16 && !self.next.is_empty() {
+                b.copy_from_slice(&self.next.remove(0));
+            }
+            Ok(())
+        }
+    }
+
+    fn script(n: &Net, next: &[[u8; 16]]) {
+        let next = next.to_vec();
+        arm(n, |o| o.set_entropy(Box::new(Scripted { next })));
+    }
+
+    /// Epoch values of this test's own; never a value in use elsewhere.
+    const NOW_IN_FORCE: [u8; 16] = [0xa1; 16];
+    const FRESH: [u8; 16] = [0xb2; 16];
+    const FRESH2: [u8; 16] = [0xc3; 16];
+
+    /// R3: a repeated epoch value is a failed draw (U7, -9): found before
+    /// the entry, against the epoch in force where it would be used.
+    #[test]
+    fn pmtu_ffi_secondary_v2_refuses_a_repeated_epoch_before_entry() {
+        // (what, entry, its draws and then the update's, the code)
+        type Row = (&'static str, u64, &'static [[u8; 16]], i32);
+        let mut rows: Vec<Row> = vec![
+            ("no session change, repeated", 0, &[NOW_IN_FORCE], -9),
+            ("no session change, distinct", 0, &[FRESH], 0),
+            (
+                "a request's deadline, repeated",
+                16_000,
+                &[NOW_IN_FORCE],
+                -9,
+            ),
+        ];
+        #[cfg(feature = "mock-instant")]
+        rows.extend::<Vec<Row>>(vec![
+            ("the session's value repeated", 200_000, &[FRESH, FRESH], -9),
+            ("the session repeats", 200_000, &[NOW_IN_FORCE, FRESH], -9),
+            ("both repeat", 200_000, &[NOW_IN_FORCE, NOW_IN_FORCE], -9),
+            ("all distinct", 200_000, &[FRESH, FRESH2], 0),
+            (
+                "the replaced value returns",
+                200_000,
+                &[FRESH, NOW_IN_FORCE],
+                0,
+            ),
+        ]);
+        rows.sort_by_key(|r| r.1);
+        for (what, delay, draws, want) in rows {
+            for (tier, mask) in [(I, 1), (I, 4), (R, 2), (R, 3)] {
+                let what = format!("{}, tier {} mask {}", what, tier, mask);
+                let (u, c) = (
+                    secondary(mask, if mask & 1 != 0 { tier } else { 0 }, OTHER),
+                    (mask & 2 != 0).then(|| credential(KEY2)),
+                );
+                let mut n = Net::silent(&routed(tier));
+                // An update whose own value the test knows.
+                let same = match tier {
+                    R => (secondary(2, 0, TARGET), Some(credential(KEY))),
+                    _ => (secondary(1, I, TARGET), None),
+                };
+                script(&n, &[NOW_IN_FORCE]);
+                assert_eq!(n.update2(&same.0, &same.1), 0, "{}", what);
+                n.settle();
+                n.advance(delay);
+                script(&n, draws);
+                let before = unsafe { seams::owner(n.a.ctx, |o| o.coherence()) }.0;
+                let was = untouched(&mut n);
+                assert_eq!(n.update2(&u, &c), want, "{}", what);
+                let after = unsafe { seams::owner(n.a.ctx, |o| o.coherence()) }.0;
+                assert!(
+                    !unsafe { seams::owner(n.a.ctx, |o| o.stopped()) },
+                    "{}",
+                    what
+                );
+                if want != 0 {
+                    assert_eq!(untouched(&mut n), was, "{}", what);
+                    assert_eq!(after, before, "{}", what);
+                    // Generations come first: no value is judged without room.
+                    arm(&n, |o| o.set_controller_counter("evidence", u64::MAX));
+                    script(&n, draws);
+                    assert_eq!(n.update2(&u, &c), -4, "{}", what);
+                    arm(&n, |o| {
+                        o.set_controller_counter("evidence", before.evidence)
+                    });
+                    script(&n, &[]);
+                    assert_eq!(n.update2(&u, &c), 0, "{}: distinct values", what);
+                }
+                let now = unsafe { seams::owner(n.a.ctx, |o| o.coherence()) }.0;
+                assert!(now.evidence > before.evidence, "{}", what);
+            }
         }
     }
 }
