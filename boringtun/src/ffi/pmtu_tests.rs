@@ -11397,10 +11397,10 @@ mod v2 {
                 n.settle();
                 n.advance(delay);
                 script(&n, draws);
-                let before = unsafe { seams::owner(n.a.ctx, |o| o.coherence()) }.0;
+                let before = unsafe { seams::owner(n.a.ctx, |o| o.test_binding()) };
                 let was = untouched(&mut n);
                 assert_eq!(n.update2(&u, &c), want, "{}", what);
-                let after = unsafe { seams::owner(n.a.ctx, |o| o.coherence()) }.0;
+                let after = unsafe { seams::owner(n.a.ctx, |o| o.test_binding()) };
                 assert!(
                     !unsafe { seams::owner(n.a.ctx, |o| o.stopped()) },
                     "{}",
@@ -11419,7 +11419,7 @@ mod v2 {
                     script(&n, &[]);
                     assert_eq!(n.update2(&u, &c), 0, "{}: distinct values", what);
                 }
-                let now = unsafe { seams::owner(n.a.ctx, |o| o.coherence()) }.0;
+                let now = unsafe { seams::owner(n.a.ctx, |o| o.test_binding()) };
                 assert!(now.evidence > before.evidence, "{}", what);
             }
         }

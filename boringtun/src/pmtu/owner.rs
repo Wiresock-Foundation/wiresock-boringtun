@@ -2504,6 +2504,12 @@ impl Owner {
         )
     }
 
+    /// The controller's binding, read without an entry.
+    #[cfg(test)]
+    pub(crate) fn test_binding(&self) -> Binding {
+        self.controller.status().binding
+    }
+
     /// The binding the controller is on, and the session the codec knows.
     #[cfg(all(test, feature = "mock-instant"))]
     pub(crate) fn coherence(&self) -> (Binding, Option<u64>) {
