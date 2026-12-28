@@ -4708,11 +4708,13 @@ impl Owner {
         self.counters.sent += 1;
         let at = MonotonicMillis(accepted_at);
         self.record_sent(class, out, accepted_at);
+        // Only an initiated output is the tracked request: the codec numbers
+        // its answers on their own, so one can have the same internal handle.
         if let Some(t) = self
             .secondary
             .as_mut()
             .and_then(|a| a.pending.as_mut())
-            .filter(|t| Some(t.pending.probe().handle) == out.internal)
+            .filter(|t| class == Class::Initiated && Some(t.pending.probe().handle) == out.internal)
         {
             t.accepted_at = Some(accepted_at);
         }
