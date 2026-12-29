@@ -846,6 +846,7 @@ pub(crate) struct Owner {
     /// An initiation deferral's retry instant (host clock).
     retry_at: Option<u64>,
     /// A response deferral's own: ending the waiting initiation leaves it.
+    /// It ends when the answer is serialized or gone.
     response_retry_at: Option<u64>,
     /// Waiting in the process initiation queue (left on serialization,
     /// detach or drop).
@@ -3278,6 +3279,10 @@ impl Owner {
         self.event(now, Event::Tick);
         self.expire_outputs(tunnel, now);
         self.sync_secondary(now);
+        if !self.ctx.response_pending() {
+            // Dropped, canceled or expired since: nothing for the next one.
+            self.response_retry_at = None;
+        }
         // An Activate demand that ended -- lapsed, satisfied by a session or
         // taken over by Noise -- is released here, at this call's time and
         // before its action, whichever call comes first: a new Activate is
@@ -4462,6 +4467,7 @@ impl Owner {
         };
         match polled {
             Ok((off, len, internal)) => {
+                self.response_retry_at = None;
                 let len = place(dst, off, len);
                 let handle = self.allocate(Class::Response).expect("checked free");
                 let out = self.store(
