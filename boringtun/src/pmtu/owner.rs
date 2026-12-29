@@ -2797,17 +2797,28 @@ impl Owner {
         }
     }
 
-    /// Whether the controller, with no request pending, still has a reason
-    /// to make one: a session, discovery that has not ended, and either a
-    /// demand or recent traffic. It may have to wait for its pace first.
+    /// Whether the controller, with no request pending, makes one as soon as
+    /// its pace allows: what `Controller::schedule` and `choose` ask for, in
+    /// their order. Maintenance that is due later (the confirmation, the
+    /// next raise) is no reason to keep a place now: it waits its own turn.
     fn will_ask_again(&self, now: u64) -> bool {
         let s = self.controller.status();
-        s.binding.session != 0
-            && !matches!(
-                s.state,
-                State::Error | State::Disabled | State::LocalFallback
-            )
-            && (s.activation_deadline.is_some() || s.idle_deadline.is_some_and(|d| now < d.0))
+        let ahead = |d: Option<MonotonicMillis>| d.is_some_and(|d| now < d.0);
+        let ended = matches!(
+            s.state,
+            State::Error | State::Disabled | State::LocalFallback
+        );
+        let active = s.activation_deadline.is_some() || ahead(s.idle_deadline);
+        let on_hold = s.readiness_deadline.is_some() || ahead(s.retry_deadline);
+        if s.binding.session == 0 || ended || !active || on_hold {
+            return false;
+        }
+        // Discovery up to the base; then a due confirmation or one after a
+        // lost size; then a search that is neither finished nor suspended.
+        s.confirmed.is_none()
+            || s.confirmation_due.is_some_and(|d| d.0 <= now)
+            || s.candidate_failures == 3
+            || !(s.raise_deadline.is_some() || ahead(s.upward_suspended_until))
     }
 
     fn event(&mut self, now: u64, event: Event) {
