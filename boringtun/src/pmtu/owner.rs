@@ -2437,8 +2437,8 @@ impl Owner {
 
     /// End the request that was not serialized yet, with its claim on the
     /// process queue and its retry: a canceled waiter holds nobody back, and
-    /// what the controller asks for next waits its own turn. (One that only
-    /// expired waiting is replaced in its place; see [`InitQueue`].)
+    /// what the controller asks for next waits its own turn. (One that
+    /// waited to its own deadline is replaced in its place; see [`InitQueue`].)
     ///
     /// [`InitQueue`]: super::shared::InitQueue
     fn withdraw_pending(&mut self) {
@@ -2756,13 +2756,14 @@ impl Owner {
             self.counters.controller_errors += 1;
         }
         if let Some(c) = a.cancellation {
-            if self
-                .pending_probe
-                .is_some_and(|(p, _)| p.handle == c.handle)
-            {
-                match c.reason {
-                    Reason::ConfirmationDeferred => self.pending_probe = None,
-                    _ => self.withdraw_pending(),
+            if let Some((p, _)) = self.pending_probe.filter(|(p, _)| p.handle == c.handle) {
+                // Only a request that waited to its own deadline is replaced
+                // in its place. The controller gives the same reason when a
+                // due confirmation or the end of the lease comes before it.
+                if c.reason == Reason::ConfirmationDeferred && now >= p.local_deadline.0 {
+                    self.pending_probe = None;
+                } else {
+                    self.withdraw_pending();
                 }
             }
             if let Some(t) = self
