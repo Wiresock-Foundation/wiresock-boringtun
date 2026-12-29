@@ -7,7 +7,8 @@
 #   bash tests/pmtu/task5_jni_guard.sh [--target-dir DIR]
 #
 # Builds the cdylib with jni-bindings, a test-only JNI shim that attaches a
-# context through the exported C API (tests/pmtu/jni/pmtu_guard_shim.c), and
+# version 1 or version 2 context through the exported C API
+# (tests/pmtu/jni/pmtu_guard_shim.c), and
 # runs tests/pmtu/jni/.../PmtuGuardJNI.java with -Xcheck:jni against the
 # library's own JNI aliases. Nothing here adds a JNI API to the library.
 # Needs a JDK (javac, java, jni.h), gcc and cargo. Linux only.

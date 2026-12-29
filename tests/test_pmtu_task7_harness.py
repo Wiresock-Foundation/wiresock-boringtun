@@ -4886,7 +4886,7 @@ class ResponderCellTests(unittest.TestCase):
         obs = self.check(cid, "PASS")
         self.assertEqual(obs["envelope"]["requests_and_acks"],
                          [[272, 300], [1200, 777], [1328, 640], [1360, 1100]])
-        self.assertEqual(obs["envelope"]["smallest_possible"], 272)
+        self.assertEqual(obs["envelope"]["smallest_possible"], 268)
         # A keepalive beside a return: which datagram held the ACK is open.
         t = 1000.0 * (rlab.MANDATORY.index(cid) + 1) + 12
         k = rlab.MANDATORY.index(cid) + 1
@@ -4898,6 +4898,37 @@ class ResponderCellTests(unittest.TestCase):
         # A return of ordinary size only: no envelope was exercised.
         self.check(cid, "FAIL", "envelope", reqs=[
             dict(r, back_u=272) for r in R_STORIES[cid]["reqs"]])
+
+    def test_the_smallest_return_with_random_trailers(self):
+        """An ACK of L 172 behind S4 64 may return in any U from 268 up. The
+        readiness request is no such return: it stays L 176, U 272."""
+        cid = "t7-r-awg31-envelope"
+        base = R_STORIES[cid]["reqs"]
+        first = lambda u: [dict(base[0], back_u=u)] + base[1:]  # noqa: E731
+        for u in (268, 269, 270, 271, 272):
+            with self.subTest(u):
+                obs = self.check(cid, "PASS", reqs=first(u))
+                self.assertEqual(obs["envelope"]["min_u"], u)
+                self.assertEqual(obs["envelope"]["requests_and_acks"][0], [272, u])
+                self.assertEqual(obs["oracle"]["first_len"], 176)
+        # One byte less cannot hold the ACK: the capture proves no return,
+        # and a run that measured one all the same fails.
+        obs, status, why = r_verdict(self, cid, reqs=first(267))
+        self.assertEqual(status, "INCOMPLETE", why)
+        self.assertNotIn(267, [u for _, u in obs["envelope"]["requests_and_acks"]])
+        cell = {c["id"]: c for c in responder_section()["cells"]}[cid]
+        measured = self.check(cid, "PASS")
+        for u, want in ((0, "FAIL"), (267, "FAIL"), (268, "PASS"), (271, "PASS")):
+            with self.subTest(measured=u):
+                envelope = dict(measured["envelope"], min_u=u)
+                self.assertEqual(matrix.evaluate_cell(cell, dict(measured, envelope=envelope))[0],
+                                 want)
+
+    def test_the_smallest_return_of_every_other_cell(self):
+        for cid in rlab.MANDATORY:
+            if cid != "t7-r-awg31-envelope":
+                with self.subTest(cid):
+                    self.assertEqual(self.check(cid, "PASS")["envelope"]["smallest_possible"], 208)
 
     def test_a_secret_in_any_witness_fails(self):
         cid = "t7-r-rotation"

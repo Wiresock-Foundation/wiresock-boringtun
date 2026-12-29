@@ -51,6 +51,68 @@ JNIEXPORT jlong JNICALL Java_com_cloudflare_app_boringtun_PmtuGuardJNI_attach(JN
     return r == WGP_OK ? (jlong)(intptr_t)ctx : -(jlong)r;
 }
 
+// The same through the version 2 entry point; `tier` is a WGP_SEC_TIER_*.
+JNIEXPORT jlong JNICALL Java_com_cloudflare_app_boringtun_PmtuGuardJNI_attachV2(JNIEnv *env,
+                                                                                 jclass cls,
+                                                                                 jlong tunnel,
+                                                                                 jint tier)
+{
+    (void)env;
+    (void)cls;
+    struct wgp_config_v2 c;
+    struct wgp_credential_v2 k;
+    struct wgp_path_v1 p;
+    memset(&c, 0, sizeof c);
+    memset(&k, 0, sizeof k);
+    memset(&p, 0, sizeof p);
+    c.hdr = hdr(sizeof c);
+    c.hdr.abi_version = 2;
+    c.policy = WGP_POLICY_PREFERRED;
+    c.family = WGP_FAMILY_IPV4;
+    c.host_features = tier ? 15 : 7;
+    c.profile_id = WGP_PROFILE_1;
+    if (tier) {
+        static const uint8_t target[4] = {10, 77, 0, 1}, source[4] = {10, 77, 0, 2};
+        c.secondary_tier = (uint32_t)tier;
+        c.secondary_scope = WGP_SEC_SCOPE_TUNNEL_HOST;
+        c.inner_family = WGP_FAMILY_IPV4;
+        c.target_port = tier == WGP_SEC_TIER_R ? 4797 : 0;
+        memcpy(c.target_address, target, sizeof target);
+        memcpy(c.source_address, source, sizeof source);
+    }
+    k.hdr = hdr(sizeof k);
+    k.hdr.abi_version = 2;
+    k.key_id = 7;
+    memset(k.secret, 0x5a, sizeof k.secret); // test only
+    p.hdr = hdr(sizeof p);
+    p.path_generation.lo = 1;
+    p.profile_generation.lo = 1;
+    p.hard_u = 1472;
+    p.ip_header_bytes = 20;
+    p.qualification_bits = 31;
+    p.family = WGP_FAMILY_IPV4;
+    struct wgp_u64 now = {1, 0};
+    wireguard_pmtu_v1 *ctx = NULL;
+    int32_t r = wireguard_pmtu_create_v2((const struct wireguard_tunnel *)(intptr_t)tunnel, &c,
+                                         tier == WGP_SEC_TIER_R ? &k : NULL, &p, now, &ctx);
+    return r == WGP_OK ? (jlong)(intptr_t)ctx : -(jlong)r;
+}
+
+JNIEXPORT jint JNICALL Java_com_cloudflare_app_boringtun_PmtuGuardJNI_statusV2(JNIEnv *env,
+                                                                               jclass cls,
+                                                                               jlong ctx)
+{
+    (void)env;
+    (void)cls;
+    struct wgp_status_v2 s;
+    memset(&s, 0, sizeof s);
+    s.hdr = hdr(sizeof s);
+    s.hdr.abi_version = 2;
+    struct wgp_u64 now = {2, 0};
+    int32_t r = wireguard_pmtu_status_v2((wireguard_pmtu_v1 *)(intptr_t)ctx, now, &s);
+    return r == WGP_OK ? (jint)s.state : (jint)r - 100;
+}
+
 JNIEXPORT jint JNICALL Java_com_cloudflare_app_boringtun_PmtuGuardJNI_status(JNIEnv *env,
                                                                              jclass cls,
                                                                              jlong ctx)

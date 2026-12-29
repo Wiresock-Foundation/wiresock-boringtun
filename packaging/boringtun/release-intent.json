@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "bump": "minor",
-  "base_version": "0.11.0",
-  "version": "0.12.0",
-  "reason": "Ship stage 7.R as a new feature on top of the published 0.11.0: an opt-in configured responder client for Linux Device peers (per-peer pmtu_secondary=responder with one IPv4 pmtu_secondary_target, pmtu_secondary_port, pmtu_secondary_key_id, a write-only pmtu_secondary_secret and an asserted pmtu_secondary_scope; the default secondary stays none). Under endpoint_preferred only, after endpoint probing fails terminally on a qualified transport, HMAC-authenticated ACKs from a service the operator runs can confirm a forward size at the asserted scope; endpoint_required stays endpoint-only and no responder service is shipped. A peer whose endpoint probing has stopped now keeps its validated secondary when it is disabled, and a contradictory secondary section for it is refused. Both workspace crates move from 0.11.0 to 0.12.0; external dependencies, their versions and checksums, the v1 C ABI, JNI and the DPLPMTUD wire protocol are unchanged."
+  "base_version": "0.12.0",
+  "version": "0.13.0",
+  "reason": "Ship stage 7.F as a new feature on top of the published 0.12.0: version 2 of the DPLPMTUD C API. Seven added wireguard_pmtu_*_v2 functions and six records let a host that owns its sockets configure one secondary target, an inner echo or a responder, change it or its credential, submit outer size reports and read the extended results and status; the Rust PmtuTunnel gains the same. Everything new is opt-in. The secondary is used only under the preferred policy after the primary exchange has failed terminally, and a size report never confirms or raises a size. The nine v1 functions, their records and error numbers, the JNI aliases, the DPLPMTUD wire protocol and the Linux Device and CLI settings are unchanged. The public Rust structs CallOutcome and OwnerStatus gain fields. Both workspace crates move from 0.12.0 to 0.13.0; external dependencies, their versions and checksums are unchanged."
 }

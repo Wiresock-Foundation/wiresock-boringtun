@@ -5576,3 +5576,251 @@ mod echo_rx {
         assert_eq!(a.ctx.initiated_handle(), Some(r.handle));
     }
 }
+
+// ---------------------------------------------------------------------------
+// The preview of a refresh, against the refresh itself at the same instant.
+
+#[cfg(all(feature = "ffi-bindings", feature = "mock-instant"))]
+mod refresh_preview {
+    use super::*;
+    use crate::noise::amnezia::AwgTimers;
+    use crate::noise::timers::untuned_attempt_window;
+    use mock_instant::thread_local::MockClock;
+
+    const MS: Duration = Duration::from_millis(1);
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn wait(d: Duration) {
+        MockClock::advance(d);
+    }
+
+    /// A transport session of age zero and a control context synchronized
+    /// with it.
+    fn synced(amnezia: AmneziaConfig) -> (Tunn, PmtuControl) {
+        let (mut t, _) = pair_with(amnezia, Default::default());
+        let mut ctx = PmtuControl::new(control(1, 1)).unwrap();
+        t.pmtu_sync(&mut ctx);
+        assert!(t.pmtu_current_session().is_some());
+        (t, ctx)
+    }
+
+    /// A tunnel this old whose current key is new, so that the key's own age
+    /// ends nothing.
+    fn aged(t: &mut Tunn, age: Duration) {
+        wait(age);
+        let slot = t.current % N_SESSIONS;
+        t.timers.session_timers[slot] = age;
+    }
+
+    fn rekey(t: &mut Tunn) {
+        let mut dst = vec![0; 2048];
+        t.format_handshake_initiation_with_budget(&mut dst, true, OutputBudget::UNBOUNDED);
+        assert!(t.pmtu_handshake_underway());
+    }
+
+    fn facts(t: &Tunn, ctx: &PmtuControl) -> String {
+        format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            t.pmtu_current_session(),
+            t.stats(),
+            t.timer_demand_state(),
+            t.pmtu_timer_wakeup(),
+            t.timers[TimerName::TimeCurrent],
+            t.handshake.is_expired(),
+            ctx.known_session(),
+        )
+    }
+
+    /// Preview, then refresh at the same reading while the clock moves on;
+    /// both must report the same change. Returns the session left.
+    fn compare(t: &mut Tunn, ctx: &mut PmtuControl, what: &str) -> Option<u64> {
+        let tick = t.pmtu_tick();
+        let was = facts(t, ctx);
+        let preview = t.pmtu_sync_preview(ctx, tick);
+        assert_eq!(preview, t.pmtu_sync_preview(ctx, tick), "{}", what);
+        assert_eq!(facts(t, ctx), was, "{}: the preview changes nothing", what);
+        // Past every bound: the refresh must not look at the clock again.
+        wait(Duration::from_secs(100_000));
+        t.pmtu_refresh_at(tick, OutputBudget::UNBOUNDED);
+        let change = t.pmtu_sync(ctx);
+        assert_eq!(preview, change, "{}", what);
+        assert_eq!(ctx.known_session(), t.pmtu_current_session(), "{}", what);
+        t.pmtu_current_session()
+    }
+
+    /// `make` leaves a tunnel `Duration` before a bound; the session must
+    /// live one step before it and be gone at it and after it.
+    fn bound(what: &str, make: &dyn Fn() -> (Tunn, PmtuControl, Duration), ends_at: [bool; 3]) {
+        for (step, ends) in ends_at.iter().enumerate() {
+            let (mut t, mut ctx, left) = make();
+            wait(left - MS + MS * step as u32);
+            let what = format!("{}, step {}", what, step);
+            assert_eq!(
+                compare(&mut t, &mut ctx, &what).is_none(),
+                *ends,
+                "{}",
+                what
+            );
+        }
+    }
+
+    fn retries(n: u32) -> AmneziaConfig {
+        AmneziaConfig::default().with_tunable_timers(AwgTimers {
+            max_handshake_attempts: (n, n),
+            rekey_timeout: (5, 5),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn pmtu_refresh_preview_agrees_at_every_bound() {
+        // A key outlives its limit by nothing: gone only above it.
+        bound(
+            "the key's age",
+            &|| {
+                let (t, ctx) = synced(AmneziaConfig::default());
+                let left = t.amnezia.timers.keychain_expire();
+                (t, ctx, left)
+            },
+            [false, false, true],
+        );
+        // Three limits after the last handshake, under a younger key.
+        bound(
+            "the absolute bound",
+            &|| {
+                let (mut t, ctx) = synced(AmneziaConfig::default());
+                let limit = t.amnezia.timers.keychain_expire() * 3;
+                aged(&mut t, limit - SECOND);
+                (t, ctx, SECOND)
+            },
+            [false, true, true],
+        );
+        bound(
+            "the attempt window",
+            &|| {
+                let (mut t, ctx) = synced(AmneziaConfig::default());
+                rekey(&mut t);
+                (t, ctx, untuned_attempt_window())
+            },
+            [false, true, true],
+        );
+        bound(
+            "the last retry",
+            &|| {
+                let (mut t, ctx) = synced(retries(1));
+                rekey(&mut t);
+                loop {
+                    if let Some(left) = t.pmtu_gives_up_in() {
+                        break (t, ctx, left);
+                    }
+                    wait(t.pmtu_timer_wakeup().expect("a retransmission"));
+                    let _ =
+                        t.update_timers_with_budget(&mut vec![0; 2048], OutputBudget::UNBOUNDED);
+                }
+            },
+            [false, true, true],
+        );
+        // A configured count is not cut off by the untuned window.
+        bound(
+            "no window for a configured count",
+            &|| {
+                let (mut t, ctx) = synced(retries(50));
+                rekey(&mut t);
+                (t, ctx, untuned_attempt_window())
+            },
+            [false; 3],
+        );
+    }
+
+    #[test]
+    fn pmtu_refresh_preview_agrees_without_an_end() {
+        // A passive keepalive falls due; the session stays.
+        bound(
+            "a due keepalive",
+            &|| {
+                let (mut t, ctx) = synced(AmneziaConfig::default());
+                t.timer_tick(TimerName::TimeLastDataPacketReceived);
+                let due = t.pmtu_timer_wakeup().expect("a keepalive");
+                (t, ctx, due)
+            },
+            [false; 3],
+        );
+        // A pending burst: only the absolute bounds end its cycle, not the
+        // count, and the bounds do so before the burst is serviced.
+        let burst = |amnezia: AmneziaConfig| {
+            let (mut t, ctx) = synced(amnezia.with_pre_handshake_junk(2, 100, 100, 0));
+            let mut dst = vec![0; 2048];
+            t.format_handshake_initiation_with_budget(&mut dst, true, OutputBudget::UNBOUNDED);
+            assert!(t.pending_amnezia_junk.is_some());
+            (t, ctx)
+        };
+        bound(
+            "a pending burst under the absolute bound",
+            &|| {
+                let (mut t, ctx) = burst(AmneziaConfig::default());
+                let limit = t.amnezia.timers.keychain_expire() * 3;
+                aged(&mut t, limit - SECOND);
+                (t, ctx, SECOND)
+            },
+            [false, true, true],
+        );
+        // A burst that restarts an expired cycle runs ahead of the bounds.
+        let (mut t, mut ctx) = burst(AmneziaConfig::default());
+        t.handshake.set_expired();
+        t.pending_amnezia_junk
+            .as_mut()
+            .unwrap()
+            .reset_expired_timers = true;
+        assert!(t.burst_owes_expired_reset());
+        let limit = t.amnezia.timers.keychain_expire() * 3;
+        aged(&mut t, limit);
+        assert!(compare(&mut t, &mut ctx, "a restarting burst").is_some());
+        // An expired cycle with nothing pending is not measured again.
+        let (mut t, mut ctx) = synced(AmneziaConfig::default());
+        t.handshake.set_expired();
+        aged(&mut t, limit);
+        assert!(compare(&mut t, &mut ctx, "an expired cycle").is_some());
+    }
+
+    #[test]
+    fn pmtu_refresh_preview_agrees_on_floor_and_queued_change() {
+        // A change queued by an earlier synchronization and not yet taken.
+        let (mut t, _) = pair_with(AmneziaConfig::default(), Default::default());
+        let mut ctx = PmtuControl::new(control(1, 1)).unwrap();
+        let session = t.pmtu_current_session();
+        ctx.queue_session(session);
+        assert_eq!(
+            t.pmtu_sync_preview(&ctx, t.pmtu_tick()),
+            Some(SessionChange { session })
+        );
+        assert_eq!(compare(&mut t, &mut ctx, "a queued change"), session);
+        assert_eq!(
+            t.pmtu_sync_preview(&ctx, t.pmtu_tick()).unwrap().session,
+            None
+        );
+        // The newest session replaces it.
+        let (mut t, _) = pair_with(AmneziaConfig::default(), Default::default());
+        let mut ctx = PmtuControl::new(control(1, 1)).unwrap();
+        ctx.queue_session(t.pmtu_current_session());
+        wait(t.amnezia.timers.keychain_expire() + MS);
+        assert_eq!(
+            compare(&mut t, &mut ctx, "a queued change, then none"),
+            None
+        );
+        // A session below the floor is no session.
+        let (mut t, mut ctx) = synced(AmneziaConfig::default());
+        let old = t.current;
+        inject(&mut t, IDX_A + 1, IDX_B + 1, K_BA, K_AB, true).expect("a newer session");
+        t.pmtu_sync(&mut ctx);
+        t.current = old;
+        assert!(t.pmtu_current_session().is_some());
+        let tick = t.pmtu_tick();
+        let preview = t.pmtu_sync_preview(&ctx, tick);
+        assert_eq!(preview, Some(SessionChange { session: None }));
+        t.pmtu_refresh_at(tick, OutputBudget::UNBOUNDED);
+        assert_eq!(t.pmtu_sync(&mut ctx), preview);
+        // Nothing to relay twice.
+        assert_eq!(t.pmtu_sync_preview(&ctx, t.pmtu_tick()), None);
+        assert_eq!(t.pmtu_sync(&mut ctx), None);
+    }
+}

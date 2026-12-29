@@ -44,6 +44,7 @@
 
 use std::convert::TryFrom;
 use std::fmt;
+use std::time::Duration;
 
 use rand_core::{OsRng, RngCore};
 
@@ -52,6 +53,8 @@ use super::errors::WireGuardError;
 use super::header_protection::NONCE_SIZE;
 use super::op_report::PacketKind as ReportKind;
 use super::rate_limiter::Source;
+#[cfg(feature = "ffi-bindings")]
+use super::timers::PmtuTick;
 use super::timers::TimerName;
 use super::{
     Authenticated, AuthenticatedPacketKind, Tunn, TunnResult, DATA_OVERHEAD_SZ, N_SESSIONS,
@@ -1281,6 +1284,19 @@ impl PmtuControl {
         self.initiated.map(|i| i.request.handle)
     }
 
+    /// The session last synchronized, for the tests that compare it with the
+    /// controller's.
+    #[cfg(all(test, feature = "ffi-bindings", feature = "mock-instant"))]
+    pub(crate) fn known_session(&self) -> Option<u64> {
+        self.session
+    }
+
+    /// Synchronize without taking the change, which stays queued.
+    #[cfg(all(test, feature = "ffi-bindings", feature = "mock-instant"))]
+    pub(crate) fn queue_session(&mut self, current: Option<u64>) {
+        self.sync_session(current);
+    }
+
     /// A pending current-session change for the owner's controllers, once.
     pub(crate) fn take_session_change(&mut self) -> Option<SessionChange> {
         self.session_change.take()
@@ -1462,6 +1478,16 @@ impl PmtuControl {
         if self.response.is_some_and(|r| !keep(r.session)) {
             self.response = None;
             bump(&mut self.diagnostics.response_canceled);
+        }
+    }
+
+    /// The change queued once [`Self::sync_session`] has seen `current`.
+    #[cfg(feature = "ffi-bindings")]
+    fn session_change_after(&self, current: Option<u64>) -> Option<SessionChange> {
+        let current = current.filter(|&s| s >= self.session_floor);
+        match current == self.session {
+            true => self.session_change,
+            false => Some(SessionChange { session: current }),
         }
     }
 
@@ -1744,14 +1770,18 @@ impl Tunn {
     /// The serial of the session in `slot` if E may use it: present, with
     /// nonces left, within reject-after-time, and with a never-reused serial.
     fn pmtu_session(&self, slot: usize) -> Result<u64, Refusal> {
+        self.pmtu_session_at(slot, self.timers[TimerName::TimeCurrent])
+    }
+
+    /// [`Self::pmtu_session`] with the key's age taken at `now`.
+    fn pmtu_session_at(&self, slot: usize, now: Duration) -> Result<u64, Refusal> {
         let session = self.sessions[slot]
             .as_ref()
             .ok_or(Refusal::NoUsableSession)?;
         if session.sending_exhausted() {
             return Err(Refusal::TransportCounterExhausted);
         }
-        let age =
-            self.timers[TimerName::TimeCurrent].saturating_sub(self.timers.session_timers[slot]);
+        let age = now.saturating_sub(self.timers.session_timers[slot]);
         if age > self.amnezia.timers.keychain_expire() {
             return Err(Refusal::SessionExpired);
         }
@@ -1801,6 +1831,24 @@ impl Tunn {
     /// The current usable session's serial, for the owner and for invalidation.
     pub(crate) fn pmtu_current_session(&self) -> Option<u64> {
         self.pmtu_current().ok().map(|(_, s)| s)
+    }
+
+    /// [`Self::pmtu_current_session`] with the key's age taken at `now`.
+    #[cfg(feature = "ffi-bindings")]
+    pub(super) fn pmtu_current_session_at(&self, now: Duration) -> Option<u64> {
+        self.pmtu_session_at(self.current % N_SESSIONS, now).ok()
+    }
+
+    /// The change [`Self::pmtu_sync`] would return right after a refresh at
+    /// `tick`, changing nothing: the session that refresh leaves, or a change
+    /// already queued.
+    #[cfg(feature = "ffi-bindings")]
+    pub(crate) fn pmtu_sync_preview(
+        &self,
+        ctx: &PmtuControl,
+        tick: PmtuTick,
+    ) -> Option<SessionChange> {
+        ctx.session_change_after(self.pmtu_session_after_refresh(tick))
     }
 
     /// Synchronize `ctx` with the current session, returning a change once.
