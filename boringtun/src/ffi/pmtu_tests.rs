@@ -11620,7 +11620,8 @@ mod v2 {
     }
 
     /// The peer stops answering: A keeps sending data, its handshakes fail,
-    /// and after 90 s of them the session ends.
+    /// and after 90 s of them the session ends. Noise needs the mock clock.
+    #[cfg(feature = "mock-instant")]
     fn unanswered(n: &mut Net, until: u64) {
         while n.now < until && n.status2().session_generation.get() != 0 {
             n.advance(500);
@@ -11636,11 +11637,13 @@ mod v2 {
 
     /// The kept place goes with the session, although traffic was recent:
     /// what a later session asks for waits its own turn.
+    #[cfg(feature = "mock-instant")]
     #[test]
     fn pmtu_ffi_v2_refused_request_s_place_goes_with_the_session() {
         let (mut n, _) = search_waits();
-        unanswered(&mut n, u64::MAX);
+        unanswered(&mut n, 180_000);
         let lost = n.now;
+        assert!(lost < 180_000, "the session ends");
         let (mut n, _) = search_waits();
         unanswered(&mut n, lost - 500);
         eprintln!("lost {} now {}", lost, n.now);
