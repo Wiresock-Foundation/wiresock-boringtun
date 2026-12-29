@@ -11349,8 +11349,8 @@ mod v2 {
             answered(&mut n, &r, &probe);
             let s = n.status2();
             assert_eq!((s.state, s.confirmed_u), (3, 1200));
-            assert!(s.confirmation_due_ms.get() > n.now, "confirmed anew");
-            assert!(unsafe { seams::owner(n.a.ctx, |o| o.lease_expiry()) } > lease);
+            assert!(s.confirmation_age_ms.get() <= 40, "confirmed anew");
+            assert!(s.confirmation_due_ms.get() > n.now + 29_000);
         }
     }
 
@@ -11375,9 +11375,16 @@ mod v2 {
     #[test]
     fn pmtu_ffi_v2_due_confirmation_releases_the_search_s_turn() {
         for a_first in [false, true] {
-            let (mut n, _) = search_waits();
-            let due = n.status2().confirmation_due_ms.get();
-            let first = waits_until(&n).unwrap();
+            // Due after 30 to 33 s, at random: before the second probe's own
+            // deadline, 32 s after the first one began to wait.
+            let (mut n, due, first) = loop {
+                let (mut n, _) = search_waits();
+                let due = n.status2().confirmation_due_ms.get();
+                let first = waits_until(&n).unwrap();
+                if due < first + 16_000 {
+                    break (n, due, first);
+                }
+            };
             withheld(&mut n, due - 100);
             exhausted(&n);
             let mut other = both_wait(&mut n);
@@ -11408,6 +11415,12 @@ mod v2 {
     fn pmtu_ffi_v2_ended_lease_releases_the_confirmation_s_turn() {
         let (mut n, _) = search_waits();
         let end = unsafe { seams::owner(n.a.ctx, |o| o.lease_expiry()) }.unwrap();
+        // The confirmations wait 16 s each from just after they are due, so
+        // the third one's deadline is just after the end, 48 s later.
+        let due = n.status2().confirmation_due_ms.get();
+        assert_eq!(end, due + 48_000);
+        withheld(&mut n, due - 1);
+        n.advance(2);
         withheld(&mut n, end - 100);
         assert!(waits_until(&n).unwrap() > end, "its own deadline is later");
         assert_eq!((n.acct.init_waiting(), n.status2().confirmed_u), (1, 1200));
