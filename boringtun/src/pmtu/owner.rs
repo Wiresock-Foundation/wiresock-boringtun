@@ -2439,7 +2439,8 @@ impl Owner {
     /// End the request that was not serialized yet, with its claim on the
     /// process queue and its retry: a canceled waiter holds nobody back, and
     /// what the controller asks for next waits its own turn. (One that
-    /// waited to its own deadline is replaced in its place; see [`InitQueue`].)
+    /// waited to its own deadline is replaced in its place, if the controller
+    /// will ask again; see [`InitQueue`].)
     ///
     /// [`InitQueue`]: super::shared::InitQueue
     fn withdraw_pending(&mut self) {
@@ -2791,14 +2792,22 @@ impl Owner {
             self.pending_probe = Some((p, now));
         }
         // A place kept for a replacement goes when none will come.
-        if self.queued
-            && matches!(
-                self.controller.status().state,
-                State::Error | State::Disabled | State::LocalFallback
-            )
-        {
+        if self.queued && self.pending_probe.is_none() && !self.will_ask_again(now) {
             self.withdraw_pending();
         }
+    }
+
+    /// Whether the controller, with no request pending, still has a reason
+    /// to make one: a session, discovery that has not ended, and either a
+    /// demand or recent traffic. It may have to wait for its pace first.
+    fn will_ask_again(&self, now: u64) -> bool {
+        let s = self.controller.status();
+        s.binding.session != 0
+            && !matches!(
+                s.state,
+                State::Error | State::Disabled | State::LocalFallback
+            )
+            && (s.activation_deadline.is_some() || s.idle_deadline.is_some_and(|d| now < d.0))
     }
 
     fn event(&mut self, now: u64, event: Event) {
