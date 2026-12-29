@@ -11619,52 +11619,50 @@ mod v2 {
         assert_eq!((n.acct.init_waiting(), n.status2().pending_count), (1, 0));
     }
 
-    /// The peer stops answering: A keeps sending data, its handshakes fail,
-    /// and after 90 s of them the session ends. Noise needs the mock clock.
+    /// The kept place goes with the session, although traffic was recent:
+    /// what a later session asks for waits its own turn. The peer stops
+    /// answering, and the session ends after 90 s of failed handshakes, at a
+    /// time drawn at random; every request is refused from well before, so
+    /// a place is kept when it does. Noise needs the mock clock for this.
     #[cfg(feature = "mock-instant")]
-    fn unanswered(n: &mut Net, until: u64) {
-        while n.now < until && n.status2().session_generation.get() != 0 {
+    #[test]
+    fn pmtu_ffi_v2_refused_request_s_place_goes_with_the_session() {
+        let (mut n, _) = search_waits();
+        let mut kept = false;
+        while n.status2().session_generation.get() != 0 {
+            assert!(n.now < 180_000, "the session ends");
+            kept = n.now > 100_000;
+            if kept {
+                n.lim = limits(1472, 1472, 1_000);
+                // The second one refuses the first one's replacement.
+                for _ in 0..2 {
+                    while let Some((r, b)) = n.take(A) {
+                        assert_eq!(b.len(), 148, "a handshake retry");
+                        assert_eq!(n.sent(A, &r, b.len()), 0);
+                    }
+                }
+                n.lim = open_limits();
+                let s = n.status2();
+                assert_eq!((n.acct.init_waiting(), s.pending_count), (1, 0));
+            }
             n.advance(500);
+            exhausted(&n);
             let pkt = n.app(A, 100);
             let (ret, r, out) = n.write(A, &pkt);
             if (ret, r.kind) == (0, 1) {
                 assert_eq!(n.sent(A, &r, out.len()), 0);
             }
-            exhausted(n);
-            t6_f3_poll(n);
+            if !kept {
+                t6_f3_poll(&mut n);
+            }
         }
-    }
-
-    /// The kept place goes with the session, although traffic was recent:
-    /// what a later session asks for waits its own turn.
-    #[cfg(feature = "mock-instant")]
-    #[test]
-    fn pmtu_ffi_v2_refused_request_s_place_goes_with_the_session() {
-        let (mut n, _) = search_waits();
-        unanswered(&mut n, 180_000);
-        let lost = n.now;
-        assert!(lost < 180_000, "the session ends");
-        let (mut n, _) = search_waits();
-        unanswered(&mut n, lost - 500);
-        eprintln!("lost {} now {}", lost, n.now);
-        n.lim = limits(1472, 1472, 1_000);
-        for _ in 0..2 {
-            assert_eq!(t6_f3_poll(&mut n).0, 1);
-        }
-        n.lim = open_limits();
-        let s = n.status2();
-        assert_eq!((n.acct.init_waiting(), s.pending_count), (1, 0));
-        assert_ne!(s.session_generation.get(), 0);
-        n.advance(500);
-        let s = n.status2();
         eprintln!(
-            "session {} state {} waiting {}",
-            s.session_generation.get(),
-            s.state,
+            "session ended at {}: waiting {}",
+            n.now,
             n.acct.init_waiting()
         );
-        assert_eq!(s.session_generation.get(), 0);
-        assert_eq!((s.pending_count, n.acct.init_waiting()), (0, 0));
+        assert!(kept);
+        assert_eq!((n.status2().pending_count, n.acct.init_waiting()), (0, 0));
     }
 
     #[test]
