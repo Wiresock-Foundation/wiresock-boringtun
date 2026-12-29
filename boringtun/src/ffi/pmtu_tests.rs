@@ -11452,6 +11452,162 @@ mod v2 {
     /// R2.2: the answer is serialized before its retry time when the budget,
     /// which runs on its own clock, refills first. The retry ends with the
     /// deferral, not with the output, and no later answer takes it over.
+    /// Time without application data: A only sends keepalives, and services
+    /// its waiting request at that request's own deadline too.
+    fn quiet(n: &mut Net, until: u64) {
+        while n.now < until {
+            let next = waits_until(n).filter(|&d| d > n.now).unwrap_or(until);
+            n.advance((until.min(next) - n.now).min(500));
+            exhausted(n);
+            if let Some((r, b)) = n.take(A) {
+                assert_eq!(b.len(), 32, "a keepalive, no activity");
+                assert_eq!(n.sent(A, &r, b.len()), 0);
+            }
+            assert_eq!(n.acct.init_waiting(), 1, "a wait keeps its place");
+        }
+    }
+
+    /// A confirmation waits `late_by` after it is due and is replaced at its
+    /// own deadline twice, so the third one's is that much after the end of
+    /// the lease. The last traffic is `idle_from` after the due time; until
+    /// 100 ms before the end only keepalives follow, then another context
+    /// joins. Returns both contexts, the due time and the end.
+    fn confirmation_waits_to_the_end(late_by: u64, idle_from: u64) -> (Net, Net, u64, u64) {
+        // Due after 30 to 33 s, at random: here before the second probe's
+        // own deadline, 32 s after the first one began to wait.
+        let (mut n, due) = loop {
+            let (mut n, _) = search_waits();
+            let due = n.status2().confirmation_due_ms.get();
+            if due < waits_until(&n).unwrap() + 16_000 {
+                break (n, due);
+            }
+        };
+        let end = unsafe { seams::owner(n.a.ctx, |o| o.lease_expiry()) }.unwrap();
+        assert_eq!(end, due + 48_000);
+        withheld(&mut n, due - 100);
+        n.advance(100 + late_by);
+        exhausted(&n);
+        assert_eq!(t6_f3_poll(&mut n).0, 1);
+        assert_eq!(waits_until(&n), Some(due + late_by + 16_000));
+        withheld(&mut n, due + idle_from);
+        assert_eq!(waits_until(&n), Some(due + late_by + 32_000));
+        quiet(&mut n, end - 100);
+        assert_eq!(waits_until(&n), Some(end + late_by));
+        let other = both_wait(&mut n);
+        let s = n.status2();
+        assert_eq!((s.confirmed_u, s.pending_count), (1200, 1));
+        (n, other, due, end)
+    }
+
+    /// When a confirmed size ends, together with the request that waited to
+    /// renew it and with all activity, nothing is asked for any more: the
+    /// place and its retry go at once, whether the host calls at that moment
+    /// or later, also past the request's own deadline.
+    #[test]
+    fn pmtu_ffi_v2_expired_idle_lease_releases_turn() {
+        for (late_by, call) in [(0, 0), (0, 50), (30, 50)] {
+            for a_first in [false, true] {
+                let (mut n, mut other, due, end) = confirmation_waits_to_the_end(late_by, 18_000);
+                step(&mut n, &mut other, 100 + call);
+                exhausted(&n);
+                let s = n.status2();
+                let waiting = n.acct.init_waiting();
+                let next = s.next_deadline_ms.get();
+                let trace = grants(&mut n, &mut other, a_first, 2_200);
+                eprintln!(
+                    "due {} end {} deadline +{} call +{} A first {}: state {} pending {} waiting {} next {} {:?}",
+                    due, end, late_by, call, a_first, s.state, s.pending_count, waiting, next, trace
+                );
+                assert_eq!((s.state, s.confirmed_u, s.pending_count), (5, 0, 0));
+                assert_eq!(trace, [('o', 100)], "call +{}, A first {}", call, a_first);
+                assert_eq!(waiting, 1, "only the other waits");
+                assert!(next == 0 || next > end + call + 100, "no retry: {}", next);
+                assert!(n.a.canceled.is_empty(), "nothing was serialized");
+                assert_eq!(n.status2().pending_count, 0);
+            }
+        }
+    }
+
+    /// The same end with activity still ahead: the confirmation's place goes
+    /// to the request that replaces it, until activity ends as well.
+    #[test]
+    fn pmtu_ffi_v2_expired_active_lease_keeps_turn() {
+        for (late_by, call) in [(0, 0), (0, 50), (30, 50)] {
+            for a_first in [false, true] {
+                let (mut n, mut other, due, end) = confirmation_waits_to_the_end(late_by, 19_000);
+                step(&mut n, &mut other, 100 + call);
+                exhausted(&n);
+                let s = n.status2();
+                let waiting = n.acct.init_waiting();
+                let trace = grants(&mut n, &mut other, a_first, 300);
+                eprintln!(
+                    "due {} end {} deadline +{} call +{} A first {}: state {} pending {} waiting {} {:?}",
+                    due, end, late_by, call, a_first, s.state, s.pending_count, waiting, trace
+                );
+                assert_eq!((s.state, s.confirmed_u, s.pending_count), (5, 0, 1));
+                assert_eq!(waiting, 2, "the replacement waits in its place");
+                assert_eq!(trace, [('A', 100), ('o', 200)], "A first {}", a_first);
+            }
+        }
+        // Never granted, the replacement ends with the activity.
+        let (mut n, mut other, _, end) = confirmation_waits_to_the_end(0, 19_000);
+        for at in [end, end + 900] {
+            let ms = at - n.now;
+            step(&mut n, &mut other, ms);
+            exhausted(&n);
+            assert!(!granted(&mut other) && !granted(&mut n));
+            assert_eq!((n.acct.init_waiting(), n.status2().pending_count), (2, 1));
+        }
+        step(&mut n, &mut other, 100);
+        assert_eq!(n.status2().pending_count, 0);
+        assert_eq!(n.acct.init_waiting(), 1);
+        assert_eq!(grants(&mut n, &mut other, true, 300), [('o', 100)]);
+    }
+
+    /// A's request ends at its own deadline `at`, and the call's own limit
+    /// refuses the replacement at once: the next one is paced, so for 1 s a
+    /// place is kept and nothing pends.
+    fn refused_at(n: &mut Net, at: u64) {
+        assert_eq!((n.now, waits_until(n)), (at - 1, Some(at)));
+        n.advance(1);
+        n.lim = limits(1472, 1472, 1_000);
+        assert_eq!(t6_f3_poll(n).0, 1);
+        n.lim = open_limits();
+        assert_eq!(waits_until(n), None, "the new request is refused");
+        assert_eq!((n.acct.init_waiting(), n.status2().pending_count), (1, 0));
+    }
+
+    /// The place kept for a paced replacement stays for it, but goes when
+    /// activity ends first.
+    #[test]
+    fn pmtu_ffi_v2_refused_request_s_place_goes_with_the_activity() {
+        for (idle_in, kept) in [(500, 0), (1_500, 1)] {
+            let (mut n, _) = search_waits();
+            let due = n.status2().confirmation_due_ms.get();
+            let refused = due + 16_000;
+            withheld(&mut n, refused + idle_in - 30_000);
+            quiet(&mut n, due - 1);
+            n.advance(1);
+            exhausted(&n);
+            assert_eq!(t6_f3_poll(&mut n).0, 1, "the confirmation waits");
+            quiet(&mut n, refused - 1);
+            refused_at(&mut n, refused);
+            for (ms, pending, waiting) in [(499, 0, 1), (1, 0, kept), (500, kept, kept)] {
+                n.advance(ms);
+                let s = n.status2();
+                let have = (s.pending_count as usize, n.acct.init_waiting());
+                eprintln!(
+                    "idle +{}: at +{} state {} pending, waiting {:?}",
+                    idle_in,
+                    n.now - refused,
+                    s.state,
+                    have
+                );
+                assert_eq!(have, (pending, waiting), "at +{}", n.now - refused);
+            }
+        }
+    }
+
     #[test]
     fn pmtu_ffi_v2_serialized_response_retires_retry() {
         for (cancel, clocks) in [
