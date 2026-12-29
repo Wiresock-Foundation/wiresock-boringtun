@@ -11608,6 +11608,62 @@ mod v2 {
         }
     }
 
+    /// Refuses A's request and its immediate replacement: a place is kept
+    /// for the next one, which is paced for another second.
+    fn refused_twice(n: &mut Net) {
+        n.lim = limits(1472, 1472, 1_000);
+        for _ in 0..2 {
+            assert_eq!(t6_f3_poll(n).0, 1);
+        }
+        n.lim = open_limits();
+        assert_eq!((n.acct.init_waiting(), n.status2().pending_count), (1, 0));
+    }
+
+    /// The peer stops answering: A keeps sending data, its handshakes fail,
+    /// and after 90 s of them the session ends.
+    fn unanswered(n: &mut Net, until: u64) {
+        while n.now < until && n.status2().session_generation.get() != 0 {
+            n.advance(500);
+            let pkt = n.app(A, 100);
+            let (ret, r, out) = n.write(A, &pkt);
+            if (ret, r.kind) == (0, 1) {
+                assert_eq!(n.sent(A, &r, out.len()), 0);
+            }
+            exhausted(n);
+            t6_f3_poll(n);
+        }
+    }
+
+    /// The kept place goes with the session, although traffic was recent:
+    /// what a later session asks for waits its own turn.
+    #[test]
+    fn pmtu_ffi_v2_refused_request_s_place_goes_with_the_session() {
+        let (mut n, _) = search_waits();
+        unanswered(&mut n, u64::MAX);
+        let lost = n.now;
+        let (mut n, _) = search_waits();
+        unanswered(&mut n, lost - 500);
+        eprintln!("lost {} now {}", lost, n.now);
+        n.lim = limits(1472, 1472, 1_000);
+        for _ in 0..2 {
+            assert_eq!(t6_f3_poll(&mut n).0, 1);
+        }
+        n.lim = open_limits();
+        let s = n.status2();
+        assert_eq!((n.acct.init_waiting(), s.pending_count), (1, 0));
+        assert_ne!(s.session_generation.get(), 0);
+        n.advance(500);
+        let s = n.status2();
+        eprintln!(
+            "session {} state {} waiting {}",
+            s.session_generation.get(),
+            s.state,
+            n.acct.init_waiting()
+        );
+        assert_eq!(s.session_generation.get(), 0);
+        assert_eq!((s.pending_count, n.acct.init_waiting()), (0, 0));
+    }
+
     #[test]
     fn pmtu_ffi_v2_serialized_response_retires_retry() {
         for (cancel, clocks) in [
