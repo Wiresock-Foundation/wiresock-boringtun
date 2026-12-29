@@ -11798,6 +11798,35 @@ mod v2 {
         }
     }
 
+    /// A finished search whose size a report takes back starts from the base
+    /// again, long before its next raise: a refused base keeps the place.
+    #[test]
+    fn pmtu_ffi_hint_v2_new_base_keeps_the_kept_turn() {
+        let (mut n, _) = search_waits();
+        n.advance(100);
+        let (r, probe) = n.take_len(A, 1472).expect("the search probe");
+        answered(&mut n, &r, &probe);
+        n.advance(1_000);
+        let s = n.status2();
+        assert_eq!((s.state, s.confirmed_u), (4, 1472), "finished");
+        let sent = n.data_sent(A, 1400);
+        let h = n.report(1300);
+        assert_eq!(n.hint2(&h, &sent[..64]), 0);
+        exhausted(&n);
+        assert_eq!(t6_f3_poll(&mut n).0, 1, "Base waits");
+        let s = n.status2();
+        assert_eq!((s.state, s.confirmed_u, s.pending_count), (2, 0, 1));
+        refused_now(&mut n);
+        for (ms, pending) in [(999, 0), (1, 1)] {
+            n.advance(ms);
+            let have = (n.status2().pending_count, n.acct.init_waiting());
+            assert_eq!(have, (pending, 1), "{} ms later", ms);
+        }
+        let (r, base) = n.take_len(A, 1200).expect("Base");
+        answered(&mut n, &r, &base);
+        assert_eq!(n.status2().confirmed_u, 1200);
+    }
+
     /// A finished search still confirms its size. When that confirmation is
     /// due and refused, its replacement is only paced and keeps the place.
     #[test]
