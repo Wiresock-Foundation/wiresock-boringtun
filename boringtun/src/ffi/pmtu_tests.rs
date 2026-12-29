@@ -11242,35 +11242,52 @@ mod v2 {
         }
     }
 
+    /// A confirmed 1200 with the search probe above it waiting for a token,
+    /// and an ordinary datagram A sent.
+    fn search_waits() -> (Net, Vec<u8>) {
+        let mut n = Net::v2(&hinted(1, 0));
+        let pkt = n.app(A, 200);
+        n.send_app(A, &pkt);
+        let (r, base) = n.hold(false, |_, b| b.len() == 1200);
+        answered(&mut n, &r, &base);
+        let ordinary = n.data_sent(A, 1168);
+        // The search follows the confirmation after a while.
+        for _ in 0..100 {
+            exhausted(&n);
+            assert_eq!(t6_f3_poll(&mut n).0, 1);
+            if n.acct.init_waiting() == 1 {
+                break;
+            }
+            n.advance(100);
+        }
+        let s = n.status2();
+        assert_eq!((s.state, s.confirmed_u), (3, 1200), "a search probe waits");
+        (n, ordinary)
+    }
+
+    /// B answers A's probe `r`, 40 ms after it was sent.
+    fn answered(n: &mut Net, r: &wgp_result_v1, probe: &[u8]) {
+        assert_eq!(n.sent(A, r, probe.len()), 0);
+        assert_eq!(n.read(B, probe).0, 1);
+        let (rb, ack) = n.take_len(B, 136).expect("the probe's answer");
+        n.advance(40);
+        assert_eq!(n.sent(B, &rb, 136), 0);
+        assert_eq!(n.read(A, &ack).0, 1);
+    }
+
+    /// The unserialized request's own deadline.
+    fn waits_until(n: &Net) -> Option<u64> {
+        unsafe { seams::owner(n.a.ctx, |o| o.pending_local_deadline()) }
+    }
+
     /// R2: the same while discovery goes on. A quoted report ends the
     /// waiting search probe and starts again at a smaller size: the new
     /// request goes behind the other context.
     #[test]
     fn pmtu_ffi_hint_v2_tighten_gives_the_waiting_turn_up() {
         for a_first in [false, true] {
-            let mut n = Net::v2(&hinted(1, 0));
-            let pkt = n.app(A, 200);
-            n.send_app(A, &pkt);
-            let (r, base) = n.hold(false, |_, b| b.len() == 1200);
-            assert_eq!(n.sent(A, &r, 1200), 0);
-            assert_eq!(n.read(B, &base).0, 1);
-            let (rb, ack) = n.take_len(B, 136).expect("the Base's answer");
-            n.advance(40);
-            assert_eq!(n.sent(B, &rb, 136), 0);
-            assert_eq!(n.read(A, &ack).0, 1);
-            let ordinary = n.data_sent(A, 1168);
-            // The search follows the confirmation after a while.
-            for _ in 0..100 {
-                exhausted(&n);
-                assert_eq!(t6_f3_poll(&mut n).0, 1);
-                if n.acct.init_waiting() == 1 {
-                    break;
-                }
-                n.advance(100);
-            }
+            let (mut n, ordinary) = search_waits();
             let mut other = both_wait(&mut n);
-            let s = n.status2();
-            assert_eq!((s.state, s.confirmed_u), (3, 1200), "a search probe waits");
             let h = n.report(1100);
             assert_eq!(n.hint2(&h, &ordinary[..64]), 0);
             let s = n.status2();
@@ -11283,6 +11300,218 @@ mod v2 {
             assert!(trace[1..].iter().any(|g| g.0 == 'A'), "{:?}", trace);
             assert_eq!(waiting, 1);
         }
+    }
+
+    /// R2.1: a report that only names the flow brings the confirmation
+    /// forward, once, and that ends the waiting search probe long before its
+    /// own deadline. The reason is that of an expired wait; the place is not
+    /// kept, because the confirmation is paced and could not use it.
+    #[test]
+    fn pmtu_ffi_hint_v2_preempted_search_releases_turn() {
+        for a_first in [false, true] {
+            let (mut n, _) = search_waits();
+            let mut other = both_wait(&mut n);
+            let was = n.status2();
+            let retry = was.next_deadline_ms.get();
+            assert_eq!((was.pending_count, retry), (1, n.now + 100));
+            assert!(was.confirmation_due_ms.get() > n.now + 10_000);
+            assert!(waits_until(&n).unwrap() > n.now, "not an expired wait");
+            let lease = unsafe { seams::owner(n.a.ctx, |o| o.lease_expiry()) };
+            assert!(lease.unwrap() > was.confirmation_due_ms.get());
+            let last = n.last_handle(A);
+            let h = n.report(1100);
+            assert_eq!(n.hint2(&h, &[]), 0);
+            let s = n.status2();
+            assert_eq!((s.hints_applied, s.os_hint_grade), (1, 2));
+            assert_eq!((s.state, s.confirmed_u, s.pending_count), (3, 1200, 0));
+            assert_eq!(s.confirmation_due_ms.get(), n.now, "due at once");
+            let kept = unsafe { seams::owner(n.a.ctx, |o| o.lease_expiry()) };
+            assert_eq!(kept, lease, "the confirmation holds no longer");
+            // A second report does not pull again; nothing was put out.
+            let h = n.report(1099);
+            assert!(n.hint2(&h, &[]) >= 0);
+            assert_eq!(n.status2().confirmation_due_ms.get(), n.now);
+            assert_eq!(n.last_handle(A), last, "no output");
+            assert!(n.a.canceled.is_empty(), "no kind 6");
+            let left = (n.status2().next_deadline_ms.get(), n.acct.init_waiting());
+            let trace = grants(&mut n, &mut other, a_first, 900);
+            println!(
+                "A first {}: deadline and waiting {:?}, {:?}",
+                a_first, left, trace
+            );
+            assert_eq!(trace, [('o', 100)], "A first {}", a_first);
+            assert_ne!(left.0, retry, "no retry left");
+            assert_eq!(left.1, 1, "only the other waits");
+            // Paced and eligible: the confirmation of 1200, and its answer.
+            step(&mut n, &mut other, 100);
+            let (r, probe) = n.take(A).expect("the confirmation");
+            assert_eq!((probe.len(), n.acct.init_waiting()), (1200, 0));
+            answered(&mut n, &r, &probe);
+            let s = n.status2();
+            assert_eq!((s.state, s.confirmed_u), (3, 1200));
+            assert!(s.confirmation_due_ms.get() > n.now, "confirmed anew");
+            assert!(unsafe { seams::owner(n.a.ctx, |o| o.lease_expiry()) } > lease);
+        }
+    }
+
+    /// Withhold every token until `until`, with application data both ways;
+    /// A waits all along.
+    fn withheld(n: &mut Net, until: u64) {
+        while n.now < until {
+            n.advance((until - n.now).min(500));
+            for from in [A, B] {
+                let data = n.data_sent(from, 100);
+                assert_eq!(n.read(!from, &data).0, 0);
+            }
+            exhausted(n);
+            assert_eq!(t6_f3_poll(n).0, 1, "at {}", n.now);
+            assert_eq!(n.acct.init_waiting(), 1, "a wait keeps its place");
+        }
+    }
+
+    /// R2.1: the same when the confirmation comes due by itself. The search
+    /// probes before it expired waiting and were replaced in their place.
+    /// The confirmation asks afresh, as an urgent one, and so goes first.
+    #[test]
+    fn pmtu_ffi_v2_due_confirmation_releases_the_search_s_turn() {
+        for a_first in [false, true] {
+            let (mut n, _) = search_waits();
+            let due = n.status2().confirmation_due_ms.get();
+            let first = waits_until(&n).unwrap();
+            withheld(&mut n, due - 100);
+            exhausted(&n);
+            let mut other = both_wait(&mut n);
+            let deadline = waits_until(&n).expect("a search probe waits");
+            assert!(deadline > first, "earlier ones expired");
+            assert!(deadline > due, "this one did not");
+            step(&mut n, &mut other, 100);
+            assert_eq!(n.status2().confirmation_due_ms.get(), due);
+            assert_eq!(n.acct.init_waiting(), 1, "only the other waits");
+            assert!(n.a.canceled.is_empty());
+            // Eligible at once or paced, but urgent whenever it asks.
+            while waits_until(&n).is_none() {
+                step(&mut n, &mut other, 100);
+                n.status2();
+                exhausted(&n);
+                assert!(!granted(&mut other));
+            }
+            exhausted(&n);
+            assert!(!granted(&mut other) && !granted(&mut n));
+            let trace = grants(&mut n, &mut other, a_first, 300);
+            assert_eq!(trace, [('A', 100), ('o', 200)], "A first {}", a_first);
+        }
+    }
+
+    /// R2.1: a confirmation that waits when the confirmed size runs out is
+    /// canceled before its own deadline, so its place goes as well.
+    #[test]
+    fn pmtu_ffi_v2_ended_lease_releases_the_confirmation_s_turn() {
+        let (mut n, _) = search_waits();
+        let end = unsafe { seams::owner(n.a.ctx, |o| o.lease_expiry()) }.unwrap();
+        withheld(&mut n, end - 100);
+        assert!(waits_until(&n).unwrap() > end, "its own deadline is later");
+        assert_eq!((n.acct.init_waiting(), n.status2().confirmed_u), (1, 1200));
+        n.advance(100);
+        assert_eq!(n.status2().confirmed_u, 0);
+        assert_eq!(n.acct.init_waiting(), 0);
+    }
+
+    /// A with an answer and an initiation deferred, and its response retry.
+    fn both_deferred() -> (Net, u64) {
+        let mut n = Net::v2(&routed(0));
+        n.handshake_by_hand();
+        let (rb, cap) = n.take_len(B, 160).expect("B's CAP_REQ");
+        assert_eq!(n.sent(B, &rb, 160), 0);
+        assert_eq!(n.read(A, &cap).0, 1);
+        let retry = defer_both(&mut n);
+        (n, retry)
+    }
+
+    fn defer_both(n: &mut Net) -> u64 {
+        exhausted(n);
+        n.acct.admission().exhaust_response(n.acct.now());
+        assert_eq!(t6_f3_poll(n).0, 1, "both are deferred");
+        let retry = n.status2().next_deadline_ms.get();
+        assert_eq!(retry, n.now + 10, "100 responses per second");
+        retry
+    }
+
+    /// R2.2: the answer is serialized before its retry time when the budget,
+    /// which runs on its own clock, refills first. The retry ends with the
+    /// deferral, not with the output, and no later answer takes it over.
+    #[test]
+    fn pmtu_ffi_v2_serialized_response_retires_retry() {
+        for (cancel, clocks) in [
+            (true, "accounting"),
+            (false, "accounting"),
+            (true, "both"),
+            (false, "both"),
+        ] {
+            let (mut n, retry) = both_deferred();
+            if cancel {
+                ended_by(&mut n, "enable");
+            }
+            assert_eq!(n.status2().next_deadline_ms.get(), retry, "still needed");
+            match clocks {
+                "both" => n.advance(10),
+                _ => n.acct.set_manual(n.now + 20),
+            }
+            let what = format!("canceled {}, {}", cancel, clocks);
+            let (r, ack) = n.take(A).expect("the answer");
+            assert_eq!(ack.len(), 136, "{}", what);
+            let held = n.status2().next_deadline_ms.get();
+            // What is left: the initiation's own retry, or its pacing.
+            let left = match (cancel, clocks) {
+                (false, "both") => n.now + 90,
+                (false, _) => n.now + 80,
+                _ => 2_000,
+            };
+            println!(
+                "{}: host {} accounting {} retry {} held {}",
+                what,
+                n.now,
+                n.acct.now().0,
+                retry,
+                held
+            );
+            assert_eq!(held, left, "{}", what);
+            assert_eq!(n.acct.init_waiting(), usize::from(!cancel), "{}", what);
+            assert_eq!(n.sent(A, &r, 136), 0, "{}", what);
+            assert_eq!(n.sent(A, &r, 136), -7, "{}: once", what);
+            assert_eq!(n.status2().next_deadline_ms.get(), left, "{}", what);
+            assert_eq!(n.read(B, &ack).0, 1, "{}: B takes it", what);
+            assert!(n.take(A).is_none(), "{}: no second answer", what);
+        }
+    }
+
+    /// R2.2: an answer that a path change ended leaves no retry to the next
+    /// one, and the next one's own deferral counts again.
+    #[test]
+    fn pmtu_ffi_v2_dropped_response_leaves_no_retry_to_the_next() {
+        let mut n = Net::v2(&routed(0));
+        n.handshake_by_hand();
+        let mut caps = Vec::new();
+        for generation in [21, 22] {
+            let (rb, cap) = n.take_len(B, 160).expect("B's CAP_REQ");
+            assert_eq!(n.sent(B, &rb, 160), 0);
+            caps.push(cap);
+            let p = path(generation, 200, 1472);
+            assert_eq!(unsafe { wireguard_pmtu_path_v1(n.b.ctx, &p, n.t()) }, 0);
+            n.b.path = p;
+            n.advance(1_000);
+        }
+        assert_eq!(n.read(A, &caps[0]).0, 1);
+        let retry = defer_both(&mut n);
+        ended_by(&mut n, "path");
+        assert_ne!(n.status2().next_deadline_ms.get(), retry, "ended");
+        assert_eq!(n.read(A, &caps[1]).0, 1);
+        assert_ne!(n.status2().next_deadline_ms.get(), retry, "not reused");
+        n.advance(5);
+        n.acct.admission().exhaust_response(n.acct.now());
+        assert!(n.take(A).is_none(), "deferred");
+        assert_eq!(n.status2().next_deadline_ms.get(), n.now + 10, "its own");
+        n.advance(10);
+        assert_eq!(n.take(A).expect("the answer").1.len(), 136);
     }
 
     /// R2: a stop ends the place at once, too.

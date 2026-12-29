@@ -2504,6 +2504,18 @@ impl Owner {
         )
     }
 
+    /// The local deadline of the request that is not serialized yet.
+    #[cfg(test)]
+    pub(crate) fn pending_local_deadline(&self) -> Option<u64> {
+        self.pending_probe.map(|(p, _)| p.local_deadline.0)
+    }
+
+    /// When the confirmation held now runs out.
+    #[cfg(test)]
+    pub(crate) fn lease_expiry(&self) -> Option<u64> {
+        self.controller.status().evidence_expiry.map(|e| e.0)
+    }
+
     /// The controller's binding, read without an entry.
     #[cfg(test)]
     pub(crate) fn test_binding(&self) -> Binding {
